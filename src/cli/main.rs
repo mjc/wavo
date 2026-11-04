@@ -164,11 +164,11 @@ no other model of that repository; HF_TOKEN opens private and gated ones.
 ";
 
 const BENCH_HELP: &str = "\
-Usage: wavo bench MODEL AUDIO [-n N] [--backend B] [--device D]
+Usage: wavo bench MODEL AUDIO [-n N] [--backend B] [--device D] [--profile]
 
 Loads MODEL, transcribes AUDIO once and then N more times (10), and prints the
 load, the first call, and the median and fastest of the others in milliseconds.
---backend and --device as in wavo run.";
+--backend and --device as in wavo run; --profile prints GPU time per dispatch.";
 
 /// The help of `topic`: a command, or `models`; `None` for the overview.
 fn help(topic: Option<&str>) -> Result<String> {
@@ -895,11 +895,12 @@ fn rm(arg: &str) -> Result<()> {
   Ok(())
 }
 
-const BENCH: &str = "usage: wavo bench MODEL AUDIO [-n N] [--backend B] [--device D]";
+const BENCH: &str = "usage: wavo bench MODEL AUDIO [-n N] [--backend B] [--device D] [--profile]";
 
 /// Load time, first call and warm median/min over `-n` calls (10), in milliseconds.
 fn bench(model: &str, audio: &str, opts: &[&str]) -> Result<()> {
-  let (mut n, mut on, mut gpu, mut opts) = (10, Backend::Auto, None, opts.iter());
+  let (mut n, mut on, mut gpu, mut profile, mut opts) =
+    (10, Backend::Auto, None, false, opts.iter());
   while let Some(&opt) = opts.next() {
     match opt {
       "-n" => {
@@ -908,8 +909,12 @@ fn bench(model: &str, audio: &str, opts: &[&str]) -> Result<()> {
       }
       "--backend" => on = backend(opts.next())?,
       "--device" => gpu = Some(device(opts.next())?),
+      "--profile" => profile = true,
       _ => bail!(BENCH),
     }
+  }
+  if profile {
+    wavo::profile_dispatches(true);
   }
 
   let on = target(on, gpu)?;
