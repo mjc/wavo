@@ -312,6 +312,8 @@ mod hotwords;
 pub mod hub;
 mod moonshine;
 mod parakeet;
+#[cfg(all(test, feature = "hub"))]
+mod q5_fixture;
 mod qwen3;
 mod sentencepiece;
 mod sortformer;
