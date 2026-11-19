@@ -111,7 +111,7 @@ impl Cohere {
   pub fn load(g: &Gguf, target: Target) -> Result<Self> {
     let key = |name: &str| format!("stt.{ARCH}.{name}");
     let u = |name: &str| g.get::<u32>(&key(name)).map(|v| v as usize);
-    frontend::check(g)?;
+    frontend::check(g, &[MELS as u32])?;
     for (name, want) in [
       ("encoder.norm", "rms_norm"),
       ("encoder.ffn_act", "swiglu_silu"),
@@ -256,7 +256,7 @@ impl Cohere {
     };
     let backend = Backend::new(target, gpu, cpu)?;
     Ok(Self {
-      frontend: Frontend::new(),
+      frontend: Frontend::new(MELS),
       tok,
       special,
       prefix,

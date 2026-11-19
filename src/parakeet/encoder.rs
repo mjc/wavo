@@ -8,7 +8,6 @@
 use std::sync::{Mutex, PoisonError};
 
 use super::encoder_frames;
-use super::frontend::MELS;
 use crate::conformer::{self, Buffers, Conformer, Subsampling};
 use crate::error::Result;
 use crate::gguf::Gguf;
@@ -37,10 +36,17 @@ struct Arena {
 }
 
 impl Encoder {
-  pub fn new(gpu: &Gpu, g: &Gguf, cfg: conformer::Config, ch: usize, joint: usize) -> Result<Self> {
+  pub fn new(
+    gpu: &Gpu,
+    g: &Gguf,
+    cfg: conformer::Config,
+    ch: usize,
+    joint: usize,
+    mels: usize,
+  ) -> Result<Self> {
     let d = cfg.d;
     Ok(Self {
-      subsampling: Subsampling::load(gpu, g, [ch, MELS, d], false)?,
+      subsampling: Subsampling::load(gpu, g, [ch, mels, d], false)?,
       conformer: Conformer::load(gpu, g, cfg)?,
       joint: conformer::linear(gpu, g, &["joint.enc".into()], &[d, joint], true)?,
       arena: Mutex::new(None),
