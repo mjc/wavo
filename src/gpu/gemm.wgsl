@@ -47,9 +47,9 @@ var<immediate> p: Params;
 // Q8_0 64-bit coalesced pair alias (8 int8 weights per lane per load).
 @group(0) @binding(3) var<storage, read> w2: array<vec2<u32>>;
 // Q8_0, Q5_0 and Q4_0: one f16 scale per block, two per word. Q4_1 and Q5_1: an f16 scale and an
-// f16 minimum, one pair per word. Q4_K: 20 bytes per 256 weights (f16 scale, f16 minimum, eight
-// scales, eight minimums). Q6_K: 20 bytes per 256 (f16 scale, sixteen i8 scales, two pad bytes).
-// Q5_K uses the Q4_K scale record.
+// f16 minimum, one pair per word. Q4_K: eight f32 pairs per 256 weights, `d·scale` and `dmin·min`
+// for each group of 32, formed at upload. Q6_K: 20 bytes per 256 (f16 scale, sixteen i8 scales,
+// two pad bytes). Q5_K: 20 bytes per 256 (f16 scale, f16 minimum, eight scales, eight minimums).
 // Any buffer for the other types.
 @group(0) @binding(4) var<storage, read> scales: array<u32>;
 // `a` for the GEMM's 16-byte loads.
@@ -203,25 +203,16 @@ fn q51_at(row: u32, col: u32) -> vec4<f32> {
   );
 }
 
-// Four Q4_K codes at weight x (a multiple of 4). Nibbles are in weight order, 128 bytes per 256.
+// Four Q4_K codes at weight x (a multiple of 4). Nibbles are in weight order, eight per word.
 fn q4k_codes4(x: u32) -> vec4<f32> {
-  let block = x / 256u;
-  let local = x % 256u;
-  let word = w[block * 32u + local / 8u];
-  let bits = (word >> ((local % 8u) * 4u)) & 0xFFFFu;
+  let bits = (w[x >> 3u] >> ((x & 4u) << 2u)) & 0xFFFFu;
   return vec4(f32(bits & 15u), f32((bits >> 4u) & 15u), f32((bits >> 8u) & 15u), f32((bits >> 12u) & 15u));
 }
 
-// `d · scale` and `dmin · min` for the group of 32 that contains x.
+// `d · scale` and `dmin · min` for the group of 32 that contains x. Upload stored the product.
 fn q4k_dm(x: u32) -> vec2<f32> {
-  let block = x / 256u;
-  let sub = (x % 256u) / 32u;
-  let base = block * 5u;
-  let hd = unpack2x16float(scales[base]);
-  let shift = (sub % 4u) * 8u;
-  let scale = (scales[base + 1u + sub / 4u] >> shift) & 255u;
-  let min = (scales[base + 3u + sub / 4u] >> shift) & 255u;
-  return vec2(hd.x * f32(scale), hd.y * f32(min));
+  let i = (x >> 5u) << 1u;
+  return vec2(bitcast<f32>(scales[i]), bitcast<f32>(scales[i + 1u]));
 }
 
 fn q4k_4(x: u32) -> vec4<f32> {

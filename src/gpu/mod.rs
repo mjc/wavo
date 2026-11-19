@@ -11,7 +11,7 @@ pub use wgpu::Buffer;
 
 use crate::error::{Error, Result, bail};
 use crate::gguf::{
-  Tensor, Type, q4_0_packed, q4_1_packed, q4k_packed, q4k_scales, q5_1_packed, q5_packed,
+  Tensor, Type, q4_0_packed, q4_1_packed, q4k_dm_bytes, q4k_packed, q5_1_packed, q5_packed,
   q5k_codes, q5k_scales, q6k_packed, q6k_scales,
 };
 
@@ -1135,10 +1135,11 @@ impl LinearWeight {
 /// A linear layer `y = x·Wᵀ + b` with `W` row-major `[n][k]`, kept in its GGUF type. Q8_0 is
 /// int8 data (4 per u32) plus one f16 scale per 32 weights. Q5_0 and Q5_1 are 5-bit codes in
 /// weight order, 24 bytes per 32. Q4_0 and Q4_1 are nibbles in weight order, 16 bytes per 32.
-/// Q4_K is nibbles in weight order, 128 bytes per 256, plus the superblock scale, minimum, and
-/// eight decoded scales and minimums (20 bytes). Q6_K is i8 codes in weight order, already minus
+/// Q4_K is nibbles in weight order, 128 bytes per 256, plus eight f32 pairs per block
+/// (`d·scale`, `dmin·min`, 64 bytes). Q6_K is i8 codes in weight order, already minus
 /// 32, 256 bytes per 256, plus an f16 superblock scale and sixteen i8 scales (20 bytes). Q5_K is
-/// codes 0..31 in weight order, 256 bytes per 256, plus the same 20-byte scale record as Q4_K.
+/// codes 0..31 in weight order, 256 bytes per 256, plus the 20-byte record of a superblock scale
+/// and minimum with eight decoded scales and minimums.
 /// The file's 5-bit codes are expanded at upload.
 /// Q8_0, Q5_0 and Q4_0 share one f16 scale per block. Q4_1 and Q5_1 store an f16 minimum beside it.
 pub struct Linear {
@@ -1951,11 +1952,12 @@ impl Gpu {
         if weights.iter().any(|w| !w.len().is_multiple_of(256)) {
           bail!("linear layer {k}→{rows}: Q4_K needs a multiple of 256 weights");
         }
-        // 128 bytes of nibbles and 20 bytes of scales per block of 256. Pieces of 8192 blocks.
+        // 128 bytes of nibbles and 64 bytes of f32 group products per block of 256. Pieces of
+        // 8192 blocks.
         let blocks = |rows: usize| rows * k / 256;
         let (mut dv, mut sv) = (
           self.fill(blocks(n) * 128, blocks(rows) * 128)?,
-          self.fill(blocks(n) * 20, blocks(rows) * 20)?,
+          self.fill(blocks(n) * 64, blocks(rows) * 64)?,
         );
         let mut block = 0;
         for w in weights {
@@ -1964,8 +1966,8 @@ impl Gpu {
             let (a, b) = (block + i / 144, block + i / 144 + blocks.len());
             let d = dv.slice(a * 128..b * 128).into_chunks::<128>().0;
             d.write_iter(blocks.iter().map(q4k_packed));
-            let s = sv.slice(a * 20..b * 20).into_chunks::<20>().0;
-            s.write_iter(blocks.iter().map(q4k_scales));
+            let s = sv.slice(a * 64..b * 64).into_chunks::<64>().0;
+            s.write_iter(blocks.iter().map(q4k_dm_bytes));
           })?;
           block += w.len() / 256;
         }
