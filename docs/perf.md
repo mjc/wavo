@@ -200,6 +200,18 @@ two numbers (A/B/A, warm median unless stated), kept or rejected and why.
 
 ### GEMM
 
+- 2026-11-18, Parakeet Ultra and GigaAM v3 RNN-T Q4_K_M, portable GEMM on an RX 5700 XT (RADV
+  NAVI10), after the f16 weight tile and the 64-column Q4 kernel. `wavo bench -n 10`, warm
+  medians, previous / this / previous. The low 128 threads took every column and the rows eight
+  above, and the high 128 only staged: GigaAM `ru-long` 124.7 / 142.7 / 125.5, Ultra `jfk` 95.9 /
+  103.6 / 96.1 ms. A 128-thread group with that split: `ru-long` 124.2 / 130.3 / 124.3, `jfk`
+  95.7 / 100.4 / 95.1. Rejected. Storing the rounded activation tile as f16 pairs matched the
+  `ru-long` and `jfk` text and left the median in place: `ru-long` 124.3 / 123.1 / 124.5, `jfk`
+  96.3 / 96.0 / 96.3. Rejected. `RADV_PERFTEST=cswave32` on the unchanged binary: GigaAM
+  `ru-long` 124.1 / 119.9 / 124.6, `ru-short` 51.6 / 49.4 / 51.5; Ultra `jfk` 95.6 / 89.5 / 95.3,
+  `dots` 235.2 / 228.9 / 240.7. The two `dots` runs without the flag differed by 2.3%, and the
+  middle run was below both. This binary does not set the flag.
+
 - 2026-11-18, Parakeet Ultra and GigaAM v3 RNN-T, portable GEMM on an RX 5700 XT (RADV NAVI10).
   Every weight type stages the rounded K tile as f16 pairs, and Q4_K computes 64 columns per
   workgroup instead of 128. `wavo bench -n 10`, warm medians, previous / this / previous: Q4
