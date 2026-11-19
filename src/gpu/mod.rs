@@ -359,7 +359,12 @@ impl PortableGemm {
         Some((pipe, bind, [cols, m.div_ceil(rows), 1]))
       }
       Self::F32 { pipes, tile } => {
-        let (cols, rows) = tile.dims();
+        let (tile_cols, rows) = tile.dims();
+        // Q4_K's pipeline is compiled at 64 columns.
+        let cols = match (ty, tile) {
+          (GemmWeight::Q4_K, PortableTile::Rows64 | PortableTile::Rows32) => 64,
+          _ => tile_cols,
+        };
         Some((
           pipes.get(ty),
           &buffers[..],
@@ -492,9 +497,16 @@ impl Portable {
         ByWeight::new(|w| pipeline(device, &gemm_module, "gemm64", &[("WTYPE", w.wtype())]))
       }
       PortableTile::Rows64 | PortableTile::Rows32 => {
-        let (_, rows) = tile.dims();
+        let (tile_cols, rows) = tile.dims();
         ByWeight::new(|w| {
-          let constants = [("WTYPE", w.wtype()), ("ROWS", f64::from(rows))];
+          // Q4_K stages half as many columns. One f16 quad per k-step is `cols * 8` entries.
+          let cols = if w == GemmWeight::Q4_K { 64 } else { tile_cols };
+          let constants = [
+            ("WTYPE", w.wtype()),
+            ("ROWS", f64::from(rows)),
+            ("COLS", f64::from(cols)),
+            ("WT", f64::from(cols * 8)),
+          ];
           pipeline(device, &gemm_module, "gemm", &constants)
         })
       }
@@ -2445,8 +2457,8 @@ const fn q8_scale_abs(scale_le: [u8; 2]) -> u16 {
 /// `gemm.wgsl` with `wt` stored as full `vec4<f32>` instead of `wt16` f16 pairs so weights
 /// outside binary16's finite range keep their exponent.
 fn gemm_f32_wt_source() -> String {
-  const OLD_DECL: &str = "var<workgroup> wt16: array<vec2<u32>, 1024>;";
-  const NEW_DECL: &str = "var<workgroup> wt: array<vec4<f32>, 1024>;";
+  const OLD_DECL: &str = "var<workgroup> wt16: array<vec2<u32>, WT>;";
+  const NEW_DECL: &str = "var<workgroup> wt: array<vec4<f32>, WT>;";
   const OLD_STORE: &str =
     "wt16[i] = vec2(pack2x16float(vec2(v.x, v.y)), pack2x16float(vec2(v.z, v.w)));";
   const NEW_STORE: &str = "wt[i] = v;";
