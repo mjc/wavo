@@ -780,6 +780,11 @@ fn parakeet_tdt_1_1b() {
 }
 
 #[test]
+fn parakeet_unified() {
+  check("parakeet-unified-en-0.6b", &["jfk", "jobs-silence"]);
+}
+
+#[test]
 fn parakeet_tdt_v3() {
   check("parakeet-tdt-0.6b-v3", PARAKEET_V3);
   long("parakeet-tdt-0.6b-v3", "jfk", false);

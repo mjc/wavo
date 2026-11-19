@@ -12,6 +12,8 @@ use crate::gpu::{Epilogue, pos_rows};
 
 pub struct Encoder {
   mels: usize,
+  /// `sqrt(d_model)` when the file sets `xscaling`, else 1.
+  xscale: f32,
   subsampling: Subsampling,
   conformer: Conformer,
   joint: Linear,
@@ -24,11 +26,13 @@ impl Encoder {
     ch: usize,
     joint: usize,
     mels: usize,
+    xscale: f32,
   ) -> Result<Self> {
     let d = cfg.d;
     let bias = g.tensor("joint.enc.bias", &[joint])?.to_f32()?;
     Ok(Self {
       mels,
+      xscale,
       subsampling: Subsampling::load(g, [ch, mels, d], false)?,
       conformer: Conformer::load(g, cfg)?,
       joint: Linear::new(&[g.tensor("joint.enc.weight", &[d, joint])?], bias)?,
@@ -40,7 +44,12 @@ impl Encoder {
   /// the frames past it are padding, masked as `encoder.rs` masks them.
   pub fn run(&self, mel: &[f32], valid: usize) -> (Vec<f32>, usize) {
     let (t, d) = (encoder_frames(mel.len() / self.mels), self.conformer.cfg.d);
-    let x = self.subsampling.run(mel, valid, t);
+    let mut x = self.subsampling.run(mel, valid, t);
+    if self.xscale != 1.0 {
+      for v in &mut x {
+        *v *= self.xscale;
+      }
+    }
     let x = self.conformer.run(x, t, &rel_positions(d, t as i64 + 15, pos_rows(t)));
     let mut out = vec![0.0; t * self.joint.n];
     gemm(&x, &self.joint, &mut out, t, Epilogue::Bias);
