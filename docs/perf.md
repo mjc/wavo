@@ -200,6 +200,20 @@ two numbers (A/B/A, warm median unless stated), kept or rejected and why.
 
 ### GEMM
 
+- 2026-11-21, Parakeet Ultra and GigaAM v3 RNN-T Q4_K_M, portable GEMM on an AMD Radeon RX 5700 XT
+  50th Anniversary (RADV NAVI10). On adapters with `shader-f16`, Q4_K dispatches a dedicated
+  64-column kernel (`gemm_f16.wgsl`) that stages activations and weights as native `vec4<f16>` in
+  workgroup memory. All 256 threads in a workgroup cooperatively load and dequantize 8 weights per
+  step directly into row-major weight LDS without transposing or thread idling. This drops VGPR
+  allocation from 104 down to 64 (halving VGPR reservation from 128 to 64 per wave), doubles SIMD
+  occupancy from 8 to 16 waves/SIMD, halves workgroup LDS from 17.4 KiB down to 8.7 KiB, and halves
+  compiled instructions from 6626 to 3258. `wavo bench -n 10`, warm medians, Q8 / Q4 / Q8: Ultra
+  `jfk` 200.9 / 176.9 / 201.9, `dots` 673.9 / 625.8 / 783.2; GigaAM `ru-short` 78.3 / 59.0 / 78.3,
+  `ru-long` 177.8 / 162.0 / 177.9 ms (quiet-system baseline: Ultra `jfk` 110.6 / 85.3 / 110.6,
+  `dots` 260.9 / 219.0 / 260.9; GigaAM `ru-short` 56.5 / 45.6 / 56.5, `ru-long` 128.8 / 110.0 /
+  128.8 ms). Transcripts for Parakeet `jfk`, `dots` and GigaAM `ru`, `ru-short`, `ru-long` remain
+  100% byte-identical. Kept. The cooperative-matrix GEMM is unchanged.
+
 - 2026-11-18, Parakeet Ultra and GigaAM v3 RNN-T Q4_K_M, portable GEMM on an RX 5700 XT (RADV
   NAVI10), after the f16 weight tile and the 64-column Q4 kernel. `wavo bench -n 10`, warm
   medians, previous / this / previous. The low 128 threads took every column and the rows eight

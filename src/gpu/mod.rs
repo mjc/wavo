@@ -297,7 +297,7 @@ struct Portable {
   gemm: Vec<Pipeline>,
   /// Columns and rows of the GEMM's tile: 128 × 32 on the 16×16 tier, whose GEMMs that come here
   /// are too small for its tiles and run faster with more workgroups, 64 × 64 on a CPU adapter
-  /// (`gemm_cpu.wgsl`), else 128 × 64.
+  /// (`gemm_cpu.wgsl`), else 128 × 64 (Q4_K 64 × 64).
   gemm_tile: [usize; 2],
   layer_norm: Pipeline,
   im2col: Pipeline,
@@ -322,12 +322,13 @@ struct Portable {
 }
 
 impl Portable {
-  fn new(device: &wgpu::Device, gemm_tile: [usize; 2]) -> Self {
+  fn new(device: &wgpu::Device, gemm_tile: [usize; 2], f16_gemm: bool) -> Self {
     let cpu = gemm_tile[0] == 64;
     let gemm = match cpu {
       true => module(device, &[include_str!("gemm.wgsl"), include_str!("gemm_cpu.wgsl")].concat()),
       false => module(device, include_str!("gemm.wgsl")),
     };
+    let gemm_f16 = (!cpu && f16_gemm).then(|| module(device, include_str!("gemm_f16.wgsl")));
     let ops = module(device, include_str!("ops.wgsl"));
     let attention = module(device, include_str!("attention.wgsl"));
     let spatial = module(device, include_str!("spatial.wgsl"));
@@ -336,15 +337,23 @@ impl Portable {
         .map(|ty| match cpu {
           true => pipeline(device, &gemm, "gemm64", &[("WTYPE", ty as f64)]),
           false => {
-            // Q4_K stages half as many columns. One f16 quad per k-step is `cols * 8` entries.
-            let cols = if ty == 7 { 64 } else { gemm_tile[0] };
-            let constants = [
-              ("WTYPE", ty as f64),
-              ("ROWS", gemm_tile[1] as f64),
-              ("COLS", cols as f64),
-              ("WT", (cols * 8) as f64),
-            ];
-            pipeline(device, &gemm, "gemm", &constants)
+            if ty == 7 {
+              if let Some(m) = &gemm_f16 {
+                pipeline(device, m, "gemm_q4k", &[("WTYPE", 7.0), ("ROWS", gemm_tile[1] as f64)])
+              } else {
+                let constants =
+                  [("WTYPE", 7.0), ("ROWS", gemm_tile[1] as f64), ("COLS", 64.0), ("WT", 512.0)];
+                pipeline(device, &gemm, "gemm", &constants)
+              }
+            } else {
+              let constants = [
+                ("WTYPE", ty as f64),
+                ("ROWS", gemm_tile[1] as f64),
+                ("COLS", gemm_tile[0] as f64),
+                ("WT", (gemm_tile[0] * 8) as f64),
+              ];
+              pipeline(device, &gemm, "gemm", &constants)
+            }
           }
         })
         .collect(),
@@ -527,8 +536,8 @@ impl Epilogue {
 impl Gpu {
   /// The device on the adapter at `index` of [`devices`] (by default the one `adapter()` picks),
   /// with the fast kernels that pass their probes, or only the portable ones.
-  pub fn new(fast: bool, index: Option<usize>) -> Result<Self> {
-    let value = std::env::var_os("WAVO_KERNELS").filter(|_| fast);
+  pub fn new(fast_arg: bool, index: Option<usize>) -> Result<Self> {
+    let value = std::env::var_os("WAVO_KERNELS").filter(|_| fast_arg);
     let forced = Forced::parse(value.as_ref().map(|v| v.to_string_lossy()).as_deref())?;
     let adapter = adapter_at(index)?;
     if let Some(forced) = forced {
@@ -537,15 +546,20 @@ impl Gpu {
 
     let info = Device::new(&adapter.get_info(), Kernels::Portable);
     let portable = matches!(forced, Some(Forced::Portable(_)));
-    let size = if fast && !portable { fast_size(&adapter) } else { None };
+    let size = if fast_arg && !portable { fast_size(&adapter) } else { None };
     let fast = size.is_some();
     let tensor = size == Some(8) && tensor_gpu(&adapter) && forced != Some(Forced::Matrix8);
     let cpu = adapter.get_info().device_type == wgpu::DeviceType::Cpu;
     let mappable = adapter.get_info().device_type == wgpu::DeviceType::IntegratedGpu
       && adapter.features().contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS);
+    let f16_gemm =
+      fast_arg && !portable && !cpu && adapter.features().contains(wgpu::Features::SHADER_F16);
     let mut features = wgpu::Features::IMMEDIATES;
     if fast {
       features |= COOP;
+    }
+    if f16_gemm {
+      features |= wgpu::Features::SHADER_F16;
     }
     if mappable {
       features |= wgpu::Features::MAPPABLE_PRIMARY_BUFFERS;
@@ -592,7 +606,7 @@ impl Gpu {
         (_, Some(16), _) => [128, 32],
         _ => [128, 64],
       };
-      (Portable::new(&device, tile), compiled.join().unwrap())
+      (Portable::new(&device, tile, f16_gemm), compiled.join().unwrap())
     });
     let weights = wgpu::BufferUsages::STORAGE
       | if mappable { wgpu::BufferUsages::MAP_WRITE } else { wgpu::BufferUsages::COPY_DST };
