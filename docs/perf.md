@@ -201,6 +201,26 @@ two numbers (A/B/A, warm median unless stated), kept or rejected and why.
 ### GEMM
 
 - 2026-11-21, Parakeet Ultra and GigaAM v3 RNN-T Q4_K_M, portable GEMM on an AMD Radeon RX 5700 XT
+  50th Anniversary (RADV NAVI10). Further optimizations to the dedicated `shader-f16` Q4_K pipeline
+  (`gemm_f16.wgsl`):
+  1. Vectorized scales buffer: changed storage binding to `array<vec2<f32>>`, replacing scalar
+     index arithmetic and dual 32-bit loads with a single 64-bit `global_load_dwordx2` instruction.
+  2. Hoisted prefetch addressing: hoisted all row and column integer divisions, modulo arithmetic,
+     and dimension multiplications out of `q4_fetch` and the K loop into loop-invariant setup.
+  3. Vectorized inner loop accumulation: replaced scalar chained FMAs with WGSL built-in `dot`
+     across `vec4<f32>`, eliminating redundant per-lane component conversions for activations and
+     weights.
+  4. Base address and immediate LDS offsets: precomputed base addresses for `at` (`ty * 9u`) and `wt`
+     (`kq * 64u + tx`), utilizing immediate hardware offsets (+16, +32, +48; +144, +288, +432).
+  5. Adaptive GEMM row tiling: introduced a specialized 32-row pipeline `gemm_q4k_32` for `m <= 128`
+     (increasing workgroup distribution across the 40 CUs and cutting edge-padding waste on short
+     audio segments and RNN-T predictor/joint steps), falling back to 64-row tiling for `m > 128`.
+  6. Epilogue row offset precomputation in `store_strided`.
+  Transcripts across all reference test files (Parakeet Ultra `jfk`, `dots`; GigaAM `ru-short`,
+  `ru-long`) remain 100% byte-identical. All unit tests, doc-tests, clippy, and format checks pass.
+  Kept.
+
+- 2026-11-21, Parakeet Ultra and GigaAM v3 RNN-T Q4_K_M, portable GEMM on an AMD Radeon RX 5700 XT
   50th Anniversary (RADV NAVI10). On adapters with `shader-f16`, Q4_K dispatches a dedicated
   64-column kernel (`gemm_f16.wgsl`) that stages activations and weights as native `vec4<f16>` in
   workgroup memory. All 256 threads in a workgroup cooperatively load and dequantize 8 weights per

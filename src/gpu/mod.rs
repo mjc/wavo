@@ -295,6 +295,8 @@ fn armed_weights() -> Option<Arc<Mutex<Vec<WeightBytes>>>> {
 struct Portable {
   /// One per weight type.
   gemm: Vec<Pipeline>,
+  /// 32-row Q4_K pipeline for small m on shader-f16 GPUs.
+  gemm_q4k_32: Option<Pipeline>,
   /// Columns and rows of the GEMM's tile: 128 × 32 on the 16×16 tier, whose GEMMs that come here
   /// are too small for its tiles and run faster with more workgroups, 64 × 64 on a CPU adapter
   /// (`gemm_cpu.wgsl`), else 128 × 64 (Q4_K 64 × 64).
@@ -357,6 +359,9 @@ impl Portable {
           }
         })
         .collect(),
+      gemm_q4k_32: (!cpu && f16_gemm && gemm_tile[1] == 64).then(|| {
+        pipeline(device, gemm_f16.as_ref().unwrap(), "gemm_q4k", &[("WTYPE", 7.0), ("ROWS", 32.0)])
+      }),
       gemm_tile,
       layer_norm: pipeline(device, &ops, "layer_norm", &[]),
       im2col: pipeline(device, &ops, "im2col", &[]),
@@ -1665,11 +1670,17 @@ impl<'a> Pass<'a> {
         )
       }
       _ => {
-        let [tile, rows] = gpu.kernels.gemm_tile;
-        // The Q4_K pipeline is compiled at 64 columns. A 64-wide CPU tile is already that shader.
-        let cols = if l.ty == 7 && tile == 128 { 64 } else { tile };
+        let [tile, default_rows] = gpu.kernels.gemm_tile;
+        let (pipe, cols, rows) = if l.ty == 7 && tile == 128 {
+          match (m <= 128, &gpu.kernels.gemm_q4k_32) {
+            (true, Some(pipe)) => (pipe, 64, 32),
+            _ => (&gpu.kernels.gemm[7], 64, default_rows),
+          }
+        } else {
+          (&gpu.kernels.gemm[l.ty], tile, default_rows)
+        };
         let size = [l.n.div_ceil(cols), m.div_ceil(rows), 1];
-        self.run(&gpu.kernels.gemm[l.ty], &buffers, &params, size)
+        self.run(pipe, &buffers, &params, size)
       }
     }
   }

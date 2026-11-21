@@ -22,7 +22,7 @@ var<immediate> p: Params;
 @group(0) @binding(1) var<storage, read> bias: array<f32>;
 @group(0) @binding(2) var<storage, read_write> c: array<f32>;
 @group(0) @binding(3) var<storage, read> w: array<u32>;
-@group(0) @binding(4) var<storage, read> scales: array<u32>;
+@group(0) @binding(4) var<storage, read> scales: array<vec2<f32>>;
 
 var<workgroup> at: array<vec4<f16>, 576>;
 var<workgroup> wt: array<vec4<f16>, 512>;
@@ -46,11 +46,11 @@ fn store_one(i: u32, v: f32) {
   }
 }
 
-fn epilogue(m: u32, n: u32, acc: f32) {
+fn epilogue(row_offset: u32, n: u32, acc: f32) {
   if (n >= p.n) {
     return;
   }
-  let i = m * (p.n + p.dual) + n;
+  let i = row_offset + n;
   store_one(i, acc + bias[n]);
   if (n < p.dual) {
     c[i + p.n] = acc + bias[p.n + n];
@@ -59,10 +59,11 @@ fn epilogue(m: u32, n: u32, acc: f32) {
 
 fn store_strided(m: u32, n0: u32, acc: vec4<f32>) {
   if (m < p.m) {
-    epilogue(m, n0, acc.x);
-    epilogue(m, n0 + 16u, acc.y);
-    epilogue(m, n0 + 32u, acc.z);
-    epilogue(m, n0 + 48u, acc.w);
+    let row_offset = m * (p.n + p.dual);
+    epilogue(row_offset, n0, acc.x);
+    epilogue(row_offset, n0 + 16u, acc.y);
+    epilogue(row_offset, n0 + 32u, acc.z);
+    epilogue(row_offset, n0 + 48u, acc.w);
   }
 }
 
@@ -73,35 +74,19 @@ struct Q4Fetch {
   dm: vec2<f32>,
 }
 
-fn q4_fetch(m0: u32, n0: u32, k0: u32, lid: u32) -> Q4Fetch {
+fn q4_fetch(r: u32, n: u32, a_idx0: u32, a_idx1: u32, w_idx: u32, s_idx: u32) -> Q4Fetch {
   var f: Q4Fetch;
-  let r = m0 + lid / 8u;
-  let k = k0 + 4u * (lid % 8u);
   if (r < p.m) {
-    f.a0 = vec4<f16>(a4[(r * p.k + k) / 4u]);
+    f.a0 = vec4<f16>(a4[a_idx0]);
   }
   if (ROWS == 64u && r + 32u < p.m) {
-    f.a1 = vec4<f16>(a4[((r + 32u) * p.k + k) / 4u]);
+    f.a1 = vec4<f16>(a4[a_idx1]);
   }
-  let n = n0 + lid / 4u;
   if (n < p.n) {
-    let x = n * p.k + k0 + 8u * (lid % 4u);
-    f.w_bits = w[x >> 3u];
-    let si = (x >> 5u) << 1u;
-    f.dm = vec2(bitcast<f32>(scales[si]), bitcast<f32>(scales[si + 1u]));
+    f.w_bits = w[w_idx];
+    f.dm = scales[s_idx];
   }
   return f;
-}
-
-fn acc4(acc: f32, a: vec4<f16>, b: vec4<f16>) -> f32 {
-  var s = acc;
-  s = fma(f32(a.x), f32(b.x), fma(f32(a.y), f32(b.y), s));
-  s = fma(f32(a.z), f32(b.z), fma(f32(a.w), f32(b.w), s));
-  return s;
-}
-
-fn acc4_row(acc: vec4<f32>, a: vec4<f16>, b0: vec4<f16>, b1: vec4<f16>, b2: vec4<f16>, b3: vec4<f16>) -> vec4<f32> {
-  return vec4(acc4(acc.x, a, b0), acc4(acc.y, a, b1), acc4(acc.z, a, b2), acc4(acc.w, a, b3));
 }
 
 @compute @workgroup_size(256)
@@ -116,10 +101,20 @@ fn gemm_q4k(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
   var c3: vec4<f32>;
   let ar = lid / 8u;
   let ak = lid % 8u;
+  let r = m0 + ar;
+  let a_row0 = r * (p.k >> 2u) + ak;
+  let a_row1 = (r + 32u) * (p.k >> 2u) + ak;
+
   let col = lid / 4u;
   let kw = lid % 4u;
-  var f = q4_fetch(m0, n0, 0u, lid);
-  for (var k0 = 0u; k0 < p.k; k0 += 32u) {
+  let n = n0 + col;
+  let w_base = n * (p.k >> 3u) + kw;
+  let s_base = n * (p.k >> 5u);
+
+  var f = q4_fetch(r, n, a_row0, a_row1, w_base, s_base);
+  let total_steps = p.k >> 5u;
+  let at_row = ty * 9u;
+  for (var k_step = 0u; k_step < total_steps; k_step++) {
     at[ar * 9u + ak] = f.a0;
     if (ROWS == 64u) {
       at[(ar + 32u) * 9u + ak] = f.a1;
@@ -129,24 +124,60 @@ fn gemm_q4k(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
     let hi = vec4(f32((b >> 16u) & 15u), f32((b >> 20u) & 15u), f32((b >> 24u) & 15u), f32((b >> 28u) & 15u)) * f.dm.x - f.dm.y;
     wt[(2u * kw) * 64u + col] = vec4<f16>(lo);
     wt[(2u * kw + 1u) * 64u + col] = vec4<f16>(hi);
-    if (k0 + 32u < p.k) {
-      f = q4_fetch(m0, n0, k0 + 32u, lid);
+    let next_step = k_step + 1u;
+    if (next_step < total_steps) {
+      f = q4_fetch(
+        r, n,
+        a_row0 + (next_step << 3u),
+        a_row1 + (next_step << 3u),
+        w_base + (next_step << 2u),
+        s_base + next_step,
+      );
     }
     workgroupBarrier();
     for (var kq = 0u; kq < 8u; kq++) {
-      let a0 = at[ty * 9u + kq];
-      let a1 = at[(ty + 16u) * 9u + kq];
-      let b0 = wt[kq * 64u + tx];
-      let b1 = wt[kq * 64u + tx + 16u];
-      let b2 = wt[kq * 64u + tx + 32u];
-      let b3 = wt[kq * 64u + tx + 48u];
-      c0 = acc4_row(c0, a0, b0, b1, b2, b3);
-      c1 = acc4_row(c1, a1, b0, b1, b2, b3);
+      let a_k = at_row + kq;
+      let a0 = vec4<f32>(at[a_k]);
+      let a1 = vec4<f32>(at[a_k + 144u]);
+      var a2: vec4<f32>;
+      var a3: vec4<f32>;
       if (ROWS == 64u) {
-        let a2 = at[(ty + 32u) * 9u + kq];
-        let a3 = at[(ty + 48u) * 9u + kq];
-        c2 = acc4_row(c2, a2, b0, b1, b2, b3);
-        c3 = acc4_row(c3, a3, b0, b1, b2, b3);
+        a2 = vec4<f32>(at[a_k + 288u]);
+        a3 = vec4<f32>(at[a_k + 432u]);
+      }
+
+      let w_k = kq * 64u + tx;
+      let b0 = vec4<f32>(wt[w_k]);
+      let b1 = vec4<f32>(wt[w_k + 16u]);
+      let b2 = vec4<f32>(wt[w_k + 32u]);
+      let b3 = vec4<f32>(wt[w_k + 48u]);
+
+      c0.x += dot(a0, b0);
+      c1.x += dot(a1, b0);
+      if (ROWS == 64u) {
+        c2.x += dot(a2, b0);
+        c3.x += dot(a3, b0);
+      }
+
+      c0.y += dot(a0, b1);
+      c1.y += dot(a1, b1);
+      if (ROWS == 64u) {
+        c2.y += dot(a2, b1);
+        c3.y += dot(a3, b1);
+      }
+
+      c0.z += dot(a0, b2);
+      c1.z += dot(a1, b2);
+      if (ROWS == 64u) {
+        c2.z += dot(a2, b2);
+        c3.z += dot(a3, b2);
+      }
+
+      c0.w += dot(a0, b3);
+      c1.w += dot(a1, b3);
+      if (ROWS == 64u) {
+        c2.w += dot(a2, b3);
+        c3.w += dot(a3, b3);
       }
     }
     workgroupBarrier();
