@@ -198,6 +198,25 @@ two numbers (A/B/A, warm median unless stated), kept or rejected and why.
 
 ### GEMM
 
+- 2026-11-30, integrated Wave64 GEMM + Q4_K + F16 + relative + flash, AMD Radeon 760M (RADV PHOENIX):
+  on top of `feat/wave64-gemm-opt` + `feat/flash-f16-lds` + `feat/rel-attn-f16-lds`, widened `Q4_K`
+  (`stage_q4k16`: 16 weights/thread with `@builtin(subgroup_invocation_id)` paired `(sl & ~1u)`
+  `q4k_dm` `subgroupShuffle`) and `F16` (`stage_w16_f16`: 16 halfs/thread) staging in `gemm_fast.wgsl`.
+  `--profile` warm GPU kernel sums on `--device 1` against pre-round `integrate/open-prs`:
+  Parakeet Ultra Q4_K_M `dots` `318.2 -> 239.5 ms` (`gemm q4_k` `211.0 -> 154.5`, `gemm_f16`
+  `38.6 -> 31.0`, `relative` `39.4 -> 25.3`, `gemm q8` `11.6 -> 9.4`); Parakeet Ultra Q8_0 `dots`
+  `340.3 -> 271.2 ms` (`gemm q8` `244.7 -> 194.9`, `relative` `38.8 -> 27.0`); GigaAM v3 `ru-long`
+  `197.4 -> 149.5 ms` (`gemm q8` `130.4 -> 98.1`, `flash` `30.4 -> 20.7`); Whisper Turbo `jfk`
+  encoder `1058 -> 945.1 ms` (`gemm q8` `741.8 -> 639.6`, `flash` `279.1 -> 268.1`). `wavo bench -n 10`
+  A/B/A (`--device 1`, recorded with `Fallout4.exe` sharing host CPU/memory bus):
+  `parakeet-ultra-Q4_K_M.gguf` `dots` `446.5 / 366.2 / 440.5` (−17.4%), `jfk` `145.3 / 122.6 / 144.8`
+  (−15.5%); `parakeet-tdt-1.1b-Q4_K_M.gguf` `jfk` `222.7 / 175.0 / 226.9` (−22.2%); `gigaam-v3`
+  `ru-long` `237.2 / 200.7 / 237.2` (−15.4%); `gigaam-v3-e2e-rnnt-Q4_K_M.gguf` `ru-long`
+  `215.4 / 170.2 / 214.4` (−20.8%) ms (in quiet `--profile` warm runs without host load: Parakeet
+  Ultra Q4_K_M `dots` warm median `292.7`, Q8_0 `324.6`, GigaAM `ru-long` `175.5` ms). Byte-identical
+  transcripts across Parakeet Ultra (Q8_0 & Q4_K_M), Parakeet TDT 1.1B, Parakeet Unified 0.6B,
+  GigaAM v3 (Q8_0 & Q4_K_M), Whisper Turbo, and Moonshine Base on 760M and RX 5700 XT. Kept.
+
 - 2026-11-30, all models, AMD Radeon 760M (RADV PHOENIX, Wave64): padded `gemm_fast.wgsl` shared
   fragment stride on wide tiles (`TF = F + 4 = 20` halfs when `WIDE`) to eliminate LDS bank
   conflicts, halved `ct` to `8 * F * F` floats flushed in two quadrant halves (`flush2`, keeping
@@ -505,6 +524,14 @@ two numbers (A/B/A, warm median unless stated), kept or rejected and why.
 
 ### Attention
 
+- 2026-11-30, Parakeet Conformer models, AMD Radeon 760M (RADV PHOENIX): added `relative_f16.wgsl`
+  to the `F = 16` cooperative-matrix fast tier (`32` queries/workgroup) while leaving portable
+  `attention.wgsl:relative` in F32. Packing `rq`, `rk`, and `rr` into `f16` (`u32`/`vec2<u32>`)
+  halves shared memory to ~14 KiB, `subgroupShuffleXor` replaces workgroup reduction barriers, and
+  softmax uses `exp2`. `wavo bench -n 10` A/B/A against `feat/radv-wave64-wmma` (`--device 1`):
+  Parakeet Ultra `dots` `480.0 / 466.9 / 488.3` (min `475.5 / 464.4 / 479.4`, −3.6%) ms, matching
+  transcripts byte-for-byte. A 2-wave 16×16 WMMA prototype with skewed position stores hit 28.0 ms
+  vs 25.3–25.8 ms here in `--profile` and was rejected. Kept.
 - 2026-11-30, Whisper, GigaAM, Moonshine, AMD Radeon 760M (RADV PHOENIX, Wave64): shrank
   `flash_f16.wgsl` from 64-key to 32-key blocks (`KEYS = 32`, `KV = 40`, `SS = 36`), aliased `kt`/
   `pt` with transposed `vt` in `kv: array<f16, 5120>` (20 KiB total LDS, raising occupancy from 1
