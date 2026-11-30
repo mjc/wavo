@@ -504,7 +504,13 @@ fn dot8(row: u32, j: u32, a0: vec4<f32>, a1: vec4<f32>) -> f32 {
     case 4u: { return dot(q4_at(row, 8u * j), a0) + dot(q4_at(row, 8u * j + 4u), a1); }
     case 5u: { return dot(q41_at(row, 8u * j), a0) + dot(q41_at(row, 8u * j + 4u), a1); }
     case 6u: { return dot(q51_at(row, 8u * j), a0) + dot(q51_at(row, 8u * j + 4u), a1); }
-    case 7u: { return dot(q4k_4(x), a0) + dot(q4k_4(x + 4u), a1); }
+    case 7u: {
+      let word = w[x >> 3u];
+      let s = q4k_dm(x);
+      let c0 = vec4(f32(word & 15u), f32((word >> 4u) & 15u), f32((word >> 8u) & 15u), f32((word >> 12u) & 15u));
+      let c1 = vec4(f32((word >> 16u) & 15u), f32((word >> 20u) & 15u), f32((word >> 24u) & 15u), f32((word >> 28u) & 15u));
+      return dot(c0 * s.x - s.y, a0) + dot(c1 * s.x - s.y, a1);
+    }
     case 8u: { return dot(q6k_4(x), a0) + dot(q6k_4(x + 4u), a1); }
     case 9u: {
       // x is a multiple of 8, so two words hold the eight codes and one group of 32 holds the scale.

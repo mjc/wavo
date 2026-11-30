@@ -198,6 +198,52 @@ two numbers (A/B/A, warm median unless stated), kept or rejected and why.
 
 ### GEMM
 
+- 2026-11-21, Parakeet Ultra and GigaAM v3 RNN-T Q4_K_M, portable GEMM on an AMD Radeon RX 5700 XT
+  50th Anniversary (RADV NAVI10). Further optimizations to the dedicated `shader-f16` Q4_K pipeline
+  (`gemm_f16.wgsl`):
+  1. Vectorized scales buffer: changed storage binding to `array<vec2<f32>>`, replacing scalar
+     index arithmetic and dual 32-bit loads with a single 64-bit `global_load_dwordx2` instruction.
+  2. Hoisted prefetch addressing: hoisted all row and column integer divisions, modulo arithmetic,
+     and dimension multiplications out of `q4_fetch` and the K loop into loop-invariant setup.
+  3. Vectorized inner loop accumulation: replaced scalar chained FMAs with WGSL built-in `dot`
+     across `vec4<f32>`, eliminating redundant per-lane component conversions for activations and
+     weights.
+  4. Base address and immediate LDS offsets: precomputed base addresses for `at` (`ty * 9u`) and `wt`
+     (`kq * 64u + tx`), utilizing immediate hardware offsets (+16, +32, +48; +144, +288, +432).
+  5. Adaptive GEMM row tiling: introduced a specialized 32-row pipeline `gemm_q4k_32` for `m <= 128`
+     (increasing workgroup distribution across the 40 CUs and cutting edge-padding waste on short
+     audio segments and RNN-T predictor/joint steps), falling back to 64-row tiling for `m > 128`.
+  6. Epilogue row offset precomputation in `store_strided`.
+  Transcripts across all reference test files (Parakeet Ultra `jfk`, `dots`; GigaAM `ru-short`,
+  `ru-long`) remain 100% byte-identical. All unit tests, doc-tests, clippy, and format checks pass.
+  Kept.
+
+- 2026-11-21, Parakeet Ultra and GigaAM v3 RNN-T Q4_K_M, portable GEMM on an AMD Radeon RX 5700 XT
+  50th Anniversary (RADV NAVI10). On adapters with `shader-f16`, Q4_K dispatches a dedicated
+  64-column kernel (`gemm_f16.wgsl`) that stages activations and weights as native `vec4<f16>` in
+  workgroup memory. All 256 threads in a workgroup cooperatively load and dequantize 8 weights per
+  step directly into row-major weight LDS without transposing or thread idling. This drops VGPR
+  allocation from 104 down to 64 (halving VGPR reservation from 128 to 64 per wave), doubles SIMD
+  occupancy from 8 to 16 waves/SIMD, halves workgroup LDS from 17.4 KiB down to 8.7 KiB, and halves
+  compiled instructions from 6626 to 3258. `wavo bench -n 10`, warm medians, Q8 / Q4 / Q8: Ultra
+  `jfk` 200.9 / 176.9 / 201.9, `dots` 673.9 / 625.8 / 783.2; GigaAM `ru-short` 78.3 / 59.0 / 78.3,
+  `ru-long` 177.8 / 162.0 / 177.9 ms (quiet-system baseline: Ultra `jfk` 110.6 / 85.3 / 110.6,
+  `dots` 260.9 / 219.0 / 260.9; GigaAM `ru-short` 56.5 / 45.6 / 56.5, `ru-long` 128.8 / 110.0 /
+  128.8 ms). Transcripts for Parakeet `jfk`, `dots` and GigaAM `ru`, `ru-short`, `ru-long` remain
+  100% byte-identical. Kept. The cooperative-matrix GEMM is unchanged.
+
+- 2026-11-18, Parakeet Ultra and GigaAM v3 RNN-T Q4_K_M, portable GEMM on an RX 5700 XT (RADV
+  NAVI10), after the f16 weight tile and the 64-column Q4 kernel. `wavo bench -n 10`, warm
+  medians, previous / this / previous. The low 128 threads took every column and the rows eight
+  above, and the high 128 only staged: GigaAM `ru-long` 124.7 / 142.7 / 125.5, Ultra `jfk` 95.9 /
+  103.6 / 96.1 ms. A 128-thread group with that split: `ru-long` 124.2 / 130.3 / 124.3, `jfk`
+  95.7 / 100.4 / 95.1. Rejected. Storing the rounded activation tile as f16 pairs matched the
+  `ru-long` and `jfk` text and left the median in place: `ru-long` 124.3 / 123.1 / 124.5, `jfk`
+  96.3 / 96.0 / 96.3. Rejected. `RADV_PERFTEST=cswave32` on the unchanged binary: GigaAM
+  `ru-long` 124.1 / 119.9 / 124.6, `ru-short` 51.6 / 49.4 / 51.5; Ultra `jfk` 95.6 / 89.5 / 95.3,
+  `dots` 235.2 / 228.9 / 240.7. The two `dots` runs without the flag differed by 2.3%, and the
+  middle run was below both. This binary does not set the flag.
+
 - 2026-11-21, Whisper and Moonshine, `gemv` (`gemm.wgsl`): vectorized activation loads via `a4`
   (`array<vec4<f32>>`) and 64-thread workgroups (`GROUPS=2`, `RED=256`) when `l.cols <= 512`, keeping
   256 threads (`GROUPS=8`) for wider layers (`d=1280` and vocab heads). Fixed 64- or 128-thread
