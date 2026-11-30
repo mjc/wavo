@@ -319,14 +319,22 @@ type FastPipelines = (Vec<Pipeline>, [Option<Pipeline>; 4]);
 
 /// Compiles the fast kernels for F×F cooperative matrices (`wave` = 32 or 64 lanes); `None` if any
 /// fails.
-fn compile_fast(device: &wgpu::Device, f: usize, wave: usize) -> Option<FastPipelines> {
+fn compile_fast(
+  device: &wgpu::Device,
+  info: &wgpu::AdapterInfo,
+  f: usize,
+  wave: usize,
+) -> Option<FastPipelines> {
   // Error scopes are per thread.
   let scopes = [wgpu::ErrorFilter::Internal, wgpu::ErrorFilter::Validation]
     .map(|f| device.push_error_scope(f));
   let wg = 4 * wave;
+  // Pair row tiles for wide GEMMs on Phoenix, where the Radeon 760M measurements showed a gain.
+  let pair_rows = wave == 64 && info.vendor == 0x1002 && info.device == 0x15bf;
   let source = include_str!("gemm_fast.wgsl")
     .replace("F: u32 = 8u", &format!("F: u32 = {f}u"))
     .replace("WG: u32 = 128u", &format!("WG: u32 = {wg}u"))
+    .replace("PAIR_ROWS: bool = false", &format!("PAIR_ROWS: bool = {pair_rows}"))
     .replace("8x8", &format!("{f}x{f}"));
   let gemm = module(device, &source);
   let gemm: Vec<_> = (0..6)
@@ -474,10 +482,11 @@ impl Gpu {
       forced.check(&adapter)?;
     }
 
-    let info = Device::new(&adapter.get_info(), Kernels::Portable);
+    let adapter_info = adapter.get_info();
+    let info = Device::new(&adapter_info, Kernels::Portable);
     let portable = matches!(forced, Some(Forced::Portable(_)));
     let size = if fast && !portable { fast_size(&adapter) } else { None };
-    let wave = size.map_or(32, |s| fast_wave(&adapter.get_info(), s));
+    let wave = size.map_or(32, |s| fast_wave(&adapter_info, s));
     let fast = size.is_some();
     let tensor = size == Some(8) && tensor_gpu(&adapter) && forced != Some(Forced::Matrix8);
     let cpu = adapter.get_info().device_type == wgpu::DeviceType::Cpu;
@@ -523,7 +532,7 @@ impl Gpu {
     // The fast kernels compile on a second thread meanwhile.
     let (kernels, (compiled, tensor)) = std::thread::scope(|s| {
       let compiled = s.spawn(|| {
-        let fast = size.and_then(|f| compile_fast(&device, f, wave));
+        let fast = size.and_then(|f| compile_fast(&device, &adapter_info, f, wave));
         (fast, if tensor { compile_tensor(&device) } else { None })
       });
       let tile = match (forced, size, cpu) {
@@ -1895,7 +1904,7 @@ mod tests {
     let adapter = adapter().unwrap();
     let Some(size) = fast_size(&adapter) else { return };
     let wave = fast_wave(&adapter.get_info(), size);
-    let (mut gemm, kernels) = compile_fast(&gpu.device, size, wave).unwrap();
+    let (mut gemm, kernels) = compile_fast(&gpu.device, &adapter.get_info(), size, wave).unwrap();
     // The portable GEMM writes nothing for m = 0.
     gemm[0] = gpu.kernels.gemm[0].clone();
     let fast = gpu.probe(size, wave, (gemm, kernels.clone()));
