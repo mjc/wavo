@@ -13,6 +13,8 @@ enable wgpu_cooperative_matrix;
 
 override WTYPE: u32;
 const F: u32 = 8u;
+// Four subgroups per workgroup: 128 threads at Wave32, 256 at Wave64.
+const WG: u32 = 128u;
 // 4F or 8F, and the K step.
 override ROWS: u32;
 override KS: u32 = 8u * F * F / ROWS;
@@ -21,7 +23,7 @@ override KS: u32 = 8u * F * F / ROWS;
 // which may be a multiple of 32 only) are skipped at any F.
 const WIDE: bool = F > 8u;
 // Halves of the a tile, where the Wᵀ tile starts.
-const AT: u32 = 8u * F * F;
+override AT: u32 = ROWS * KS;
 
 struct Params {
   m: u32,
@@ -103,7 +105,7 @@ fn stage_w(n0: u32, k0: u32, i: u32) {
 // Writes `ct`, rows q·F.. of each quadrant row, through the epilogue.
 fn flush(m0: u32, n0: u32, q: u32, lane: u32) {
   workgroupBarrier();
-  for (var i = lane; i < 16u * F * F; i += 128u) {
+  for (var i = lane; i < 16u * F * F; i += WG) {
     let m = m0 + i / (8u * F * F) * ROWS / 2u + q * F + i / (8u * F) % F;
     let n = n0 + i % (8u * F);
     if (m < p.m && n < p.n) {
@@ -126,7 +128,7 @@ fn flush(m0: u32, n0: u32, q: u32, lane: u32) {
   workgroupBarrier();
 }
 
-@compute @workgroup_size(128)
+@compute @workgroup_size(WG)
 fn gemm(
   @builtin(workgroup_id) wg: vec3<u32>,
   @builtin(local_invocation_index) lane: u32,
@@ -164,15 +166,15 @@ fn gemm(
   var c32: CM;
   var c33: CM;
   for (var k0 = 0u; k0 < p.k; k0 += KS) {
-    // Each thread stages a vec4 per 128 of a and of W. The first ones stay out of the loops: with
+    // Each thread stages a vec4 per WG of a and of W. The first ones stay out of the loops: with
     // them inside, GigaAM on 4.5 s took 3% longer on an M2.
     stage_a(m0, k0, lane);
     stage_w(n0, k0, lane);
-    for (var j = 1u; j < AT / 512u; j++) {
-      stage_a(m0, k0, lane + j * 128u);
+    for (var j = 1u; j < ROWS * KS / (4u * WG); j++) {
+      stage_a(m0, k0, lane + j * WG);
     }
-    for (var j = 1u; j < F * KS / 64u; j++) {
-      stage_w(n0, k0, lane + j * 128u);
+    for (var j = 1u; j < 2u * F * KS / WG; j++) {
+      stage_w(n0, k0, lane + j * WG);
     }
     workgroupBarrier();
     for (var f = 0u; f < KS / F; f++) {
