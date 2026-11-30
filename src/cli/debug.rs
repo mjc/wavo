@@ -128,8 +128,8 @@ fn adapters(w: &mut impl Write, devices: &[Device]) -> Result<()> {
 fn facts(d: &Device, a: &wgpu::Adapter) -> Vec<(&'static str, String)> {
   let (info, limits, features) = (a.get_info(), a.limits(), a.features());
   let subgroups = [info.subgroup_min_size, info.subgroup_max_size];
-  let (vendor, matrices) = (info.vendor, a.cooperative_matrix_properties());
-  let facts = Facts { vendor, features, subgroups, matrices };
+  let (vendor, driver, matrices) = (info.vendor, info.driver, a.cooperative_matrix_properties());
+  let facts = Facts { vendor, driver, features, subgroups, matrices };
   let has = |f, value: String| if features.contains(f) { value } else { "no".into() };
   let yes = |f| has(f, "yes".into());
   let [min, max] = subgroups;
@@ -154,6 +154,7 @@ fn facts(d: &Device, a: &wgpu::Adapter) -> Vec<(&'static str, String)> {
 /// What the kernel tiers depend on, from an adapter's info and features.
 struct Facts {
   vendor: u32,
+  driver: String,
   features: Features,
   subgroups: [u32; 2],
   matrices: Vec<Matrix>,
@@ -186,14 +187,15 @@ fn kernels(kernels: Kernels, cpu: bool, f: &Facts) -> String {
     }
     _ if cpu => ("portable, CPU tiles", None),
     _ if !missing.is_empty() => ("portable", Some(format!("no {}", missing.join(", ")))),
-    _ if !(min..=max).contains(&32) => {
-      ("portable", Some("the fast kernels need 32-lane subgroups".into()))
+    _ if !(min..=max).contains(&32) && !(min..=max).contains(&64) => {
+      ("portable", Some("the fast kernels need 32- or 64-lane subgroups".into()))
     }
     _ if has(8, Scalar::F32) && has(8, Scalar::F16) => ("portable", None),
-    _ if has(16, Scalar::F16) => (
+    _ if has(16, Scalar::F16) && f.vendor != 0x10de && f.driver != "radv" => (
       "portable",
-      Some(format!("16x16 matrices run on NVIDIA only so far, vendor 0x{:04x}", f.vendor)),
+      Some(format!("16x16 matrices run on NVIDIA and RADV only so far, vendor 0x{:04x}", f.vendor)),
     ),
+    _ if has(16, Scalar::F16) => ("portable", None),
     _ => ("portable", Some("no 8x8 or 16x16 matrices into f32".into())),
   };
   why.map_or(tier.into(), |why: String| format!("{tier}: {why}"))
@@ -498,10 +500,11 @@ mod tests {
     let apple = vec![matrix(8, Scalar::F32), matrix(8, Scalar::F16)];
     let nvidia = vec![matrix(16, Scalar::F16)];
     let cases = [
-      (Kernels::Tensor, 0, pass, [4, 64], apple.clone(), "8x8 matrices, Metal 4 tensor GEMM"),
+      (Kernels::Tensor, 0, "", pass, [4, 64], apple.clone(), "8x8 matrices, Metal 4 tensor GEMM"),
       (
         Kernels::Matrix8,
         0,
+        "",
         pass,
         [4, 64],
         apple.clone(),
@@ -510,16 +513,18 @@ mod tests {
       (
         Kernels::Matrix8,
         0,
+        "",
         coop,
         [4, 64],
         apple.clone(),
         "8x8 matrices: no passthrough shaders for the tensor GEMM",
       ),
-      (Kernels::Matrix16, 0x10de, coop, [32, 32], nvidia.clone(), "16x16 matrices"),
+      (Kernels::Matrix16, 0x10de, "", coop, [32, 32], nvidia.clone(), "16x16 matrices"),
       // DX12 on Windows
       (
         Kernels::Portable,
         0x1002,
+        "",
         Features::SUBGROUP | Features::SHADER_F16,
         [4, 128],
         vec![],
@@ -529,34 +534,46 @@ mod tests {
       (
         Kernels::Portable,
         0x1002,
+        "",
         coop,
         [64, 64],
         vec![],
-        "portable: the fast kernels need 32-lane subgroups",
+        "portable: no 8x8 or 16x16 matrices into f32",
       ),
       // AMD RDNA on Windows, whose driver crashes compiling 16×16 matrices
       (
         Kernels::Portable,
         0x1002,
+        "",
         coop,
         [32, 64],
-        nvidia,
-        "portable: 16x16 matrices run on NVIDIA only so far, vendor 0x1002",
+        nvidia.clone(),
+        "portable: 16x16 matrices run on NVIDIA and RADV only so far, vendor 0x1002",
       ),
+      // AMD RDNA 3 on Linux RADV
+      (Kernels::Matrix16, 0x1002, "radv", coop, [32, 64], nvidia, "16x16 matrices"),
       (
         Kernels::Portable,
         0x8086,
+        "",
         coop,
         [8, 32],
         vec![],
         "portable: no 8x8 or 16x16 matrices into f32",
       ),
     ];
-    for (k, vendor, features, subgroups, matrices, want) in cases {
-      assert_eq!(kernels(k, false, &Facts { vendor, features, subgroups, matrices }), want);
+    for (k, vendor, driver, features, subgroups, matrices, want) in cases {
+      let facts = Facts { vendor, driver: driver.into(), features, subgroups, matrices };
+      assert_eq!(kernels(k, false, &facts), want);
     }
 
-    let llvmpipe = Facts { vendor: 0x10005, features: coop, subgroups: [8, 8], matrices: vec![] };
+    let llvmpipe = Facts {
+      vendor: 0x10005,
+      driver: "llvmpipe".into(),
+      features: coop,
+      subgroups: [8, 8],
+      matrices: vec![],
+    };
     assert_eq!(kernels(Kernels::Portable, true, &llvmpipe), "portable, CPU tiles");
 
     assert_eq!(shapes(&apple), "8x8x8 f32>f32, 8x8x8 f16>f32");
