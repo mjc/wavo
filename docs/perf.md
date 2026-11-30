@@ -198,6 +198,12 @@ two numbers (A/B/A, warm median unless stated), kept or rejected and why.
 
 ### GEMM
 
+- 2026-11-30, Radeon 760M (RADV PHOENIX): schedule two output row tiles together so adjacent
+  workgroups read the same weights. Enable for cooperative GEMMs when N and K are both at least
+  1024. `wavo bench -n 10` A/B/A against the Wave64 staging branch, Q8_0 warm medians in ms:
+  Parakeet Ultra `jfk` 131.1 / 112.9 / 130.3 and `dots` 394.2 / 366.6 / 398.7, GigaAM v3
+  `ru-long` 192.0 / 192.4 / 193.1. All three transcripts matched byte for byte.
+
 - 2026-11-30, integrated Wave64 GEMM + Q4_K + F16 + relative + flash, AMD Radeon 760M (RADV PHOENIX):
   on top of `feat/wave64-gemm-opt` + `feat/flash-f16-lds` + `feat/rel-attn-f16-lds`, widened `Q4_K`
   (`stage_q4k16`: 16 weights/thread with `@builtin(subgroup_invocation_id)` paired `(sl & ~1u)`
