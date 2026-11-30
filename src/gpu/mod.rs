@@ -353,7 +353,13 @@ fn compile_fast(device: &wgpu::Device, f: usize, wave: usize) -> Option<FastPipe
     let source =
       include_str!("flash_f16.wgsl").replace("WG: u32 = 128u", &format!("WG: u32 = {wg}u"));
     let flash = module(device, &source);
-    [None, None, Some(pipeline(device, &flash, "flash", &[])), None]
+    let rel = module(device, include_str!("relative_f16.wgsl"));
+    [
+      None,
+      None,
+      Some(pipeline(device, &flash, "flash", &[])),
+      Some(pipeline(device, &rel, "relative", &[])),
+    ]
   });
   let errors = scopes.into_iter().rev().filter_map(|s| pollster::block_on(s.pop())).count();
   (errors == 0).then_some((gemm, kernels))
@@ -633,7 +639,7 @@ impl Gpu {
       (layer_norm, 6, 3, 4, 4.0),
       (conv_glu, 6, 5, 6, 4.0),
       (attention, 3, 2, 7, 4.0),
-      (relative, 4, 3, 8, 1.0),
+      (relative, 4, 3, 8, if size == 8 { 1.0 } else { 128.0 / wave as f32 }),
     ]);
     let read = self.readback(2 * probes.len());
     let mut groups = Vec::new();
@@ -1609,7 +1615,9 @@ impl<'a> Pass<'a> {
     let (v, [a, b, c, d], queries) = match (v, pos) {
       (Some(v), _) => (v, [2 * ch, ch, 0, 0], 64),
       (None, None) => (qk, [3 * ch, 3 * ch, 2 * ch, 0], 64),
-      (None, Some(_)) => (qk, [4 * ch, 4 * ch, 2 * ch, 1], 16),
+      (None, Some(_)) => {
+        (qk, [4 * ch, 4 * ch, 2 * ch, 1], if self.gpu.fast.attention_size == 8 { 16 } else { 32 })
+      }
     };
     let scale = (1.0 / (head_dim as f32).sqrt()).to_bits();
     let params = [t as u32, ch, head_dim as u32, scale, a, b, c, d];
@@ -2263,7 +2271,8 @@ mod tests {
         let got = run(gpu, &vec![0.0; t * d], |p, o| {
           p.attention(&qb, None, Some(&pb), &s, o, t, heads, hd)
         });
-        assert_close(&got, &want);
+        let wide = gpu.fast.attention_size == 16 && gpu.flash(hd, true).is_some();
+        assert_near(&got, &want, if wide { 1e-3 } else { 2e-5 });
       }
     }
   }
