@@ -330,7 +330,10 @@ fn compile_fast(device: &wgpu::Device, f: usize, wave: usize) -> Option<FastPipe
   let gemm = module(device, &source);
   let gemm: Vec<_> = (0..6)
     .map(|i| {
-      let constants = [("WTYPE", (i / 2) as f64), ("ROWS", ((4 * f) << (i % 2)) as f64)];
+      let mut constants = vec![("WTYPE", (i / 2) as f64), ("ROWS", ((4 * f) << (i % 2)) as f64)];
+      if f == 16 && wave == 64 {
+        constants.push(("KS", 32.0));
+      }
       pipeline(device, &gemm, "gemm", &constants)
     })
     .collect();
@@ -870,6 +873,12 @@ impl Gpu {
     self.fast.gemm.as_ref()?;
     let short = 4 * self.fast.size;
     let (cols, m8, m4) = (n.div_ceil(2 * short), m.div_ceil(2 * short), m.div_ceil(short));
+    if self.info.kind == DeviceKind::IntegratedGpu && short == 64 {
+      if cols * m4 < 8 {
+        return None;
+      }
+      return Some(if m8 * cols >= 16 && m8 * 4 <= m4 * 3 { 2 * short } else { short });
+    }
     // Tiles 128 wide (F = 16) in fewer than 16 workgroups ran slower than the portable 64×64 ones
     // on an RTX 4060: GigaAM's 768-wide layers at 113 rows, 12 workgroups, by 1.5×.
     if short == 64 && cols * m4 < 16 {
