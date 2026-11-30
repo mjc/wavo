@@ -14,6 +14,7 @@ struct Params {
   dual: u32,
   offset: u32,
   src_k: u32,
+  split: u32,
 }
 
 var<immediate> p: Params;
@@ -93,6 +94,7 @@ fn q4_fetch(r: u32, n: u32, a_idx0: u32, a_idx1: u32, w_idx: u32, s_idx: u32) ->
 fn gemm_q4k(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
   let n0 = wg.x * 64u;
   let m0 = wg.y * ROWS;
+  let m_off = select(0u, p.m, p.split > 0u && n0 >= p.split);
   let tx = lid % 16u;
   let ty = lid / 16u;
   var c0: vec4<f32>;
@@ -102,8 +104,8 @@ fn gemm_q4k(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
   let ar = lid / 8u;
   let ak = lid % 8u;
   let r = m0 + ar;
-  let a_row0 = r * (p.k >> 2u) + ak;
-  let a_row1 = (r + 32u) * (p.k >> 2u) + ak;
+  let a_row0 = (r + m_off) * (p.k >> 2u) + ak;
+  let a_row1 = (r + m_off + 32u) * (p.k >> 2u) + ak;
 
   let col = lid / 4u;
   let kw = lid % 4u;

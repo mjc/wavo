@@ -1,10 +1,17 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
 // Subgroup versions of ops reductions (`reduce_sum`, `reduce_max`, any width), decode's
 // `reduce_at`, gemv's `group_sums`, and portable flash attention (`max_pair`, `sum_pair`,
-// `sync_kv`, `probe_reduce`).
+// `sync_kv`, `probe_reduce`), supporting both 32-lane and 64-lane subgroups.
 
 fn group_sums(s: vec4<f32>, lid: u32) -> vec4<f32> {
-  return subgroupAdd(s);
+  if (subgroupAdd(1u) == 32u) {
+    return subgroupAdd(s);
+  }
+  var t = s + subgroupShuffleXor(s, 16u);
+  t += subgroupShuffleXor(t, 8u);
+  t += subgroupShuffleXor(t, 4u);
+  t += subgroupShuffleXor(t, 2u);
+  return t + subgroupShuffleXor(t, 1u);
 }
 
 fn reduce_sum(v: f32, lid: u32) -> f32 {
@@ -33,13 +40,19 @@ fn reduce_sum(v: f32, lid: u32) -> f32 {
 }
 
 fn reduce_at(v: f32, lid: u32, is_max: bool, off: u32) -> f32 {
+  let width = subgroupAdd(1u);
   let r = select(subgroupAdd(v), subgroupMax(v), is_max);
-  if (lid % 32u == 0u) {
-    red[off + lid / 32u] = r;
+  if (width >= 256u) {
+    return r;
+  }
+  let count = 256u / width;
+  let sl = lid % width;
+  if (sl == 0u) {
+    red[off + lid / width] = r;
   }
   workgroupBarrier();
   var t = red[off];
-  for (var i = 1u; i < 8u; i++) {
+  for (var i = 1u; i < count; i++) {
     if (is_max) {
       t = max(t, red[off + i]);
     } else {

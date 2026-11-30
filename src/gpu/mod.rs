@@ -547,20 +547,25 @@ impl Portable {
 /// was slower.
 type FastPipelines = (Vec<Pipeline>, [Option<Pipeline>; 3]);
 
-/// Compiles the fast kernels for F×F cooperative matrices; `None` if any fails.
-fn compile_fast(device: &wgpu::Device, f: usize) -> Option<FastPipelines> {
+/// Compiles the fast kernels for F×F cooperative matrices (`wave` = 32 or 64 lanes); `None` if any fails.
+fn compile_fast(device: &wgpu::Device, f: usize, wave: usize) -> Option<FastPipelines> {
   // Error scopes are per thread.
   let scopes = [wgpu::ErrorFilter::Internal, wgpu::ErrorFilter::Validation]
     .map(|f| device.push_error_scope(f));
+  let wg = 4 * wave;
   let source = include_str!("gemm_fast.wgsl")
     .replace("F: u32 = 8u", &format!("F: u32 = {f}u"))
+    .replace("WG: u32 = 128u", &format!("WG: u32 = {wg}u"))
     .replace("8x8", &format!("{f}x{f}"));
   let gemm = module(device, &source);
   let gemm: Vec<_> = (0..WEIGHT_TYPES * 2)
     .map(|i| {
       let ty = i / 2;
       let entry = if ty == 1 { "gemm_f16" } else { "gemm" };
-      let constants = [("WTYPE", ty as f64), ("ROWS", ((4 * f) << (i % 2)) as f64)];
+      let mut constants = vec![("WTYPE", ty as f64), ("ROWS", ((4 * f) << (i % 2)) as f64)];
+      if f == 16 && wave == 64 {
+        constants.push(("KS", 32.0));
+      }
       pipeline(device, &gemm, entry, &constants)
     })
     .collect();
@@ -575,7 +580,9 @@ fn compile_fast(device: &wgpu::Device, f: usize) -> Option<FastPipelines> {
     ]
   });
   let kernels = kernels.map(|k| k.map(Some)).unwrap_or_else(|| {
-    let flash = module(device, include_str!("flash_f16.wgsl"));
+    let source =
+      include_str!("flash_f16.wgsl").replace("WG: u32 = 128u", &format!("WG: u32 = {wg}u"));
+    let flash = module(device, &source);
     [None, Some(pipeline(device, &flash, "flash", &[])), None]
   });
   let errors = scopes.into_iter().rev().filter_map(|s| pollster::block_on(s.pop())).count();
@@ -734,6 +741,7 @@ impl Gpu {
       && info.api != Api::Dx12
       && adapter.features().contains(wgpu::Features::SUBGROUP);
     let size = if fast_arg && !portable { fast_size(&adapter) } else { None };
+    let wave = size.map_or(32, |s| fast_wave(&adapter.get_info(), s));
     let use_fast = size.is_some();
     let tensor = size == Some(8) && tensor_gpu(&adapter) && forced != Some(Forced::Matrix8);
     let cpu = adapter.get_info().device_type == wgpu::DeviceType::Cpu;
@@ -795,7 +803,7 @@ impl Gpu {
     // The fast kernels compile on a second thread meanwhile.
     let (kernels, (compiled, tensor, sg_attn)) = std::thread::scope(|s| {
       let compiled = s.spawn(|| {
-        let fast = size.and_then(|f| compile_fast(&device, f));
+        let fast = size.and_then(|f| compile_fast(&device, f, wave));
         let tensor = if tensor { compile_tensor(&device) } else { None };
         let sg_attn = if subgroups { compile_subgroup_attention(&device) } else { None };
         (fast, tensor, sg_attn)
@@ -846,7 +854,7 @@ impl Gpu {
       profile: false,
       period,
     };
-    if let Some([flash, relative]) = gpu.probe_all(size, compiled, sg_attn) {
+    if let Some([flash, relative]) = gpu.probe_all(size, wave, compiled, sg_attn) {
       if let Some(flash) = flash {
         gpu.kernels.flash = flash;
       }
@@ -913,11 +921,11 @@ impl Gpu {
   }
 
   /// Keeps each fast kernel whose probe reports its subgroup layout. With all params zero a
-  /// kernel sees an empty problem and writes its layout, `subgroups` of 32 lanes, to its output.
+  /// kernel sees an empty problem and writes its layout, `subgroups` of `wave` lanes, to its output.
   /// The probes run in one submission; a device error turns them all off.
   #[cfg(test)]
-  fn probe(&self, size: usize, compiled: FastPipelines) -> Fast {
-    self.probe_fast(size, compiled, None).0
+  fn probe(&self, size: usize, wave: usize, compiled: FastPipelines) -> Fast {
+    self.probe_fast(size, wave, compiled, None).0
   }
 
   /// Probes `compiled` fast kernels and optional subgroup `flash`/`relative` pipelines in one
@@ -925,11 +933,12 @@ impl Gpu {
   fn probe_all(
     &mut self,
     size: Option<usize>,
+    wave: usize,
     compiled: Option<FastPipelines>,
     sg_attn: Option<[Pipeline; 2]>,
   ) -> Option<[Option<Pipeline>; 2]> {
     let (fast, sg) = match (size, compiled) {
-      (Some(size), Some(compiled)) => self.probe_fast(size, compiled, sg_attn),
+      (Some(size), Some(compiled)) => self.probe_fast(size, wave, compiled, sg_attn),
       _ => (Fast::default(), sg_attn.map(|sg| self.probe_sg(sg))),
     };
     self.fast = fast;
@@ -945,20 +954,22 @@ impl Gpu {
   fn probe_fast(
     &self,
     size: usize,
+    wave: usize,
     compiled: FastPipelines,
     sg_attn: Option<[Pipeline; 2]>,
   ) -> (Fast, Option<[Option<Pipeline>; 2]>) {
     let (gemm, [layer_norm, attention, relative]) = compiled;
     let n_gemm = gemm.len();
+    let want4: &'static [f32] = if wave == 64 { &[64.0, 4.0] } else { &[32.0, 4.0] };
+    let want1: &'static [f32] = if wave == 64 { &[64.0, 1.0] } else { &[32.0, 1.0] };
     // Per kernel: bindings, the output's, params and the prefix a passing probe writes.
     // The fast GEMM shader's immediate struct is nine words; Q4 and Q5 read `src_k`, GEMM reads
     // `split`, and wgpu rejects a dispatch that leaves a read slot unset.
-    let mut specs: Vec<_> =
-      gemm.into_iter().map(|k| (Some(k), 5, 2, 9, &[32.0, 4.0][..])).collect();
+    let mut specs: Vec<_> = gemm.into_iter().map(|k| (Some(k), 5, 2, 9, want4)).collect();
     specs.extend([
       (layer_norm, 6, 3, 4, &[32.0, 4.0][..]),
-      (attention, 3, 2, 7, &[32.0, 4.0][..]),
-      (relative, 4, 3, 8, &[32.0, 1.0][..]),
+      (attention, 3, 2, 7, want4),
+      (relative, 4, 3, 8, want1),
     ]);
     let has_sg = sg_attn.is_some();
     if let Some([flash_sg, rel_sg]) = sg_attn {
@@ -1415,6 +1426,12 @@ impl Gpu {
     self.fast.gemm.as_ref()?;
     let short = 4 * self.fast.size;
     let (cols, m8, m4) = (n.div_ceil(2 * short), m.div_ceil(2 * short), m.div_ceil(short));
+    if self.info.kind == DeviceKind::IntegratedGpu && short == 64 {
+      if cols * m4 < 8 {
+        return None;
+      }
+      return Some(if m8 * cols >= 16 && m8 * 4 <= m4 * 3 { 2 * short } else { short });
+    }
     // Tiles 128 wide (F = 16) in fewer than 16 workgroups ran slower than the portable 64×64 ones
     // on an RTX 4060: GigaAM's 768-wide layers at 113 rows, 12 workgroups, by 1.5×.
     if short == 64 && cols * m4 < 16 {
@@ -1795,11 +1812,19 @@ fn instance(backends: wgpu::Backends) -> wgpu::Instance {
   })
 }
 
-/// F of the F×F cooperative matrices the fast kernels use on `adapter`, which needs 32-lane
-/// subgroups: 8 with 8×8 matrices of F32 and of F16 into F32 (Apple GPUs; all fast kernels), else
-/// 16 with 16×16 F16 into F32 (the GEMM and flash attention), on NVIDIA only so far. AMD's Windows
+fn is_radv(info: &wgpu::AdapterInfo) -> bool {
+  info.backend == wgpu::Backend::Vulkan && info.driver == "radv"
+}
+
+fn fast_wave(info: &wgpu::AdapterInfo, size: usize) -> usize {
+  if size == 16 && is_radv(info) { 64 } else { 32 }
+}
+
+/// F of the F×F cooperative matrices the fast kernels use on `adapter`: 8 with 8×8 matrices of F32
+/// and of F16 into F32 (Apple GPUs; all fast kernels, 32-lane subgroups), else 16 with 16×16 F16
+/// into F32 (the GEMM and flash attention), on NVIDIA (32-lane) and RADV (64-lane). AMD's Windows
 /// driver (25.10, Radeon 610M) reports the same 16×16 shape but crashes the process while compiling
-/// any shader that uses it, which no probe can catch; other drivers are untested.
+/// any shader that uses it, which no probe can catch; other drivers stay gated.
 fn fast_size(adapter: &wgpu::Adapter) -> Option<usize> {
   use wgpu::CooperativeScalarType::{F16, F32};
   let info = adapter.get_info();
@@ -1808,16 +1833,21 @@ fn fast_size(adapter: &wgpu::Adapter) -> Option<usize> {
     let shape = (f, f, f, ab, F32);
     matrices.iter().any(|p| (p.m_size, p.n_size, p.k_size, p.ab_type, p.cr_type) == shape)
   };
-  if !adapter.features().contains(COOP)
-    || !(info.subgroup_min_size..=info.subgroup_max_size).contains(&32)
-  {
+  let (min, max) = (info.subgroup_min_size, info.subgroup_max_size);
+  let has_wave32 = (min..=max).contains(&32);
+  let has_wave64 = (min..=max).contains(&64);
+  if !adapter.features().contains(COOP) || (!has_wave32 && !has_wave64) {
     return None;
   }
   const NVIDIA: u32 = 0x10de;
-  if has(8, F32) && has(8, F16) {
+  if has(8, F32) && has(8, F16) && has_wave32 {
     Some(8)
+  } else if has(16, F16)
+    && ((info.vendor == NVIDIA && has_wave32) || (is_radv(&info) && has_wave64))
+  {
+    Some(16)
   } else {
-    (has(16, F16) && info.vendor == NVIDIA).then_some(16)
+    None
   }
 }
 
@@ -2749,11 +2779,13 @@ mod tests {
   fn failed_gemm_probe() {
     // A GEMM that fails its probe turns the fast GEMM off and leaves the kernels after it in place.
     let gpu = &gpus()[1];
-    let Some(size) = fast_size(&adapter().unwrap()) else { return };
-    let (mut gemm, kernels) = compile_fast(&gpu.device, size).unwrap();
+    let adapter = adapter().unwrap();
+    let Some(size) = fast_size(&adapter) else { return };
+    let wave = fast_wave(&adapter.get_info(), size);
+    let (mut gemm, kernels) = compile_fast(&gpu.device, size, wave).unwrap();
     // The portable GEMM writes nothing for m = 0.
     gemm[0] = gpu.kernels.gemm[0].clone();
-    let fast = gpu.probe(size, (gemm, kernels.clone()));
+    let fast = gpu.probe(size, wave, (gemm, kernels.clone()));
     assert!(fast.gemm.is_none() && fast.size == 0);
     // Flash attention keeps its own F, which picks its head sizes.
     assert_eq!(fast.attention_size, if fast.attention.is_some() { size } else { 0 });
