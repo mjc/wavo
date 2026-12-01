@@ -464,11 +464,8 @@ impl Portable {
               pipeline(device, &gemm, "gemm", &constants)
             }
           } else {
-            let constants = [
-              ("WTYPE", ty as f64),
-              ("ROWS", gemm_tile[1] as f64),
-              ("COLS", gemm_tile[0] as f64),
-            ];
+            let constants =
+              [("WTYPE", ty as f64), ("ROWS", gemm_tile[1] as f64), ("COLS", gemm_tile[0] as f64)];
             pipeline(device, &gemm, "gemm", &constants)
           }
         }
@@ -2316,7 +2313,7 @@ impl<'a> Pass<'a> {
   /// LayerNorm of one row of `cols` from `x` into `y`: the decoder's, with subgroup reductions
   /// when available.
   pub fn layer_norm_row(&mut self, x: &Buffer, n: &Channels, y: &Buffer, cols: usize) {
-    self.layer_norm(x, n, y, 1, cols, None);
+    self.run(&self.gpu.kernels.layer_norm, &[x, &n.w, &n.b, y, x], &[1, cols as u32, 0], [1, 1, 1]);
   }
 
   /// `c[offset..]` = `epilogue(a·Wᵀ + b)` for one row `a`, W not rounded to f16.
