@@ -1730,10 +1730,10 @@ mod tests {
       let fast = Gpu::new(true, None).unwrap();
       let f = &fast.fast;
       let ops = [&f.layer_norm, &f.conv_glu, &f.attention, &f.relative];
-      // With 16×16 matrices only the GEMM and flash attention.
+      // With 16×16 matrices the GEMM, flash attention, and relative attention are fast.
       let adapter = adapter().unwrap();
       if let Some((size, _)) = fast_size(&adapter) {
-        let want = [size == 8, size == 8, true, size == 8];
+        let want = [size == 8, size == 8, true, true];
         assert!(
           f.gemm.is_some() && ops.iter().zip(want).all(|(k, w)| k.is_some() == w),
           "a fast kernel failed its probe"
