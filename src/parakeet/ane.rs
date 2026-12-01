@@ -76,7 +76,7 @@ pub fn run(
   padded.resize(MEL_FRAMES * mels, 0.0);
   let (m1, m2, m3) = (ane::mask(T1, n1), ane::mask(T2, n2), ane::mask(T, n3));
   let (e2, keys) = (ane::mask(T2, half(half(frames))), ane::key_mask(T, n3));
-  let out = model.predict(
+  let mut out = model.predict(
     &[
       ("mel", &[1, 1, MEL_FRAMES, mels], &padded),
       ("m1", &[1, 1, T1, 1], &m1),
@@ -88,5 +88,6 @@ pub fn run(
     "enc",
   )?;
   let width = out.len() / T;
-  Ok((out[..n3 * width].to_vec(), width))
+  out.truncate(n3 * width);
+  Ok((out, width))
 }
