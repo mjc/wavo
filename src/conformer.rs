@@ -16,6 +16,7 @@ pub enum Attention {
   Relative,
 }
 
+#[derive(Clone, Copy)]
 pub struct Config {
   pub layers: usize,
   pub d: usize,

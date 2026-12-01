@@ -2,8 +2,8 @@
 //! The encoder on the CPU, as `encoder.rs` runs it on the GPU: the 8× conv subsampling, the
 //! Conformer blocks with relative positions and the joint's encoder projection.
 
-use super::encoder_frames;
-use crate::conformer::{self, rel_positions};
+use super::{Spec, encoder_frames};
+use crate::conformer::rel_positions;
 use crate::cpu::conformer::Conformer;
 use crate::cpu::gemm::{Linear, gemm};
 use crate::cpu::par_each;
@@ -35,14 +35,8 @@ pub struct Encoder {
 }
 
 impl Encoder {
-  pub fn new(
-    g: &Gguf,
-    cfg: conformer::Config,
-    ch: usize,
-    joint: usize,
-    mels: usize,
-    xscale: f32,
-  ) -> Result<Self> {
+  pub fn new(g: &Gguf, spec: Spec) -> Result<Self> {
+    let Spec { cfg, ch, joint, mels, xscale } = spec;
     let d = cfg.d;
     let f32s = |name: String, dims: &[usize]| g.tensor(&name, dims)?.to_f32();
     // Weights from [ch][time tap][frequency tap] to [tap][ch].
