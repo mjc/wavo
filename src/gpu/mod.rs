@@ -339,11 +339,13 @@ fn compile_fast(
   let gemm = module(device, &source);
   let gemm: Vec<_> = (0..6)
     .map(|i| {
-      let mut constants = vec![("WTYPE", (i / 2) as f64), ("ROWS", ((4 * f) << (i % 2)) as f64)];
+      let ty = i / 2;
+      let entry = if ty == 1 { "gemm_f16" } else { "gemm" };
+      let mut constants = vec![("WTYPE", ty as f64), ("ROWS", ((4 * f) << (i % 2)) as f64)];
       if f == 16 && wave == 64 {
         constants.push(("KS", 32.0));
       }
-      pipeline(device, &gemm, "gemm", &constants)
+      pipeline(device, &gemm, entry, &constants)
     })
     .collect();
   let kernels = (f == 8).then(|| {

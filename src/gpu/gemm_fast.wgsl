@@ -43,6 +43,7 @@ var<immediate> p: Params;
 @group(0) @binding(1) var<storage, read> bias: array<f32>;
 @group(0) @binding(2) var<storage, read_write> c: array<f32>;
 @group(0) @binding(3) var<storage, read> w: array<u32>;
+@group(0) @binding(3) var<storage, read> wf16: array<vec4<f16>>;
 // Q8_0 block scales as f16 pairs.
 @group(0) @binding(4) var<storage, read> scales: array<u32>;
 
@@ -154,7 +155,7 @@ fn stage_w8(n0: u32, k0: u32, i: u32) {
   put_w4(r, kk + 4u, v1);
 }
 
-// Stages W[n0 + i / (KS / 4)][k0 + i % (KS / 4) · 4 ..+4], dequantized.
+// Stages F32 / Q8_0 W[n0 + i / (KS / 4)][k0 + i % (KS / 4) · 4 ..+4], dequantized.
 fn stage_w(n0: u32, k0: u32, i: u32) {
   let r = i / (KS / 4u);
   let kk = i % (KS / 4u) * 4u;
@@ -164,6 +165,61 @@ fn stage_w(n0: u32, k0: u32, i: u32) {
     v = load_w4(x);
   }
   put_w4(r, kk, v);
+}
+
+fn put_wf16_4(r: u32, kk: u32, v: vec4<f16>) {
+  let t = AT + (kk / F * 8u + r / F) * F * TF + kk % F * TF + r % F;
+  tile[t] = v.x;
+  tile[t + TF] = v.y;
+  tile[t + 2u * TF] = v.z;
+  tile[t + 3u * TF] = v.w;
+}
+
+// Stages F16 W[n0 + i / (KS / 4)][k0 + i % (KS / 4) · 4 ..+4] directly as f16.
+fn stage_w_f16(n0: u32, k0: u32, i: u32) {
+  let r = i / (KS / 4u);
+  let kk = i % (KS / 4u) * 4u;
+  let x = (n0 + r) * p.k + k0 + kk;
+  var v = vec4<f16>(0.0);
+  if (!WIDE || n0 + r < p.n) {
+    v = wf16[x / 4u];
+  }
+  put_wf16_4(r, kk, v);
+}
+
+fn stage_w16_f16(n0: u32, k0: u32, i: u32) {
+  let r = i / (KS / 16u);
+  let kk = i % (KS / 16u) * 16u;
+  let x = (n0 + r) * p.k + k0 + kk;
+  var v0 = vec4<f16>(0.0);
+  var v1 = vec4<f16>(0.0);
+  var v2 = vec4<f16>(0.0);
+  var v3 = vec4<f16>(0.0);
+  if (!WIDE || n0 + r < p.n) {
+    let q = x / 4u;
+    v0 = wf16[q];
+    v1 = wf16[q + 1u];
+    v2 = wf16[q + 2u];
+    v3 = wf16[q + 3u];
+  }
+  put_wf16_4(r, kk, v0);
+  put_wf16_4(r, kk + 4u, v1);
+  put_wf16_4(r, kk + 8u, v2);
+  put_wf16_4(r, kk + 12u, v3);
+}
+
+fn stage_a_tile(m0: u32, k0: u32, lane: u32) {
+  if (KS >= 32u) {
+    stage_a8(m0, k0, lane);
+    for (var j = 1u; j < ROWS * KS / (8u * WG); j++) {
+      stage_a8(m0, k0, lane + j * WG);
+    }
+  } else {
+    stage_a(m0, k0, lane);
+    for (var j = 1u; j < ROWS * KS / (4u * WG); j++) {
+      stage_a(m0, k0, lane + j * WG);
+    }
+  }
 }
 
 // Writes `ct`, rows q·F.. of two quadrants (columns half·F..), through the epilogue.
@@ -259,17 +315,7 @@ fn gemm(
   for (var k0 = 0u; k0 < p.k; k0 += KS) {
     // Each thread stages a vec4 per WG of a and of W. The first ones stay out of the loops: with
     // them inside, GigaAM on 4.5 s took 3% longer on an M2.
-    if (KS >= 32u) {
-      stage_a8(m0, k0, lane);
-      for (var j = 1u; j < ROWS * KS / (8u * WG); j++) {
-        stage_a8(m0, k0, lane + j * WG);
-      }
-    } else {
-      stage_a(m0, k0, lane);
-      for (var j = 1u; j < ROWS * KS / (4u * WG); j++) {
-        stage_a(m0, k0, lane + j * WG);
-      }
-    }
+    stage_a_tile(m0, k0, lane);
     if (WTYPE == 2u && KS >= 32u) {
       stage_q8_16(n0, k0, lane);
       for (var j = 1u; j < F * KS / (2u * WG); j++) {
@@ -284,6 +330,104 @@ fn gemm(
       stage_w(n0, k0, lane);
       for (var j = 1u; j < 2u * F * KS / WG; j++) {
         stage_w(n0, k0, lane + j * WG);
+      }
+    }
+    workgroupBarrier();
+    let ftf = F * TF;
+    for (var f = 0u; f < KS / F; f++) {
+      let ta = (f * ROWS + sr) * TF;
+      let tb = AT + (f * 8u + sc / F) * ftf;
+      let a0 = coopLoadT<AM>(&tile[ta], TF);
+      let a1 = coopLoadT<AM>(&tile[ta + ftf], TF);
+      let b0 = coopLoadT<BM>(&tile[tb], TF);
+      let b1 = coopLoadT<BM>(&tile[tb + ftf], TF);
+      let b2 = coopLoadT<BM>(&tile[tb + 2u * ftf], TF);
+      let b3 = coopLoadT<BM>(&tile[tb + 3u * ftf], TF);
+      c00 = coopMultiplyAdd(a0, b0, c00);
+      c01 = coopMultiplyAdd(a0, b1, c01);
+      c02 = coopMultiplyAdd(a0, b2, c02);
+      c03 = coopMultiplyAdd(a0, b3, c03);
+      c10 = coopMultiplyAdd(a1, b0, c10);
+      c11 = coopMultiplyAdd(a1, b1, c11);
+      c12 = coopMultiplyAdd(a1, b2, c12);
+      c13 = coopMultiplyAdd(a1, b3, c13);
+      if (ROWS > 4u * F) {
+        let a2 = coopLoadT<AM>(&tile[ta + 2u * ftf], TF);
+        let a3 = coopLoadT<AM>(&tile[ta + 3u * ftf], TF);
+        c20 = coopMultiplyAdd(a2, b0, c20);
+        c21 = coopMultiplyAdd(a2, b1, c21);
+        c22 = coopMultiplyAdd(a2, b2, c22);
+        c23 = coopMultiplyAdd(a2, b3, c23);
+        c30 = coopMultiplyAdd(a3, b0, c30);
+        c31 = coopMultiplyAdd(a3, b1, c31);
+        c32 = coopMultiplyAdd(a3, b2, c32);
+        c33 = coopMultiplyAdd(a3, b3, c33);
+      }
+    }
+    workgroupBarrier();
+  }
+  let o = (sg / 2u) * 4u * ff + (sg % 2u) * 2u * F;
+  flush_pair(c00, c01, o, m0, n0, 0u, 0u, lane);
+  flush_pair(c02, c03, o, m0, n0, 0u, 2u, lane);
+  flush_pair(c10, c11, o, m0, n0, 1u, 0u, lane);
+  flush_pair(c12, c13, o, m0, n0, 1u, 2u, lane);
+  if (ROWS == 4u * F) {
+    return;
+  }
+  flush_pair(c20, c21, o, m0, n0, 2u, 0u, lane);
+  flush_pair(c22, c23, o, m0, n0, 2u, 2u, lane);
+  flush_pair(c30, c31, o, m0, n0, 3u, 0u, lane);
+  flush_pair(c32, c33, o, m0, n0, 3u, 2u, lane);
+}
+
+@compute @workgroup_size(WG)
+fn gemm_f16(
+  @builtin(workgroup_id) wg: vec3<u32>,
+  @builtin(local_invocation_index) lane: u32,
+  @builtin(subgroup_id) sg: u32,
+  @builtin(subgroup_size) width: u32,
+  @builtin(num_subgroups) count: u32,
+) {
+  if (p.m == 0u) {
+    if (lane == 0u) {
+      c[0] = f32(width);
+      c[1] = f32(count + (scales[0] & 0u));
+    }
+    return;
+  }
+  let origin = tile_origin(wg);
+  let n0 = origin.x;
+  let m0 = origin.y;
+  let sr = sg / 2u * ROWS / 2u;
+  let sc = sg % 2u * 4u * F;
+  let ff = F * F;
+  var c00: CM;
+  var c01: CM;
+  var c02: CM;
+  var c03: CM;
+  var c10: CM;
+  var c11: CM;
+  var c12: CM;
+  var c13: CM;
+  var c20: CM;
+  var c21: CM;
+  var c22: CM;
+  var c23: CM;
+  var c30: CM;
+  var c31: CM;
+  var c32: CM;
+  var c33: CM;
+  for (var k0 = 0u; k0 < p.k; k0 += KS) {
+    stage_a_tile(m0, k0, lane);
+    if (KS >= 32u) {
+      stage_w16_f16(n0, k0, lane);
+      for (var j = 1u; j < F * KS / (2u * WG); j++) {
+        stage_w16_f16(n0, k0, lane + j * WG);
+      }
+    } else {
+      stage_w_f16(n0, k0, lane);
+      for (var j = 1u; j < 2u * F * KS / WG; j++) {
+        stage_w_f16(n0, k0, lane + j * WG);
       }
     }
     workgroupBarrier();
