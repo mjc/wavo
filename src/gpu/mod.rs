@@ -491,8 +491,8 @@ impl Gpu {
     let wave = size.map_or(32, |s| fast_wave(&adapter_info, s));
     let fast = size.is_some();
     let tensor = size == Some(8) && tensor_gpu(&adapter) && forced != Some(Forced::Matrix8);
-    let cpu = adapter.get_info().device_type == wgpu::DeviceType::Cpu;
-    let mappable = adapter.get_info().device_type == wgpu::DeviceType::IntegratedGpu
+    let cpu = adapter_info.device_type == wgpu::DeviceType::Cpu;
+    let mappable = adapter_info.device_type == wgpu::DeviceType::IntegratedGpu
       && adapter.features().contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS);
     let mut features = wgpu::Features::IMMEDIATES;
     if fast {
