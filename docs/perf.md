@@ -198,6 +198,25 @@ two numbers (A/B/A, warm median unless stated), kept or rejected and why.
 
 ### GEMM
 
+- 2026-11-30, Radeon 760M (RADV PHOENIX): schedule two output row tiles together so adjacent
+  workgroups read the same weights. Enable for cooperative GEMMs when N and K are both at least
+  1024. `wavo bench -n 10` A/B/A against the Wave64 staging branch, Q8_0 warm medians in ms:
+  Parakeet Ultra `jfk` 131.1 / 112.9 / 130.3 and `dots` 394.2 / 366.6 / 398.7, GigaAM v3
+  `ru-long` 192.0 / 192.4 / 193.1. All three transcripts matched byte for byte.
+
+- 2026-11-30, all models, AMD Radeon 760M (RADV PHOENIX, Wave64): padded `gemm_fast.wgsl` shared
+  fragment stride on wide tiles (`TF = F + 4 = 20` halfs when `WIDE`) to eliminate LDS bank
+  conflicts, halved `ct` to `8 * F * F` floats flushed in two quadrant halves (`flush2`, keeping
+  total LDS at 28 KiB, 2 workgroups/WGP), and widened `KS >= 32` staging to 8 activations (`stage_a8`),
+  16 `Q8_0` weights (`stage_q8_16`), or 8 `F32`/`F16` weights (`stage_w8`) per thread. `wavo bench -n 10`
+  A/B/A against `feat/radv-wave64-wmma` (`--device 1`): Parakeet Ultra `dots` `466.9 / 402.2 / 465.0`
+  (−13.7%), `jfk` `185.7 / 159.7 / 184.7` (−13.8%); GigaAM v3 `ru-long` `232.4 / 199.8 / 236.4`
+  (−14.8%); Whisper Turbo `jfk` `1251.9 / 1094.2 / 1287.7` (−13.8%) ms. Rejected on 760M: `TF = F + 2`
+  (36-byte unaligned stride, Q8 `244 -> 369` ms), `pa[4]+pw[4]` software prefetch (232 VGPRs, Q8
+  `244 -> 390` ms), `ct = 4 * F * F` (81 KiB L1I overflow, Q8 `244 -> 266` ms), `ROWS = 64, KS = 64`
+  (doubled W reads, Q8 `244 -> 317` ms), and `subgroupShuffle` on `Q8_0` scales (`190 -> 203` ms in
+  `--profile`). Transcripts match byte-for-byte. Kept.
+
 - 2026-11-30, all models, AMD Radeon 760M Graphics (RADV PHOENIX, Mesa 26.3.1, GFX1103): enabled
   16×16 F16→F32 cooperative matrices (`gemm_fast.wgsl`, `flash_f16.wgsl`) in Wave64 (`WG = 256`,
   probe `[64.0, 4.0]`), made `subgroup.wgsl` (`group_sums` via 5-step `subgroupShuffleXor`,
@@ -208,6 +227,20 @@ two numbers (A/B/A, warm median unless stated), kept or rejected and why.
   `120.8 / 84.9 / 117.6`, `ru-long` `346.0 / 233.3 / 345.9`; Whisper Turbo `jfk` `1886.8 / 1160.7 /
   1859.0`; Moonshine Base `dots` `299.3 / 266.6 / 298.7` ms. Transcripts on 760M match `main`
   byte-for-byte across all four families. Kept.
+
+- 2026-11-21, Apple M1 (Metal), `gemm_fast.wgsl` cooperative staging:
+  - Keeping F16 weights directly in `f16` via a dedicated `gemm_f16` entry point reading
+    `@group(0) @binding(3) wf16: array<vec4<f16>>` instead of `unpack2x16float` + `f16(...)`
+    (Naga 30.0.2 rejects `bitcast<vec2<f16>>(u32)` because `bitcast` preserves 32-bit element
+    width): `gpu::tests::gemm` and smoke + `whisper_large_v3_turbo` fixtures exact; M1 warm
+    medians within noise (`gigaam-v3` `ru-long` 409.5 vs 409.6 ms; `parakeet-v3` `jfk` 285.5 /
+    291.8 / 276.7 ms, min 272.4 / 271.8 / 262.4 ms). Kept (avoids redundant f16→f32→f16
+    conversions in `stage_w_f16`).
+  - Contiguous K staging (`STRIDE = KS + 8` row stride, `coopLoad<BM>` transpose for W instead of
+    scalar scatter in `stage_w`): fixtures exact, but slower on M1 Metal (`gigaam-v3` `ru-long`
+    A/B/A 458.2 / 482.2 / 457.0 ms, +5.2%; `parakeet-v3` `jfk` 293.4 / 305.9 / 281.2 ms, min
+    273.0 / 285.5 / 273.7 ms). Rejected on M1 Metal (`simdgroup_load` with transpose and padded
+    shared-memory stride cost more than the pre-transposed fragment staging).
 
 - 2026-11-07, all models, the portable GEMM rounds `a` to f16 as `kernel_mul_mm` does (PR #88):
   without it ivrit he-long gave `החללה` where the fixture has `החלאה`, a near-tie. This reverses
