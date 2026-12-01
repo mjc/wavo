@@ -16,8 +16,6 @@ override WTYPE: u32;
 override ROWS: u32 = 64u;
 // Columns of the tile: 128, or 64 (one column group per thread). Q4_K passes 64.
 override COLS: u32 = 128u;
-// 32 k-steps by COLS/4 column quads.
-override WT: u32 = 1024u;
 // Subgroups of 32 threads in `gemv` (workgroup size 32 * GROUPS).
 override GROUPS: u32 = 8u;
 override RED: u32 = 128u * GROUPS;
@@ -274,7 +272,7 @@ fn lane(v: vec4<f32>, x: u32) -> f32 {
 // [32][COLS] tile of W as [k][column quad]. W is stored as the to_half values, two f16 pairs per
 // column quad, and the inner loop unpacks them back to those f32 values.
 var<workgroup> at: array<vec4<f32>, 576>;
-var<workgroup> wt16: array<vec2<u32>, WT>;
+var<workgroup> wt16: array<vec2<u32>, COLS * 8u>;
 
 // GELU with erf as ggml-metal computes it: `erf_approx` (Abramowitz–Stegun 7.1.26) in
 // ggml/src/ggml-metal/kernels/common.h, `0.5·x·(1 + erf(x/√2))` in unary.metal.
