@@ -224,10 +224,7 @@ impl<F: FftFloat> Rfft8<F> {
     let (re, im) = (&mut re[..m], &mut im[..m]);
     match self.stage0 {
       5 => load_stage_r5(fs, w, &self.perm2, re, im),
-      4 => {
-        gather_windowed(fs, w, &self.perm2, re, im);
-        stage0_r4(re, im);
-      }
+      4 => load_stage_r4(fs, w, &self.perm2, re, im),
       _ => unreachable!(),
     }
     for stage in &self.stages {
@@ -311,106 +308,64 @@ fn gather_pair8<F: FftFloat>(fs: [&[F]; 8], p: usize) -> ([F; 8], [F; 8]) {
   )
 }
 
+#[inline(always)]
+fn gather_windowed_group<F: FftFloat, const R: usize>(
+  fs: [&[F]; 8],
+  w: &[F],
+  ps: &[u32; R],
+) -> ([[F; 8]; R], [[F; 8]; R]) {
+  let (mut zr, mut zi) = ([[F::ZERO; 8]; R], [[F::ZERO; 8]; R]);
+  for (k, &p) in ps.iter().enumerate() {
+    let p = p as usize;
+    let (gr, gi) = gather_pair8(fs, p);
+    let (wr, wi) = (w[p], w[p + 1]);
+    for l in 0..8 {
+      zr[k][l] = gr[l] * wr;
+      zi[k][l] = gi[l] * wi;
+    }
+  }
+  (zr, zi)
+}
+
+#[inline(always)]
+fn butterfly_r4<F: FftFloat>(zr: [[F; 8]; 4], zi: [[F; 8]; 4]) -> ([[F; 8]; 4], [[F; 8]; 4]) {
+  let (mut yr, mut yi) = ([[F::ZERO; 8]; 4], [[F::ZERO; 8]; 4]);
+  for l in 0..8 {
+    let (a0r, a0i) = (zr[0][l] + zr[2][l], zi[0][l] + zi[2][l]);
+    let (a1r, a1i) = (zr[0][l] - zr[2][l], zi[0][l] - zi[2][l]);
+    let (b0r, b0i) = (zr[1][l] + zr[3][l], zi[1][l] + zi[3][l]);
+    let (b1r, b1i) = (zr[1][l] - zr[3][l], zi[1][l] - zi[3][l]);
+    yr[0][l] = a0r + b0r;
+    yi[0][l] = a0i + b0i;
+    yr[1][l] = a1r + b1i;
+    yi[1][l] = a1i - b1r;
+    yr[2][l] = a0r - b0r;
+    yi[2][l] = a0i - b0i;
+    yr[3][l] = a1r - b1i;
+    yi[3][l] = a1i + b1r;
+  }
+  (yr, yi)
+}
+
 #[inline(never)]
-fn gather_windowed<F: FftFloat>(
+fn load_stage_r4<F: FftFloat>(
   fs: [&[F]; 8],
   w: &[F],
   perm2: &[u32],
   re: &mut [[F; 8]],
   im: &mut [[F; 8]],
 ) {
-  for ((dst_r, dst_i), &p) in re.iter_mut().zip(im.iter_mut()).zip(perm2) {
-    let p = p as usize;
-    let (gr, gi) = gather_pair8(fs, p);
-    let (wr, wi) = (w[p], w[p + 1]);
-    let (mut yr, mut yi) = ([F::ZERO; 8], [F::ZERO; 8]);
-    for l in 0..8 {
-      yr[l] = gr[l] * wr;
-      yi[l] = gi[l] * wi;
-    }
-    *dst_r = yr;
-    *dst_i = yi;
-  }
-}
-
-#[inline(never)]
-fn stage0_r4<F: FftFloat>(re: &mut [[F; 8]], im: &mut [[F; 8]]) {
-  // Process two 4-point groups per inner loop so LLVM loop-vectorizes rather than full-unrolling.
-  let ((cr, rem_r), (ci, rem_i)) = (re.as_chunks_mut::<8>(), im.as_chunks_mut::<8>());
-  for (gr, gi) in cr.iter_mut().zip(ci) {
-    let (x0r, x1r, x2r, x3r) = (gr[0], gr[1], gr[2], gr[3]);
-    let (x0i, x1i, x2i, x3i) = (gi[0], gi[1], gi[2], gi[3]);
-    let (x4r, x5r, x6r, x7r) = (gr[4], gr[5], gr[6], gr[7]);
-    let (x4i, x5i, x6i, x7i) = (gi[4], gi[5], gi[6], gi[7]);
-    let (mut y0r, mut y1r, mut y2r, mut y3r) =
-      ([F::ZERO; 8], [F::ZERO; 8], [F::ZERO; 8], [F::ZERO; 8]);
-    let (mut y0i, mut y1i, mut y2i, mut y3i) =
-      ([F::ZERO; 8], [F::ZERO; 8], [F::ZERO; 8], [F::ZERO; 8]);
-    let (mut y4r, mut y5r, mut y6r, mut y7r) =
-      ([F::ZERO; 8], [F::ZERO; 8], [F::ZERO; 8], [F::ZERO; 8]);
-    let (mut y4i, mut y5i, mut y6i, mut y7i) =
-      ([F::ZERO; 8], [F::ZERO; 8], [F::ZERO; 8], [F::ZERO; 8]);
-    for l in 0..8 {
-      let (a0r, a0i) = (x0r[l] + x2r[l], x0i[l] + x2i[l]);
-      let (a1r, a1i) = (x0r[l] - x2r[l], x0i[l] - x2i[l]);
-      let (b0r, b0i) = (x1r[l] + x3r[l], x1i[l] + x3i[l]);
-      let (b1r, b1i) = (x1r[l] - x3r[l], x1i[l] - x3i[l]);
-      y0r[l] = a0r + b0r;
-      y0i[l] = a0i + b0i;
-      y1r[l] = a1r + b1i;
-      y1i[l] = a1i - b1r;
-      y2r[l] = a0r - b0r;
-      y2i[l] = a0i - b0i;
-      y3r[l] = a1r - b1i;
-      y3i[l] = a1i + b1r;
-
-      let (c0r, c0i) = (x4r[l] + x6r[l], x4i[l] + x6i[l]);
-      let (c1r, c1i) = (x4r[l] - x6r[l], x4i[l] - x6i[l]);
-      let (d0r, d0i) = (x5r[l] + x7r[l], x5i[l] + x7i[l]);
-      let (d1r, d1i) = (x5r[l] - x7r[l], x5i[l] - x7i[l]);
-      y4r[l] = c0r + d0r;
-      y4i[l] = c0i + d0i;
-      y5r[l] = c1r + d1i;
-      y5i[l] = c1i - d1r;
-      y6r[l] = c0r - d0r;
-      y6i[l] = c0i - d0i;
-      y7r[l] = c1r - d1i;
-      y7i[l] = c1i + d1r;
-    }
-    gr[0] = y0r;
-    gr[1] = y1r;
-    gr[2] = y2r;
-    gr[3] = y3r;
-    gr[4] = y4r;
-    gr[5] = y5r;
-    gr[6] = y6r;
-    gr[7] = y7r;
-    gi[0] = y0i;
-    gi[1] = y1i;
-    gi[2] = y2i;
-    gi[3] = y3i;
-    gi[4] = y4i;
-    gi[5] = y5i;
-    gi[6] = y6i;
-    gi[7] = y7i;
-  }
-  for (gr, gi) in rem_r.as_chunks_mut::<4>().0.iter_mut().zip(rem_i.as_chunks_mut::<4>().0) {
-    let (x0r, x1r, x2r, x3r) = (gr[0], gr[1], gr[2], gr[3]);
-    let (x0i, x1i, x2i, x3i) = (gi[0], gi[1], gi[2], gi[3]);
-    for l in 0..8 {
-      let (a0r, a0i) = (x0r[l] + x2r[l], x0i[l] + x2i[l]);
-      let (a1r, a1i) = (x0r[l] - x2r[l], x0i[l] - x2i[l]);
-      let (b0r, b0i) = (x1r[l] + x3r[l], x1i[l] + x3i[l]);
-      let (b1r, b1i) = (x1r[l] - x3r[l], x1i[l] - x3i[l]);
-      gr[0][l] = a0r + b0r;
-      gi[0][l] = a0i + b0i;
-      gr[1][l] = a1r + b1i;
-      gi[1][l] = a1i - b1r;
-      gr[2][l] = a0r - b0r;
-      gi[2][l] = a0i - b0i;
-      gr[3][l] = a1r - b1i;
-      gi[3][l] = a1i + b1r;
-    }
+  for ((gr, gi), ps) in re
+    .as_chunks_mut::<4>()
+    .0
+    .iter_mut()
+    .zip(im.as_chunks_mut::<4>().0)
+    .zip(perm2.as_chunks::<4>().0)
+  {
+    let (zr, zi) = gather_windowed_group(fs, w, ps);
+    let (yr, yi) = butterfly_r4(zr, zi);
+    gr.copy_from_slice(&yr);
+    gi.copy_from_slice(&yi);
   }
 }
 
@@ -464,16 +419,7 @@ fn load_stage_r5<F: FftFloat>(
     .zip(im.as_chunks_mut::<5>().0)
     .zip(perm2.as_chunks::<5>().0)
   {
-    let (mut zr, mut zi) = ([[F::ZERO; 8]; 5], [[F::ZERO; 8]; 5]);
-    for (k, &p) in ps.iter().enumerate() {
-      let p = p as usize;
-      let (gr, gi) = gather_pair8(fs, p);
-      let (wr, wi) = (w[p], w[p + 1]);
-      for l in 0..8 {
-        zr[k][l] = gr[l] * wr;
-        zi[k][l] = gi[l] * wi;
-      }
-    }
+    let (zr, zi) = gather_windowed_group(fs, w, ps);
     let (yr, yi) = butterfly_r5(zr, zi);
     gr.copy_from_slice(&yr);
     gi.copy_from_slice(&yi);

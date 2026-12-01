@@ -54,10 +54,11 @@ impl Frontend {
       return Vec::new();
     }
 
-    let mut mel = self.log_mel(pcm, 0..frames);
-    // Unbiased statistics over all frames but the last, row-major so every pass vectorizes.
+    // Compute frames 0..n (leaving the final trailing frame zero) and normalize in place.
     let n = frames - 1;
-    let (body, last) = mel.split_at_mut(n * MELS);
+    let mut mel = vec![0f32; frames * MELS];
+    let body = &mut mel[..n * MELS];
+    self.par_log_mel(pcm, 0, body);
     let mut mean = [0.0f64; MELS];
     for row in body.as_chunks::<MELS>().0 {
       for (m, &x) in mean.iter_mut().zip(row) {
@@ -77,16 +78,14 @@ impl Frontend {
     }
     let inv_nm1 = 1.0 / (n - 1) as f64;
     let eps = 1e-5f32 as f64;
-    let mut inv = [0.0f64; MELS];
-    for (iv, &v) in inv.iter_mut().zip(&var) {
-      *iv = 1.0 / ((v * inv_nm1).sqrt() + eps);
+    for v in &mut var {
+      *v = 1.0 / ((*v * inv_nm1).sqrt() + eps);
     }
     for row in body.as_chunks_mut::<MELS>().0 {
-      for ((x, &m), &iv) in row.iter_mut().zip(&mean).zip(&inv) {
+      for ((x, &m), &iv) in row.iter_mut().zip(&mean).zip(&var) {
         *x = ((*x as f64 - m) * iv) as f32;
       }
     }
-    last.fill(0.0);
     mel
   }
 
@@ -98,10 +97,14 @@ impl Frontend {
       return Vec::new();
     }
     let mut mel = vec![0f32; n_frames * MELS];
-    ops::par_frame_chunks(&mut mel, MELS, frames.start, PAR_MIN_FRAMES, |f0, slice| {
+    self.par_log_mel(pcm, frames.start, &mut mel);
+    mel
+  }
+
+  fn par_log_mel(&self, pcm: &[f32], start: usize, out: &mut [f32]) {
+    ops::par_frame_chunks(out, MELS, start, PAR_MIN_FRAMES, |f0, slice| {
       self.log_mel_range(pcm, f0, slice);
     });
-    mel
   }
 
   fn log_mel_range(&self, pcm: &[f32], frame0: usize, out: &mut [f32]) {
