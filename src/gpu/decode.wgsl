@@ -170,14 +170,13 @@ fn combine(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index
     m = max(m, cb_part[base + c * step + pairs].x);
   }
   var l = 0.0;
-  for (var c = 0u; c < parts; c++) {
-    let ml = cb_part[base + c * step + pairs];
-    l += exp(ml.x - m) * ml.y;
-  }
   var o = vec2(0.0);
   for (var c = 0u; c < parts; c++) {
     let at = base + c * step;
-    o += exp(cb_part[at + pairs].x - m) * cb_part[at + lid];
+    let ml = cb_part[at + pairs];
+    let w = exp(ml.x - m);
+    l += w * ml.y;
+    o += w * cb_part[at + lid];
   }
   cb_o[wg.x * pairs + lid] = o / l;
 }
