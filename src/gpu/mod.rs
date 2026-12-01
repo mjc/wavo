@@ -220,6 +220,8 @@ pub struct Gpu {
   fast: Fast,
   /// Bound for a writable output a dispatch doesn't use, so no writable binding aliases another.
   spare: Buffer,
+  /// Partial sum and sum-of-squares scratch for `Pass::group_norm` (up to 64 workgroups).
+  group_part: Buffer,
   /// One slot per submission of a call, set to the call's number when its work is done. A driver
   /// may cancel a long submission and report success (i915 does after 20 s), which would read
   /// back the previous call's output; a slot without the number makes the call an error instead.
@@ -247,7 +249,9 @@ struct Portable {
   gemm_tile: [usize; 2],
   layer_norm: Pipeline,
   im2col: Pipeline,
-  conv_glu: Pipeline,
+  glu: Pipeline,
+  /// Indexed by `(norm == ConvNorm::LayerNorm) as usize`.
+  conv_glu: [Pipeline; 2],
   flash: Pipeline,
   relative: Pipeline,
   scores: Pipeline,
@@ -257,6 +261,7 @@ struct Portable {
   first_depthwise: Pipeline,
   flatten: Pipeline,
   rope: Pipeline,
+  group_norm_stats: Pipeline,
   group_norm: Pipeline,
   swiglu: Pipeline,
   relu: Pipeline,
@@ -265,97 +270,155 @@ struct Portable {
   gemm_module: wgpu::ShaderModule,
   /// Compiled on first use: only encoder–decoder models need them.
   decoder: OnceLock<Decoder>,
+  /// Whether `ops` and `decode` use `subgroup.wgsl` reductions.
+  subgroup: bool,
 }
 
 impl Portable {
-  fn new(device: &wgpu::Device, gemm_tile: [usize; 2]) -> Self {
+  /// Compiles the portable kernels other than `attention.wgsl`, returning a constructor that
+  /// finishes `Portable` once `[flash, relative, scores, values]` are ready.
+  fn compile(
+    device: &wgpu::Device,
+    gemm_tile: [usize; 2],
+    subgroup: bool,
+  ) -> impl FnOnce([Pipeline; 4]) -> Self {
     let cpu = gemm_tile[0] == 64;
     let gemm = match cpu {
       true => module(device, &[include_str!("gemm.wgsl"), include_str!("gemm_cpu.wgsl")].concat()),
       false => module(device, include_str!("gemm.wgsl")),
     };
-    let ops = module(device, include_str!("ops.wgsl"));
-    let attention = module(device, include_str!("attention.wgsl"));
+    let ops = match subgroup {
+      true => module(device, &swap_fns(include_str!("ops.wgsl"), include_str!("subgroup.wgsl"))),
+      false => module(device, include_str!("ops.wgsl")),
+    };
     let spatial = module(device, include_str!("spatial.wgsl"));
-    Self {
-      gemm: (0..3)
-        .map(|ty| match cpu {
-          true => pipeline(device, &gemm, "gemm64", &[("WTYPE", ty as f64)]),
-          false => {
-            let constants = [("WTYPE", ty as f64), ("ROWS", gemm_tile[1] as f64)];
-            pipeline(device, &gemm, "gemm", &constants)
-          }
-        })
-        .collect(),
+    let gemm_pipelines = (0..3)
+      .map(|ty| match cpu {
+        true => pipeline(device, &gemm, "gemm64", &[("WTYPE", ty as f64)]),
+        false => {
+          let constants = [("WTYPE", ty as f64), ("ROWS", gemm_tile[1] as f64)];
+          pipeline(device, &gemm, "gemm", &constants)
+        }
+      })
+      .collect();
+    let layer_norm = pipeline(device, &ops, "layer_norm", &[]);
+    let im2col = pipeline(device, &ops, "im2col", &[]);
+    let glu = pipeline(device, &ops, "glu", &[]);
+    let conv_glu = [
+      pipeline(device, &ops, "conv_glu", &[("LAYER_NORM", 0.0)]),
+      pipeline(device, &ops, "conv_glu", &[("LAYER_NORM", 1.0)]),
+    ];
+    let softmax = pipeline(device, &ops, "softmax", &[]);
+    let depthwise = pipeline(device, &spatial, "depthwise", &[]);
+    let first_depthwise = pipeline(device, &spatial, "first_depthwise", &[]);
+    let flatten = pipeline(device, &spatial, "flatten", &[]);
+    let rope = pipeline(device, &ops, "rotary", &[]);
+    let group_norm_stats = pipeline(device, &ops, "group_norm_stats", &[]);
+    let group_norm = pipeline(device, &ops, "group_norm", &[]);
+    let swiglu = pipeline(device, &ops, "swiglu", &[]);
+    let relu = pipeline(device, &ops, "relu", &[]);
+    let argmax = pipeline(device, &ops, "argmax", &[]);
+    let mark = pipeline(device, &ops, "mark", &[]);
+    move |[flash, relative, scores, values]| Self {
+      gemm: gemm_pipelines,
       gemm_tile,
-      layer_norm: pipeline(device, &ops, "layer_norm", &[]),
-      im2col: pipeline(device, &ops, "im2col", &[]),
-      conv_glu: pipeline(device, &ops, "conv_glu", &[]),
-      flash: pipeline(device, &attention, "flash", &[]),
-      relative: pipeline(device, &attention, "relative", &[]),
-      scores: pipeline(device, &attention, "scores", &[]),
-      softmax: pipeline(device, &ops, "softmax", &[]),
-      values: pipeline(device, &attention, "values", &[]),
-      depthwise: pipeline(device, &spatial, "depthwise", &[]),
-      first_depthwise: pipeline(device, &spatial, "first_depthwise", &[]),
-      flatten: pipeline(device, &spatial, "flatten", &[]),
-      rope: pipeline(device, &ops, "rotary", &[]),
-      group_norm: pipeline(device, &ops, "group_norm", &[]),
-      swiglu: pipeline(device, &ops, "swiglu", &[]),
-      relu: pipeline(device, &ops, "relu", &[]),
-      argmax: pipeline(device, &ops, "argmax", &[]),
-      mark: pipeline(device, &ops, "mark", &[]),
+      layer_norm,
+      im2col,
+      glu,
+      conv_glu,
+      flash,
+      relative,
+      scores,
+      softmax,
+      values,
+      depthwise,
+      first_depthwise,
+      flatten,
+      rope,
+      group_norm_stats,
+      group_norm,
+      swiglu,
+      relu,
+      argmax,
+      mark,
       gemm_module: gemm,
       decoder: OnceLock::new(),
+      subgroup,
     }
   }
 }
 
-/// The fast GEMMs (per weight type 4F- and 8F-row tiles), LayerNorm, conv_glu, flash attention and
-/// relative attention, before their probes. With F = 16 only the GEMM and flash attention (its own
-/// kernel on f16 operands): relative attention needs 8×8 F32 matrices, and on an RTX 4060 the fast
-/// LayerNorm and conv_glu were slower.
-type FastPipelines = (Vec<Pipeline>, [Option<Pipeline>; 4]);
+/// The fast GEMMs (per weight type 4F- and 8F-row tiles), LayerNorm, flash attention and relative
+/// attention, before their probes. With F = 16 only the GEMM and flash attention (its own kernel on
+/// f16 operands): relative attention needs 8×8 F32 matrices, and on an RTX 4060 the fast LayerNorm
+/// was slower.
+type FastPipelines = (Vec<Pipeline>, [Option<Pipeline>; 3]);
+
+/// Runs `f` inside internal and validation error scopes, returning `None` if any error fires.
+fn compile_checked<T>(device: &wgpu::Device, f: impl FnOnce() -> T) -> Option<T> {
+  // Error scopes are per thread.
+  let scopes = [wgpu::ErrorFilter::Internal, wgpu::ErrorFilter::Validation]
+    .map(|filter| device.push_error_scope(filter));
+  let result = f();
+  let errors = scopes.into_iter().rev().filter_map(|s| pollster::block_on(s.pop())).count();
+  (errors == 0).then_some(result)
+}
 
 /// Compiles the fast kernels for F×F cooperative matrices; `None` if any fails.
 fn compile_fast(device: &wgpu::Device, f: usize) -> Option<FastPipelines> {
-  // Error scopes are per thread.
-  let scopes = [wgpu::ErrorFilter::Internal, wgpu::ErrorFilter::Validation]
-    .map(|f| device.push_error_scope(f));
-  let source = include_str!("gemm_fast.wgsl")
-    .replace("F: u32 = 8u", &format!("F: u32 = {f}u"))
-    .replace("8x8", &format!("{f}x{f}"));
-  let gemm = module(device, &source);
-  let gemm: Vec<_> = (0..6)
-    .map(|i| {
-      let constants = [("WTYPE", (i / 2) as f64), ("ROWS", ((4 * f) << (i % 2)) as f64)];
-      pipeline(device, &gemm, "gemm", &constants)
-    })
-    .collect();
-  let kernels = (f == 8).then(|| {
-    let ops = module(device, include_str!("ops_fast.wgsl"));
-    let relative = module(device, include_str!("attention_fast.wgsl"));
-    let flash = module(device, include_str!("flash.wgsl"));
-    [
-      pipeline(device, &ops, "layer_norm", &[]),
-      pipeline(device, &ops, "conv_glu", &[]),
-      pipeline(device, &flash, "flash", &[]),
-      pipeline(device, &relative, "attention", &[]),
-    ]
-  });
-  let kernels = kernels.map(|k| k.map(Some)).unwrap_or_else(|| {
-    let flash = module(device, include_str!("flash_f16.wgsl"));
-    [None, None, Some(pipeline(device, &flash, "flash", &[])), None]
-  });
-  let errors = scopes.into_iter().rev().filter_map(|s| pollster::block_on(s.pop())).count();
-  (errors == 0).then_some((gemm, kernels))
+  compile_checked(device, || {
+    let source = include_str!("gemm_fast.wgsl")
+      .replace("F: u32 = 8u", &format!("F: u32 = {f}u"))
+      .replace("8x8", &format!("{f}x{f}"));
+    let gemm = module(device, &source);
+    let gemm: Vec<_> = (0..6)
+      .map(|i| {
+        let constants = [("WTYPE", (i / 2) as f64), ("ROWS", ((4 * f) << (i % 2)) as f64)];
+        pipeline(device, &gemm, "gemm", &constants)
+      })
+      .collect();
+    let kernels = (f == 8).then(|| {
+      let ops = module(device, include_str!("ops_fast.wgsl"));
+      let relative = module(device, include_str!("attention_fast.wgsl"));
+      let flash = module(device, include_str!("flash.wgsl"));
+      [
+        pipeline(device, &ops, "layer_norm", &[]),
+        pipeline(device, &flash, "flash", &[]),
+        pipeline(device, &relative, "attention", &[]),
+      ]
+    });
+    let kernels = kernels.map(|k| k.map(Some)).unwrap_or_else(|| {
+      let flash = module(device, include_str!("flash_f16.wgsl"));
+      [None, Some(pipeline(device, &flash, "flash", &[])), None]
+    });
+    (gemm, kernels)
+  })
 }
 
-/// Kernels for one decoder token: `gemv` and `embed` per weight type, `attend`, `combine`, `pack`
-/// and, with the fast tier, a LayerNorm of one row. With the fast tier their reductions are
-/// subgroup.wgsl's.
+/// Compiles `attention.wgsl`'s `flash`, `relative`, `scores`, and `values` without subgroup ops.
+fn compile_attention_portable(device: &wgpu::Device) -> [Pipeline; 4] {
+  let attention = module(device, include_str!("attention.wgsl"));
+  ["flash", "relative", "scores", "values"].map(|name| pipeline(device, &attention, name, &[]))
+}
+
+/// Compiles `attention.wgsl` with subgroup shuffle reductions for `flash` and `relative`; `None`
+/// if compilation or validation fails.
+fn compile_subgroup_attention(device: &wgpu::Device) -> Option<[Pipeline; 4]> {
+  compile_checked(device, || {
+    let source = swap_fns(include_str!("attention.wgsl"), include_str!("subgroup.wgsl"))
+      .replace(
+        "@builtin(local_invocation_index) lid: u32,",
+        "@builtin(local_invocation_index) lid: u32,\n  @builtin(subgroup_size) sg_size: u32,",
+      )
+      .replace("probe_reduce(l.xy, lid, 0u)", "probe_reduce(l.xy, lid, sg_size)");
+    let attention = module(device, &source);
+    ["flash", "relative", "scores", "values"].map(|name| pipeline(device, &attention, name, &[]))
+  })
+}
+
+/// Kernels for one decoder token: `gemv` and `embed` per weight type, `attend`, `combine` and
+/// `pack`. With `subgroup` / the fast tier their reductions are `subgroup.wgsl`'s.
 struct Decoder {
-  layer_norm: Option<Pipeline>,
   gemv: Vec<Pipeline>,
   embed: Vec<Pipeline>,
   attend: Pipeline,
@@ -369,7 +432,6 @@ struct Fast {
   size: usize,
   gemm: Option<Vec<Pipeline>>,
   layer_norm: Option<Pipeline>,
-  conv_glu: Option<Pipeline>,
   /// Flash attention: `flash.wgsl` (F = 8, head_dim 32..64) or `flash_f16.wgsl` (F = 16,
   /// head_dim ≤ 64), both in steps of 4.
   attention: Option<Pipeline>,
@@ -468,15 +530,22 @@ impl Gpu {
 
     let info = Device::new(&adapter.get_info(), Kernels::Portable);
     let portable = matches!(forced, Some(Forced::Portable(_)));
+    let sg_ops = fast
+      && !portable
+      && info.api != Api::Dx12
+      && adapter.features().contains(wgpu::Features::SUBGROUP);
     let size = if fast && !portable { fast_size(&adapter) } else { None };
-    let fast = size.is_some();
+    let use_fast = size.is_some();
     let tensor = size == Some(8) && tensor_gpu(&adapter) && forced != Some(Forced::Matrix8);
     let cpu = adapter.get_info().device_type == wgpu::DeviceType::Cpu;
+    let sg_attn = sg_ops && !cpu && adapter.get_info().subgroup_min_size >= 8;
     let mappable = adapter.get_info().device_type == wgpu::DeviceType::IntegratedGpu
       && adapter.features().contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS);
     let mut features = wgpu::Features::IMMEDIATES;
-    if fast {
+    if use_fast {
       features |= COOP;
+    } else if sg_ops {
+      features |= wgpu::Features::SUBGROUP;
     }
     if mappable {
       features |= wgpu::Features::MAPPABLE_PRIMARY_BUFFERS;
@@ -495,7 +564,7 @@ impl Gpu {
         ..Default::default()
       },
       // SAFETY: cooperative matrices are only used by the bundled kernels, after a probe.
-      experimental_features: if fast {
+      experimental_features: if use_fast {
         unsafe { wgpu::ExperimentalFeatures::enabled() }
       } else {
         wgpu::ExperimentalFeatures::disabled()
@@ -511,11 +580,13 @@ impl Gpu {
     let f = failure.clone();
     device.set_device_lost_callback(move |_, message| fail(&f, format!("device lost: {message}")));
 
-    // The fast kernels compile on a second thread meanwhile.
-    let (kernels, (compiled, tensor)) = std::thread::scope(|s| {
+    // The fast and subgroup attention kernels compile on a second thread meanwhile.
+    let (kernels, (compiled, tensor, sg_attn)) = std::thread::scope(|s| {
       let compiled = s.spawn(|| {
         let fast = size.and_then(|f| compile_fast(&device, f));
-        (fast, if tensor { compile_tensor(&device) } else { None })
+        let tensor = if tensor { compile_tensor(&device) } else { None };
+        let sg_attn = if sg_attn { compile_subgroup_attention(&device) } else { None };
+        (fast, tensor, sg_attn)
       });
       let tile = match (forced, size, cpu) {
         (Some(Forced::Portable(tile)), ..) => tile,
@@ -523,7 +594,18 @@ impl Gpu {
         (_, Some(16), _) => [128, 32],
         _ => [128, 64],
       };
-      (Portable::new(&device, tile), compiled.join().unwrap())
+      let portable = Portable::compile(&device, tile, sg_ops);
+      let portable_attn = (!sg_attn).then(|| compile_attention_portable(&device));
+      let (fast, tensor, sg_compiled) = compiled.join().unwrap();
+      let (attn, sg_probe) = match (portable_attn, sg_compiled) {
+        (Some(attn), _) => (attn, None),
+        (None, Some([flash, relative, scores, values])) => {
+          let probe = [flash.clone(), relative.clone()];
+          ([flash, relative, scores, values], Some(probe))
+        }
+        (None, None) => (compile_attention_portable(&device), None),
+      };
+      (portable(attn), (fast, tensor, sg_probe))
     });
     let weights = wgpu::BufferUsages::STORAGE
       | if mappable { wgpu::BufferUsages::MAP_WRITE } else { wgpu::BufferUsages::COPY_DST };
@@ -536,6 +618,7 @@ impl Gpu {
       })
     };
     let spare = buffer(4, wgpu::BufferUsages::STORAGE);
+    let group_part = buffer(128 * 4, wgpu::BufferUsages::STORAGE);
     let marks = buffer(MARKS * 4, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
     let marks_read = buffer(MARKS * 4, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
     let mut gpu = Self {
@@ -546,6 +629,7 @@ impl Gpu {
       kernels,
       fast: Fast::default(),
       spare,
+      group_part,
       marks,
       marks_read,
       calls: AtomicU32::new(0),
@@ -554,8 +638,18 @@ impl Gpu {
       failure,
       halves: Mutex::new(None),
     };
-    if let (Some(size), Some(compiled)) = (size, compiled) {
-      gpu.fast = gpu.probe(size, compiled);
+    let (fast, sg_attn) = gpu.probe_all(size.zip(compiled), sg_attn);
+    gpu.fast = fast;
+    if let Some([flash, relative]) = sg_attn
+      && (flash.is_none() || relative.is_none())
+    {
+      let attention = module(&gpu.device, include_str!("attention.wgsl"));
+      if flash.is_none() {
+        gpu.kernels.flash = pipeline(&gpu.device, &attention, "flash", &[]);
+      }
+      if relative.is_none() {
+        gpu.kernels.relative = pipeline(&gpu.device, &attention, "relative", &[]);
+      }
     }
     gpu.fast.tensor = tensor;
     if gpu.fast.tensor.is_some() && !gpu.probe_tensor() {
@@ -616,20 +710,69 @@ impl Gpu {
   /// Keeps each fast kernel whose probe reports its subgroup layout. With all params zero a
   /// kernel sees an empty problem and writes its layout, `subgroups` of 32 lanes, to its output.
   /// The probes run in one submission; a device error turns them all off.
+  #[cfg(test)]
   fn probe(&self, size: usize, compiled: FastPipelines) -> Fast {
-    let (gemm, [layer_norm, conv_glu, attention, relative]) = compiled;
-    // Per kernel: bindings, the output's, params and subgroups.
-    let mut probes: Vec<_> = gemm.into_iter().map(|k| (Some(k), 5, 2, 6, 4.0)).collect();
-    probes.extend([
-      (layer_norm, 6, 3, 4, 4.0),
-      (conv_glu, 6, 5, 6, 4.0),
-      (attention, 3, 2, 7, 4.0),
-      (relative, 4, 3, 8, 1.0),
-    ]);
-    let read = self.readback(2 * probes.len());
+    self.probe_all(Some((size, compiled)), None).0
+  }
+
+  /// Probes optional `fast` kernels and subgroup `flash`/`relative` pipelines in one submission.
+  fn probe_all(
+    &self,
+    fast: Option<(usize, FastPipelines)>,
+    sg_attn: Option<[Pipeline; 2]>,
+  ) -> (Fast, Option<[Option<Pipeline>; 2]>) {
+    if fast.is_none() && sg_attn.is_none() {
+      return (Fast::default(), None);
+    }
+    let mut specs = Vec::new();
+    let fast_size = fast.map(|(size, (gemm, [layer_norm, attention, relative]))| {
+      // Per kernel: bindings, the output's, params and expected prefix.
+      specs.extend(gemm.into_iter().map(|k| (Some(k), 5, 2, 6, &[32.0, 4.0][..])));
+      specs.extend([
+        (layer_norm, 6, 3, 4, &[32.0, 4.0][..]),
+        (attention, 3, 2, 7, &[32.0, 4.0][..]),
+        (relative, 4, 3, 8, &[32.0, 1.0][..]),
+      ]);
+      size
+    });
+    let has_sg = sg_attn.is_some();
+    if let Some(sg) = sg_attn {
+      specs.extend(sg.map(|k| (Some(k), 3, 2, 7, &[1.0][..])));
+    }
+    let mut kept = self.run_probes(specs);
+    let mut next = || kept.next().flatten();
+    let fast = fast_size
+      .map(|size| {
+        // All six GEMMs are taken before any is checked, so the kernels after them stay in place.
+        let gemm: Vec<_> = (0..6).map(|_| next()).collect();
+        let gemm: Option<Vec<_>> = gemm.into_iter().collect();
+        let (layer_norm, attention, relative) = (next(), next(), next());
+        Fast {
+          size: if gemm.is_some() { size } else { 0 },
+          gemm,
+          layer_norm,
+          attention_size: if attention.is_some() { size } else { 0 },
+          attention,
+          relative,
+          tensor: None,
+        }
+      })
+      .unwrap_or_default();
+    let sg = has_sg.then(|| [next(), next()]);
+    (fast, sg)
+  }
+
+  /// Dispatches each present pipeline with zeroed params in one submission, keeping those whose
+  /// output starts with `want`.
+  fn run_probes(
+    &self,
+    specs: impl IntoIterator<Item = (Option<Pipeline>, usize, usize, usize, &'static [f32])>,
+  ) -> impl Iterator<Item = Option<Pipeline>> {
+    let specs: Vec<_> = specs.into_iter().collect();
+    let read = self.readback(2 * specs.len());
     let mut groups = Vec::new();
     let mut p = Pass::new(self, &mut groups, 0);
-    let outs: Vec<Buffer> = (probes.iter())
+    let outs: Vec<Buffer> = (specs.iter())
       .map(|(k, bindings, out, params, _)| {
         let mut buffers: Vec<Buffer> = (0..*bindings).map(|_| self.buffer(16)).collect();
         if let Some(k) = k {
@@ -651,24 +794,10 @@ impl Gpu {
       && self.failure.lock().unwrap_or_else(PoisonError::into_inner).take().is_none();
     let range = mapped.then(|| read.slice(..).get_mapped_range().ok()).flatten();
     let got: Vec<f32> = range.map(|r| bytemuck::cast_slice(&r).to_vec()).unwrap_or_default();
-    let mut kept = (probes.into_iter().enumerate()).map(|(i, (k, .., subgroups))| {
-      k.filter(|_| got.get(2 * i..2 * i + 2) == Some(&[32.0, subgroups][..]))
-    });
-    let mut next = || kept.next().flatten();
-    // All six GEMMs are taken before any is checked, so the kernels after them stay in place.
-    let gemm: Vec<_> = (0..6).map(|_| next()).collect();
-    let gemm: Option<Vec<_>> = gemm.into_iter().collect();
-    let (layer_norm, conv_glu, attention, relative) = (next(), next(), next(), next());
-    Fast {
-      size: if gemm.is_some() { size } else { 0 },
-      gemm,
-      layer_norm,
-      conv_glu,
-      attention_size: if attention.is_some() { size } else { 0 },
-      attention,
-      relative,
-      tensor: None,
-    }
+    specs
+      .into_iter()
+      .enumerate()
+      .map(move |(i, (k, .., want))| k.filter(|_| got.get(2 * i..2 * i + want.len()) == Some(want)))
   }
 
   /// An uninitialized storage buffer of `len` f32s.
@@ -841,16 +970,15 @@ impl Gpu {
     self.kernels.decoder.get_or_init(|| {
       let device = &self.device;
       let fast = self.fast.size != 0;
-      let source =
-        |s: &str| if fast { swap_fns(s, include_str!("subgroup.wgsl")) } else { s.into() };
+      let swap = |use_sg: bool, s: &str| {
+        if use_sg { swap_fns(s, include_str!("subgroup.wgsl")) } else { s.into() }
+      };
       let gemm = match fast {
-        true => &module(device, &source(include_str!("gemm.wgsl"))),
+        true => &module(device, &swap(true, include_str!("gemm.wgsl"))),
         false => &self.kernels.gemm_module,
       };
-      let decode = module(device, &source(include_str!("decode.wgsl")));
-      let ops = fast.then(|| module(device, &source(include_str!("ops.wgsl"))));
+      let decode = module(device, &swap(self.kernels.subgroup, include_str!("decode.wgsl")));
       Decoder {
-        layer_norm: ops.map(|ops| pipeline(device, &ops, "layer_norm", &[])),
         gemv: gemms(device, gemm, "gemv"),
         embed: gemms(device, gemm, "embed"),
         attend: pipeline(device, &decode, "attend", &[]),
@@ -1193,12 +1321,12 @@ impl Forced {
 
   /// Whether the probes left all of the tier in `fast`.
   fn kept(self, fast: &Fast) -> bool {
-    let ops = [&fast.layer_norm, &fast.conv_glu, &fast.attention, &fast.relative];
+    let ops = [&fast.layer_norm, &fast.attention, &fast.relative];
     match self {
       Self::Portable(_) => true,
       _ => {
         fast.gemm.is_some()
-          && ops.iter().all(|k| k.is_some())
+          && ops.into_iter().all(|k| k.is_some())
           && fast.tensor.is_some() == (self == Self::Tensor)
       }
     }
@@ -1207,55 +1335,54 @@ impl Forced {
 
 /// Compiles `gemm_tensor.metal` from source; `None` if it fails.
 fn compile_tensor(device: &wgpu::Device) -> Option<TensorGemm> {
-  let scopes = [wgpu::ErrorFilter::Internal, wgpu::ErrorFilter::Validation]
-    .map(|f| device.push_error_scope(f));
-  let names = ["cast", "gemm_f32", "gemm_f16", "gemm_q8"];
-  let entry_points = names.map(|n| wgpu::PassthroughShaderEntryPoint {
-    name: n.into(),
-    workgroup_size: (if n == "cast" { 256 } else { 128 }, 1, 1),
-  });
-  let desc = wgpu::ShaderModuleDescriptorPassthrough {
-    entry_points: entry_points.to_vec().into(),
-    msl: Some(include_str!("gemm_tensor.metal").into()),
-    ..Default::default()
-  };
-  // SAFETY: the kernels index only inside the buffers `Pass::gemm` sizes for them, which sit in
-  // the Metal slots their layouts below give them.
-  let module = unsafe { device.create_shader_module_passthrough(desc) };
-  // Passthrough modules have no reflection: storage buffers in order, the one at `out` writable.
-  let pipeline = |entry: &str, bindings: u32, out: u32, immediates: u32| {
-    let entries: Vec<_> = (0..bindings)
-      .map(|binding| wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::COMPUTE,
-        ty: wgpu::BindingType::Buffer {
-          ty: wgpu::BufferBindingType::Storage { read_only: binding != out },
-          has_dynamic_offset: false,
-          min_binding_size: None,
-        },
-        count: None,
-      })
-      .collect();
-    let desc = wgpu::BindGroupLayoutDescriptor { label: None, entries: &entries };
-    let group = device.create_bind_group_layout(&desc);
-    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-      label: None,
-      bind_group_layouts: &[Some(&group)],
-      immediate_size: immediates,
+  compile_checked(device, || {
+    let names = ["cast", "gemm_f32", "gemm_f16", "gemm_q8"];
+    let entry_points = names.map(|n| wgpu::PassthroughShaderEntryPoint {
+      name: n.into(),
+      workgroup_size: (if n == "cast" { 256 } else { 128 }, 1, 1),
     });
-    device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-      label: Some(entry),
-      layout: Some(&layout),
-      module: &module,
-      entry_point: Some(entry),
-      compilation_options: Default::default(),
-      cache: None,
-    })
-  };
-  let cast = pipeline("cast", 2, 1, 4);
-  let gemm = names[1..].iter().map(|n| pipeline(n, 5, 2, 24)).collect();
-  let errors = scopes.into_iter().rev().filter_map(|s| pollster::block_on(s.pop())).count();
-  (errors == 0).then_some(TensorGemm { cast, gemm })
+    let desc = wgpu::ShaderModuleDescriptorPassthrough {
+      entry_points: entry_points.to_vec().into(),
+      msl: Some(include_str!("gemm_tensor.metal").into()),
+      ..Default::default()
+    };
+    // SAFETY: the kernels index only inside the buffers `Pass::gemm` sizes for them, which sit in
+    // the Metal slots their layouts below give them.
+    let module = unsafe { device.create_shader_module_passthrough(desc) };
+    // Passthrough modules have no reflection: storage buffers in order, the one at `out` writable.
+    let pipeline = |entry: &str, bindings: u32, out: u32, immediates: u32| {
+      let entries: Vec<_> = (0..bindings)
+        .map(|binding| wgpu::BindGroupLayoutEntry {
+          binding,
+          visibility: wgpu::ShaderStages::COMPUTE,
+          ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Storage { read_only: binding != out },
+            has_dynamic_offset: false,
+            min_binding_size: None,
+          },
+          count: None,
+        })
+        .collect();
+      let desc = wgpu::BindGroupLayoutDescriptor { label: None, entries: &entries };
+      let group = device.create_bind_group_layout(&desc);
+      let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: None,
+        bind_group_layouts: &[Some(&group)],
+        immediate_size: immediates,
+      });
+      device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some(entry),
+        layout: Some(&layout),
+        module: &module,
+        entry_point: Some(entry),
+        compilation_options: Default::default(),
+        cache: None,
+      })
+    };
+    let cast = pipeline("cast", 2, 1, 4);
+    let gemm = names[1..].iter().map(|n| pipeline(n, 5, 2, 24)).collect();
+    TensorGemm { cast, gemm }
+  })
 }
 
 fn module(device: &wgpu::Device, source: &str) -> wgpu::ShaderModule {
@@ -1447,15 +1574,15 @@ impl<'a> Pass<'a> {
     }
   }
 
-  /// LayerNorm of one row of `cols` from `x` into `y`: the decoder's, with subgroup sums on the
-  /// fast tier.
+  /// LayerNorm of one row of `cols` from `x` into `y`: the decoder's, with subgroup reductions
+  /// when available.
   pub fn layer_norm_row(&mut self, x: &Buffer, n: &Channels, y: &Buffer, cols: usize) {
-    match &self.gpu.decoder().layer_norm {
-      Some(k) => {
-        self.run(k, &[x, &n.w, &n.b, y, x, &self.gpu.spare], &[1, cols as u32, 0], [1, 1, 1])
-      }
-      None => self.layer_norm(x, n, y, 1, cols, None),
-    }
+    self.run(
+      &self.gpu.kernels.layer_norm,
+      &[x, &n.w, &n.b, y, x, &self.gpu.spare],
+      &[1, cols as u32, 0],
+      [1, 1, 1],
+    );
   }
 
   /// `c[offset..]` = `epilogue(a·Wᵀ + b)` for one row `a`, W not rounded to f16.
@@ -1527,17 +1654,19 @@ impl<'a> Pass<'a> {
   pub fn im2col(&mut self, x: &Buffer, col: &Buffer, t: usize, ch: usize, conv: [usize; 3]) {
     let [kernel, stride, pad] = conv;
     let rows = (t + 2 * pad - kernel) / stride + 1;
-    let params = [t, ch, 0, 0, kernel, 0, stride, pad].map(|v| v as u32);
+    let params = [t, ch, 0, 0, kernel, stride, pad].map(|v| v as u32);
     let width = (ch * kernel).next_multiple_of(32);
     self.run(&self.gpu.kernels.im2col, &[x, col], &params, [width.div_ceil(256), rows, 1]);
   }
 
-  /// Conformer conv module between the pointwise convs: GLU, depthwise conv (odd `kernel`,
-  /// centred) + bias, `norm`, SiLU. `h` is `[t][2·ch]`, `y` is `[t][ch]`.
+  /// Conformer conv module between the pointwise convs: GLU (into `scratch` `[t][ch]`), depthwise
+  /// conv (odd `kernel`, centred, weight `[kernel][ch]`) + bias, `norm`, SiLU. `h` is `[t][2·ch]`,
+  /// `y` is `[t][ch]`.
   #[allow(clippy::too_many_arguments)]
   pub fn conv_glu(
     &mut self,
     h: &Buffer,
+    scratch: &Buffer,
     dw: &Channels,
     kernel: usize,
     n: &Channels,
@@ -1547,13 +1676,16 @@ impl<'a> Pass<'a> {
     ch: usize,
   ) {
     let gpu = self.gpu;
-    let buffers = [h, &dw.w, &dw.b, &n.w, &n.b, y];
-    let layer_norm = (norm == ConvNorm::LayerNorm) as u32;
-    let params = [t as u32, ch as u32, 0, 0, kernel as u32, layer_norm];
-    match &gpu.fast.conv_glu {
-      Some(k) => self.run(k, &buffers, &params, [t.div_ceil(4), 1, 1]),
-      None => self.run(&gpu.kernels.conv_glu, &buffers, &params, [t, 1, 1]),
-    }
+    self.run(
+      &gpu.kernels.glu,
+      &[h, scratch],
+      &[t as u32, ch as u32],
+      [(ch / 4).div_ceil(256).max(1), t, 1],
+    );
+    let buffers = [scratch, &dw.w, &dw.b, &n.w, &n.b, y];
+    let ln = (norm == ConvNorm::LayerNorm) as usize;
+    let params = [t as u32, ch as u32, 0, 0, kernel as u32];
+    self.run(&gpu.kernels.conv_glu[ln], &buffers, &params, [t, 1, 1]);
   }
 
   /// Multi-head attention over `qk` `[t][q | k]` and `v` `[t][heads · head_dim]` into `o`, or
@@ -1643,8 +1775,7 @@ impl<'a> Pass<'a> {
     neox: bool,
   ) {
     let [heads, hd, rot] = shape;
-    let params =
-      [rows, 3 * heads * hd, hd, 0, rot, neox as usize, 2 * heads, pos].map(|v| v as u32);
+    let params = [neox as usize, 3 * heads * hd, hd, 0, rot, 2 * heads, pos].map(|v| v as u32);
     let size = [(heads * rot).div_ceil(256), rows, 1];
     self.run(&self.gpu.kernels.rope, &[table, qkv], &params, size);
   }
@@ -1652,8 +1783,11 @@ impl<'a> Pass<'a> {
   /// GroupNorm with one group, in place over `x` `[t][ch]`: normalized over all its values, then
   /// times `n.w` and plus `n.b` per channel.
   pub fn group_norm(&mut self, x: &Buffer, n: &Channels, t: usize, ch: usize, eps: f32) {
+    let k = &self.gpu.kernels;
     let params = [t as u32, ch as u32, 0, eps.to_bits()];
-    self.run(&self.gpu.kernels.group_norm, &[x, &n.w, &n.b], &params, [1, 1, 1]);
+    let wgs = (t * ch / 4).div_ceil(256).clamp(1, 64);
+    self.run(&k.group_norm_stats, &[x, &self.gpu.group_part], &params, [wgs, 1, 1]);
+    self.run(&k.group_norm, &[x, &n.w, &n.b, &self.gpu.group_part], &params, [wgs, 1, 1]);
   }
 
   /// SwiGLU in place over one row `h` `[x | gate]` of 2·`ch`: `h[..ch]` = SiLU(gate) · x.
@@ -1674,7 +1808,7 @@ impl<'a> Pass<'a> {
   /// `x` `[t][f][ch]` to `y` `[t][ch · f]`, channel-major.
   pub fn flatten(&mut self, x: &Buffer, y: &Buffer, t: usize, f: usize, ch: usize) {
     let k = &self.gpu.kernels.flatten;
-    self.run(k, &[x, y], &[t as u32, f as u32, ch as u32], [t, 1, 1]);
+    self.run(k, &[x, y], &[t as u32, f as u32, ch as u32], [f.div_ceil(16), ch.div_ceil(16), t]);
   }
 }
 
@@ -1693,16 +1827,19 @@ mod tests {
     GPUS.get_or_init(|| {
       let fast = Gpu::new(true, None).unwrap();
       let f = &fast.fast;
-      let ops = [&f.layer_norm, &f.conv_glu, &f.attention, &f.relative];
+      let ops = [&f.layer_norm, &f.attention, &f.relative];
       // With 16×16 matrices only the GEMM and flash attention.
       let adapter = adapter().unwrap();
-      if let Some(size) = fast_size(&adapter) {
-        let want = [size == 8, size == 8, true, size == 8];
+      let forced = Forced::parse(std::env::var("WAVO_KERNELS").ok().as_deref()).ok().flatten();
+      if !matches!(forced, Some(Forced::Portable(_)))
+        && let Some(size) = fast_size(&adapter)
+      {
+        let want = [size == 8, true, size == 8];
         assert!(
-          f.gemm.is_some() && ops.iter().zip(want).all(|(k, w)| k.is_some() == w),
+          f.gemm.is_some() && ops.into_iter().zip(want).all(|(k, w)| k.is_some() == w),
           "a fast kernel failed its probe"
         );
-        let tensor = size == 8 && tensor_gpu(&adapter);
+        let tensor = size == 8 && tensor_gpu(&adapter) && forced != Some(Forced::Matrix8);
         assert_eq!(f.tensor.is_some(), tensor, "the tensor GEMM failed its probe");
       }
       [Gpu::new(false, None).unwrap(), fast]
@@ -1872,7 +2009,7 @@ mod tests {
     assert!(fast.gemm.is_none() && fast.size == 0);
     // Flash attention keeps its own F, which picks its head sizes.
     assert_eq!(fast.attention_size, if fast.attention.is_some() { size } else { 0 });
-    assert!([fast.layer_norm, fast.conv_glu, fast.attention, fast.relative] == kernels);
+    assert!([fast.layer_norm, fast.attention, fast.relative] == kernels);
   }
 
   #[test]
@@ -2149,11 +2286,18 @@ mod tests {
         ConvNorm::Affine => dw.iter().enumerate().map(|(i, x)| x * g[i % ch] + b[i % ch]).collect(),
       };
       let want: Vec<f32> = want.into_iter().map(silu).collect();
+      let taps: Vec<f32> =
+        (0..kernel).flat_map(|k| w.iter().skip(k).step_by(kernel).copied()).collect();
       for gpu in gpus() {
-        let (n, dw, hb) =
-          (gpu.channels(&g, &b).unwrap(), gpu.channels(&w, &wb).unwrap(), up(gpu, &h));
-        let got =
-          run(gpu, &vec![0.0; t * ch], |p, y| p.conv_glu(&hb, &dw, kernel, &n, norm, y, t, ch));
+        let (n, dw, hb, scratch) = (
+          gpu.channels(&g, &b).unwrap(),
+          gpu.channels(&taps, &wb).unwrap(),
+          up(gpu, &h),
+          gpu.buffer(t * ch),
+        );
+        let got = run(gpu, &vec![0.0; t * ch], |p, y| {
+          p.conv_glu(&hb, &scratch, &dw, kernel, &n, norm, y, t, ch)
+        });
         assert_close(&got, &want);
       }
     }
@@ -2161,8 +2305,11 @@ mod tests {
 
   #[test]
   fn attention() {
-    // head_dim 56: the flash kernel's last 8 columns stay out.
-    for (t, hd) in [(37usize, 48), (100, 48), (100, 56), (5, 36), (70, 52), (100, 64), (40, 80)] {
+    // head_dim 28: portable flash with subgroups on gpus()[1]; 56: the fast flash's last 8 stay
+    // out.
+    for (t, hd) in
+      [(37usize, 28), (37, 48), (100, 48), (100, 56), (5, 36), (70, 52), (100, 64), (40, 80)]
+    {
       let heads = 2;
       let d = heads * hd;
       // The fast path reads rows up to t rounded up to 64 (8×8: and 4 floats past the last v row).
