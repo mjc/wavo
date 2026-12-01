@@ -415,8 +415,12 @@ struct Fast {
   attention: Option<Pipeline>,
   /// F of the kept flash attention, independent of the GEMM's probe; 0 without it.
   attention_size: usize,
-  /// Flash attention with relative positions for head_dim ≤ 128.
+  /// Flash attention with relative positions: `attention_fast.wgsl` (F = 8, head_dim 8..=128 in
+  /// steps of 8) or `relative_f16.wgsl` (F = 16, head_dim ≤ 128 in steps of 4).
   relative: Option<Pipeline>,
+  /// F of the kept relative attention, independent of the GEMM's and flash attention's probes; 0
+  /// without it.
+  relative_size: usize,
   /// The GEMM on the Metal 4 tensor API, in place of the 8×8 one at any size.
   tensor: Option<TensorGemm>,
 }
@@ -716,6 +720,7 @@ impl Gpu {
       conv_glu,
       attention_size: if attention.is_some() { size } else { 0 },
       attention,
+      relative_size: if relative.is_some() { size } else { 0 },
       relative,
       tensor: None,
     }
@@ -959,10 +964,11 @@ impl Gpu {
   }
 
   fn flash(&self, head_dim: usize, relative: bool) -> Option<&Pipeline> {
-    let (k, min, max, step) = match (relative, self.fast.attention_size) {
-      (true, _) => (&self.fast.relative, 8, 128, 8),
-      (false, 8) => (&self.fast.attention, 32, 64, 4),
-      (false, _) => (&self.fast.attention, 4, 64, 4),
+    let (k, min, max, step) = match (relative, self.fast.relative_size, self.fast.attention_size) {
+      (true, 8, _) => (&self.fast.relative, 8, 128, 8),
+      (true, _, _) => (&self.fast.relative, 4, 128, 4),
+      (false, _, 8) => (&self.fast.attention, 32, 64, 4),
+      (false, _, _) => (&self.fast.attention, 4, 64, 4),
     };
     // Apple's kernel takes wider heads in blocks of 64 v columns.
     let wide = !relative && self.fast.attention_size == 8 && head_dim.is_multiple_of(32);
@@ -1724,12 +1730,13 @@ impl<'a> Pass<'a> {
   ) {
     let ch = (heads * head_dim) as u32;
     // attention.wgsl's params: stride, v_stride, v_offset and relative after t, ch, head_dim and
-    // the scale. A flash workgroup takes 64 queries, with relative positions 16.
+    // the scale. A flash workgroup takes 64 queries; with relative positions, 16 (F = 8 /
+    // portable) or 32 (F = 16 packed relative fast path).
     let (v, [a, b, c, d], queries) = match (v, pos) {
       (Some(v), _) => (v, [2 * ch, ch, 0, 0], 64),
       (None, None) => (qk, [3 * ch, 3 * ch, 2 * ch, 0], 64),
       (None, Some(_)) => {
-        (qk, [4 * ch, 4 * ch, 2 * ch, 1], if self.gpu.fast.attention_size == 8 { 16 } else { 32 })
+        (qk, [4 * ch, 4 * ch, 2 * ch, 1], if self.gpu.fast.relative_size == 16 { 32 } else { 16 })
       }
     };
     let scale = (1.0 / (head_dim as f32).sqrt()).to_bits();
@@ -2205,9 +2212,16 @@ mod tests {
     gemm[0] = gpu.kernels.gemm[0].clone();
     let fast = gpu.probe(size, wave, (gemm, kernels.clone()));
     assert!(fast.gemm.is_none() && fast.size == 0);
-    // Flash attention keeps its own F, which picks its head sizes.
+    // Flash and relative attention each keep their own F, independent of the GEMM and each other.
     assert_eq!(fast.attention_size, if fast.attention.is_some() { size } else { 0 });
+    assert_eq!(fast.relative_size, if fast.relative.is_some() { size } else { 0 });
     assert!([fast.layer_norm, fast.conv_glu, fast.attention, fast.relative] == kernels);
+    // Relative attention stays active when non-relative flash attention fails its probe.
+    let mut no_flash = kernels.clone();
+    no_flash[2] = None;
+    let rel_only = gpu.probe(size, wave, (vec![gpu.kernels.gemm[0].clone(); 6], no_flash));
+    assert_eq!(rel_only.attention_size, 0);
+    assert_eq!(rel_only.relative_size, if kernels[3].is_some() { size } else { 0 });
   }
 
   #[test]
@@ -2619,7 +2633,7 @@ mod tests {
 
   #[test]
   fn relative_attention() {
-    for (t, heads, hd) in [(5usize, 2, 40), (37, 2, 40), (100, 3, 128)] {
+    for (t, heads, hd) in [(5usize, 2, 40), (17, 2, 36), (37, 2, 40), (100, 3, 128)] {
       let d = heads * hd;
       // The fast path reads rows of qkv up to t rounded up to 64 and 64 rows of pos past the end.
       let (qkv, pos) =
@@ -2650,7 +2664,7 @@ mod tests {
         let got = run(gpu, &vec![0.0; t * d], |p, o| {
           p.attention(&qb, None, Some(&pb), &s, o, t, heads, hd)
         });
-        let wide = gpu.fast.attention_size == 16 && gpu.flash(hd, true).is_some();
+        let wide = gpu.fast.relative_size == 16 && gpu.flash(hd, true).is_some();
         assert_near(&got, &want, if wide { 1e-3 } else { 2e-5 });
       }
     }
