@@ -44,26 +44,8 @@ impl Frontend {
         _ => 0.0,
       })
       .collect();
-<<<<<<< HEAD
-    let filters = slaney_filterbank(mels);
-    let mut weights = Vec::new();
-    let mut spans = Vec::with_capacity(mels);
-    for f in filters.as_chunks::<BINS>().0 {
-      if let (Some(lo), Some(hi)) =
-        (f.iter().position(|&w| w != 0.0), f.iter().rposition(|&w| w != 0.0))
-      {
-        let len = hi + 1 - lo;
-        weights.extend_from_slice(&f[lo..lo + len]);
-        spans.push((lo as u16, len as u16));
-      } else {
-        spans.push((0, 0));
-      }
-    }
+    let (weights, spans) = ops::compact_mel_filters(&slaney_filterbank(mels), BINS);
     Self { mels, window, weights, spans, fft: Rfft8F64::new(N_FFT) }
-=======
-    let (weights, spans) = ops::compact_mel_filters(&slaney_filterbank(), BINS);
-    Self { window, weights, spans, fft: Rfft8F64::new(N_FFT) }
->>>>>>> origin/feat/log-mel-simd
   }
 
   /// Features of 16 kHz PCM, time-major `[pcm.len() / 160 + 1][mels]`; empty below 3 frames, too
