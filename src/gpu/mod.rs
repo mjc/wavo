@@ -351,12 +351,16 @@ fn compile_fast(device: &wgpu::Device, f: usize) -> Option<FastPipelines> {
   (errors == 0).then_some((gemm, kernels))
 }
 
+/// Workgroup group counts for `gemv`: 64-thread workgroups (`l.cols <= 512`), then 256-thread ones.
+const GEMV_GROUPS: [usize; 2] = [2, 8];
+
 /// Kernels for one decoder token: `gemv` and `embed` per weight type, `attend`, `combine`, `pack`
 /// and, with the fast tier, a LayerNorm of one row. With the fast tier their reductions are
 /// subgroup.wgsl's.
 struct Decoder {
   layer_norm: Option<Pipeline>,
-  gemv: Vec<Pipeline>,
+  /// One per weight type for each group count in [`GEMV_GROUPS`].
+  gemv: [Vec<Pipeline>; GEMV_GROUPS.len()],
   embed: Vec<Pipeline>,
   attend: Pipeline,
   combine: Pipeline,
@@ -849,9 +853,13 @@ impl Gpu {
       };
       let decode = module(device, &source(include_str!("decode.wgsl")));
       let ops = fast.then(|| module(device, &source(include_str!("ops.wgsl"))));
+      let gemvs = |groups| {
+        let constants = |ty| [("WTYPE", ty as f64), ("GROUPS", groups as f64)];
+        (0..3).map(|ty| pipeline(device, gemm, "gemv", &constants(ty))).collect()
+      };
       Decoder {
         layer_norm: ops.map(|ops| pipeline(device, &ops, "layer_norm", &[])),
-        gemv: gemms(device, gemm, "gemv"),
+        gemv: GEMV_GROUPS.map(gemvs),
         embed: gemms(device, gemm, "embed"),
         attend: pipeline(device, &decode, "attend", &[]),
         combine: pipeline(device, &decode, "combine", &[]),
@@ -1463,7 +1471,14 @@ impl<'a> Pass<'a> {
     let [mode, alpha] = epilogue.params();
     let params = [1, l.cols as u32, l.k as u32, mode, alpha, 0, offset as u32];
     let buffers = [a, &l.bias, c, &l.weight, l.scales.as_ref().unwrap_or(&l.bias)];
-    self.run(&self.gpu.decoder().gemv[l.ty], &buffers, &params, [l.cols / 32, 1, 1]);
+    // Narrow layers (small d) launch too few 256-thread workgroups to fill the GPU.
+    let tier = usize::from(l.cols > 512);
+    self.run(
+      &self.gpu.decoder().gemv[tier][l.ty],
+      &buffers,
+      &params,
+      [l.cols / (4 * GEMV_GROUPS[tier]), 1, 1],
+    );
   }
 
   /// `c` = row `ids[i]` of the table `l` + `pos[offset..]` + the table's bias, `l.k` values. `ids`
@@ -1517,8 +1532,11 @@ impl<'a> Pass<'a> {
     [cols, col]: [usize; 2],
   ) {
     let params = [rows, d, 0, cols, col, src, stride].map(|v| v as u32);
-    let size =
-      if rows == 1 { [d.div_ceil(256), 1, 1] } else { [rows.div_ceil(64), d.div_ceil(4), 1] };
+    let size = if rows == 1 {
+      [d.div_ceil(256), 1, 1]
+    } else {
+      [rows.div_ceil(32), (d / 2).div_ceil(32), 2]
+    };
     self.run(&self.gpu.decoder().pack, &[x, y], &params, size);
   }
 
@@ -2026,8 +2044,9 @@ mod tests {
 
   #[test]
   fn gemv_and_embed() {
-    // 100 rows padded to 128 by `linear`; 288, a multiple of 32, written as they are.
-    for (n, cols) in [(100, 128), (288, 288)] {
+    // 100 rows padded to 128 by `linear`; 288, a multiple of 32, written as they are; 576 takes
+    // the wider workgroup tier.
+    for (n, cols) in [(100, 128), (288, 288), (576, 576)] {
       let k = 96;
       let bias = random(n, 2);
       let a = random(k, 3);
@@ -2068,9 +2087,10 @@ mod tests {
   #[test]
   fn attend_and_pack() {
     let half = |x: f32| f16::from_f32(x).to_f32();
-    // Moonshine's heads of 36; the kernel splits the keys into parts of 256.
+    // Moonshine's heads of 36; the kernel splits the keys into parts of 256. Also cover hd = 128
+    // (64 pairs, the full workgroup of `combine`).
     let keys = 4100;
-    for (heads, hd) in [(2, 40), (3, 36)] {
+    for (heads, hd) in [(2, 40), (3, 36), (1, 128)] {
       let d = heads * hd;
       // Rows of K then V of all heads, f16.
       let kv = random(keys * 2 * d, 7);
@@ -2105,25 +2125,44 @@ mod tests {
         }
       }
     }
-    // Rows of K then V (d = 6) from x[3..], 13 floats apart, into a cache of 7 positions; one row
-    // at position 4, or 2 rows at 5 and 6.
-    let x = random(3 + 13 * 2, 7);
+  }
+
+  #[test]
+  fn pack() {
     let h = |x: f32| f16::from_f32(x).to_bits() as u32;
-    for gpu in gpus() {
-      let xb = up(gpu, &x);
-      for (rows, col) in [(1, 4), (2, 5)] {
-        let y = random(7 * 6, 9);
-        let got = run(gpu, &y, |p, out| p.pack(&xb, [3, 13], out, rows, 6, [7, col]));
-        let mut want: Vec<u32> = y.iter().map(|v| v.to_bits()).collect();
-        for j in 0..rows {
-          let pair = |i: usize| h(x[3 + 13 * j + 2 * i]) | h(x[4 + 13 * j + 2 * i]) << 16;
-          for i in 0..3 {
-            want[i * 7 + col + j] = pair(i);
-            want[3 * 7 + (col + j) * 3 + i] = pair(3 + i);
-          }
+    let cases = [
+      // Tiny row and strided 2-row packing into a 7-position cache (d = 6, half = 3).
+      (1usize, 6usize, 7usize, 4usize, 3usize, 13usize),
+      (2, 6, 7, 5, 3, 13),
+      // Self-attention: single row into a non-multiple-of-32 cache and half (d = 288 -> half 144).
+      (1, 288, 194, 17, 288, 0),
+      (1, 384, 448, 0, 384, 0),
+      // Cross-attention: non-multiple-of-32 rows (37), half (51), cols (53), and odd src/stride.
+      (37, 102, 53, 11, 5, 211),
+      // Cross-attention: multi-tile rows and Moonshine-style non-multiple-of-32 half (144).
+      (70, 288, 70, 0, 0, 576),
+    ];
+    for (rows, d, cols, col, src, stride) in cases {
+      let half = d / 2;
+      let x_len = src + (rows - 1) * stride + 2 * d;
+      let x = random(x_len, (rows * 31 + d) as u32);
+      let y = random(cols * d, (cols * 17 + col) as u32);
+      let mut want: Vec<u32> = y.iter().map(|v| v.to_bits()).collect();
+      for j in 0..rows {
+        let pair = |i: usize| {
+          let off = src + j * stride + 2 * i;
+          h(x[off]) | h(x[off + 1]) << 16
+        };
+        for i in 0..half {
+          want[i * cols + col + j] = pair(i);
+          want[half * cols + (col + j) * half + i] = pair(half + i);
         }
+      }
+      for gpu in gpus() {
+        let xb = up(gpu, &x);
+        let got = run(gpu, &y, |p, out| p.pack(&xb, [src, stride], out, rows, d, [cols, col]));
         let got: Vec<u32> = got.iter().map(|v| v.to_bits()).collect();
-        assert_eq!(got, want, "pack {rows} rows");
+        assert_eq!(got, want, "pack rows={rows} d={d} cols={cols} col={col}");
       }
     }
   }

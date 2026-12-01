@@ -198,6 +198,16 @@ two numbers (A/B/A, warm median unless stated), kept or rejected and why.
 
 ### GEMM
 
+- 2026-11-21, Whisper and Moonshine, `gemv` (`gemm.wgsl`): vectorized activation loads via `a4`
+  (`array<vec4<f32>>`) and 64-thread workgroups (`GROUPS=2`, `RED=256`) when `l.cols <= 512`, keeping
+  256 threads (`GROUPS=8`) for wider layers (`d=1280` and vocab heads). Fixed 64- or 128-thread
+  workgroups slowed an isolated `whisper-turbo` `gemv` loop (`2.85–2.87 → 2.92–3.09` ms/tok) while
+  helping small-`d` shapes (`moonshine-tiny` `0.54 → 0.49–0.53`, `whisper-tiny` `0.65–0.66 → 0.62`
+  ms/tok). Apple M1 Metal end-to-end A/B/A (`jfk`; `dots` for Moonshine): `whisper-tiny` `104.1 /
+  100.7 / 101.9` ms (portable `192.7 / 185.1 / 191.8` ms), `moonshine-tiny` `340.6 / 342.8 / 343.5`
+  ms (min `311.5 / 298.4 / 333.8`), `whisper-large-v3-turbo` `1911.1 / 1915.6 / 1913.2` ms. Fixtures
+  exact on default and portable tiers. Kept.
+
 - 2026-11-07, all models, the portable GEMM rounds `a` to f16 as `kernel_mul_mm` does (PR #88):
   without it ivrit he-long gave `החללה` where the fixture has `החלאה`, a near-tie. This reverses
   the rejection of rounding `a` in the 2026-10-09 entry on rounding W below, now that a fixture
@@ -334,6 +344,14 @@ two numbers (A/B/A, warm median unless stated), kept or rejected and why.
   decoder 43 ms.
 
 ### Attention
+
+- 2026-11-30, Moonshine Base and Whisper Turbo decoders, AMD Radeon 760M (RADV PHOENIX, Wave64):
+  unrolled 4x the `at_kv` K-dot and V-accumulation loops in `decode.wgsl:attend` to overlap
+  global loads instead of stalling on `vmcnt(0)` per step. `wavo bench -n 10` A/B/A on Moonshine
+  Base `dots` (`--device 760M`, `232.4 / 227.4 / 232.9`, min `231.2 / 226.1 / 231.3`, −2.2%) ms,
+  matching transcripts byte-for-byte. Factoring `q4k_dm` (`s.x`/`s.y`) in `gemm.wgsl:dot8`
+  (`gemv`) did not improve Whisper Turbo Q4_K_M (`1.898–1.905 -> 1.911–1.950 ms` in `--profile`)
+  and was rejected. Kept.
 
 - 2026-10-12, Parakeet V2 and V3, portable flash attention with relative positions (head_dim ≤
   128, a multiple of 4) instead of the scores, softmax and values kernels: the flash kernel's
