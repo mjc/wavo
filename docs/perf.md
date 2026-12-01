@@ -346,6 +346,15 @@ two numbers (A/B/A, warm median unless stated), kept or rejected and why.
 
 ### Attention
 
+- 2026-11-30, Parakeet Conformer models, AMD Radeon 760M (RADV PHOENIX): added `relative_f16.wgsl`
+  to the `F = 16` cooperative-matrix fast tier (`32` queries/workgroup) while leaving portable
+  `attention.wgsl:relative` in F32. Packing `rq`, `rk`, and `rr` into `f16` (`u32`/`vec2<u32>`)
+  halves shared memory to ~14 KiB, `subgroupShuffleXor` replaces workgroup reduction barriers, and
+  softmax uses `exp2`. `wavo bench -n 10` A/B/A against `feat/radv-wave64-wmma` (`--device 1`):
+  Parakeet Ultra `dots` `480.0 / 466.9 / 488.3` (min `475.5 / 464.4 / 479.4`, −3.6%) ms, matching
+  transcripts byte-for-byte. A 2-wave 16×16 WMMA prototype with skewed position stores hit 28.0 ms
+  vs 25.3–25.8 ms here in `--profile` and was rejected. Kept.
+
 - 2026-10-12, Parakeet V2 and V3, portable flash attention with relative positions (head_dim ≤
   128, a multiple of 4) instead of the scores, softmax and values kernels: the flash kernel's
   layout (32 queries × 32 keys, 128 threads, each on 2 queries × 4 keys), with q + u, q + v, k and

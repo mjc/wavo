@@ -312,8 +312,8 @@ impl Portable {
 }
 
 /// The fast GEMMs (per weight type 4F- and 8F-row tiles), LayerNorm, conv_glu, flash attention and
-/// relative attention, before their probes. With F = 16 only the GEMM and flash attention (its own
-/// kernel on f16 operands): relative attention needs 8×8 F32 matrices, and on an RTX 4060 the fast
+/// relative attention, before their probes. With F = 16 only the GEMM, flash attention, and
+/// relative attention (`relative_f16.wgsl` on packed f16 tiles) compile: on an RTX 4060 the fast
 /// LayerNorm and conv_glu were slower.
 type FastPipelines = (Vec<Pipeline>, [Option<Pipeline>; 4]);
 
@@ -353,7 +353,13 @@ fn compile_fast(device: &wgpu::Device, f: usize, wave: usize) -> Option<FastPipe
     let source =
       include_str!("flash_f16.wgsl").replace("WG: u32 = 128u", &format!("WG: u32 = {wg}u"));
     let flash = module(device, &source);
-    [None, None, Some(pipeline(device, &flash, "flash", &[])), None]
+    let rel = module(device, include_str!("relative_f16.wgsl"));
+    [
+      None,
+      None,
+      Some(pipeline(device, &flash, "flash", &[])),
+      Some(pipeline(device, &rel, "relative", &[])),
+    ]
   });
   let errors = scopes.into_iter().rev().filter_map(|s| pollster::block_on(s.pop())).count();
   (errors == 0).then_some((gemm, kernels))
@@ -375,15 +381,17 @@ struct Decoder {
 struct Fast {
   /// F of the GEMM's F×F cooperative matrices: 8 (Apple) or 16; 0 without the fast GEMM.
   size: usize,
+  /// F of the probed cooperative-matrix kernels (`8` or `16`), kept even when the GEMM fails its
+  /// probe; 0 when no fast kernels were probed.
+  coop_size: usize,
   gemm: Option<Vec<Pipeline>>,
   layer_norm: Option<Pipeline>,
   conv_glu: Option<Pipeline>,
   /// Flash attention: `flash.wgsl` (F = 8, head_dim 32..64) or `flash_f16.wgsl` (F = 16,
   /// head_dim ≤ 64), both in steps of 4.
   attention: Option<Pipeline>,
-  /// F of the kept flash attention, independent of the GEMM's probe; 0 without it.
-  attention_size: usize,
-  /// Flash attention with relative positions for head_dim ≤ 128.
+  /// Flash attention with relative positions: `attention_fast.wgsl` (F = 8, head_dim 8..=128 in
+  /// steps of 8) or `relative_f16.wgsl` (F = 16, head_dim ≤ 128 in steps of 4).
   relative: Option<Pipeline>,
   /// The GEMM on the Metal 4 tensor API, in place of the 8×8 one at any size.
   tensor: Option<TensorGemm>,
@@ -635,7 +643,7 @@ impl Gpu {
       (layer_norm, 6, 3, 4, 4.0),
       (conv_glu, 6, 5, 6, 4.0),
       (attention, 3, 2, 7, 4.0),
-      (relative, 4, 3, 8, 1.0),
+      (relative, 4, 3, 8, if size == 8 { 1.0 } else { 128.0 / wave as f32 }),
     ]);
     let read = self.readback(2 * probes.len());
     let mut groups = Vec::new();
@@ -672,10 +680,10 @@ impl Gpu {
     let (layer_norm, conv_glu, attention, relative) = (next(), next(), next(), next());
     Fast {
       size: if gemm.is_some() { size } else { 0 },
+      coop_size: size,
       gemm,
       layer_norm,
       conv_glu,
-      attention_size: if attention.is_some() { size } else { 0 },
       attention,
       relative,
       tensor: None,
@@ -892,8 +900,9 @@ impl Gpu {
   }
 
   fn flash(&self, head_dim: usize, relative: bool) -> Option<&Pipeline> {
-    let (k, min, max, step) = match (relative, self.fast.attention_size) {
-      (true, _) => (&self.fast.relative, 8, 128, 8),
+    let (k, min, max, step) = match (relative, self.fast.coop_size) {
+      (true, 8) => (&self.fast.relative, 8, 128, 8),
+      (true, _) => (&self.fast.relative, 4, 128, 4),
       (false, 8) => (&self.fast.attention, 32, 64, 4),
       (false, _) => (&self.fast.attention, 4, 64, 4),
     };
@@ -1601,11 +1610,14 @@ impl<'a> Pass<'a> {
   ) {
     let ch = (heads * head_dim) as u32;
     // attention.wgsl's params: stride, v_stride, v_offset and relative after t, ch, head_dim and
-    // the scale. A flash workgroup takes 64 queries, with relative positions 16.
+    // the scale. A flash workgroup takes 64 queries; with relative positions, 16 (F = 8 /
+    // portable) or 32 (F = 16 packed relative fast path).
     let (v, [a, b, c, d], queries) = match (v, pos) {
       (Some(v), _) => (v, [2 * ch, ch, 0, 0], 64),
       (None, None) => (qk, [3 * ch, 3 * ch, 2 * ch, 0], 64),
-      (None, Some(_)) => (qk, [4 * ch, 4 * ch, 2 * ch, 1], 16),
+      (None, Some(_)) => {
+        (qk, [4 * ch, 4 * ch, 2 * ch, 1], if self.gpu.fast.coop_size == 16 { 32 } else { 16 })
+      }
     };
     let scale = (1.0 / (head_dim as f32).sqrt()).to_bits();
     let params = [t as u32, ch, head_dim as u32, scale, a, b, c, d];
@@ -1718,10 +1730,10 @@ mod tests {
       let fast = Gpu::new(true, None).unwrap();
       let f = &fast.fast;
       let ops = [&f.layer_norm, &f.conv_glu, &f.attention, &f.relative];
-      // With 16×16 matrices only the GEMM and flash attention.
+      // With 16×16 matrices the GEMM, flash attention, and relative attention are fast.
       let adapter = adapter().unwrap();
       if let Some((size, _)) = fast_size(&adapter) {
-        let want = [size == 8, size == 8, true, size == 8];
+        let want = [size == 8, size == 8, true, true];
         assert!(
           f.gemm.is_some() && ops.iter().zip(want).all(|(k, w)| k.is_some() == w),
           "a fast kernel failed its probe"
@@ -1895,9 +1907,17 @@ mod tests {
     gemm[0] = gpu.kernels.gemm[0].clone();
     let fast = gpu.probe(size, wave, (gemm, kernels.clone()));
     assert!(fast.gemm.is_none() && fast.size == 0);
-    // Flash attention keeps its own F, which picks its head sizes.
-    assert_eq!(fast.attention_size, if fast.attention.is_some() { size } else { 0 });
+    // Flash and relative attention keep the probed coop_size, independent of the GEMM.
+    assert_eq!(Fast::default().coop_size, 0);
+    assert_eq!(fast.coop_size, size);
     assert!([fast.layer_norm, fast.conv_glu, fast.attention, fast.relative] == kernels);
+    // Relative attention stays active when non-relative flash attention fails its probe.
+    let mut no_flash = kernels.clone();
+    no_flash[2] = None;
+    let rel_only = gpu.probe(size, wave, (vec![gpu.kernels.gemm[0].clone(); 6], no_flash));
+    assert_eq!(rel_only.coop_size, size);
+    assert!(rel_only.attention.is_none());
+    assert_eq!(rel_only.relative, kernels[3]);
   }
 
   #[test]
@@ -2219,7 +2239,7 @@ mod tests {
         let got = run(gpu, &vec![0.0; t * d], |p, o| {
           p.attention(&qb, Some(&vb), None, &s, o, t, heads, hd)
         });
-        let wide = gpu.fast.attention_size == 16 && gpu.flash(hd, false).is_some();
+        let wide = gpu.fast.coop_size == 16 && gpu.flash(hd, false).is_some();
         assert_near(&got, &want, if wide { 1e-3 } else { 2e-5 });
       }
     }
@@ -2227,7 +2247,7 @@ mod tests {
 
   #[test]
   fn relative_attention() {
-    for (t, heads, hd) in [(5usize, 2, 40), (37, 2, 40), (100, 3, 128)] {
+    for (t, heads, hd) in [(5usize, 2, 40), (17, 2, 36), (37, 2, 40), (100, 3, 128)] {
       let d = heads * hd;
       // The fast path reads rows of qkv up to t rounded up to 64 and 64 rows of pos past the end.
       let (qkv, pos) =
@@ -2258,7 +2278,8 @@ mod tests {
         let got = run(gpu, &vec![0.0; t * d], |p, o| {
           p.attention(&qb, None, Some(&pb), &s, o, t, heads, hd)
         });
-        assert_close(&got, &want);
+        let wide = gpu.fast.coop_size == 16 && gpu.flash(hd, true).is_some();
+        assert_near(&got, &want, if wide { 1e-3 } else { 2e-5 });
       }
     }
   }
