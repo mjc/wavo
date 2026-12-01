@@ -201,7 +201,7 @@ fn pack(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
       if (i >= half) {
         at = half * p.cols + p.col * half + i - half;
       }
-      pk_y[at] = pack2x16float(vec2(to_half(pk_x[x]), to_half(pk_x[x + 1u])));
+      pk_y[at] = pack_pair(x);
     }
   } else {
     let j0 = wg.x * 32u;
@@ -216,9 +216,7 @@ fn pack(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
         for (var k = 0u; k < 4u; k++) {
           let j = j0 + ly + k * 8u;
           if (j < p.n) {
-            let x = base + j * p.stride;
-            pk_y[out_base + j * half] =
-              pack2x16float(vec2(to_half(pk_x[x]), to_half(pk_x[x + 1u])));
+            pk_y[out_base + j * half] = pack_pair(base + j * p.stride);
           }
         }
       }
@@ -228,8 +226,7 @@ fn pack(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
         let r = ly + k * 8u;
         let j = j0 + r;
         if (j < p.n && ik < half) {
-          let x = p.src + j * p.stride + 2u * ik;
-          tile[r * 33u + lx] = pack2x16float(vec2(to_half(pk_x[x]), to_half(pk_x[x + 1u])));
+          tile[r * 33u + lx] = pack_pair(p.src + j * p.stride + 2u * ik);
         }
       }
       workgroupBarrier();
@@ -245,6 +242,10 @@ fn pack(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
       }
     }
   }
+}
+
+fn pack_pair(x: u32) -> u32 {
+  return pack2x16float(vec2(to_half(pk_x[x]), to_half(pk_x[x + 1u])));
 }
 
 // gemm.wgsl's rounding to the nearest f16: pack2x16float truncates on DX12 (RTX 4060).

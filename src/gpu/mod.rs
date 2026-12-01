@@ -621,13 +621,16 @@ fn compile_subgroup_attention(device: &wgpu::Device) -> Option<[Pipeline; 2]> {
   (errors == 0).then_some(pipelines)
 }
 
+/// Workgroup group counts for `gemv`: 64-thread workgroups (`l.cols <= 512`), then 256-thread ones.
+const GEMV_GROUPS: [usize; 2] = [2, 8];
+
 /// Kernels for one decoder token: `gemv` and `embed` per weight type, `attend`, `combine` and
 /// `pack`. `gemv` has 64-thread workgroups for `cols <= 512` and 256-thread ones otherwise.
 /// When `subgroup` is set, `attend` uses subgroup.wgsl. With the fast tier, `gemv` and `embed` do
 /// too.
 struct Decoder {
-  /// One per weight type: 64-thread workgroups (`l.cols <= 512`), then 256-thread ones.
-  gemv: [Vec<Pipeline>; 2],
+  /// One per weight type for each group count in [`GEMV_GROUPS`].
+  gemv: [Vec<Pipeline>; GEMV_GROUPS.len()],
   embed: Vec<Pipeline>,
   attend: Pipeline,
   combine: Pipeline,
@@ -1431,7 +1434,7 @@ impl Gpu {
           .collect()
       };
       Decoder {
-        gemv: [gemvs(2.0), gemvs(8.0)],
+        gemv: GEMV_GROUPS.map(|g| gemvs(g as f64)),
         embed: gemms(device, gemm, "embed"),
         attend: pipeline(device, &decode, "attend", &[]),
         combine: pipeline(device, &decode, "combine", &[]),
@@ -2335,12 +2338,12 @@ impl<'a> Pass<'a> {
     let params = [1, l.cols as u32, l.k as u32, mode, alpha, 0, offset as u32, l.src_k as u32];
     let buffers = [a, &l.bias, c, &l.weight, l.scales.as_ref().unwrap_or(&l.bias)];
     // Narrow layers (small d) launch too few 256-thread workgroups to fill the GPU.
-    let (tier, groups) = if l.cols <= 512 { (0, 2) } else { (1, 8) };
+    let tier = usize::from(l.cols > 512);
     self.run(
       &self.gpu.decoder().gemv[tier][l.ty],
       &buffers,
       &params,
-      [l.cols / (4 * groups), 1, 1],
+      [l.cols / (4 * GEMV_GROUPS[tier]), 1, 1],
     );
   }
 
@@ -3398,35 +3401,17 @@ mod tests {
         }
       }
     }
-    // Rows of K then V (d = 6) from x[3..], 13 floats apart, into a cache of 7 positions; one row
-    // at position 4, or 2 rows at 5 and 6.
-    let x = random(3 + 13 * 2, 7);
-    let h = |x: f32| f16::from_f32(x).to_bits() as u32;
-    for gpu in gpus() {
-      let xb = up(gpu, &x);
-      for (rows, col) in [(1, 4), (2, 5)] {
-        let y = random(7 * 6, 9);
-        let got = run(gpu, &y, |p, out| p.pack(&xb, [3, 13], out, rows, 6, [7, col]));
-        let mut want: Vec<u32> = y.iter().map(|v| v.to_bits()).collect();
-        for j in 0..rows {
-          let pair = |i: usize| h(x[3 + 13 * j + 2 * i]) | h(x[4 + 13 * j + 2 * i]) << 16;
-          for i in 0..3 {
-            want[i * 7 + col + j] = pair(i);
-            want[3 * 7 + (col + j) * 3 + i] = pair(3 + i);
-          }
-        }
-        let got: Vec<u32> = got.iter().map(|v| v.to_bits()).collect();
-        assert_eq!(got, want, "pack {rows} rows");
-      }
-    }
   }
 
   #[test]
   fn pack() {
     let h = |x: f32| f16::from_f32(x).to_bits() as u32;
     let cases = [
+      // Tiny row and strided 2-row packing into a 7-position cache (d = 6, half = 3).
+      (1usize, 6usize, 7usize, 4usize, 3usize, 13usize),
+      (2, 6, 7, 5, 3, 13),
       // Self-attention: single row into a non-multiple-of-32 cache and half (d = 288 -> half 144).
-      (1usize, 288usize, 194usize, 17usize, 288usize, 0usize),
+      (1, 288, 194, 17, 288, 0),
       (1, 384, 448, 0, 384, 0),
       // Cross-attention: non-multiple-of-32 rows (37), half (51), cols (53), and odd src/stride.
       (37, 102, 53, 11, 5, 211),
