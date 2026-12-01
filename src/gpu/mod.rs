@@ -323,7 +323,6 @@ pub struct Gpu {
   /// may cancel a long submission and report success (i915 does after 20 s), which would read
   /// back the previous call's output; a slot without the number makes the call an error instead.
   marks: Buffer,
-  marks_read: Buffer,
   /// The last call's number.
   calls: AtomicU32,
   /// Bytes of weights staged since the last submission (see `Gpu::filled`).
@@ -384,13 +383,8 @@ impl Portable {
         .map(|ty| match cpu {
           true => pipeline(device, &gemm, "gemm64", &[("WTYPE", ty as f64)]),
           false => {
-            let constants = [
-              ("WTYPE", ty as f64),
-              ("ROWS", gemm_tile[1] as f64),
-              ("COLS", gemm_tile[0] as f64),
-              // 32 k-steps by COLS/4 column quads.
-              ("WT", (gemm_tile[0] * 8) as f64),
-            ];
+            let constants =
+              [("WTYPE", ty as f64), ("ROWS", gemm_tile[1] as f64), ("COLS", gemm_tile[0] as f64)];
             pipeline(device, &gemm, "gemm", &constants)
           }
         })
@@ -652,7 +646,6 @@ impl Gpu {
     let period = if stamp { queue.get_timestamp_period() } else { 0.0 };
     let spare = buffer(4, wgpu::BufferUsages::STORAGE);
     let marks = buffer(MARKS * 4, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
-    let marks_read = buffer(MARKS * 4, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
     let mut gpu = Self {
       info,
       device,
@@ -662,7 +655,6 @@ impl Gpu {
       fast: Fast::default(),
       spare,
       marks,
-      marks_read,
       calls: AtomicU32::new(0),
       pending: AtomicU64::new(0),
       busy: Mutex::new(()),
@@ -802,11 +794,11 @@ impl Gpu {
     })
   }
 
-  /// A buffer the CPU reads results back from.
+  /// A buffer the CPU reads results back from, with trailing space for completion marks.
   pub fn readback(&self, len: usize) -> Buffer {
     self.device.create_buffer(&wgpu::BufferDescriptor {
       label: None,
-      size: (len.max(1) * 4) as u64,
+      size: ((len + MARKS as usize) * 4) as u64,
       usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
       mapped_at_creation: false,
     })
@@ -1080,7 +1072,7 @@ impl Gpu {
     drop(pass);
     let (size, marks) = ((len * 4) as u64, marked as u64 * 4);
     encoder.copy_buffer_to_buffer(out, 0, read, 0, size);
-    encoder.copy_buffer_to_buffer(&self.marks, 0, &self.marks_read, 0, marks);
+    encoder.copy_buffer_to_buffer(&self.marks, 0, read, size, marks);
     Recorded { commands: encoder.finish(), call, size, marks, stamps }
   }
 
@@ -1095,8 +1087,7 @@ impl Gpu {
     self.queue.submit([commands]);
     meanwhile();
 
-    let read_slice = read.slice(..size);
-    let marks_slice = self.marks_read.slice(..marks);
+    let read_slice = read.slice(..size + marks);
     let stamp = stamps.as_ref().map(|s| {
       let bytes = s.queries as u64 * u64::from(wgpu::QUERY_SIZE);
       (s, s.read.slice(..bytes))
@@ -1107,25 +1098,24 @@ impl Gpu {
       slice.map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
     };
     map(read_slice);
-    map(marks_slice);
     if let Some((_, slice)) = stamp {
       map(slice);
     }
-    let maps = 2 + usize::from(stamp.is_some());
+    let maps = 1 + usize::from(stamp.is_some());
     self.device.poll(wgpu::PollType::wait_indefinitely())?;
     for _ in 0..maps {
       rx.recv().unwrap()?;
     }
-    let data = bytemuck::cast_slice(&read_slice.get_mapped_range()?).to_vec();
-    let done =
-      bytemuck::cast_slice::<_, u32>(&marks_slice.get_mapped_range()?).iter().all(|&m| m == call);
+    let range = read_slice.get_mapped_range()?;
+    let data = bytemuck::cast_slice(&range[..size as usize]).to_vec();
+    let done = bytemuck::cast_slice::<_, u32>(&range[size as usize..]).iter().all(|&m| m == call);
+    drop(range);
     if let Some((s, slice)) = stamp {
       let ticks = bytemuck::cast_slice(&slice.get_mapped_range()?).to_vec();
       report_profile(call, s, &ticks);
       s.read.unmap();
     }
     read.unmap();
-    self.marks_read.unmap();
     if let Some(failure) = self.failure.lock().unwrap_or_else(PoisonError::into_inner).take() {
       return Err(Error::Gpu(failure));
     }
