@@ -63,7 +63,7 @@ alias CM = coop_mat8x8<f32, C>;
 // a as F×F row-major fragments [k / F][row / F] at 0, Wᵀ as fragments [k / F][col / F] (k as rows)
 // at AT.
 var<workgroup> tile: array<f16, AT + (KS / F) * 8u * F * TF>;
-// 2F rows of the c tile: F of the upper quadrants, then F of the lower ones.
+// F rows of two horizontal quadrants at a time, flushed in pairs to keep LDS <= 32 KiB when F = 16.
 var<workgroup> ct: array<f32, 8u * F * F>;
 
 // GELU as gemm.wgsl's.

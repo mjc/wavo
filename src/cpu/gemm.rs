@@ -262,16 +262,19 @@ pub fn gemm_split(
     let (hi, lo, d) =
       (&mut vec![0i8; a_rows * k], &mut vec![0i8; a_rows * k], &mut vec![0.0; a_rows * k / 32]);
     let rows = m.div_ceil(4 * super::threads()).max(1);
-    let parts: Vec<_> =
-      (ins.iter().zip(hi.chunks_mut(m * k)).zip(lo.chunks_mut(m * k)).zip(d.chunks_mut(m * k / 32)))
-        .flat_map(|(((a, hi), lo), d)| {
-          a[..m * k]
-            .chunks(rows * k)
-            .zip(hi.chunks_mut(rows * k))
-            .zip(lo.chunks_mut(rows * k))
-            .zip(d.chunks_mut(rows * k / 32))
-        })
-        .collect();
+    let parts: Vec<_> = (ins
+      .iter()
+      .zip(hi.chunks_mut(m * k))
+      .zip(lo.chunks_mut(m * k))
+      .zip(d.chunks_mut(m * k / 32)))
+    .flat_map(|(((a, hi), lo), d)| {
+      a[..m * k]
+        .chunks(rows * k)
+        .zip(hi.chunks_mut(rows * k))
+        .zip(lo.chunks_mut(rows * k))
+        .zip(d.chunks_mut(rows * k / 32))
+    })
+    .collect();
     par_each(parts.into_iter(), || (), |_, (((a, hi), lo), d)| neon::quantize(a, hi, lo, d));
     let (ahi, alo, ad) = (&*hi, &*lo, &*d);
     let (kq, kd) = (k * NR, k / 32 * NR);

@@ -641,19 +641,17 @@ struct Decoder {
 struct Fast {
   /// F of the GEMM's F×F cooperative matrices: 8 (Apple) or 16; 0 without the fast GEMM.
   size: usize,
+  /// F of the probed cooperative-matrix kernels (`8` or `16`), kept even when the GEMM fails its
+  /// probe; 0 when no fast kernels were probed.
+  coop_size: usize,
   gemm: Option<Vec<Pipeline>>,
   layer_norm: Option<Pipeline>,
   /// Flash attention: `flash.wgsl` (F = 8, head_dim 32..64) or `flash_f16.wgsl` (F = 16,
   /// head_dim ≤ 64), both in steps of 4.
   attention: Option<Pipeline>,
-  /// F of the kept flash attention, independent of the GEMM's probe; 0 without it.
-  attention_size: usize,
   /// Flash attention with relative positions: `attention_fast.wgsl` (F = 8, head_dim 8..=128 in
   /// steps of 8) or `relative_f16.wgsl` (F = 16, head_dim ≤ 128 in steps of 4).
   relative: Option<Pipeline>,
-  /// F of the kept relative attention, independent of the GEMM's and flash attention's probes; 0
-  /// without it.
-  relative_size: usize,
   /// The GEMM on the Metal 4 tensor API, in place of the 8×8 one at any size.
   tensor: Option<TensorGemm>,
 }
@@ -1007,11 +1005,10 @@ impl Gpu {
         let (layer_norm, attention, relative) = (next(), next(), next());
         Fast {
           size: if gemm.is_some() { size } else { 0 },
+          coop_size: size,
           gemm,
           layer_norm,
-          attention_size: if attention.is_some() { size } else { 0 },
           attention,
-          relative_size: if relative.is_some() { size } else { 0 },
           relative,
           tensor: None,
         }
@@ -1468,11 +1465,11 @@ impl Gpu {
   }
 
   fn flash(&self, head_dim: usize, relative: bool) -> Option<&Pipeline> {
-    let (k, min, max, step) = match (relative, self.fast.relative_size, self.fast.attention_size) {
-      (true, 8, _) => (&self.fast.relative, 8, 128, 8),
-      (true, _, _) => (&self.fast.relative, 4, 128, 4),
-      (false, _, 8) => (&self.fast.attention, 32, 64, 4),
-      (false, _, _) => (&self.fast.attention, 4, 64, 4),
+    let (k, min, max, step) = match (relative, self.fast.coop_size) {
+      (true, 8) => (&self.fast.relative, 8, 128, 8),
+      (true, _) => (&self.fast.relative, 4, 128, 4),
+      (false, 8) => (&self.fast.attention, 32, 64, 4),
+      (false, _) => (&self.fast.attention, 4, 64, 4),
     };
     k.as_ref().filter(|_| (min..=max).contains(&head_dim) && head_dim.is_multiple_of(step))
   }
@@ -2465,7 +2462,7 @@ impl<'a> Pass<'a> {
       (Some(v), _) => (v, [2 * ch, ch, 0, 0], 64),
       (None, None) => (qk, [3 * ch, 3 * ch, 2 * ch, 0], 64),
       (None, Some(_)) => {
-        (qk, [4 * ch, 4 * ch, 2 * ch, 1], if self.gpu.fast.relative_size == 16 { 32 } else { 16 })
+        (qk, [4 * ch, 4 * ch, 2 * ch, 1], if self.gpu.fast.coop_size == 16 { 32 } else { 16 })
       }
     };
     let scale = (1.0 / (head_dim as f32).sqrt()).to_bits();
@@ -2793,17 +2790,18 @@ mod tests {
     gemm[0] = gpu.kernels.gemm[0].clone();
     let fast = gpu.probe(size, wave, (gemm, kernels.clone()));
     assert!(fast.gemm.is_none() && fast.size == 0);
-    // Flash and relative attention each keep their own F, independent of the GEMM and each other.
-    assert_eq!(fast.attention_size, if fast.attention.is_some() { size } else { 0 });
-    assert_eq!(fast.relative_size, if fast.relative.is_some() { size } else { 0 });
+    // Flash and relative attention keep the probed coop_size, independent of the GEMM.
+    assert_eq!(Fast::default().coop_size, 0);
+    assert_eq!(fast.coop_size, size);
     assert!([fast.layer_norm, fast.attention, fast.relative] == kernels);
     // Relative attention stays active when non-relative flash attention fails its probe.
     let mut no_flash = kernels.clone();
     no_flash[1] = None;
     let rel_only =
       gpu.probe(size, wave, (vec![gpu.kernels.gemm[0].clone(); WEIGHT_TYPES * 2], no_flash));
-    assert_eq!(rel_only.attention_size, 0);
-    assert_eq!(rel_only.relative_size, if kernels[2].is_some() { size } else { 0 });
+    assert_eq!(rel_only.coop_size, size);
+    assert!(rel_only.attention.is_none());
+    assert!(rel_only.relative == kernels[2]);
   }
 
   #[test]
@@ -3517,7 +3515,7 @@ mod tests {
         let got = run(gpu, &vec![0.0; t * d], |p, o| {
           p.attention(&qb, Some(&vb), None, &s, o, t, heads, hd)
         });
-        let wide = gpu.fast.attention_size == 16 && gpu.flash(hd, false).is_some();
+        let wide = gpu.fast.coop_size == 16 && gpu.flash(hd, false).is_some();
         assert_near(&got, &want, if wide { 1e-3 } else { 2e-5 });
       }
     }
@@ -3556,7 +3554,7 @@ mod tests {
         let got = run(gpu, &vec![0.0; t * d], |p, o| {
           p.attention(&qb, None, Some(&pb), &s, o, t, heads, hd)
         });
-        let wide = gpu.fast.relative_size == 16 && gpu.flash(hd, true).is_some();
+        let wide = gpu.fast.coop_size == 16 && gpu.flash(hd, true).is_some();
         assert_near(&got, &want, if wide { 1e-3 } else { 2e-5 });
       }
     }
