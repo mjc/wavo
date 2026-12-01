@@ -346,6 +346,33 @@ two numbers (A/B/A, warm median unless stated), kept or rejected and why.
 
 ### Attention
 
+- 2026-11-30, Whisper, GigaAM, Moonshine, AMD Radeon 760M (RADV PHOENIX, Wave64): replaced
+  `flash_f16.wgsl`'s per-key conditional `sc` loads and second `sc` read in the softmax loop with
+  branchless `vec4<f32>` LDS loads into `sv: array<vec4<f32>, KEYS / 4>`, `select` masking by
+  `lim`, and contiguous 4-half `kv` writes (removing the per-key `s_cbranch_execz` / `lgkmcnt(0)`
+  stalls in RADV's ISA), and narrowed `KS`/`KV` from `72`/`40` to `68`/`36` (`VT = 2304`,
+  `kv: array<f16, 4608>`, 1 KiB less LDS) for 16-row conflict-free 8-byte strides. `--profile` on
+  `--device 760M`: Whisper Turbo Q4_K_M `jfk` `flash` `349.9 -> 151.9 ms` (encoder kernel sum
+  `905.5 -> 701.5 ms`, −22.5%), GigaAM v3 e2e-rnnt Q4_K_M `ru-long` `flash` `20.5 -> 14.0 ms`.
+  `wavo bench` A/B/A (`--device 760M`): GigaAM v3 Q4_K_M `ru-long` (`-n 10`) `170.3 / 162.9 / 169.3`
+  (min `168.0 / 162.1 / 168.3`), GigaAM v3 Q8_0 `ru-long` (`-n 10`) `174.9 / 168.9 / 175.5` (min
+  `173.1 / 166.9 / 173.7`), Moonshine Base `dots` (`-n 10`) `243.8 / 229.5 / 252.8` (min
+  `233.0 / 227.6 / 234.1`); cooled `-n 3` A1/B1/A2/B2 on Whisper Turbo Q4_K_M `jfk`
+  `850.9 / 797.9 / 852.2 / 860.9` (min `850.1 / 796.0 / 851.6 / 783.3` before thermal soak) ms.
+  Transcripts match byte-for-byte. Kept.
+
+- 2026-11-30, Whisper, GigaAM, Moonshine, AMD Radeon 760M (RADV PHOENIX, Wave64): shrank
+  `flash_f16.wgsl` from 64-key to 32-key blocks (`KEYS = 32`, `KV = 40`, `SS = 36`), aliased `kt`/
+  `pt` with transposed `vt` in `kv: array<f16, 5120>` (20 KiB total LDS, raising occupancy from 1
+  to 3 workgroups/WGP; 104 VGPRs), changed `put_v` to write transposed `[64][KV]` so `pv()` reads
+  columns contiguously with `coopLoad<BM>`, and switched softmax to `exp2` with pre-scaled logits
+  and a `j0 > 0` rescale guard. `wavo bench -n 10` A/B/A against `feat/radv-wave64-wmma` (`--device 1`):
+  `whisper-turbo` `jfk` `1332.2 / 1211.1 / 1303.6` (min `1321.2 / 1205.4 / 1297.8`, −8.1%),
+  `gigaam-v3` `ru-long` `231.3 / 221.7 / 231.6` (min `227.9 / 218.0 / 226.2`, −4.2%),
+  `moonshine-base` `dots` `258.4 / 253.6 / 261.5` (min `257.3 / 251.3 / 258.4`, −2.4%) ms. A 24 KiB
+  2-WGP layout regressed Whisper `flash` (`277 -> 402` ms in `--profile`). Byte-identical transcripts
+  across Whisper Turbo, GigaAM v3, GigaAM v3 e2e-ctc, and Moonshine Base. Kept.
+
 - 2026-10-12, Parakeet V2 and V3, portable flash attention with relative positions (head_dim ≤
   128, a multiple of 4) instead of the scores, softmax and values kernels: the flash kernel's
   layout (32 queries × 32 keys, 128 threads, each on 2 queries × 4 keys), with q + u, q + v, k and
