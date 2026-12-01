@@ -505,6 +505,7 @@ impl Matrix {
   pub fn row_into(&self, r: usize, out: &mut [f32]) {
     match self {
       Self::Q8(q8) => q8.row_into(r, out),
+      Self::Q4K(q4) => q4.row_into(r, out),
       Self::F32 { k, w } => out.copy_from_slice(&w[r * k..][..*k]),
     }
   }
@@ -568,9 +569,18 @@ impl Q4K {
     self.d[flat / 32] * code as f32 - self.m[flat / 32]
   }
 
+  #[cfg(test)]
   fn row(&self, r: usize) -> Vec<f32> {
+    let mut out = vec![0.0; self.k];
+    self.row_into(r, &mut out);
+    out
+  }
+
+  fn row_into(&self, r: usize, out: &mut [f32]) {
     let base = r * self.k;
-    (0..self.k).map(|i| self.code(base + i)).collect()
+    for (i, o) in out.iter_mut().enumerate() {
+      *o = self.code(base + i);
+    }
   }
 
   /// Rows from `r0` times `x` into `out`. A row whose width is a multiple of 32 dequantizes in
