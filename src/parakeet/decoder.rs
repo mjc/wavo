@@ -113,7 +113,7 @@ impl Decoder {
     let j = self.joint;
     let mut state = vec![0.0; 2 * self.lstm.len() * self.hidden];
     let (mut next, mut pred) = self.predict(None, &state);
-    let mut step = |t: usize, emitted: Option<usize>| {
+    let step = |t: usize, emitted: Option<usize>| {
       if let Some(token) = emitted {
         state = std::mem::take(&mut next);
         (next, pred) = self.predict(Some(token), &state);
@@ -121,11 +121,7 @@ impl Decoder {
       self.joint(&enc[t * width..][..j], &pred)
     };
     let frames = enc.len() / width;
-    if self.durations.is_empty() {
-      greedy_rnnt(frames, self.blank, self.max_symbols, |t, emitted| step(t, emitted).0)
-    } else {
-      greedy(frames, self.blank, &self.durations, (self.max_symbols, self.global), step)
-    }
+    greedy(frames, self.blank, &self.durations, (self.max_symbols, self.global), step)
   }
 
   /// One step of the LSTM layers from `state` (per layer h, then c) on the embedding of `token`,
@@ -174,13 +170,15 @@ fn argmax(v: &[f32]) -> usize {
   best
 }
 
-/// TDT greedy search over `frames`, as `decode_tdt_greedy` in transcribe.cpp's
-/// `src/arch/parakeet/decoder.cpp`. `joint(t, emitted)` scores frame t and returns the token and
-/// duration index; `emitted` is the token of the previous decision if it emitted one, for the
-/// predictor to step on. A token is emitted at the current frame; then the frame advances by the
-/// duration, and a blank of duration 0 moves on one frame. `budget` is `(max_symbols, global)`:
-/// decisions on one frame are capped at `max_symbols`, or with `global` all decisions at
-/// `max_symbols` times the frames.
+/// TDT and offline RNN-T greedy search over `frames`, matching `decode_tdt_greedy` and
+/// `decode_rnnt_greedy` in transcribe.cpp's `src/arch/parakeet/decoder.cpp`. `joint(t, emitted)`
+/// scores frame `t` and returns the token and duration index; `emitted` is the token of the
+/// previous decision if it emitted one, for the predictor to step on. A token is emitted at the
+/// current frame; then the frame advances by `durations[d]` (or `0` when `durations` is empty,
+/// i.e. RNN-T), and a blank of duration 0 moves on one frame. `budget` is `(max_symbols, global)`:
+/// decisions on one frame are capped at `max_symbols` (with `0` meaning no per-frame cap), or
+/// with `global` all decisions at `max_symbols * frames`. RNN-T stops after `16 * frames + 1024`
+/// decisions.
 fn greedy(
   frames: usize,
   blank: usize,
@@ -190,58 +188,33 @@ fn greedy(
 ) -> Vec<(u32, u32)> {
   let (max_symbols, global) = budget;
   let (mut out, mut t, mut symbols, mut emitted) = (Vec::new(), 0, 0, None);
-  let mut left = if global { max_symbols * frames } else { usize::MAX };
+  let mut left = if global {
+    max_symbols * frames
+  } else if durations.is_empty() {
+    16 * frames + 1024
+  } else {
+    usize::MAX
+  };
+  let max_symbols = if max_symbols == 0 { usize::MAX } else { max_symbols };
   while t < frames && left > 0 {
+    left -= 1;
     let (token, d) = joint(t, emitted.take());
     if token != blank {
       out.push((token as u32, t as u32));
       emitted = Some(token);
     }
 
+    let dur = durations.get(d).copied().unwrap_or(0);
     if global {
-      left -= 1;
-      t += if token == blank { durations[d].max(1) } else { durations[d] };
+      t += if token == blank { dur.max(1) } else { dur };
       continue;
     }
 
-    t += durations[d];
+    t += dur;
     symbols += 1;
-    if durations[d] != 0 {
+    if dur != 0 {
       symbols = 0;
     } else if symbols >= max_symbols || token == blank {
-      t += 1;
-      symbols = 0;
-    }
-  }
-  out
-}
-
-/// RNN-T greedy search over `frames`, as `decode_rnnt_greedy` in transcribe.cpp's
-/// `src/arch/parakeet/decoder.cpp`. `joint(t, emitted)` scores frame t and returns the token;
-/// `emitted` is the token of the previous decision when it emitted one, for the predictor to step
-/// on. A blank moves one frame. A token is emitted at the current frame, and that frame advances
-/// once `max_symbols` tokens have been emitted on it when `max_symbols` is positive. Zero leaves
-/// the frame until a blank. The search stops after `16 * frames + 1024` decisions.
-fn greedy_rnnt(
-  frames: usize,
-  blank: usize,
-  max_symbols: usize,
-  mut joint: impl FnMut(usize, Option<usize>) -> usize,
-) -> Vec<(u32, u32)> {
-  let (mut out, mut t, mut symbols, mut emitted) = (Vec::new(), 0, 0, None);
-  let mut left = 16 * frames + 1024;
-  while t < frames && left > 0 {
-    left -= 1;
-    let token = joint(t, emitted.take());
-    if token == blank {
-      t += 1;
-      symbols = 0;
-      continue;
-    }
-    out.push((token as u32, t as u32));
-    emitted = Some(token);
-    symbols += 1;
-    if max_symbols > 0 && symbols >= max_symbols {
       t += 1;
       symbols = 0;
     }
@@ -315,34 +288,25 @@ mod tests {
     assert_eq!(calls.len(), 20);
   }
 
-  fn run_rnnt(frames: usize, max_symbols: usize, script: &[usize]) -> (Vec<(u32, u32)>, Calls) {
-    let mut calls = Vec::new();
-    let mut script = script.iter();
-    let out = super::greedy_rnnt(frames, BLANK, max_symbols, |t, emitted| {
-      calls.push((t, emitted));
-      *script.next().expect("script too short")
-    });
-    assert!(script.next().is_none(), "script too long");
-    (out, calls)
-  }
-
   #[test]
   fn rnnt_blank_advances_and_tokens_stay() {
-    let (out, calls) = run_rnnt(3, 0, &[BLANK, 5, BLANK, 6, BLANK]);
+    let script = [(BLANK, 0), (5, 0), (BLANK, 0), (6, 0), (BLANK, 0)];
+    let (out, calls) = run_budget(3, &[], (0, false), &script);
     assert_eq!(out, [(5, 1), (6, 2)]);
     assert_eq!(calls, [(0, None), (1, None), (1, Some(5)), (2, None), (2, Some(6))]);
   }
 
   #[test]
   fn rnnt_max_symbols_advances() {
-    let (out, calls) = run_rnnt(2, 1, &[5, BLANK]);
+    let (out, calls) = run_budget(2, &[], (1, false), &[(5, 0), (BLANK, 0)]);
     assert_eq!(out, [(5, 0)]);
     assert_eq!(calls, [(0, None), (1, Some(5))]);
   }
 
   #[test]
   fn rnnt_two_tokens_then_blank_stay_on_the_frame() {
-    let (out, calls) = run_rnnt(2, 0, &[5, 6, BLANK, BLANK]);
+    let script = [(5, 0), (6, 0), (BLANK, 0), (BLANK, 0)];
+    let (out, calls) = run_budget(2, &[], (0, false), &script);
     assert_eq!(out, [(5, 0), (6, 0)]);
     assert_eq!(calls, [(0, None), (0, Some(5)), (0, Some(6)), (1, None)]);
   }
