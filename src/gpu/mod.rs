@@ -643,12 +643,12 @@ impl Gpu {
     if let Some([flash, relative]) = sg_attn
       && (flash.is_none() || relative.is_none())
     {
-      let [p_flash, p_relative, ..] = compile_attention_portable(&gpu.device);
+      let attention = module(&gpu.device, include_str!("attention.wgsl"));
       if flash.is_none() {
-        gpu.kernels.flash = p_flash;
+        gpu.kernels.flash = pipeline(&gpu.device, &attention, "flash", &[]);
       }
       if relative.is_none() {
-        gpu.kernels.relative = p_relative;
+        gpu.kernels.relative = pipeline(&gpu.device, &attention, "relative", &[]);
       }
     }
     gpu.fast.tensor = tensor;
