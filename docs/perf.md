@@ -335,6 +335,14 @@ two numbers (A/B/A, warm median unless stated), kept or rejected and why.
 
 ### Attention
 
+- 2026-11-30, Moonshine Base and Whisper Turbo decoders, AMD Radeon 760M (RADV PHOENIX, Wave64):
+  unrolled 4x the `at_kv` K-dot and V-accumulation loops in `decode.wgsl:attend` to overlap
+  global loads instead of stalling on `vmcnt(0)` per step. `wavo bench -n 10` A/B/A on Moonshine
+  Base `dots` (`--device 760M`, `232.4 / 227.4 / 232.9`, min `231.2 / 226.1 / 231.3`, −2.2%) ms,
+  matching transcripts byte-for-byte. Factoring `q4k_dm` (`s.x`/`s.y`) in `gemm.wgsl:dot8`
+  (`gemv`) did not improve Whisper Turbo Q4_K_M (`1.898–1.905 -> 1.911–1.950 ms` in `--profile`)
+  and was rejected. Kept.
+
 - 2026-10-12, Parakeet V2 and V3, portable flash attention with relative positions (head_dim ≤
   128, a multiple of 4) instead of the scores, softmax and values kernels: the flash kernel's
   layout (32 queries × 32 keys, 128 threads, each on 2 queries × 4 keys), with q + u, q + v, k and
