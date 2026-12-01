@@ -140,7 +140,7 @@ pub enum Kernels {
   Portable,
   /// Subgroup kernels on 8×8 cooperative matrices of F32 and F16: Apple GPUs.
   Matrix8,
-  /// The GEMM and flash attention on 16×16 F16 cooperative matrices: NVIDIA GPUs.
+  /// The GEMM and flash attention on 16×16 F16 cooperative matrices: NVIDIA and RADV Wave64 GPUs.
   Matrix16,
   /// [`Matrix8`](Self::Matrix8) with the GEMM on the Metal 4 tensor API: Apple M5 / A19 and newer.
   Tensor,
@@ -257,8 +257,8 @@ impl Drop for RadvPerftestRestore {
 /// The kernels `adapter`'s features allow, before their probes.
 fn kernels(adapter: &wgpu::Adapter) -> Kernels {
   match fast_size(adapter) {
-    Some(8) if tensor_gpu(adapter) => Kernels::Tensor,
-    Some(8) => Kernels::Matrix8,
+    Some((8, _)) if tensor_gpu(adapter) => Kernels::Tensor,
+    Some((8, _)) => Kernels::Matrix8,
     Some(_) => Kernels::Matrix16,
     None => Kernels::Portable,
   }
@@ -737,8 +737,10 @@ impl Gpu {
     let portable = matches!(forced, Some(Forced::Portable(_)));
     let has_sg = fast_arg && adapter.features().contains(wgpu::Features::SUBGROUP);
     let sg_ops = has_sg && !portable && info.api != Api::Dx12;
-    let size = if fast_arg && !portable { fast_size(&adapter) } else { None };
-    let wave = size.map_or(32, |s| fast_wave(&adapter_info, s));
+    let (size, wave) = match (fast_arg && !portable).then(|| fast_size(&adapter)).flatten() {
+      Some((s, w)) => (Some(s), w),
+      None => (None, 32),
+    };
     let use_fast = size.is_some();
     let tensor = size == Some(8) && tensor_gpu(&adapter) && forced != Some(Forced::Matrix8);
     let cpu = adapter_info.device_type == wgpu::DeviceType::Cpu;
@@ -1797,20 +1799,13 @@ fn instance(backends: wgpu::Backends) -> wgpu::Instance {
   wgpu::Instance::new(desc)
 }
 
-fn is_radv(info: &wgpu::AdapterInfo) -> bool {
-  info.backend == wgpu::Backend::Vulkan && info.driver == "radv"
-}
-
-fn fast_wave(info: &wgpu::AdapterInfo, size: usize) -> usize {
-  if size == 16 && is_radv(info) { 64 } else { 32 }
-}
-
-/// F of the F×F cooperative matrices the fast kernels use on `adapter`: 8 with 8×8 matrices of F32
-/// and of F16 into F32 (Apple GPUs; all fast kernels, 32-lane subgroups), else 16 with 16×16 F16
-/// into F32 (the GEMM and flash attention), on NVIDIA (32-lane) and RADV (64-lane). AMD's Windows
-/// driver (25.10, Radeon 610M) reports the same 16×16 shape but crashes the process while compiling
-/// any shader that uses it, which no probe can catch; other drivers stay gated.
-fn fast_size(adapter: &wgpu::Adapter) -> Option<usize> {
+/// `(size, wave)` of the F×F cooperative matrices and subgroup size the fast kernels use on
+/// `adapter`: `(8, 32)` with 8×8 matrices of F32 and of F16 into F32 (Apple GPUs; all fast
+/// kernels), else `(16, 64)` on RADV Wave64 or `(16, 32)` on NVIDIA with 16×16 F16 into F32 (the
+/// GEMM and flash attention). AMD's Windows driver (25.10, Radeon 610M) reports the same 16×16
+/// shape but crashes the process while compiling any shader that uses it, which no probe can
+/// catch; other drivers stay gated.
+fn fast_size(adapter: &wgpu::Adapter) -> Option<(usize, usize)> {
   use wgpu::CooperativeScalarType::{F16, F32};
   let info = adapter.get_info();
   let matrices = adapter.cooperative_matrix_properties();
@@ -1825,12 +1820,13 @@ fn fast_size(adapter: &wgpu::Adapter) -> Option<usize> {
     return None;
   }
   const NVIDIA: u32 = 0x10de;
+  let radv = info.backend == wgpu::Backend::Vulkan && info.driver == "radv";
   if has(8, F32) && has(8, F16) && has_wave32 {
-    Some(8)
-  } else if has(16, F16)
-    && ((info.vendor == NVIDIA && has_wave32) || (is_radv(&info) && has_wave64))
-  {
-    Some(16)
+    Some((8, 32))
+  } else if has(16, F16) && radv && has_wave64 {
+    Some((16, 64))
+  } else if has(16, F16) && info.vendor == NVIDIA && has_wave32 {
+    Some((16, 32))
   } else {
     None
   }
@@ -1889,7 +1885,7 @@ impl Forced {
     let allowed = match self {
       Self::Portable([128, _]) => info.device_type != wgpu::DeviceType::Cpu,
       Self::Portable(_) => true,
-      Self::Matrix8 => fast_size(adapter) == Some(8),
+      Self::Matrix8 => fast_size(adapter).is_some_and(|(s, _)| s == 8),
       Self::Tensor => kernels(adapter) == Kernels::Tensor,
     };
 
@@ -2566,7 +2562,7 @@ mod tests {
       let adapter = adapter().unwrap();
       let forced = Forced::parse(std::env::var("WAVO_KERNELS").ok().as_deref()).ok().flatten();
       if !matches!(forced, Some(Forced::Portable(_)))
-        && let Some(size) = fast_size(&adapter)
+        && let Some((size, _)) = fast_size(&adapter)
       {
         let want = [size == 8, true, size == 8];
         assert!(
@@ -2760,8 +2756,7 @@ mod tests {
     // A GEMM that fails its probe turns the fast GEMM off and leaves the kernels after it in place.
     let gpu = &gpus()[1];
     let adapter = adapter().unwrap();
-    let Some(size) = fast_size(&adapter) else { return };
-    let wave = fast_wave(&adapter.get_info(), size);
+    let Some((size, wave)) = fast_size(&adapter) else { return };
     let (mut gemm, kernels) = compile_fast(&gpu.device, &adapter.get_info(), size, wave).unwrap();
     // The portable GEMM writes nothing for m = 0.
     gemm[0] = gpu.kernels.gemm[0].clone();
