@@ -42,7 +42,7 @@ fn reduce(v: f32, lid: u32, is_max: bool) -> f32 {
 }
 
 // LayerNorm (eps 1e-5) of row t, one workgroup per row. With head_dim > 0 it writes the
-// rotated rows followed by the normalized rows [yr; y] into norm_yr: NEOX split-half rotation
+// rotated rows followed by the normalized rows [yr; y] into norm_y: NEOX split-half rotation
 // inside each head, using a [t][cos | sin] table of head_dim / 2 frequencies each.
 
 @group(0) @binding(0) var<storage, read> norm_x: array<f32>;
@@ -50,7 +50,6 @@ fn reduce(v: f32, lid: u32, is_max: bool) -> f32 {
 @group(0) @binding(2) var<storage, read> norm_b: array<f32>;
 @group(0) @binding(3) var<storage, read_write> norm_y: array<f32>;
 @group(0) @binding(4) var<storage, read> rope: array<f32>;
-@group(0) @binding(5) var<storage, read_write> norm_yr: array<f32>;
 
 @compute @workgroup_size(256)
 fn layer_norm(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
@@ -91,8 +90,8 @@ fn layer_norm(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_in
     } else {
       v += row[i - half] * sn;
     }
-    norm_yr[base + i] = v;
-    norm_yr[p.t * p.ch + base + i] = row[i];
+    norm_y[base + i] = v;
+    norm_y[p.t * p.ch + base + i] = row[i];
   }
 }
 
