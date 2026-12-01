@@ -9,7 +9,7 @@ use std::f64::consts::PI;
 use std::ops::Range;
 
 use crate::cpu::ops;
-use crate::fft::Rfft8F64;
+use crate::fft::Rfft8;
 
 pub const MELS: usize = 128;
 pub const N_FFT: usize = 512;
@@ -30,7 +30,7 @@ pub struct Frontend {
   weights: Vec<f32>,
   /// Per filter, `(first_bin, len)` of its nonzero weights.
   spans: Vec<(u16, u16)>,
-  fft: Rfft8F64,
+  fft: Rfft8<f64>,
 }
 
 impl Frontend {
@@ -43,7 +43,7 @@ impl Frontend {
       })
       .collect();
     let (weights, spans) = ops::compact_mel_filters(&slaney_filterbank(), BINS);
-    Self { window, weights, spans, fft: Rfft8F64::new(N_FFT) }
+    Self { window, weights, spans, fft: Rfft8::new(N_FFT) }
   }
 
   /// Features of 16 kHz PCM, time-major `[pcm.len() / 160 + 1][MELS]`; empty below 3 frames, too
@@ -147,8 +147,8 @@ impl Frontend {
         let count = chunk.len() / MELS;
         let last = count - 1;
         let fs = std::array::from_fn(|l| &buf[(base + l.min(last)) * HOP..][..N_FFT]);
-        self.fft.power_windowed_f32(fs, &self.window, &mut re, &mut im, &mut power);
-        ops::mel_filter8_f32(&self.weights, &self.spans, &power, chunk, count);
+        self.fft.power_windowed(fs, &self.window, &mut re, &mut im, &mut power);
+        ops::mel_filter8(&self.weights, &self.spans, &power, chunk, count);
         ops::ln_add_inplace(chunk, LOG_EPS);
       }
     }

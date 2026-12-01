@@ -1,14 +1,12 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
 //! Real-input FFTs for the frontends' sizes (320, 400 and 512), written in plain autovectorizable
 //! safe Rust with 8 frames packed across contiguous SIMD lanes (`[f32; 8]` / `[f64; 8]`):
-//! - `Rfft8`: 8-frame batched `f32` real-to-complex FFT (320, 400) packing each frame into an `n /
-//!   2`-point mixed-radix `{2, 4, 5}` complex FFT with the windowed gather fused into stage 0.
-//! - `Rfft8F64`: 8-frame batched `f64` real-to-complex FFT for power-of-4 half-sizes (`512 -> 256`)
-//!   with stage 0 fused into the windowed gather.
+//! `Rfft8<F>` is an 8-frame batched real-to-complex FFT packing each frame into an `n / 2`-point
+//! mixed-radix `{2, 4, 5}` complex FFT with the windowed gather fused into stage 0.
 
 use crate::cpu::ops::{fma, fma64};
 
-trait FftFloat:
+pub(crate) trait FftFloat:
   Copy
   + Default
   + std::ops::Add<Output = Self>
@@ -18,6 +16,11 @@ trait FftFloat:
 {
   const ZERO: Self;
   const QUARTER: Self;
+  const C1: Self;
+  const S1: Self;
+  const C2: Self;
+  const S2: Self;
+  fn from_f64(x: f64) -> Self;
   fn fma(a: Self, b: Self, c: Self) -> Self;
   fn store_power8<P: PowerOut>(v: [Self; 8], dst: &mut [P; 8]);
 }
@@ -25,6 +28,15 @@ trait FftFloat:
 impl FftFloat for f32 {
   const ZERO: Self = 0.0;
   const QUARTER: Self = 0.25;
+  const C1: Self = 0.309_017;
+  const S1: Self = 0.951_056_54;
+  const C2: Self = -0.809_017;
+  const S2: Self = 0.587_785_24;
+
+  #[inline(always)]
+  fn from_f64(x: f64) -> Self {
+    x as f32
+  }
 
   #[inline(always)]
   fn fma(a: Self, b: Self, c: Self) -> Self {
@@ -40,6 +52,15 @@ impl FftFloat for f32 {
 impl FftFloat for f64 {
   const ZERO: Self = 0.0;
   const QUARTER: Self = 0.25;
+  const C1: Self = 0.309_016_994_374_947_45;
+  const S1: Self = 0.951_056_516_295_153_5;
+  const C2: Self = -0.809_016_994_374_947_5;
+  const S2: Self = 0.587_785_252_292_473_1;
+
+  #[inline(always)]
+  fn from_f64(x: f64) -> Self {
+    x
+  }
 
   #[inline(always)]
   fn fma(a: Self, b: Self, c: Self) -> Self {
@@ -57,7 +78,7 @@ impl FftFloat for f64 {
 }
 
 /// Stores eight `f32` power values into `dst` (as `f32` or widened to `f64`).
-pub trait PowerOut: Copy + Default {
+pub(crate) trait PowerOut: Copy + Default {
   fn store8(v: [f32; 8], dst: &mut [Self; 8]);
 }
 
@@ -77,29 +98,29 @@ impl PowerOut for f64 {
   }
 }
 
-enum Stage {
-  Radix2 { stride: usize, tw: Vec<[f32; 2]> },
-  Radix4 { stride: usize, tw: Vec<[f32; 6]> },
-  Radix5 { stride: usize, tw: Vec<[f32; 8]> },
+enum Stage<F> {
+  Radix2 { stride: usize, tw: Vec<[F; 2]> },
+  Radix4 { stride: usize, tw: Vec<[F; 6]> },
+  Radix5 { stride: usize, tw: Vec<[F; 8]> },
 }
 
-/// 8-frame batched `f32` real-to-complex FFT of even length `n` whose half `n / 2` factors into
-/// 2 and 5 (covers GigaAM's 320 and Whisper's 400).
-pub struct Rfft8 {
+/// 8-frame batched real-to-complex FFT of even length `n >= 8` whose half `n / 2` factors into
+/// 2 and 5 (covers GigaAM's 320, Whisper's 400, and Parakeet's 512).
+pub(crate) struct Rfft8<F: FftFloat> {
   n: usize,
-  /// Radix of stage 0 (fused with the windowed gather).
+  /// Radix of stage 0 (4 or 5, fused with the windowed gather).
   stage0: u8,
   /// `2 * perm[i]` for `i in 0..n/2`: the even sample index of digit-reversed pair `i`.
   perm2: Vec<u32>,
   /// In-place mixed-radix stages after stage 0.
-  stages: Vec<Stage>,
+  stages: Vec<Stage<F>>,
   /// `(cos(2πk/n), sin(2πk/n))` for `k = 1..n/4`, used to unpack the real spectrum.
-  unpack: Vec<[f32; 2]>,
+  unpack: Vec<[F; 2]>,
 }
 
-impl Rfft8 {
+impl<F: FftFloat> Rfft8<F> {
   pub fn new(n: usize) -> Self {
-    assert!(n >= 4 && n.is_multiple_of(2), "Rfft8 needs an even length >= 4, got {n}");
+    assert!(n >= 8 && n.is_multiple_of(2), "Rfft8 needs an even length >= 8, got {n}");
     let m = n / 2;
     let mut rem = m;
     let mut radices = Vec::new();
@@ -127,12 +148,13 @@ impl Rfft8 {
       *slot = (2 * p) as u32;
     }
 
-    let trig = |num: usize, den: usize| -> (f32, f32) {
+    let trig = |num: usize, den: usize| -> (F, F) {
       let phase = std::f64::consts::TAU * num as f64 / den as f64;
-      (phase.cos() as f32, phase.sin() as f32)
+      (F::from_f64(phase.cos()), F::from_f64(phase.sin()))
     };
 
     let stage0 = radices[0] as u8;
+    assert!(stage0 == 4 || stage0 == 5, "Rfft8 length {n} requires stage0 4 or 5, got {stage0}");
     let mut stages = Vec::with_capacity(radices.len().saturating_sub(1));
     let mut stride = radices[0];
     for &r in &radices[1..] {
@@ -189,10 +211,10 @@ impl Rfft8 {
   /// `re` and `im` (`n / 2` long each), then computes their power spectra `power` (`n / 2 + 1`).
   pub fn power_windowed<P: PowerOut>(
     &self,
-    frames: [&[f32]; 8],
-    window: &[f32],
-    re: &mut [[f32; 8]],
-    im: &mut [[f32; 8]],
+    frames: [&[F]; 8],
+    window: &[F],
+    re: &mut [[F; 8]],
+    im: &mut [[F; 8]],
     power: &mut [[P; 8]],
   ) {
     let n = self.n;
@@ -205,10 +227,6 @@ impl Rfft8 {
       4 => {
         gather_windowed(fs, w, &self.perm2, re, im);
         stage0_r4(re, im);
-      }
-      2 => {
-        gather_windowed(fs, w, &self.perm2, re, im);
-        stage0_r2(re, im);
       }
       _ => unreachable!(),
     }
@@ -223,72 +241,61 @@ impl Rfft8 {
   }
 
   #[inline(never)]
-  fn unpack_power<P: PowerOut>(&self, re: &[[f32; 8]], im: &[[f32; 8]], power: &mut [[P; 8]]) {
-    unpack_power_common(self.n, re, im, &self.unpack, power);
-  }
-}
-
-#[inline(always)]
-fn unpack_power_common<F: FftFloat, P: PowerOut>(
-  n: usize,
-  re: &[[F; 8]],
-  im: &[[F; 8]],
-  unpack: &[[F; 2]],
-  power: &mut [[P; 8]],
-) {
-  let m = n / 2;
-  let half = m / 2;
-  let (r0, i0) = (re[0], im[0]);
-  let (mut dc, mut nyq) = ([F::ZERO; 8], [F::ZERO; 8]);
-  for l in 0..8 {
-    let a = r0[l] + i0[l];
-    let b = r0[l] - i0[l];
-    dc[l] = a * a;
-    nyq[l] = b * b;
-  }
-  F::store_power8(dc, &mut power[0]);
-  F::store_power8(nyq, &mut power[m]);
-  if m.is_multiple_of(2) {
-    let (rm, imv) = (re[half], im[half]);
-    let mut pm = [F::ZERO; 8];
+  fn unpack_power<P: PowerOut>(&self, re: &[[F; 8]], im: &[[F; 8]], power: &mut [[P; 8]]) {
+    let m = self.n / 2;
+    let half = m / 2;
+    let (r0, i0) = (re[0], im[0]);
+    let (mut dc, mut nyq) = ([F::ZERO; 8], [F::ZERO; 8]);
     for l in 0..8 {
-      pm[l] = F::fma(rm[l], rm[l], imv[l] * imv[l]);
+      let a = r0[l] + i0[l];
+      let b = r0[l] - i0[l];
+      dc[l] = a * a;
+      nyq[l] = b * b;
     }
-    F::store_power8(pm, &mut power[half]);
-  }
+    F::store_power8(dc, &mut power[0]);
+    F::store_power8(nyq, &mut power[m]);
+    if m.is_multiple_of(2) {
+      let (rm, imv) = (re[half], im[half]);
+      let mut pm = [F::ZERO; 8];
+      for l in 0..8 {
+        pm[l] = F::fma(rm[l], rm[l], imv[l] * imv[l]);
+      }
+      F::store_power8(pm, &mut power[half]);
+    }
 
-  let pairs = (m - 1) / 2;
-  let (p_lo, p_hi) = power[1..m].split_at_mut(pairs);
-  let hi_start = p_hi.len() - pairs;
-  let p_hi = &mut p_hi[hi_start..];
-  let re_lo = &re[1..1 + pairs];
-  let re_hi = &re[m - pairs..m];
-  let im_lo = &im[1..1 + pairs];
-  let im_hi = &im[m - pairs..m];
-  for ((((&ar, &ai), (&br, &bi)), (pk, pmk)), &[c, s]) in re_lo
-    .iter()
-    .zip(im_lo)
-    .zip(re_hi.iter().rev().zip(im_hi.iter().rev()))
-    .zip(p_lo.iter_mut().zip(p_hi.iter_mut().rev()))
-    .zip(unpack)
-  {
-    let (mut vk, mut vmk) = ([F::ZERO; 8], [F::ZERO; 8]);
-    for l in 0..8 {
-      let er = ar[l] + br[l];
-      let ei = ai[l] - bi[l];
-      let or = ai[l] + bi[l];
-      let oi = br[l] - ar[l];
-      let tr = F::fma(oi, s, or * c);
-      let ti = F::fma(-or, s, oi * c);
-      let xkr = er + tr;
-      let xki = ei + ti;
-      let xmr = er - tr;
-      let xmi = ti - ei;
-      vk[l] = F::fma(xkr, xkr, xki * xki) * F::QUARTER;
-      vmk[l] = F::fma(xmr, xmr, xmi * xmi) * F::QUARTER;
+    let pairs = (m - 1) / 2;
+    let (p_lo, p_hi) = power[1..m].split_at_mut(pairs);
+    let hi_start = p_hi.len() - pairs;
+    let p_hi = &mut p_hi[hi_start..];
+    let re_lo = &re[1..1 + pairs];
+    let re_hi = &re[m - pairs..m];
+    let im_lo = &im[1..1 + pairs];
+    let im_hi = &im[m - pairs..m];
+    for ((((&ar, &ai), (&br, &bi)), (pk, pmk)), &[c, s]) in re_lo
+      .iter()
+      .zip(im_lo)
+      .zip(re_hi.iter().rev().zip(im_hi.iter().rev()))
+      .zip(p_lo.iter_mut().zip(p_hi.iter_mut().rev()))
+      .zip(&self.unpack)
+    {
+      let (mut vk, mut vmk) = ([F::ZERO; 8], [F::ZERO; 8]);
+      for l in 0..8 {
+        let er = ar[l] + br[l];
+        let ei = ai[l] - bi[l];
+        let or = ai[l] + bi[l];
+        let oi = br[l] - ar[l];
+        let tr = F::fma(oi, s, or * c);
+        let ti = F::fma(-or, s, oi * c);
+        let xkr = er + tr;
+        let xki = ei + ti;
+        let xmr = er - tr;
+        let xmi = ti - ei;
+        vk[l] = F::fma(xkr, xkr, xki * xki) * F::QUARTER;
+        vmk[l] = F::fma(xmr, xmr, xmi * xmi) * F::QUARTER;
+      }
+      F::store_power8(vk, pk);
+      F::store_power8(vmk, pmk);
     }
-    F::store_power8(vk, pk);
-    F::store_power8(vmk, pmk);
   }
 }
 
@@ -323,44 +330,6 @@ fn gather_windowed<F: FftFloat>(
     }
     *dst_r = yr;
     *dst_i = yi;
-  }
-}
-
-#[inline(never)]
-fn stage0_r2(re: &mut [[f32; 8]], im: &mut [[f32; 8]]) {
-  let ((cr, rem_r), (ci, rem_i)) = (re.as_chunks_mut::<4>(), im.as_chunks_mut::<4>());
-  for (gr, gi) in cr.iter_mut().zip(ci) {
-    let (z0r, z1r, z2r, z3r) = (gr[0], gr[1], gr[2], gr[3]);
-    let (z0i, z1i, z2i, z3i) = (gi[0], gi[1], gi[2], gi[3]);
-    let (mut y0r, mut y1r, mut y2r, mut y3r) = ([0f32; 8], [0f32; 8], [0f32; 8], [0f32; 8]);
-    let (mut y0i, mut y1i, mut y2i, mut y3i) = ([0f32; 8], [0f32; 8], [0f32; 8], [0f32; 8]);
-    for l in 0..8 {
-      y0r[l] = z0r[l] + z1r[l];
-      y1r[l] = z0r[l] - z1r[l];
-      y0i[l] = z0i[l] + z1i[l];
-      y1i[l] = z0i[l] - z1i[l];
-      y2r[l] = z2r[l] + z3r[l];
-      y3r[l] = z2r[l] - z3r[l];
-      y2i[l] = z2i[l] + z3i[l];
-      y3i[l] = z2i[l] - z3i[l];
-    }
-    gr[0] = y0r;
-    gr[1] = y1r;
-    gr[2] = y2r;
-    gr[3] = y3r;
-    gi[0] = y0i;
-    gi[1] = y1i;
-    gi[2] = y2i;
-    gi[3] = y3i;
-  }
-  for (gr, gi) in rem_r.as_chunks_mut::<2>().0.iter_mut().zip(rem_i.as_chunks_mut::<2>().0) {
-    let (z0r, z1r, z0i, z1i) = (gr[0], gr[1], gi[0], gi[1]);
-    for l in 0..8 {
-      gr[0][l] = z0r[l] + z1r[l];
-      gr[1][l] = z0r[l] - z1r[l];
-      gi[0][l] = z0i[l] + z1i[l];
-      gi[1][l] = z0i[l] - z1i[l];
-    }
   }
 }
 
@@ -446,12 +415,8 @@ fn stage0_r4<F: FftFloat>(re: &mut [[F; 8]], im: &mut [[F; 8]]) {
 }
 
 #[inline(always)]
-fn butterfly_r5(zr: [[f32; 8]; 5], zi: [[f32; 8]; 5]) -> ([[f32; 8]; 5], [[f32; 8]; 5]) {
-  const C1: f32 = 0.309_017;
-  const S1: f32 = 0.951_056_54;
-  const C2: f32 = -0.809_017;
-  const S2: f32 = 0.587_785_24;
-  let (mut yr, mut yi) = ([[0f32; 8]; 5], [[0f32; 8]; 5]);
+fn butterfly_r5<F: FftFloat>(zr: [[F; 8]; 5], zi: [[F; 8]; 5]) -> ([[F; 8]; 5], [[F; 8]; 5]) {
+  let (mut yr, mut yi) = ([[F::ZERO; 8]; 5], [[F::ZERO; 8]; 5]);
   for l in 0..8 {
     let (z0r, z0i) = (zr[0][l], zi[0][l]);
     let (z1r, z1i) = (zr[1][l], zi[1][l]);
@@ -464,14 +429,14 @@ fn butterfly_r5(zr: [[f32; 8]; 5], zi: [[f32; 8]; 5]) -> ([[f32; 8]; 5], [[f32; 
     let (t4r, t4i) = (z2r - z3r, z2i - z3i);
     yr[0][l] = z0r + (t1r + t2r);
     yi[0][l] = z0i + (t1i + t2i);
-    let m1r = fma(t2r, C2, fma(t1r, C1, z0r));
-    let m1i = fma(t2i, C2, fma(t1i, C1, z0i));
-    let m2r = fma(t2r, C1, fma(t1r, C2, z0r));
-    let m2i = fma(t2i, C1, fma(t1i, C2, z0i));
-    let m3r = fma(t4i, S2, t3i * S1);
-    let m3i = fma(t4r, S2, t3r * S1);
-    let m4r = fma(-t4i, S1, t3i * S2);
-    let m4i = fma(-t4r, S1, t3r * S2);
+    let m1r = F::fma(t2r, F::C2, F::fma(t1r, F::C1, z0r));
+    let m1i = F::fma(t2i, F::C2, F::fma(t1i, F::C1, z0i));
+    let m2r = F::fma(t2r, F::C1, F::fma(t1r, F::C2, z0r));
+    let m2i = F::fma(t2i, F::C1, F::fma(t1i, F::C2, z0i));
+    let m3r = F::fma(t4i, F::S2, t3i * F::S1);
+    let m3i = F::fma(t4r, F::S2, t3r * F::S1);
+    let m4r = F::fma(-t4i, F::S1, t3i * F::S2);
+    let m4i = F::fma(-t4r, F::S1, t3r * F::S2);
     yr[1][l] = m1r + m3r;
     yi[1][l] = m1i - m3i;
     yr[2][l] = m2r + m4r;
@@ -485,12 +450,12 @@ fn butterfly_r5(zr: [[f32; 8]; 5], zi: [[f32; 8]; 5]) -> ([[f32; 8]; 5], [[f32; 
 }
 
 #[inline(never)]
-fn load_stage_r5(
-  fs: [&[f32]; 8],
-  w: &[f32],
+fn load_stage_r5<F: FftFloat>(
+  fs: [&[F]; 8],
+  w: &[F],
   perm2: &[u32],
-  re: &mut [[f32; 8]],
-  im: &mut [[f32; 8]],
+  re: &mut [[F; 8]],
+  im: &mut [[F; 8]],
 ) {
   for ((gr, gi), ps) in re
     .as_chunks_mut::<5>()
@@ -499,7 +464,7 @@ fn load_stage_r5(
     .zip(im.as_chunks_mut::<5>().0)
     .zip(perm2.as_chunks::<5>().0)
   {
-    let (mut zr, mut zi) = ([[0f32; 8]; 5], [[0f32; 8]; 5]);
+    let (mut zr, mut zi) = ([[F::ZERO; 8]; 5], [[F::ZERO; 8]; 5]);
     for (k, &p) in ps.iter().enumerate() {
       let p = p as usize;
       let (gr, gi) = gather_pair8(fs, p);
@@ -516,7 +481,7 @@ fn load_stage_r5(
 }
 
 #[inline(never)]
-fn stage_r2(re: &mut [[f32; 8]], im: &mut [[f32; 8]], stride: usize, tw: &[[f32; 2]]) {
+fn stage_r2<F: FftFloat>(re: &mut [[F; 8]], im: &mut [[F; 8]], stride: usize, tw: &[[F; 2]]) {
   let tw = &tw[..stride];
   for (gr, gi) in re.chunks_exact_mut(2 * stride).zip(im.chunks_exact_mut(2 * stride)) {
     let (r0, r1) = gr.split_at_mut(stride);
@@ -525,10 +490,11 @@ fn stage_r2(re: &mut [[f32; 8]], im: &mut [[f32; 8]], stride: usize, tw: &[[f32;
       r0.iter_mut().zip(r1.iter_mut()).zip(i0.iter_mut()).zip(i1.iter_mut()).zip(tw)
     {
       let (xa, xb, xc, xd) = (*a, *b, *c, *d);
-      let (mut ya, mut yb, mut yc, mut yd) = ([0f32; 8], [0f32; 8], [0f32; 8], [0f32; 8]);
+      let (mut ya, mut yb, mut yc, mut yd) =
+        ([F::ZERO; 8], [F::ZERO; 8], [F::ZERO; 8], [F::ZERO; 8]);
       for l in 0..8 {
-        let tr = fma(xd[l], ws, xb[l] * wc);
-        let ti = fma(-xb[l], ws, xd[l] * wc);
+        let tr = F::fma(xd[l], ws, xb[l] * wc);
+        let ti = F::fma(-xb[l], ws, xd[l] * wc);
         ya[l] = xa[l] + tr;
         yb[l] = xa[l] - tr;
         yc[l] = xc[l] + ti;
@@ -590,7 +556,7 @@ fn stage_r4<F: FftFloat>(re: &mut [[F; 8]], im: &mut [[F; 8]], stride: usize, tw
 }
 
 #[inline(never)]
-fn stage_r5(re: &mut [[f32; 8]], im: &mut [[f32; 8]], stride: usize, tw: &[[f32; 8]]) {
+fn stage_r5<F: FftFloat>(re: &mut [[F; 8]], im: &mut [[F; 8]], stride: usize, tw: &[[F; 8]]) {
   let tw = &tw[..stride];
   for (gr, gi) in re.chunks_exact_mut(5 * stride).zip(im.chunks_exact_mut(5 * stride)) {
     let (r0, rest) = gr.split_at_mut(stride);
@@ -604,17 +570,17 @@ fn stage_r5(re: &mut [[f32; 8]], im: &mut [[f32; 8]], stride: usize, tw: &[[f32;
     for (u, &[c1, s1, c2, s2, c3, s3, c4, s4]) in tw.iter().enumerate() {
       let (x0r, x1r, x2r, x3r, x4r) = (r0[u], r1[u], r2[u], r3[u], r4[u]);
       let (x0i, x1i, x2i, x3i, x4i) = (i0[u], i1[u], i2[u], i3[u], i4[u]);
-      let mut zr = [x0r, [0f32; 8], [0f32; 8], [0f32; 8], [0f32; 8]];
-      let mut zi = [x0i, [0f32; 8], [0f32; 8], [0f32; 8], [0f32; 8]];
+      let mut zr = [x0r, [F::ZERO; 8], [F::ZERO; 8], [F::ZERO; 8], [F::ZERO; 8]];
+      let mut zi = [x0i, [F::ZERO; 8], [F::ZERO; 8], [F::ZERO; 8], [F::ZERO; 8]];
       for l in 0..8 {
-        zr[1][l] = fma(x1i[l], s1, x1r[l] * c1);
-        zi[1][l] = fma(-x1r[l], s1, x1i[l] * c1);
-        zr[2][l] = fma(x2i[l], s2, x2r[l] * c2);
-        zi[2][l] = fma(-x2r[l], s2, x2i[l] * c2);
-        zr[3][l] = fma(x3i[l], s3, x3r[l] * c3);
-        zi[3][l] = fma(-x3r[l], s3, x3i[l] * c3);
-        zr[4][l] = fma(x4i[l], s4, x4r[l] * c4);
-        zi[4][l] = fma(-x4r[l], s4, x4i[l] * c4);
+        zr[1][l] = F::fma(x1i[l], s1, x1r[l] * c1);
+        zi[1][l] = F::fma(-x1r[l], s1, x1i[l] * c1);
+        zr[2][l] = F::fma(x2i[l], s2, x2r[l] * c2);
+        zi[2][l] = F::fma(-x2r[l], s2, x2i[l] * c2);
+        zr[3][l] = F::fma(x3i[l], s3, x3r[l] * c3);
+        zi[3][l] = F::fma(-x3r[l], s3, x3i[l] * c3);
+        zr[4][l] = F::fma(x4i[l], s4, x4r[l] * c4);
+        zi[4][l] = F::fma(-x4r[l], s4, x4i[l] * c4);
       }
       let (yr, yi) = butterfly_r5(zr, zi);
       r0[u] = yr[0];
@@ -631,95 +597,9 @@ fn stage_r5(re: &mut [[f32; 8]], im: &mut [[f32; 8]], stride: usize, tw: &[[f32;
   }
 }
 
-/// 8-frame batched `f64` real-to-complex FFT for `n = 2 * 4^k` (Parakeet's `n = 512`, `m = 256`):
-/// 8-lane `[f64; 8]` loops over non-aliasing locals autovectorize cleanly to NEON `float64x2_t`.
-pub struct Rfft8F64 {
-  n: usize,
-  perm2: Vec<u32>,
-  /// Radix-4 twiddles for stages `stride = 4, 16, 64, ...`.
-  stages: Vec<(usize, Vec<[f64; 6]>)>,
-  unpack: Vec<[f64; 2]>,
-}
-
-impl Rfft8F64 {
-  pub fn new(n: usize) -> Self {
-    assert!(n >= 8 && n.is_multiple_of(2), "Rfft8F64 needs n = 2 * 4^k, got {n}");
-    let m = n / 2;
-    let mut rem = m;
-    let mut count = 0usize;
-    while rem.is_multiple_of(4) {
-      count += 1;
-      rem /= 4;
-    }
-    assert_eq!(rem, 1, "Rfft8F64 needs n = 2 * 4^k, got {n}");
-    let mut perm2 = vec![0u32; m];
-    for (i, slot) in perm2.iter_mut().enumerate() {
-      let (mut x, mut p) = (i, 0usize);
-      for _ in 0..count {
-        p = (p << 2) | (x & 3);
-        x >>= 2;
-      }
-      *slot = (2 * p) as u32;
-    }
-    let trig = |num: usize, den: usize| -> (f64, f64) {
-      let phase = std::f64::consts::TAU * num as f64 / den as f64;
-      (phase.cos(), phase.sin())
-    };
-    let mut stages = Vec::with_capacity(count - 1);
-    let mut stride = 4usize;
-    while stride < m {
-      let group = 4 * stride;
-      let tw = (0..stride)
-        .map(|u| {
-          let (c1, s1) = trig(u, group);
-          let (c2, s2) = trig(2 * u, group);
-          let (c3, s3) = trig(3 * u, group);
-          [c1, s1, c2, s2, c3, s3]
-        })
-        .collect();
-      stages.push((stride, tw));
-      stride = group;
-    }
-    let unpack = (1..=(m - 1) / 2)
-      .map(|k| {
-        let (c, s) = trig(k, n);
-        [c, s]
-      })
-      .collect();
-    Self { n, perm2, stages, unpack }
-  }
-
-  /// Computes `f32` power spectra of eight `f64` frames into `power` (`n / 2 + 1` long).
-  pub fn power_windowed_f32(
-    &self,
-    frames: [&[f64]; 8],
-    window: &[f64],
-    re: &mut [[f64; 8]],
-    im: &mut [[f64; 8]],
-    power: &mut [[f32; 8]],
-  ) {
-    let n = self.n;
-    let m = n / 2;
-    let fs = std::array::from_fn(|l| &frames[l][..n]);
-    let w = &window[..n];
-    let (re, im) = (&mut re[..m], &mut im[..m]);
-    gather_windowed(fs, w, &self.perm2, re, im);
-    stage0_r4(re, im);
-    for (stride, tw) in &self.stages {
-      stage_r4(re, im, *stride, tw);
-    }
-    self.unpack_power_f32(re, im, &mut power[..=m]);
-  }
-
-  #[inline(never)]
-  fn unpack_power_f32(&self, re: &[[f64; 8]], im: &[[f64; 8]], power: &mut [[f32; 8]]) {
-    unpack_power_common(self.n, re, im, &self.unpack, power);
-  }
-}
-
 #[cfg(test)]
 mod tests {
-  use super::{Rfft8, Rfft8F64};
+  use super::Rfft8;
 
   fn check_rfft8(n: usize) {
     let frames: [Vec<f32>; 8] = std::array::from_fn(|l| {
@@ -752,7 +632,7 @@ mod tests {
 
   #[test]
   fn matches_a_dft() {
-    for n in [4, 10, 320, 400, 512] {
+    for n in [8, 10, 320, 400, 512] {
       check_rfft8(n);
     }
     let n = 512;
@@ -764,7 +644,7 @@ mod tests {
     let (mut re, mut im, mut power) =
       (vec![[0f64; 8]; n / 2], vec![[0f64; 8]; n / 2], vec![[0f32; 8]; n / 2 + 1]);
     let refs: [&[f64]; 8] = std::array::from_fn(|l| &frames[l][..]);
-    Rfft8F64::new(n).power_windowed_f32(refs, &window, &mut re, &mut im, &mut power);
+    Rfft8::new(n).power_windowed(refs, &window, &mut re, &mut im, &mut power);
     for l in 0..8 {
       for (k, p) in power.iter().enumerate() {
         let (mut want_re, mut want_im) = (0f64, 0f64);
@@ -775,7 +655,7 @@ mod tests {
           want_im -= v * phase.sin();
         }
         let want = (want_re * want_re + want_im * want_im) as f32;
-        assert!((p[l] - want).abs() < 1e-5, "Rfft8F64 frame={l} bin={k}");
+        assert!((p[l] - want).abs() < 1e-5, "Rfft8<f64> frame={l} bin={k}");
       }
     }
   }

@@ -23,7 +23,7 @@ pub struct Frontend {
   weights: Vec<f64>,
   /// Per filter, `(first_bin, len)` of its nonzero weights.
   spans: Vec<(u16, u16)>,
-  fft: Rfft8,
+  fft: Rfft8<f32>,
 }
 
 impl Frontend {
@@ -89,7 +89,7 @@ impl Frontend {
         continue;
       }
       self.fft.power_windowed(fs, &self.window, &mut re, &mut im, &mut power);
-      ops::mel_filter8_f64(&self.weights, &self.spans, &power, chunk, count);
+      ops::mel_filter8(&self.weights, &self.spans, &power, chunk, count);
       ops::log10_floor_inplace(chunk, 1e-10);
     }
   }
