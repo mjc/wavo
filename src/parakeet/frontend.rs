@@ -44,6 +44,7 @@ impl Frontend {
         _ => 0.0,
       })
       .collect();
+<<<<<<< HEAD
     let filters = slaney_filterbank(mels);
     let mut weights = Vec::new();
     let mut spans = Vec::with_capacity(mels);
@@ -59,6 +60,10 @@ impl Frontend {
       }
     }
     Self { mels, window, weights, spans, fft: Rfft8F64::new(N_FFT) }
+=======
+    let (weights, spans) = ops::compact_mel_filters(&slaney_filterbank(), BINS);
+    Self { window, weights, spans, fft: Rfft8F64::new(N_FFT) }
+>>>>>>> origin/feat/log-mel-simd
   }
 
   /// Features of 16 kHz PCM, time-major `[pcm.len() / 160 + 1][mels]`; empty below 3 frames, too
@@ -114,22 +119,9 @@ impl Frontend {
     }
     let mels = self.mels;
     let mut mel = vec![0f32; n_frames * mels];
-    if n_frames >= PAR_MIN_FRAMES {
-      let n_threads = crate::cpu::p_cores().clamp(1, 4);
-      let per_frames = n_frames.div_ceil(n_threads).next_multiple_of(8);
-      let per = per_frames * mels;
-      let chunks: Vec<(usize, &mut [f32])> =
-        mel.chunks_mut(per).enumerate().map(|(i, s)| (frames.start + i * per_frames, s)).collect();
-      crate::cpu::par_each(
-        chunks.into_iter(),
-        || (),
-        |_, (f0, slice)| {
-          self.log_mel_range(pcm, f0, slice);
-        },
-      );
-    } else {
-      self.log_mel_range(pcm, frames.start, &mut mel);
-    }
+    ops::par_frame_chunks(&mut mel, mels, frames.start, PAR_MIN_FRAMES, |f0, slice| {
+      self.log_mel_range(pcm, f0, slice);
+    });
     mel
   }
 
@@ -176,16 +168,7 @@ impl Frontend {
         let base = batch * 8;
         let count = chunk.len() / mels;
         let last = count - 1;
-        let fs = [
-          &buf[base * HOP..][..N_FFT],
-          &buf[(base + 1.min(last)) * HOP..][..N_FFT],
-          &buf[(base + 2.min(last)) * HOP..][..N_FFT],
-          &buf[(base + 3.min(last)) * HOP..][..N_FFT],
-          &buf[(base + 4.min(last)) * HOP..][..N_FFT],
-          &buf[(base + 5.min(last)) * HOP..][..N_FFT],
-          &buf[(base + 6.min(last)) * HOP..][..N_FFT],
-          &buf[(base + 7.min(last)) * HOP..][..N_FFT],
-        ];
+        let fs = std::array::from_fn(|l| &buf[(base + l.min(last)) * HOP..][..N_FFT]);
         self.fft.power_windowed_f32(fs, &self.window, &mut re, &mut im, &mut power);
         ops::mel_filter8_f32(&self.weights, &self.spans, &power, chunk, count);
         ops::ln_add_inplace(chunk, LOG_EPS);

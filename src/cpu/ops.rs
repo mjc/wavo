@@ -60,61 +60,210 @@ pub fn ln(x: f32) -> f32 {
   fma(e, 0.693_359_4, fma(e, -2.121_944_4e-4, poly))
 }
 
-/// Applies `ln(x.clamp(lo, hi))` in place in 16-wide chunks so NEON constants stay in registers.
-#[inline(never)]
-pub fn ln_clamp_inplace(xs: &mut [f32], lo: f32, hi: f32) {
+#[inline(always)]
+fn map_chunks16_inplace(xs: &mut [f32], mut f: impl FnMut(f32) -> f32) {
   let (chunks, tail) = xs.as_chunks_mut::<16>();
   for c in chunks {
     for v in c.iter_mut() {
-      let x = if *v < lo {
-        lo
-      } else if *v > hi {
-        hi
-      } else {
-        *v
-      };
-      *v = ln(x);
+      *v = f(*v);
     }
   }
   for v in tail {
-    let x = if *v < lo {
+    *v = f(*v);
+  }
+}
+
+/// Applies `ln(x.clamp(lo, hi))` in place in 16-wide chunks so NEON constants stay in registers.
+#[inline(never)]
+pub fn ln_clamp_inplace(xs: &mut [f32], lo: f32, hi: f32) {
+  map_chunks16_inplace(xs, |v| {
+    let x = if v < lo {
       lo
-    } else if *v > hi {
+    } else if v > hi {
       hi
     } else {
-      *v
+      v
     };
-    *v = ln(x);
-  }
+    ln(x)
+  });
 }
 
 /// Applies `ln(x + eps)` in place in 16-wide chunks so NEON constants stay in registers.
 #[inline(never)]
 pub fn ln_add_inplace(xs: &mut [f32], eps: f32) {
-  let (chunks, tail) = xs.as_chunks_mut::<16>();
-  for c in chunks {
-    for v in c.iter_mut() {
-      *v = ln(*v + eps);
-    }
-  }
-  for v in tail {
-    *v = ln(*v + eps);
-  }
+  map_chunks16_inplace(xs, |v| ln(v + eps));
 }
 
 /// Applies `log10(max(x, floor))` in place in 16-wide chunks so NEON constants stay in registers.
 #[inline(never)]
 pub fn log10_floor_inplace(xs: &mut [f32], floor: f32) {
-  let (chunks, tail) = xs.as_chunks_mut::<16>();
-  for c in chunks {
-    for v in c.iter_mut() {
-      let x = if *v < floor { floor } else { *v };
-      *v = ln(x) * std::f32::consts::LOG10_E;
+  map_chunks16_inplace(xs, |v| {
+    let x = if v < floor { floor } else { v };
+    ln(x) * std::f32::consts::LOG10_E
+  });
+}
+
+/// Compacts dense `[mels][bins]` mel filterbank weights into concatenated nonzero weight spans
+/// `(first_bin, len)`, converting weights to `T` (`f32` or `f64`).
+pub fn compact_mel_filters<T: From<f32>>(
+  filters: &[f32],
+  bins: usize,
+) -> (Vec<T>, Vec<(u16, u16)>) {
+  let mut weights = Vec::new();
+  let mut spans = Vec::with_capacity(filters.len() / bins);
+  for f in filters.chunks_exact(bins) {
+    if let (Some(lo), Some(hi)) =
+      (f.iter().position(|&w| w != 0.0), f.iter().rposition(|&w| w != 0.0))
+    {
+      let len = hi + 1 - lo;
+      weights.extend(f[lo..lo + len].iter().map(|&w| T::from(w)));
+      spans.push((lo as u16, len as u16));
+    } else {
+      spans.push((0, 0));
     }
   }
-  for v in tail {
-    let x = if *v < floor { floor } else { *v };
-    *v = ln(x) * std::f32::consts::LOG10_E;
+  (weights, spans)
+}
+
+/// Dispatches `[frames][mels]` frame batches across up to 4 performance-core threads in multiples
+/// of 8 frames when `out.len() / mels >= par_min_frames`, otherwise runs inline.
+pub fn par_frame_chunks(
+  out: &mut [f32],
+  mels: usize,
+  frame0: usize,
+  par_min_frames: usize,
+  f: impl Fn(usize, &mut [f32]) + Sync,
+) {
+  let frames = out.len() / mels;
+  if frames == 0 {
+    return;
+  }
+  if frames >= par_min_frames {
+    let n_threads = super::p_cores().clamp(1, 4);
+    let per_frames = frames.div_ceil(n_threads).next_multiple_of(8);
+    let per = per_frames * mels;
+    let chunks: Vec<(usize, &mut [f32])> =
+      out.chunks_mut(per).enumerate().map(|(i, s)| (frame0 + i * per_frames, s)).collect();
+    par_each(chunks.into_iter(), || (), |_, (f0, slice)| f(f0, slice));
+  } else {
+    f(frame0, out);
+  }
+}
+
+trait MelFloat: Copy {
+  const ZERO: Self;
+  fn fma(a: Self, b: Self, c: Self) -> Self;
+  fn to_f32(self) -> f32;
+}
+
+impl MelFloat for f32 {
+  const ZERO: Self = 0.0;
+
+  #[inline(always)]
+  fn fma(a: Self, b: Self, c: Self) -> Self {
+    fma(a, b, c)
+  }
+
+  #[inline(always)]
+  fn to_f32(self) -> f32 {
+    self
+  }
+}
+
+impl MelFloat for f64 {
+  const ZERO: Self = 0.0;
+
+  #[inline(always)]
+  fn fma(a: Self, b: Self, c: Self) -> Self {
+    fma64(a, b, c)
+  }
+
+  #[inline(always)]
+  fn to_f32(self) -> f32 {
+    self as f32
+  }
+}
+
+#[inline(always)]
+fn mel_dot8<T: MelFloat>(ws: &[T], power_span: &[[T; 8]]) -> [T; 8] {
+  let mut acc = [T::ZERO; 8];
+  for (&w, p) in ws.iter().zip(power_span) {
+    for (a, &p) in acc.iter_mut().zip(p) {
+      *a = T::fma(w, p, *a);
+    }
+  }
+  acc
+}
+
+#[inline(always)]
+fn mel_filter8_impl<T: MelFloat>(
+  weights: &[T],
+  spans: &[(u16, u16)],
+  power: &[[T; 8]],
+  chunk: &mut [f32],
+  count: usize,
+) {
+  let mels = spans.len();
+  debug_assert!(chunk.len() == count * mels && (1..=8).contains(&count));
+
+  let mut off = 0usize;
+  if count == 8 {
+    let (r0, rest) = chunk.split_at_mut(mels);
+    let (r1, rest) = rest.split_at_mut(mels);
+    let (r2, rest) = rest.split_at_mut(mels);
+    let (r3, rest) = rest.split_at_mut(mels);
+    let (r4, rest) = rest.split_at_mut(mels);
+    let (r5, rest) = rest.split_at_mut(mels);
+    let (r6, r7) = rest.split_at_mut(mels);
+    let (spans4, spans_tail) = spans.as_chunks::<4>();
+    let ((d0, t0), (d1, t1)) = (r0.as_chunks_mut::<4>(), r1.as_chunks_mut::<4>());
+    let ((d2, t2), (d3, t3)) = (r2.as_chunks_mut::<4>(), r3.as_chunks_mut::<4>());
+    let ((d4, t4), (d5, t5)) = (r4.as_chunks_mut::<4>(), r5.as_chunks_mut::<4>());
+    let ((d6, t6), (d7, t7)) = (r6.as_chunks_mut::<4>(), r7.as_chunks_mut::<4>());
+    for (idx, sp) in spans4.iter().enumerate() {
+      let mut blk = [[0f32; 8]; 4];
+      for (slot, &(lo, len)) in blk.iter_mut().zip(sp) {
+        let (lo, len) = (lo as usize, len as usize);
+        let ws = &weights[off..off + len];
+        off += len;
+        let e = mel_dot8(ws, &power[lo..lo + len]);
+        for (dst, v) in slot.iter_mut().zip(e) {
+          *dst = v.to_f32();
+        }
+      }
+      d0[idx] = [blk[0][0], blk[1][0], blk[2][0], blk[3][0]];
+      d1[idx] = [blk[0][1], blk[1][1], blk[2][1], blk[3][1]];
+      d2[idx] = [blk[0][2], blk[1][2], blk[2][2], blk[3][2]];
+      d3[idx] = [blk[0][3], blk[1][3], blk[2][3], blk[3][3]];
+      d4[idx] = [blk[0][4], blk[1][4], blk[2][4], blk[3][4]];
+      d5[idx] = [blk[0][5], blk[1][5], blk[2][5], blk[3][5]];
+      d6[idx] = [blk[0][6], blk[1][6], blk[2][6], blk[3][6]];
+      d7[idx] = [blk[0][7], blk[1][7], blk[2][7], blk[3][7]];
+    }
+    for (m, &(lo, len)) in spans_tail.iter().enumerate() {
+      let (lo, len) = (lo as usize, len as usize);
+      let ws = &weights[off..off + len];
+      off += len;
+      let e = mel_dot8(ws, &power[lo..lo + len]);
+      t0[m] = e[0].to_f32();
+      t1[m] = e[1].to_f32();
+      t2[m] = e[2].to_f32();
+      t3[m] = e[3].to_f32();
+      t4[m] = e[4].to_f32();
+      t5[m] = e[5].to_f32();
+      t6[m] = e[6].to_f32();
+      t7[m] = e[7].to_f32();
+    }
+  } else {
+    for (m, &(lo, len)) in spans.iter().enumerate() {
+      let (lo, len) = (lo as usize, len as usize);
+      let ws = &weights[off..off + len];
+      off += len;
+      let e = mel_dot8(ws, &power[lo..lo + len]);
+      for (l, row) in chunk.chunks_exact_mut(mels).enumerate() {
+        row[m] = e[l].to_f32();
+      }
+    }
   }
 }
 
@@ -128,81 +277,7 @@ pub fn mel_filter8_f32(
   chunk: &mut [f32],
   count: usize,
 ) {
-  let mels = spans.len();
-  debug_assert!(chunk.len() == count * mels && (1..=8).contains(&count));
-
-  let mut off = 0usize;
-  if count == 8 {
-    let (r0, rest) = chunk.split_at_mut(mels);
-    let (r1, rest) = rest.split_at_mut(mels);
-    let (r2, rest) = rest.split_at_mut(mels);
-    let (r3, rest) = rest.split_at_mut(mels);
-    let (r4, rest) = rest.split_at_mut(mels);
-    let (r5, rest) = rest.split_at_mut(mels);
-    let (r6, r7) = rest.split_at_mut(mels);
-    let (spans4, spans_tail) = spans.as_chunks::<4>();
-    let ((d0, t0), (d1, t1)) = (r0.as_chunks_mut::<4>(), r1.as_chunks_mut::<4>());
-    let ((d2, t2), (d3, t3)) = (r2.as_chunks_mut::<4>(), r3.as_chunks_mut::<4>());
-    let ((d4, t4), (d5, t5)) = (r4.as_chunks_mut::<4>(), r5.as_chunks_mut::<4>());
-    let ((d6, t6), (d7, t7)) = (r6.as_chunks_mut::<4>(), r7.as_chunks_mut::<4>());
-    for (idx, sp) in spans4.iter().enumerate() {
-      let mut blk = [[0f32; 8]; 4];
-      for (slot, &(lo, len)) in blk.iter_mut().zip(sp) {
-        let (lo, len) = (lo as usize, len as usize);
-        let ws = &weights[off..off + len];
-        off += len;
-        let mut e = [0f32; 8];
-        for (&w, p) in ws.iter().zip(&power[lo..lo + len]) {
-          for (a, &p) in e.iter_mut().zip(p) {
-            *a = fma(w, p, *a);
-          }
-        }
-        *slot = e;
-      }
-      d0[idx] = [blk[0][0], blk[1][0], blk[2][0], blk[3][0]];
-      d1[idx] = [blk[0][1], blk[1][1], blk[2][1], blk[3][1]];
-      d2[idx] = [blk[0][2], blk[1][2], blk[2][2], blk[3][2]];
-      d3[idx] = [blk[0][3], blk[1][3], blk[2][3], blk[3][3]];
-      d4[idx] = [blk[0][4], blk[1][4], blk[2][4], blk[3][4]];
-      d5[idx] = [blk[0][5], blk[1][5], blk[2][5], blk[3][5]];
-      d6[idx] = [blk[0][6], blk[1][6], blk[2][6], blk[3][6]];
-      d7[idx] = [blk[0][7], blk[1][7], blk[2][7], blk[3][7]];
-    }
-    for (m, &(lo, len)) in spans_tail.iter().enumerate() {
-      let (lo, len) = (lo as usize, len as usize);
-      let ws = &weights[off..off + len];
-      off += len;
-      let mut e = [0f32; 8];
-      for (&w, p) in ws.iter().zip(&power[lo..lo + len]) {
-        for (a, &p) in e.iter_mut().zip(p) {
-          *a = fma(w, p, *a);
-        }
-      }
-      t0[m] = e[0];
-      t1[m] = e[1];
-      t2[m] = e[2];
-      t3[m] = e[3];
-      t4[m] = e[4];
-      t5[m] = e[5];
-      t6[m] = e[6];
-      t7[m] = e[7];
-    }
-  } else {
-    for (m, &(lo, len)) in spans.iter().enumerate() {
-      let (lo, len) = (lo as usize, len as usize);
-      let ws = &weights[off..off + len];
-      off += len;
-      let mut e = [0f32; 8];
-      for (&w, p) in ws.iter().zip(&power[lo..lo + len]) {
-        for (a, &p) in e.iter_mut().zip(p) {
-          *a = fma(w, p, *a);
-        }
-      }
-      for (l, row) in chunk.chunks_exact_mut(mels).enumerate() {
-        row[m] = e[l];
-      }
-    }
-  }
+  mel_filter8_impl(weights, spans, power, chunk, count);
 }
 
 /// Applies compact sparse `f64` mel filterbank (`weights`, `spans`) to eight `f64` power spectra
@@ -214,83 +289,7 @@ pub fn mel_filter8_f64(
   chunk: &mut [f32],
   count: usize,
 ) {
-  let mels = spans.len();
-  debug_assert!(chunk.len() == count * mels && (1..=8).contains(&count));
-
-  let mut off = 0usize;
-  if count == 8 {
-    let (r0, rest) = chunk.split_at_mut(mels);
-    let (r1, rest) = rest.split_at_mut(mels);
-    let (r2, rest) = rest.split_at_mut(mels);
-    let (r3, rest) = rest.split_at_mut(mels);
-    let (r4, rest) = rest.split_at_mut(mels);
-    let (r5, rest) = rest.split_at_mut(mels);
-    let (r6, r7) = rest.split_at_mut(mels);
-    let (spans4, spans_tail) = spans.as_chunks::<4>();
-    let ((d0, t0), (d1, t1)) = (r0.as_chunks_mut::<4>(), r1.as_chunks_mut::<4>());
-    let ((d2, t2), (d3, t3)) = (r2.as_chunks_mut::<4>(), r3.as_chunks_mut::<4>());
-    let ((d4, t4), (d5, t5)) = (r4.as_chunks_mut::<4>(), r5.as_chunks_mut::<4>());
-    let ((d6, t6), (d7, t7)) = (r6.as_chunks_mut::<4>(), r7.as_chunks_mut::<4>());
-    for (idx, sp) in spans4.iter().enumerate() {
-      let mut blk = [[0f32; 8]; 4];
-      for (slot, &(lo, len)) in blk.iter_mut().zip(sp) {
-        let (lo, len) = (lo as usize, len as usize);
-        let ws = &weights[off..off + len];
-        off += len;
-        let mut s = [0.0f64; 8];
-        for (&w, p) in ws.iter().zip(&power[lo..lo + len]) {
-          for (a, &p) in s.iter_mut().zip(p) {
-            *a = fma64(w, p, *a);
-          }
-        }
-        for (dst, v) in slot.iter_mut().zip(s) {
-          *dst = v as f32;
-        }
-      }
-      d0[idx] = [blk[0][0], blk[1][0], blk[2][0], blk[3][0]];
-      d1[idx] = [blk[0][1], blk[1][1], blk[2][1], blk[3][1]];
-      d2[idx] = [blk[0][2], blk[1][2], blk[2][2], blk[3][2]];
-      d3[idx] = [blk[0][3], blk[1][3], blk[2][3], blk[3][3]];
-      d4[idx] = [blk[0][4], blk[1][4], blk[2][4], blk[3][4]];
-      d5[idx] = [blk[0][5], blk[1][5], blk[2][5], blk[3][5]];
-      d6[idx] = [blk[0][6], blk[1][6], blk[2][6], blk[3][6]];
-      d7[idx] = [blk[0][7], blk[1][7], blk[2][7], blk[3][7]];
-    }
-    for (m, &(lo, len)) in spans_tail.iter().enumerate() {
-      let (lo, len) = (lo as usize, len as usize);
-      let ws = &weights[off..off + len];
-      off += len;
-      let mut s = [0.0f64; 8];
-      for (&w, p) in ws.iter().zip(&power[lo..lo + len]) {
-        for (a, &p) in s.iter_mut().zip(p) {
-          *a = fma64(w, p, *a);
-        }
-      }
-      t0[m] = s[0] as f32;
-      t1[m] = s[1] as f32;
-      t2[m] = s[2] as f32;
-      t3[m] = s[3] as f32;
-      t4[m] = s[4] as f32;
-      t5[m] = s[5] as f32;
-      t6[m] = s[6] as f32;
-      t7[m] = s[7] as f32;
-    }
-  } else {
-    for (m, &(lo, len)) in spans.iter().enumerate() {
-      let (lo, len) = (lo as usize, len as usize);
-      let ws = &weights[off..off + len];
-      off += len;
-      let mut s = [0.0f64; 8];
-      for (&w, p) in ws.iter().zip(&power[lo..lo + len]) {
-        for (a, &p) in s.iter_mut().zip(p) {
-          *a = fma64(w, p, *a);
-        }
-      }
-      for (l, row) in chunk.chunks_exact_mut(mels).enumerate() {
-        row[m] = s[l] as f32;
-      }
-    }
-  }
+  mel_filter8_impl(weights, spans, power, chunk, count);
 }
 
 /// e^x as Cephes' `expf` computes it (relative error ~1e-7) without branches or calls, using
@@ -620,6 +619,48 @@ pub fn relative_attention(
   gather(&outs, o, hd, hd);
 }
 
+/// Branchless maximum of finite `x` in 16-wide chunks (returns `f32::NEG_INFINITY` if empty).
+#[inline]
+pub fn max_slice(x: &[f32]) -> f32 {
+  let mut acc = [f32::NEG_INFINITY; 16];
+  let (chunks, tail) = x.as_chunks::<16>();
+  for c in chunks {
+    for (m, &v) in acc.iter_mut().zip(c) {
+      if v > *m {
+        *m = v;
+      }
+    }
+  }
+  let mut max = acc.into_iter().fold(f32::NEG_INFINITY, |a, b| if b > a { b } else { a });
+  for &v in tail {
+    if v > max {
+      max = v;
+    }
+  }
+  max
+}
+
+/// Replaces each element `x` with `exp((x - bias) * scale)` in 16-wide chunks and returns the sum.
+#[inline(always)]
+fn exp_sum_inplace(xs: &mut [f32], bias: f32, scale: f32) -> f32 {
+  let (chunks, tail) = xs.as_chunks_mut::<16>();
+  let mut sum16 = [0.0f32; 16];
+  for c in chunks {
+    for (s, x) in sum16.iter_mut().zip(c.iter_mut()) {
+      let e = exp((*x - bias) * scale);
+      *x = e;
+      *s += e;
+    }
+  }
+  let mut total = reduce16(sum16);
+  for x in tail {
+    let e = exp((*x - bias) * scale);
+    *x = e;
+    total += e;
+  }
+  total
+}
+
 /// Softmax of `scores` × `scale` over the first `t` of each of `m` rows; the rest of a row is
 /// zeroed.
 #[inline(never)]
@@ -627,37 +668,8 @@ fn softmax(scores: &mut [f32], m: usize, t: usize, scale: f32) {
   let tp = t.next_multiple_of(NR);
   for row in scores.chunks_exact_mut(tp).take(m) {
     let (row, pad) = row.split_at_mut(t);
-    let mut mmax = [f32::NEG_INFINITY; 16];
-    let (chunks, tail) = row.as_chunks::<16>();
-    for c in chunks {
-      for (a, &v) in mmax.iter_mut().zip(c) {
-        if v > *a {
-          *a = v;
-        }
-      }
-    }
-    let mut max = mmax.into_iter().fold(f32::NEG_INFINITY, |a, b| if b > a { b } else { a });
-    for &v in tail {
-      if v > max {
-        max = v;
-      }
-    }
-    let (chunks, tail) = row.as_chunks_mut::<16>();
-    let mut sum16 = [0.0f32; 16];
-    for c in chunks {
-      for (s, x) in sum16.iter_mut().zip(c.iter_mut()) {
-        let e = exp((*x - max) * scale);
-        *x = e;
-        *s += e;
-      }
-    }
-    let mut total = reduce16(sum16);
-    for x in tail {
-      let e = exp((*x - max) * scale);
-      *x = e;
-      total += e;
-    }
-    let inv = 1.0 / total;
+    let max = max_slice(row);
+    let inv = 1.0 / exp_sum_inplace(row, max, scale);
     for x in row {
       *x *= inv;
     }
@@ -701,23 +713,8 @@ pub fn attend(q: &[f32], kv: &[f32], cols: usize, n: usize, o: &mut [f32], heads
           *s = dot(qh, k) * scale;
         }
 
-        let max = s.iter().fold(f32::NEG_INFINITY, |m, &x| if x > m { x } else { m });
-        let (chunks, tail) = s.as_chunks_mut::<16>();
-        let mut sum16 = [0.0f32; 16];
-        for c in chunks {
-          for (a, x) in sum16.iter_mut().zip(c.iter_mut()) {
-            let e = exp(*x - max);
-            *x = e;
-            *a += e;
-          }
-        }
-        let mut total = reduce16(sum16);
-        for x in tail {
-          let e = exp(*x - max);
-          *x = e;
-          total += e;
-        }
-        let inv = 1.0 / total;
+        let max = max_slice(s);
+        let inv = 1.0 / exp_sum_inplace(s, max, 1.0);
         o.fill(0.0);
         for (&s, v) in s.iter().zip(v.chunks_exact(hd)) {
           for (o, &v) in o.iter_mut().zip(v) {

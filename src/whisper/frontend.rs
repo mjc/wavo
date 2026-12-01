@@ -33,19 +33,7 @@ impl Frontend {
     }
     let window = g.tensor("frontend.window", &[N_FFT])?.to_f32()?;
     let filters = g.tensor("frontend.mel_filterbank", &[BINS, mels])?.to_f32()?;
-    let mut weights = Vec::new();
-    let mut spans = Vec::with_capacity(mels);
-    for f in filters.as_chunks::<BINS>().0 {
-      if let (Some(lo), Some(hi)) =
-        (f.iter().position(|&w| w != 0.0), f.iter().rposition(|&w| w != 0.0))
-      {
-        let len = hi + 1 - lo;
-        weights.extend(f[lo..lo + len].iter().map(|&w| w as f64));
-        spans.push((lo as u16, len as u16));
-      } else {
-        spans.push((0, 0));
-      }
-    }
+    let (weights, spans) = ops::compact_mel_filters(&filters, BINS);
     Ok(Self { mels, window, weights, spans, fft: Rfft8::new(N_FFT) })
   }
 
@@ -72,38 +60,11 @@ impl Frontend {
     } else {
       frames
     };
-    if active > 0 {
-      let n_threads = crate::cpu::p_cores().clamp(1, 4);
-      let per_frames = active.div_ceil(n_threads).next_multiple_of(8);
-      let per = per_frames * mels;
-      let active_mel = &mut mel[..active * mels];
-      let padded = &padded;
-      let chunks: Vec<(usize, &mut [f32])> =
-        active_mel.chunks_mut(per).enumerate().map(|(i, out)| (i * per_frames, out)).collect();
-      crate::cpu::par_each(
-        chunks.into_iter(),
-        || (),
-        |_, (frame0, out)| {
-          self.compute_range(padded, frame0, out, silent);
-        },
-      );
-    }
+    ops::par_frame_chunks(&mut mel[..active * mels], mels, 0, 1, |frame0, out| {
+      self.compute_range(&padded, frame0, out, silent);
+    });
     // Values are finite (clamped before log10), so a branchless lane max avoids NaN guards.
-    let mut acc = [f32::NEG_INFINITY; 16];
-    let (chunks, tail) = mel.as_chunks::<16>();
-    for c in chunks {
-      for (m, &v) in acc.iter_mut().zip(c) {
-        if v > *m {
-          *m = v;
-        }
-      }
-    }
-    let mut max = acc.into_iter().fold(f32::NEG_INFINITY, |a, b| if b > a { b } else { a });
-    for &v in tail {
-      if v > max {
-        max = v;
-      }
-    }
+    let max = ops::max_slice(&mel);
     let floor = (max as f64 - 8.0) as f32;
     for v in &mut mel {
       let x = if *v > floor { *v } else { floor };
@@ -120,16 +81,7 @@ impl Frontend {
       let base = frame0 + batch * 8;
       let count = chunk.len() / mels;
       let last = count - 1;
-      let fs = [
-        &padded[base * HOP..][..N_FFT],
-        &padded[(base + 1.min(last)) * HOP..][..N_FFT],
-        &padded[(base + 2.min(last)) * HOP..][..N_FFT],
-        &padded[(base + 3.min(last)) * HOP..][..N_FFT],
-        &padded[(base + 4.min(last)) * HOP..][..N_FFT],
-        &padded[(base + 5.min(last)) * HOP..][..N_FFT],
-        &padded[(base + 6.min(last)) * HOP..][..N_FFT],
-        &padded[(base + 7.min(last)) * HOP..][..N_FFT],
-      ];
+      let fs = std::array::from_fn(|l| &padded[(base + l.min(last)) * HOP..][..N_FFT]);
       // Skip the FFT when all eight frames in the batch are digital silence.
       let span = &padded[base * HOP..(base + last) * HOP + N_FFT];
       if is_all_zero(span) {
