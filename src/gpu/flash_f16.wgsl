@@ -46,10 +46,10 @@ const KEYS: u32 = 512u / WIDTH;
 
 // k (first the workgroup's q in 0..4352) as f16 [32][KS] at 0 (reused per iteration for p [4][16][KV]),
 // and transposed v [64][KV] at VT so P·V loads columns contiguously with coopLoad<BM>.
-const VT: u32 = 2304u;
-var<workgroup> kv: array<f16, 4608>;
+const VT: u32 = 64u * KV;
+var<workgroup> kv: array<f16, max(64u * KS, 2u * VT)>;
 // Per subgroup the scores [16][SS], then an output fragment while it is rescaled or written.
-var<workgroup> sc: array<f32, 2304>;
+var<workgroup> sc: array<f32, 64u * SS>;
 // Per subgroup and row the output's factor, then the probabilities' sum.
 var<workgroup> rows: array<f32, 128>;
 
@@ -248,7 +248,9 @@ fn flash(
     if (hd > 48u) {
       o3 = pv(o3, p0, p1, 48u);
     }
-    workgroupBarrier();
+    if (j0 + 32u < p.t) {
+      workgroupBarrier();
+    }
   }
   if (sl < 16u) {
     rows[x + 16u + sl] = l;
