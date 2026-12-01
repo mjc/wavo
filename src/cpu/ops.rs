@@ -150,7 +150,7 @@ pub fn par_frame_chunks(
   }
 }
 
-trait MelFloat: Copy {
+pub(crate) trait MelFloat: Copy {
   const ZERO: Self;
   fn fma(a: Self, b: Self, c: Self) -> Self;
   fn to_f32(self) -> f32;
@@ -195,8 +195,10 @@ fn mel_dot8<T: MelFloat>(ws: &[T], power_span: &[[T; 8]]) -> [T; 8] {
   acc
 }
 
-#[inline(always)]
-fn mel_filter8_impl<T: MelFloat>(
+/// Applies compact sparse mel filterbank (`weights`, `spans`) to eight power spectra
+/// `power[bin][frame]` into `chunk` (`count` rows of `spans.len()` floats, `1..=8`), keeping
+/// exact bin-order FMA per filter and 4×8 block transposes for contiguous stores.
+pub fn mel_filter8<T: MelFloat>(
   weights: &[T],
   spans: &[(u16, u16)],
   power: &[[T; 8]],
@@ -208,18 +210,10 @@ fn mel_filter8_impl<T: MelFloat>(
 
   let mut off = 0usize;
   if count == 8 {
-    let (r0, rest) = chunk.split_at_mut(mels);
-    let (r1, rest) = rest.split_at_mut(mels);
-    let (r2, rest) = rest.split_at_mut(mels);
-    let (r3, rest) = rest.split_at_mut(mels);
-    let (r4, rest) = rest.split_at_mut(mels);
-    let (r5, rest) = rest.split_at_mut(mels);
-    let (r6, r7) = rest.split_at_mut(mels);
+    let mut it = chunk.chunks_exact_mut(mels);
+    let rows: [&mut [f32]; 8] = std::array::from_fn(|_| it.next().unwrap());
     let (spans4, spans_tail) = spans.as_chunks::<4>();
-    let ((d0, t0), (d1, t1)) = (r0.as_chunks_mut::<4>(), r1.as_chunks_mut::<4>());
-    let ((d2, t2), (d3, t3)) = (r2.as_chunks_mut::<4>(), r3.as_chunks_mut::<4>());
-    let ((d4, t4), (d5, t5)) = (r4.as_chunks_mut::<4>(), r5.as_chunks_mut::<4>());
-    let ((d6, t6), (d7, t7)) = (r6.as_chunks_mut::<4>(), r7.as_chunks_mut::<4>());
+    let mut parts = rows.map(|r| r.as_chunks_mut::<4>());
     for (idx, sp) in spans4.iter().enumerate() {
       let mut blk = [[0f32; 8]; 4];
       for (slot, &(lo, len)) in blk.iter_mut().zip(sp) {
@@ -231,28 +225,18 @@ fn mel_filter8_impl<T: MelFloat>(
           *dst = v.to_f32();
         }
       }
-      d0[idx] = [blk[0][0], blk[1][0], blk[2][0], blk[3][0]];
-      d1[idx] = [blk[0][1], blk[1][1], blk[2][1], blk[3][1]];
-      d2[idx] = [blk[0][2], blk[1][2], blk[2][2], blk[3][2]];
-      d3[idx] = [blk[0][3], blk[1][3], blk[2][3], blk[3][3]];
-      d4[idx] = [blk[0][4], blk[1][4], blk[2][4], blk[3][4]];
-      d5[idx] = [blk[0][5], blk[1][5], blk[2][5], blk[3][5]];
-      d6[idx] = [blk[0][6], blk[1][6], blk[2][6], blk[3][6]];
-      d7[idx] = [blk[0][7], blk[1][7], blk[2][7], blk[3][7]];
+      for (l, (d, _)) in parts.iter_mut().enumerate() {
+        d[idx] = [blk[0][l], blk[1][l], blk[2][l], blk[3][l]];
+      }
     }
     for (m, &(lo, len)) in spans_tail.iter().enumerate() {
       let (lo, len) = (lo as usize, len as usize);
       let ws = &weights[off..off + len];
       off += len;
       let e = mel_dot8(ws, &power[lo..lo + len]);
-      t0[m] = e[0].to_f32();
-      t1[m] = e[1].to_f32();
-      t2[m] = e[2].to_f32();
-      t3[m] = e[3].to_f32();
-      t4[m] = e[4].to_f32();
-      t5[m] = e[5].to_f32();
-      t6[m] = e[6].to_f32();
-      t7[m] = e[7].to_f32();
+      for (l, (_, t)) in parts.iter_mut().enumerate() {
+        t[m] = e[l].to_f32();
+      }
     }
   } else {
     for (m, &(lo, len)) in spans.iter().enumerate() {
@@ -265,31 +249,6 @@ fn mel_filter8_impl<T: MelFloat>(
       }
     }
   }
-}
-
-/// Applies compact sparse `f32` mel filterbank (`weights`, `spans`) to eight power spectra
-/// `power[bin][frame]` into `chunk` (`count` rows of `spans.len()` floats, `1..=8`), keeping
-/// exact bin-order FMA per filter and 4×8 block transposes for contiguous stores.
-pub fn mel_filter8_f32(
-  weights: &[f32],
-  spans: &[(u16, u16)],
-  power: &[[f32; 8]],
-  chunk: &mut [f32],
-  count: usize,
-) {
-  mel_filter8_impl(weights, spans, power, chunk, count);
-}
-
-/// Applies compact sparse `f64` mel filterbank (`weights`, `spans`) to eight `f64` power spectra
-/// `power[bin][frame]`, storing `f32` outputs into `chunk` (`count` rows of `spans.len()` floats).
-pub fn mel_filter8_f64(
-  weights: &[f64],
-  spans: &[(u16, u16)],
-  power: &[[f64; 8]],
-  chunk: &mut [f32],
-  count: usize,
-) {
-  mel_filter8_impl(weights, spans, power, chunk, count);
 }
 
 /// e^x as Cephes' `expf` computes it (relative error ~1e-7) without branches or calls, using

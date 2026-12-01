@@ -20,7 +20,7 @@ pub struct Frontend {
   weights: Vec<f32>,
   /// Per filter, `(first_bin, len)` of its nonzero weights.
   spans: Vec<(u16, u16)>,
-  fft: Rfft8,
+  fft: Rfft8<f32>,
 }
 
 impl Frontend {
@@ -69,7 +69,7 @@ impl Frontend {
       let last = count - 1;
       let fs = std::array::from_fn(|l| &pcm[(base + l.min(last)) * HOP..][..N_FFT]);
       self.fft.power_windowed(fs, &self.window, &mut re, &mut im, &mut power);
-      ops::mel_filter8_f32(&self.weights, &self.spans, &power, chunk, count);
+      ops::mel_filter8(&self.weights, &self.spans, &power, chunk, count);
       ops::ln_clamp_inplace(chunk, 1e-9, 1e9);
     }
   }

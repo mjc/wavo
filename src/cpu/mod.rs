@@ -140,29 +140,6 @@ pub fn p_cores() -> usize {
   })
 }
 
-static BENCH_P_CORES: AtomicBool = AtomicBool::new(false);
-
-#[cfg(target_os = "macos")]
-fn set_p_core_qos() {
-  unsafe extern "C" {
-    fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
-  }
-  // QOS_CLASS_USER_INTERACTIVE (0x21).
-  // SAFETY: libSystem FFI call with a valid constant QoS class.
-  unsafe {
-    let _ = pthread_set_qos_class_self_np(0x21, 0);
-  }
-}
-
-/// Ask macOS to schedule the calling thread and newly spawned CPU pool workers on performance
-/// cores; called only by `wavo bench` so benchmark timings aren't skewed by efficiency-core
-/// placement.
-pub fn bench_prefer_p_cores() {
-  BENCH_P_CORES.store(true, Ordering::Relaxed);
-  #[cfg(target_os = "macos")]
-  set_p_core_qos();
-}
-
 /// Threads for the encoders' kernels: the CPUs this process may run on (`taskset` and cgroup
 /// limits count).
 pub fn threads() -> usize {
@@ -207,10 +184,6 @@ fn spawn_worker(id: usize, done: Arc<Done>) -> Option<Arc<Worker>> {
   std::thread::Builder::new()
     .name(format!("wavo-cpu-{id}"))
     .spawn(move || {
-      #[cfg(target_os = "macos")]
-      if BENCH_P_CORES.load(Ordering::Relaxed) {
-        set_p_core_qos();
-      }
       let mut seen = 0usize;
       loop {
         let job = {
@@ -221,7 +194,7 @@ fn spawn_worker(id: usize, done: Arc<Done>) -> Option<Arc<Worker>> {
           seen = guard.generation;
           *guard
         };
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (job.func)(job.data)));
+        (job.func)(job.data);
         let finished = done.count.fetch_add(1, Ordering::SeqCst) + 1;
         if finished == job.expected && done.waiting.load(Ordering::SeqCst) {
           let _guard = done.lock.lock().unwrap_or_else(PoisonError::into_inner);
@@ -246,9 +219,9 @@ impl Pool {
     }
   }
 
-  fn run_threads<F: Fn(usize) + Sync>(&self, n: usize, work: &F) {
+  fn run_threads<F: Fn() + Sync>(&self, n: usize, work: &F) {
     if n <= 1 {
-      work(0);
+      work();
       return;
     }
     let extra = n - 1;
@@ -264,16 +237,14 @@ impl Pool {
         workers.push(worker);
       }
       if extra <= workers.len() {
-        struct Runner<'a, F: Fn(usize) + Sync> {
+        struct Runner<'a, F: Fn() + Sync> {
           work: &'a F,
-          next_id: AtomicUsize,
           panic: Mutex<Option<Box<dyn std::any::Any + Send>>>,
         }
-        fn invoke<F: Fn(usize) + Sync>(ptr: *const ()) {
+        fn invoke<F: Fn() + Sync>(ptr: *const ()) {
           // SAFETY: `ptr` points to `Runner<F>` alive until `WaitGuard::drop` completes.
           let r = unsafe { &*ptr.cast::<Runner<'_, F>>() };
-          let tid = r.next_id.fetch_add(1, Ordering::Relaxed);
-          if let Err(e) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (r.work)(tid))) {
+          if let Err(e) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(r.work)) {
             let mut slot = r.panic.lock().unwrap_or_else(PoisonError::into_inner);
             if slot.is_none() {
               *slot = Some(e);
@@ -300,7 +271,7 @@ impl Pool {
           }
         }
 
-        let runner = Runner { work, next_id: AtomicUsize::new(1), panic: Mutex::new(None) };
+        let runner = Runner { work, panic: Mutex::new(None) };
         let data = (&runner as *const Runner<'_, _>).cast();
         self.done.count.store(0, Ordering::Relaxed);
         self.done.waiting.store(false, Ordering::Relaxed);
@@ -315,7 +286,7 @@ impl Pool {
           worker.wake.notify_one();
         }
         let wait = WaitGuard { done: &self.done, expected: extra };
-        work(0);
+        work();
         drop(wait);
         drop(workers);
         if let Some(e) = runner.panic.into_inner().unwrap_or_else(PoisonError::into_inner) {
@@ -327,10 +298,10 @@ impl Pool {
     }
 
     std::thread::scope(|s| {
-      for tid in 1..n {
-        s.spawn(move || work(tid));
+      for _ in 1..n {
+        s.spawn(work);
       }
-      work(0);
+      work();
     });
   }
 }
@@ -340,10 +311,10 @@ fn pool() -> &'static Pool {
   POOL.get_or_init(Pool::new)
 }
 
-/// Runs `work(tid)` on `n` threads (`0..n`, with `0` on the calling thread), using the persistent
-/// worker pool when uncontended (growing lazily up to `threads() - 1` workers) and falling back to
-/// `std::thread::scope` if nested, busy, or a worker fails to spawn.
-pub fn run_threads<F: Fn(usize) + Sync>(n: usize, work: &F) {
+/// Runs `work` on `n` threads (one on the calling thread and `n - 1` workers), using the
+/// persistent worker pool when uncontended (growing lazily up to `threads() - 1` workers) and
+/// falling back to `std::thread::scope` if nested, busy, or a worker fails to spawn.
+pub fn run_threads<F: Fn() + Sync>(n: usize, work: &F) {
   pool().run_threads(n, work);
 }
 
@@ -359,7 +330,7 @@ pub fn par_each_n<T: Send, S>(
   let spawn = max_threads.max(1).min(items.size_hint().1.unwrap_or(usize::MAX));
   let items = Mutex::new(items);
   let next = || items.lock().unwrap_or_else(PoisonError::into_inner).next();
-  let work = |_| {
+  let work = || {
     let Some(first) = next() else { return };
     let mut scratch = init();
     f(&mut scratch, first);
@@ -688,19 +659,14 @@ impl Q8 {
           for j in 0..4 {
             let scale = *d_ptrs[j].add(blk);
             let qp = q_ptrs[j].add(blk * 32);
-            let v0 = vld1q_s8(qp);
-            let (lo0, hi0) = (vmovl_s8(vget_low_s8(v0)), vmovl_high_s8(v0));
-            let w0 = [vget_low_s16(lo0), vget_high_s16(lo0), vget_low_s16(hi0), vget_high_s16(hi0)];
-            for c in 0..4 {
-              let w = vmulq_n_f32(vcvtq_f32_s32(vmovl_s16(w0[c])), scale);
-              acc[j][c] = vfmaq_f32(acc[j][c], w, xs0[c]);
-            }
-            let v1 = vld1q_s8(qp.add(16));
-            let (lo1, hi1) = (vmovl_s8(vget_low_s8(v1)), vmovl_high_s8(v1));
-            let w1 = [vget_low_s16(lo1), vget_high_s16(lo1), vget_low_s16(hi1), vget_high_s16(hi1)];
-            for c in 0..4 {
-              let w = vmulq_n_f32(vcvtq_f32_s32(vmovl_s16(w1[c])), scale);
-              acc[j][c] = vfmaq_f32(acc[j][c], w, xs1[c]);
+            for (off, xs) in [(0, &xs0), (16, &xs1)] {
+              let v = vld1q_s8(qp.add(off));
+              let (lo, hi) = (vmovl_s8(vget_low_s8(v)), vmovl_high_s8(v));
+              let w = [vget_low_s16(lo), vget_high_s16(lo), vget_low_s16(hi), vget_high_s16(hi)];
+              for c in 0..4 {
+                let w = vmulq_n_f32(vcvtq_f32_s32(vmovl_s16(w[c])), scale);
+                acc[j][c] = vfmaq_f32(acc[j][c], w, xs[c]);
+              }
             }
           }
         }
@@ -914,7 +880,7 @@ pub fn matvecs<const N: usize>(jobs: [(&Matrix, &[f32]); N]) -> [Vec<f32>; N] {
   });
   let blocks = Mutex::new(blocks);
   let next = || blocks.lock().unwrap_or_else(PoisonError::into_inner).next();
-  let work = |_| {
+  let work = || {
     while let Some((w, x, r0, out)) = next() {
       w.rows(r0, x, out);
     }
@@ -1033,9 +999,8 @@ mod tests {
 
     // Hold the worker until the caller enters the blocking Condvar wait (`done.waiting == true`).
     let blocked = AtomicBool::new(false);
-    pool.run_threads(2, &|tid| {
-      if tid == 1 {
-        assert!(is_worker());
+    pool.run_threads(2, &|| {
+      if is_worker() {
         while !pool.done.waiting.load(Ordering::Acquire) {
           std::thread::yield_now();
         }
@@ -1050,20 +1015,18 @@ mod tests {
 
     // Caller panic on the pool poisons its lock, and later calls still recover it.
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-      pool.run_threads(2, &|tid| {
-        if tid == 0 {
+      pool.run_threads(2, &|| {
+        if !is_worker() {
           panic!("caller boom");
         }
-        assert!(is_worker());
       });
     }));
     assert!(res.is_err());
 
     // Worker panic propagates to the caller and leaves the pool reusable.
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-      pool.run_threads(2, &|tid| {
-        if tid == 1 {
-          assert!(is_worker());
+      pool.run_threads(2, &|| {
+        if is_worker() {
           panic!("worker boom");
         }
       });
@@ -1072,9 +1035,9 @@ mod tests {
 
     // Subsequent work still runs on the persistent worker thread (not scoped fallback).
     let reused = AtomicBool::new(false);
-    pool.run_threads(2, &|tid| {
-      if tid == 1 {
-        reused.store(is_worker(), Ordering::Relaxed);
+    pool.run_threads(2, &|| {
+      if is_worker() {
+        reused.store(true, Ordering::Relaxed);
       }
     });
     assert!(reused.load(Ordering::Relaxed), "expected pool worker reuse after panics");

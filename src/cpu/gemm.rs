@@ -545,63 +545,20 @@ impl Out {
         // SAFETY: as the caller promises, `cols.len() == NR`.
         let c: &mut [f32; NR] =
           unsafe { &mut *self.0.add(r * ld + cols.start).cast::<[f32; NR]>() };
-        finish_nr(c, acc, bias, epilogue);
+        finish(c, acc, bias, epilogue);
       }
       return;
     }
     for (r, acc) in rows.zip(acc) {
       // SAFETY: as the caller promises.
       let c = unsafe { std::slice::from_raw_parts_mut(self.0.add(r * ld + cols.start), w) };
-      finish(c, &acc[..w], bias, epilogue);
-    }
-  }
-}
-
-/// Compile-time `NR`-wide specialization of `finish` so every full GEMM tile vectorizes to four
-/// 4-wide NEON ops per row with no dynamic loop or scalar tail.
-#[inline]
-fn finish_nr(c: &mut [f32; NR], acc: &[f32; NR], bias: &[f32; NR], epilogue: Epilogue) {
-  match epilogue {
-    Epilogue::Bias => {
-      for i in 0..NR {
-        c[i] = acc[i] + bias[i];
-      }
-    }
-    Epilogue::Silu => {
-      for i in 0..NR {
-        c[i] = ops::silu(acc[i] + bias[i]);
-      }
-    }
-    Epilogue::Relu => {
-      for i in 0..NR {
-        c[i] = (acc[i] + bias[i]).max(0.0);
-      }
-    }
-    Epilogue::Residual(alpha) => {
-      for i in 0..NR {
-        c[i] = ops::fma(alpha, acc[i] + bias[i], c[i]);
-      }
-    }
-    Epilogue::Gelu => {
-      for i in 0..NR {
-        c[i] = ops::gelu(acc[i] + bias[i]);
-      }
-    }
-    Epilogue::GeluResidual => {
-      for i in 0..NR {
-        c[i] += ops::gelu(acc[i] + bias[i]);
-      }
-    }
-    // As the GPU's: tanh(±10) is ±1 in f32.
-    Epilogue::Tanh => {
-      for i in 0..NR {
-        c[i] = (acc[i] + bias[i]).clamp(-10.0, 10.0).tanh();
-      }
+      finish_tail(c, &acc[..w], bias, epilogue);
     }
   }
 }
 
 /// `c = epilogue(acc + bias)`, as long as `c`.
+#[inline(always)]
 fn finish(c: &mut [f32], acc: &[f32], bias: &[f32], epilogue: Epilogue) {
   let v = acc.iter().zip(bias).map(|(a, b)| a + b);
   match epilogue {
@@ -614,6 +571,11 @@ fn finish(c: &mut [f32], acc: &[f32], bias: &[f32], epilogue: Epilogue) {
     // As the GPU's: tanh(±10) is ±1 in f32.
     Epilogue::Tanh => c.iter_mut().zip(v).for_each(|(c, v)| *c = v.clamp(-10.0, 10.0).tanh()),
   }
+}
+
+#[inline(never)]
+fn finish_tail(c: &mut [f32], acc: &[f32], bias: &[f32], epilogue: Epilogue) {
+  finish(c, acc, bias, epilogue);
 }
 
 /// `MR` rows of `a` times a panel `b` `[k][NR]`.
@@ -881,30 +843,18 @@ mod neon {
   pub fn pack(w: &Q8, n: usize, k: usize, p: usize, q: &mut [i8], d: &mut [f32]) {
     let blocks = k / 32;
     let base = NR * p;
-    if base + NR <= n {
-      for blk in 0..blocks {
-        let d_out = &mut d[blk * NR..][..NR];
-        let q_out = &mut q[blk * 32 * NR..][..32 * NR];
-        for j in 0..NR {
-          let row = base + j;
-          d_out[j] = w.d[row * blocks + blk];
-          let src = &w.q[row * k + blk * 32..][..32];
-          for (g, src4) in src.as_chunks::<4>().0.iter().enumerate() {
-            q_out[g * 64 + j * 4..][..4].copy_from_slice(src4);
-          }
-        }
-      }
-      return;
+    let valid = NR.min(n - base);
+    if valid < NR {
+      q.fill(0);
+      d.fill(0.0);
     }
-
-    q.fill(0);
-    d.fill(0.0);
-    for j in 0..NR.min(n.saturating_sub(base)) {
-      let row = base + j;
-      for blk in 0..blocks {
-        d[blk * NR + j] = w.d[row * blocks + blk];
+    for blk in 0..blocks {
+      let d_out = &mut d[blk * NR..][..NR];
+      let q_out = &mut q[blk * 32 * NR..][..32 * NR];
+      for j in 0..valid {
+        let row = base + j;
+        d_out[j] = w.d[row * blocks + blk];
         let src = &w.q[row * k + blk * 32..][..32];
-        let q_out = &mut q[blk * 32 * NR..][..32 * NR];
         for (g, src4) in src.as_chunks::<4>().0.iter().enumerate() {
           q_out[g * 64 + j * 4..][..4].copy_from_slice(src4);
         }
