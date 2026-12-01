@@ -529,7 +529,7 @@ fn gemm(
   if (p.m == 0u) {
     if (lane == 0u) {
       c[0] = f32(width);
-      c[1] = f32(count);
+      c[1] = f32(count + (scales[0] & 0u));
     }
     return;
   }
@@ -594,96 +594,9 @@ fn gemm(
         c33 = coopMultiplyAdd(a3, b3, c33);
       }
     }
-    workgroupBarrier();
-  }
-  let o = (sg / 2u) * 4u * ff + (sg % 2u) * 2u * F;
-  flush_pair(c00, c01, o, m0, n0, 0u, 0u, lane);
-  flush_pair(c02, c03, o, m0, n0, 0u, 2u, lane);
-  flush_pair(c10, c11, o, m0, n0, 1u, 0u, lane);
-  flush_pair(c12, c13, o, m0, n0, 1u, 2u, lane);
-  if (ROWS == 4u * F) {
-    return;
-  }
-  flush_pair(c20, c21, o, m0, n0, 2u, 0u, lane);
-  flush_pair(c22, c23, o, m0, n0, 2u, 2u, lane);
-  flush_pair(c30, c31, o, m0, n0, 3u, 0u, lane);
-  flush_pair(c32, c33, o, m0, n0, 3u, 2u, lane);
-}
-
-@compute @workgroup_size(WG)
-fn gemm_f16(
-  @builtin(workgroup_id) wg: vec3<u32>,
-  @builtin(local_invocation_index) lane: u32,
-  @builtin(subgroup_id) sg: u32,
-  @builtin(subgroup_size) width: u32,
-  @builtin(num_subgroups) count: u32,
-) {
-  if (p.m == 0u) {
-    if (lane == 0u) {
-      c[0] = f32(width);
-      c[1] = f32(count + (scales[0] & 0u));
+    if (k0 + KS < p.k) {
+      workgroupBarrier();
     }
-    return;
-  }
-  let origin = tile_origin(wg);
-  let n0 = origin.x;
-  let m0 = origin.y;
-  let m_off = select(0u, p.m, p.split > 0u && n0 >= p.split);
-  let sr = sg / 2u * ROWS / 2u;
-  let sc = sg % 2u * 4u * F;
-  let ff = F * F;
-  var c00: CM;
-  var c01: CM;
-  var c02: CM;
-  var c03: CM;
-  var c10: CM;
-  var c11: CM;
-  var c12: CM;
-  var c13: CM;
-  var c20: CM;
-  var c21: CM;
-  var c22: CM;
-  var c23: CM;
-  var c30: CM;
-  var c31: CM;
-  var c32: CM;
-  var c33: CM;
-  for (var k0 = 0u; k0 < p.k; k0 += KS) {
-    stage_a_tile(m0, k0, lane, m_off);
-    stage_wf16_tile(n0, k0, lane);
-    workgroupBarrier();
-    for (var f = 0u; f < KS / F; f++) {
-      let ftf = F * TF;
-      let ta = (f * ROWS + sr) * TF;
-      let tb = AT + (f * 8u + sc / F) * ftf;
-      let a0 = coopLoadT<AM>(&tile[ta], TF);
-      let a1 = coopLoadT<AM>(&tile[ta + ftf], TF);
-      let b0 = coopLoadT<BM>(&tile[tb], TF);
-      let b1 = coopLoadT<BM>(&tile[tb + ftf], TF);
-      let b2 = coopLoadT<BM>(&tile[tb + 2u * ftf], TF);
-      let b3 = coopLoadT<BM>(&tile[tb + 3u * ftf], TF);
-      c00 = coopMultiplyAdd(a0, b0, c00);
-      c01 = coopMultiplyAdd(a0, b1, c01);
-      c02 = coopMultiplyAdd(a0, b2, c02);
-      c03 = coopMultiplyAdd(a0, b3, c03);
-      c10 = coopMultiplyAdd(a1, b0, c10);
-      c11 = coopMultiplyAdd(a1, b1, c11);
-      c12 = coopMultiplyAdd(a1, b2, c12);
-      c13 = coopMultiplyAdd(a1, b3, c13);
-      if (ROWS > 4u * F) {
-        let a2 = coopLoadT<AM>(&tile[ta + 2u * ftf], TF);
-        let a3 = coopLoadT<AM>(&tile[ta + 3u * ftf], TF);
-        c20 = coopMultiplyAdd(a2, b0, c20);
-        c21 = coopMultiplyAdd(a2, b1, c21);
-        c22 = coopMultiplyAdd(a2, b2, c22);
-        c23 = coopMultiplyAdd(a2, b3, c23);
-        c30 = coopMultiplyAdd(a3, b0, c30);
-        c31 = coopMultiplyAdd(a3, b1, c31);
-        c32 = coopMultiplyAdd(a3, b2, c32);
-        c33 = coopMultiplyAdd(a3, b3, c33);
-      }
-    }
-    workgroupBarrier();
   }
   let o = (sg / 2u) * 4u * ff + (sg % 2u) * 2u * F;
   flush_pair(c00, c01, o, m0, n0, 0u, 0u, lane);
