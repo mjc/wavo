@@ -11,7 +11,7 @@ struct Params {
 
 var<immediate> p: Params;
 
-// LayerNorm, four rows per workgroup. With head_dim > 0 it writes [yr; y] into norm_yr.
+// LayerNorm, four rows per workgroup. With head_dim > 0 it writes [yr; y] into norm_y.
 // The rotary pass normalizes each element once.
 
 @group(0) @binding(0) var<storage, read> norm_x: array<f32>;
@@ -19,7 +19,6 @@ var<immediate> p: Params;
 @group(0) @binding(2) var<storage, read> norm_b: array<f32>;
 @group(0) @binding(3) var<storage, read_write> norm_y: array<f32>;
 @group(0) @binding(4) var<storage, read> rope: array<f32>;
-@group(0) @binding(5) var<storage, read_write> norm_yr: array<f32>;
 
 fn normalized(t: u32, i: u32, st: vec2<f32>) -> f32 {
   return (norm_x[t * p.ch + i] - st.x) * st.y * norm_g[i] + norm_b[i];
@@ -95,9 +94,9 @@ fn layer_norm(
     let v1 = normalized(t, i + half, st);
     let cs = rope[t * p.head_dim + f];
     let sn = rope[t * p.head_dim + half + f];
-    norm_yr[t * p.ch + i] = v0 * cs - v1 * sn;
-    norm_yr[t * p.ch + i + half] = v1 * cs + v0 * sn;
-    norm_yr[(p.t + t) * p.ch + i] = v0;
-    norm_yr[(p.t + t) * p.ch + i + half] = v1;
+    norm_y[t * p.ch + i] = v0 * cs - v1 * sn;
+    norm_y[t * p.ch + i + half] = v1 * cs + v0 * sn;
+    norm_y[(p.t + t) * p.ch + i] = v0;
+    norm_y[(p.t + t) * p.ch + i + half] = v1;
   }
 }

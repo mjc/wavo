@@ -323,8 +323,6 @@ pub struct Gpu {
   weights: wgpu::BufferUsages,
   kernels: Portable,
   fast: Fast,
-  /// Bound for a writable output a dispatch doesn't use, so no writable binding aliases another.
-  spare: Buffer,
   /// Partial sum and sum-of-squares scratch for `Pass::group_norm` (up to 64 workgroups).
   group_part: Buffer,
   /// One slot per submission of a call, set to the call's number when its work is done. A driver
@@ -825,7 +823,6 @@ impl Gpu {
       })
     };
     let period = if stamp { queue.get_timestamp_period() } else { 0.0 };
-    let spare = buffer(4, wgpu::BufferUsages::STORAGE);
     let group_part = buffer(128 * 4, wgpu::BufferUsages::STORAGE);
     let marks = buffer(MARKS * 4, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
     let marks_read = buffer(MARKS * 4, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
@@ -836,7 +833,6 @@ impl Gpu {
       weights,
       kernels,
       fast: Fast::default(),
-      spare,
       group_part,
       marks,
       marks_read,
@@ -950,7 +946,7 @@ impl Gpu {
       // `split`, and wgpu rejects a dispatch that leaves a read slot unset.
       specs.extend(gemm.into_iter().map(|k| (Some(k), 5, 2, 9, want4)));
       specs.extend([
-        (layer_norm, 6, 3, 4, &[32.0, 4.0][..]),
+        (layer_norm, 5, 3, 4, &[32.0, 4.0][..]),
         (attention, 3, 2, 7, want4),
         (relative, 4, 3, 8, want_rel),
       ]);
@@ -2260,9 +2256,9 @@ impl<'a> Pass<'a> {
     }
   }
 
-  /// LayerNorm over `rows` rows of `cols` into `y`; with `rope` (a table, `yr`, head_dim) it
-  /// writes the rotated rows followed by the normalized rows `[yr; y]` into `yr` instead of `y`.
-  /// The table holds per position head_dim / 2 cosines followed by as many sines.
+  /// LayerNorm over `rows` rows of `cols` into `y`; with `rope` (a table and `head_dim`) it
+  /// writes the rotated rows followed by the normalized rows `[yr; y]` into `y`. The table holds
+  /// per position head_dim / 2 cosines followed by as many sines.
   pub fn layer_norm(
     &mut self,
     x: &Buffer,
@@ -2270,12 +2266,12 @@ impl<'a> Pass<'a> {
     y: &Buffer,
     rows: usize,
     cols: usize,
-    rope: Option<(&Buffer, &Buffer, usize)>,
+    rope: Option<(&Buffer, usize)>,
   ) {
     let gpu = self.gpu;
-    let (table, yr, head_dim) = rope.unwrap_or((x, &gpu.spare, 0));
+    let (table, head_dim) = rope.unwrap_or((x, 0));
     let params = [rows as u32, cols as u32, head_dim as u32];
-    let buffers = [x, &n.w, &n.b, y, table, yr];
+    let buffers = [x, &n.w, &n.b, y, table];
     match &gpu.fast.layer_norm {
       Some(k) => self.run(k, &buffers, &params, [rows.div_ceil(4), 1, 1]),
       None => self.run(&gpu.kernels.layer_norm, &buffers, &params, [rows, 1, 1]),
@@ -2285,12 +2281,7 @@ impl<'a> Pass<'a> {
   /// LayerNorm of one row of `cols` from `x` into `y`: the decoder's, with subgroup reductions
   /// when available.
   pub fn layer_norm_row(&mut self, x: &Buffer, n: &Channels, y: &Buffer, cols: usize) {
-    self.run(
-      &self.gpu.kernels.layer_norm,
-      &[x, &n.w, &n.b, y, x, &self.gpu.spare],
-      &[1, cols as u32, 0],
-      [1, 1, 1],
-    );
+    self.layer_norm(x, n, y, 1, cols, None);
   }
 
   /// `c[offset..]` = `epilogue(a·Wᵀ + b)` for one row `a`, W not rounded to f16.
@@ -2939,9 +2930,8 @@ mod tests {
       assert_close(&run(gpu, &zeros, |p, y| p.layer_norm(&xb, &n, y, rows, cols, None)), &y);
       let got = run(gpu, &zeros[..cols], |p, y| p.layer_norm_row(&xb, &n, y, cols));
       assert_close(&got, &y[..cols]);
-      let yb = gpu.buffer(rows * cols);
       let got = run(gpu, &vec![0.0; 2 * rows * cols], |p, yr| {
-        p.layer_norm(&xb, &n, &yb, rows, cols, Some((&rb, yr, hd)));
+        p.layer_norm(&xb, &n, yr, rows, cols, Some((&rb, hd)));
       });
       assert_close(&got, &yr_y);
     }

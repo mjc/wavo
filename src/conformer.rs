@@ -244,7 +244,7 @@ impl Block {
 
     match &self.mhsa {
       Mhsa::Rotary { qkv } => {
-        p.layer_norm(x, &self.norm_attn, y, t, d, Some((&b.pos, &b.yr, hd)));
+        p.layer_norm(x, &self.norm_attn, &b.yr, t, d, Some((&b.pos, hd)));
         p.gemm_split(&b.yr, qkv, &b.qk, t, Epilogue::Bias, 2 * d);
         p.attention(&b.qk, None, None, &b.s, y, t, c.heads, hd);
       }

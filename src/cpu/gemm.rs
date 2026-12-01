@@ -213,26 +213,21 @@ pub fn gemm_split(
   let k = l.k;
   let has_split = split < l.n;
   debug_assert!(!has_split || split.is_multiple_of(NR));
-  let a_rows = if has_split { 2 * m } else { m };
+  let ins = &[a0, a1][..1 + has_split as usize];
   #[cfg(target_arch = "x86_64")]
   if let Weights::Q8(q8) = &l.w
     && let Some(vnni) = super::x86::vnni()
   {
+    let a_rows = ins.len() * m;
     let (q, d) = (&mut vec![0; a_rows * k], &mut vec![0.0; a_rows * k / 32]);
     let rows = m.div_ceil(4 * super::threads());
-    let (q0, q1) = q.split_at_mut(m * k);
-    let (d0, d1) = d.split_at_mut(m * k / 32);
-    let parts0 =
-      a0[..m * k].chunks(rows * k).zip(q0.chunks_mut(rows * k)).zip(d0.chunks_mut(rows * k / 32));
-    if has_split {
-      let parts1 =
-        a1[..m * k].chunks(rows * k).zip(q1.chunks_mut(rows * k)).zip(d1.chunks_mut(rows * k / 32));
-      // SAFETY: the CPU has AVX-VNNI.
-      par_each(parts0.chain(parts1), || (), |_, ((a, q), d)| unsafe { x86::quantize(a, q, d) });
-    } else {
-      // SAFETY: the CPU has AVX-VNNI.
-      par_each(parts0, || (), |_, ((a, q), d)| unsafe { x86::quantize(a, q, d) });
-    }
+    let parts: Vec<_> = (ins.iter().zip(q.chunks_mut(m * k)).zip(d.chunks_mut(m * k / 32)))
+      .flat_map(|((a, q), d)| {
+        a[..m * k].chunks(rows * k).zip(q.chunks_mut(rows * k)).zip(d.chunks_mut(rows * k / 32))
+      })
+      .collect();
+    // SAFETY: the CPU has AVX-VNNI.
+    par_each(parts.into_iter(), || (), |_, ((a, q), d)| unsafe { x86::quantize(a, q, d) });
     let (aq, ad) = (&*q, &*d);
     let (kq, kd) = (k * NR, k / 32 * NR);
     return jobs(
@@ -263,27 +258,21 @@ pub fn gemm_split(
   if let Weights::Q8(q8) = &l.w
     && neon::dotprod()
   {
+    let a_rows = ins.len() * m;
     let (hi, lo, d) =
       (&mut vec![0i8; a_rows * k], &mut vec![0i8; a_rows * k], &mut vec![0.0; a_rows * k / 32]);
     let rows = m.div_ceil(4 * super::threads()).max(1);
-    let (hi0, hi1) = hi.split_at_mut(m * k);
-    let (lo0, lo1) = lo.split_at_mut(m * k);
-    let (d0, d1) = d.split_at_mut(m * k / 32);
-    let parts0 = a0[..m * k]
-      .chunks(rows * k)
-      .zip(hi0.chunks_mut(rows * k))
-      .zip(lo0.chunks_mut(rows * k))
-      .zip(d0.chunks_mut(rows * k / 32));
-    if has_split {
-      let parts1 = a1[..m * k]
-        .chunks(rows * k)
-        .zip(hi1.chunks_mut(rows * k))
-        .zip(lo1.chunks_mut(rows * k))
-        .zip(d1.chunks_mut(rows * k / 32));
-      par_each(parts0.chain(parts1), || (), |_, (((a, hi), lo), d)| neon::quantize(a, hi, lo, d));
-    } else {
-      par_each(parts0, || (), |_, (((a, hi), lo), d)| neon::quantize(a, hi, lo, d));
-    }
+    let parts: Vec<_> =
+      (ins.iter().zip(hi.chunks_mut(m * k)).zip(lo.chunks_mut(m * k)).zip(d.chunks_mut(m * k / 32)))
+        .flat_map(|(((a, hi), lo), d)| {
+          a[..m * k]
+            .chunks(rows * k)
+            .zip(hi.chunks_mut(rows * k))
+            .zip(lo.chunks_mut(rows * k))
+            .zip(d.chunks_mut(rows * k / 32))
+        })
+        .collect();
+    par_each(parts.into_iter(), || (), |_, (((a, hi), lo), d)| neon::quantize(a, hi, lo, d));
     let (ahi, alo, ad) = (&*hi, &*lo, &*d);
     let (kq, kd) = (k * NR, k / 32 * NR);
     return jobs(
@@ -324,10 +313,9 @@ pub fn gemm_split(
       }
     }
   };
-  let mut a = vec![0.0; a_rows * k];
-  quantize_half(&a0[..m * k], &mut a[..m * k]);
-  if has_split {
-    quantize_half(&a1[..m * k], &mut a[m * k..]);
+  let mut a = vec![0.0; ins.len() * m * k];
+  for (dst, src) in a.chunks_exact_mut(m * k).zip(ins) {
+    quantize_half(&src[..m * k], dst);
   }
   let kb = k * NR;
   jobs(
