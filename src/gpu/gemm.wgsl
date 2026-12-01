@@ -14,8 +14,6 @@ override WTYPE: u32;
 override ROWS: u32 = 64u;
 // Columns of the tile: 128, or 64 (one column group per thread).
 override COLS: u32 = 128u;
-// Workgroup array of W: 32 k-steps by COLS/4 column quads.
-override WT: u32 = 1024u;
 
 struct Params {
   m: u32,
@@ -62,7 +60,7 @@ fn scale(block: u32) -> f32 {
 // The [ROWS][32] tile of a as [row][k quad], rows padded to 9 quads against bank conflicts; the
 // [32][COLS] tile of W as [k][column quad].
 var<workgroup> at: array<vec4<f32>, 576>;
-var<workgroup> wt: array<vec4<f32>, WT>;
+var<workgroup> wt: array<vec4<f32>, COLS * 8u>;
 
 // GELU with erf as ggml-metal computes it: `erf_approx` (Abramowitz–Stegun 7.1.26) in
 // ggml/src/ggml-metal/kernels/common.h, `0.5·x·(1 + erf(x/√2))` in unary.metal.
