@@ -78,9 +78,24 @@ fn attend(
   var x = -3.0e38;
   if (lid < n) {
     var acc = 0.0;
-    for (var i = 0u; i < pairs; i++) {
-      let k = unpack2x16float(at_kv[k0 + i * p.cols + j0 + lid]);
+    var i = 0u;
+    var at = k0 + j0 + lid;
+    for (; i + 4u <= pairs; i += 4u) {
+      let q0 = q[i];
+      let q1 = q[i + 1u];
+      let q2 = q[i + 2u];
+      let q3 = q[i + 3u];
+      let k0v = unpack2x16float(at_kv[at]);
+      let k1v = unpack2x16float(at_kv[at + p.cols]);
+      let k2v = unpack2x16float(at_kv[at + 2u * p.cols]);
+      let k3v = unpack2x16float(at_kv[at + 3u * p.cols]);
+      acc += dot(q0, k0v) + dot(q1, k1v) + dot(q2, k2v) + dot(q3, k3v);
+      at += 4u * p.cols;
+    }
+    for (; i < pairs; i++) {
+      let k = unpack2x16float(at_kv[at]);
       acc += dot(q[i], k);
+      at += p.cols;
     }
     x = acc * p.scale;
   }
@@ -97,8 +112,24 @@ fn attend(
   let g = lid / pairs;
   var o = vec2(0.0);
   if (g < groups) {
-    for (var j = g; j < n; j += groups) {
-      o += s[j] * unpack2x16float(at_kv[v0 + (j0 + j) * v_stride + c]);
+    var j = g;
+    var va = v0 + (j0 + j) * v_stride + c;
+    let step = groups * v_stride;
+    for (; j + 3u * groups < n; j += 4u * groups) {
+      let s0 = s[j];
+      let s1 = s[j + groups];
+      let s2 = s[j + 2u * groups];
+      let s3 = s[j + 3u * groups];
+      let v0b = unpack2x16float(at_kv[va]);
+      let v1b = unpack2x16float(at_kv[va + step]);
+      let v2b = unpack2x16float(at_kv[va + 2u * step]);
+      let v3b = unpack2x16float(at_kv[va + 3u * step]);
+      o += s0 * v0b + s1 * v1b + s2 * v2b + s3 * v3b;
+      va += 4u * step;
+    }
+    for (; j < n; j += groups) {
+      o += s[j] * unpack2x16float(at_kv[va]);
+      va += step;
     }
   }
   rv[lid] = o;

@@ -530,6 +530,14 @@ two numbers (A/B/A, warm median unless stated), kept or rejected and why.
 
 ### Attention
 
+- 2026-11-30, Moonshine Base and Whisper Turbo decoders, AMD Radeon 760M (RADV PHOENIX, Wave64):
+  unrolled 4x the `at_kv` K-dot and V-accumulation loops in `decode.wgsl:attend` to overlap
+  global loads instead of stalling on `vmcnt(0)` per step. `wavo bench -n 10` A/B/A on Moonshine
+  Base `dots` (`--device 760M`, `232.4 / 227.4 / 232.9`, min `231.2 / 226.1 / 231.3`, −2.2%) ms,
+  matching transcripts byte-for-byte. Factoring `q4k_dm` (`s.x`/`s.y`) in `gemm.wgsl:dot8`
+  (`gemv`) did not improve Whisper Turbo Q4_K_M (`1.898–1.905 -> 1.911–1.950 ms` in `--profile`)
+  and was rejected. Kept.
+
 - 2026-11-30, Whisper, GigaAM, Moonshine, AMD Radeon 760M (RADV PHOENIX, Wave64): replaced
   `flash_f16.wgsl`'s per-key conditional `sc` loads and second `sc` read in the softmax loop with
   branchless `vec4<f32>` LDS loads into `sv: array<vec4<f32>, KEYS / 4>`, `select` masking by
