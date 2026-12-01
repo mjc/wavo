@@ -542,8 +542,8 @@ impl Portable {
 }
 
 /// The fast GEMMs (per weight type 4F- and 8F-row tiles), LayerNorm, flash attention and relative
-/// attention, before their probes. With F = 16 only the GEMM and flash attention (its own kernel on
-/// f16 operands): relative attention needs 8×8 F32 matrices, and on an RTX 4060 the fast LayerNorm
+/// attention, before their probes. With F = 16 only the GEMM, flash attention, and relative
+/// attention (`relative_f16.wgsl` on packed f16 tiles) compile: on an RTX 4060 the fast LayerNorm
 /// was slower.
 type FastPipelines = (Vec<Pipeline>, [Option<Pipeline>; 3]);
 
@@ -1445,19 +1445,19 @@ impl Gpu {
     self.fast.gemm.as_ref()?;
     let short = 4 * self.fast.size;
     let (cols, m8, m4) = (n.div_ceil(2 * short), m.div_ceil(2 * short), m.div_ceil(short));
-    if self.info.kind == DeviceKind::IntegratedGpu && short == 64 {
-      if cols * m4 < 8 {
-        return None;
-      }
-      return Some(if m8 * cols >= 16 && m8 * 4 <= m4 * 3 { 2 * short } else { short });
-    }
-    // Tiles 128 wide (F = 16) in fewer than 16 workgroups ran slower than the portable 64×64 ones
-    // on an RTX 4060: GigaAM's 768-wide layers at 113 rows, 12 workgroups, by 1.5×.
-    if short == 64 && cols * m4 < 16 {
+    let (min_wgs, row_wgs, row_num, row_den) =
+      if self.info.kind == DeviceKind::IntegratedGpu && short == 64 {
+        (8, 16, 4, 3)
+      } else {
+        // Tiles 128 wide (F = 16) in fewer than 16 workgroups ran slower than the portable 64×64
+        // ones on an RTX 4060: GigaAM's 768-wide layers at 113 rows, 12 workgroups, by 1.5×.
+        (16, 64, 20, 11)
+      };
+    if short == 64 && cols * m4 < min_wgs {
       return None;
     }
     // 8F-row tiles unless they leave few workgroups or pad more rows than 4F-row ones.
-    Some(if m8 * cols >= 64 && m8 * 20 <= m4 * 11 { 2 * short } else { short })
+    Some(if m8 * cols >= row_wgs && m8 * row_num <= m4 * row_den { 2 * short } else { short })
   }
 
   fn flash(&self, head_dim: usize, relative: bool) -> Option<&Pipeline> {

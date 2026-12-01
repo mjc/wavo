@@ -440,6 +440,13 @@ fn flush2(m0: u32, n0: u32, q: u32, half: u32, lane: u32) {
   workgroupBarrier();
 }
 
+// Stores two F×F output blocks into `ct` and flushes that row pair through the epilogue.
+fn flush_pair(c0: CM, c1: CM, o: u32, m0: u32, n0: u32, q: u32, half: u32, lane: u32) {
+  coopStoreT(c0, &ct[o], 4u * F);
+  coopStoreT(c1, &ct[o + F], 4u * F);
+  flush2(m0, n0, q, half, lane);
+}
+
 // Schedule two row tiles that read the same weight tile next to each other. Keep the usual order
 // for narrow GEMMs and leave a final unpaired row of tiles in place.
 fn tile_origin(wg: vec3<u32>) -> vec2<u32> {
@@ -568,33 +575,17 @@ fn gemm(
     workgroupBarrier();
   }
   let o = (sg / 2u) * 4u * ff + (sg % 2u) * 2u * F;
-  coopStoreT(c00, &ct[o], 4u * F);
-  coopStoreT(c01, &ct[o + F], 4u * F);
-  flush2(m0, n0, 0u, 0u, lane);
-  coopStoreT(c02, &ct[o], 4u * F);
-  coopStoreT(c03, &ct[o + F], 4u * F);
-  flush2(m0, n0, 0u, 2u, lane);
-  coopStoreT(c10, &ct[o], 4u * F);
-  coopStoreT(c11, &ct[o + F], 4u * F);
-  flush2(m0, n0, 1u, 0u, lane);
-  coopStoreT(c12, &ct[o], 4u * F);
-  coopStoreT(c13, &ct[o + F], 4u * F);
-  flush2(m0, n0, 1u, 2u, lane);
+  flush_pair(c00, c01, o, m0, n0, 0u, 0u, lane);
+  flush_pair(c02, c03, o, m0, n0, 0u, 2u, lane);
+  flush_pair(c10, c11, o, m0, n0, 1u, 0u, lane);
+  flush_pair(c12, c13, o, m0, n0, 1u, 2u, lane);
   if (ROWS == 4u * F) {
     return;
   }
-  coopStoreT(c20, &ct[o], 4u * F);
-  coopStoreT(c21, &ct[o + F], 4u * F);
-  flush2(m0, n0, 2u, 0u, lane);
-  coopStoreT(c22, &ct[o], 4u * F);
-  coopStoreT(c23, &ct[o + F], 4u * F);
-  flush2(m0, n0, 2u, 2u, lane);
-  coopStoreT(c30, &ct[o], 4u * F);
-  coopStoreT(c31, &ct[o + F], 4u * F);
-  flush2(m0, n0, 3u, 0u, lane);
-  coopStoreT(c32, &ct[o], 4u * F);
-  coopStoreT(c33, &ct[o + F], 4u * F);
-  flush2(m0, n0, 3u, 2u, lane);
+  flush_pair(c20, c21, o, m0, n0, 2u, 0u, lane);
+  flush_pair(c22, c23, o, m0, n0, 2u, 2u, lane);
+  flush_pair(c30, c31, o, m0, n0, 3u, 0u, lane);
+  flush_pair(c32, c33, o, m0, n0, 3u, 2u, lane);
 }
 
 @compute @workgroup_size(WG)
@@ -690,31 +681,15 @@ fn gemm_f16(
     workgroupBarrier();
   }
   let o = (sg / 2u) * 4u * ff + (sg % 2u) * 2u * F;
-  coopStoreT(c00, &ct[o], 4u * F);
-  coopStoreT(c01, &ct[o + F], 4u * F);
-  flush2(m0, n0, 0u, 0u, lane);
-  coopStoreT(c02, &ct[o], 4u * F);
-  coopStoreT(c03, &ct[o + F], 4u * F);
-  flush2(m0, n0, 0u, 2u, lane);
-  coopStoreT(c10, &ct[o], 4u * F);
-  coopStoreT(c11, &ct[o + F], 4u * F);
-  flush2(m0, n0, 1u, 0u, lane);
-  coopStoreT(c12, &ct[o], 4u * F);
-  coopStoreT(c13, &ct[o + F], 4u * F);
-  flush2(m0, n0, 1u, 2u, lane);
+  flush_pair(c00, c01, o, m0, n0, 0u, 0u, lane);
+  flush_pair(c02, c03, o, m0, n0, 0u, 2u, lane);
+  flush_pair(c10, c11, o, m0, n0, 1u, 0u, lane);
+  flush_pair(c12, c13, o, m0, n0, 1u, 2u, lane);
   if (ROWS == 4u * F) {
     return;
   }
-  coopStoreT(c20, &ct[o], 4u * F);
-  coopStoreT(c21, &ct[o + F], 4u * F);
-  flush2(m0, n0, 2u, 0u, lane);
-  coopStoreT(c22, &ct[o], 4u * F);
-  coopStoreT(c23, &ct[o + F], 4u * F);
-  flush2(m0, n0, 2u, 2u, lane);
-  coopStoreT(c30, &ct[o], 4u * F);
-  coopStoreT(c31, &ct[o + F], 4u * F);
-  flush2(m0, n0, 3u, 0u, lane);
-  coopStoreT(c32, &ct[o], 4u * F);
-  coopStoreT(c33, &ct[o + F], 4u * F);
-  flush2(m0, n0, 3u, 2u, lane);
+  flush_pair(c20, c21, o, m0, n0, 2u, 0u, lane);
+  flush_pair(c22, c23, o, m0, n0, 2u, 2u, lane);
+  flush_pair(c30, c31, o, m0, n0, 3u, 0u, lane);
+  flush_pair(c32, c33, o, m0, n0, 3u, 2u, lane);
 }
