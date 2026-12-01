@@ -9,34 +9,282 @@ use super::gemm::{NR, panels, product};
 use super::{dot, par_each};
 use crate::gpu::pos_rows;
 
-/// e^x as Cephes' `expf` computes it (relative error ~1e-7) without branches or calls, so loops
-/// of it vectorize: x clamped to the normal range, n = round(x·log₂e) by adding 1.5·2²³, the
-/// remainder by a polynomial, 2ⁿ from the exponent bits.
-#[inline]
-pub fn exp(x: f32) -> f32 {
-  const MAGIC: f32 = 12582912.0;
-  let x = x.clamp(-87.0, 88.0);
-  let t = x * std::f32::consts::LOG2_E + MAGIC;
-  let n = t - MAGIC;
-  let r = x - n * 0.693_359_4 + n * 2.121_944_4e-4;
-  let p = 1.987_569_1e-4 * r + 1.398_199_9e-3;
-  let p = ((((p * r + 8.333_452e-3) * r + 4.166_579_6e-2) * r + 0.166_666_65) * r + 0.5) * r * r;
-  let scale = f32::from_bits(((t.to_bits() as i32 - 0x4B40_0000 + 127) << 23) as u32);
-  (p + r + 1.0) * scale
+/// Fused multiply-add when hardware FMA is available (`aarch64` or `+fma`), else `a * b + c`
+/// so baseline `x86_64` autovectorizes to SSE2 instead of calling scalar `fmaf@PLT`.
+#[inline(always)]
+pub(crate) fn fma(a: f32, b: f32, c: f32) -> f32 {
+  #[cfg(any(target_arch = "aarch64", target_feature = "fma"))]
+  {
+    a.mul_add(b, c)
+  }
+  #[cfg(not(any(target_arch = "aarch64", target_feature = "fma")))]
+  {
+    a * b + c
+  }
 }
 
-#[inline]
+/// `f64` companion to [`fma`], avoiding scalar `fma@PLT` on baseline `x86_64`.
+#[inline(always)]
+pub(crate) fn fma64(a: f64, b: f64, c: f64) -> f64 {
+  #[cfg(any(target_arch = "aarch64", target_feature = "fma"))]
+  {
+    a.mul_add(b, c)
+  }
+  #[cfg(not(any(target_arch = "aarch64", target_feature = "fma")))]
+  {
+    a * b + c
+  }
+}
+
+/// `ln(x)` for positive normal `x` (`>= 1e-10`) as Cephes' `logf` computes it (error <= 2 ULP),
+/// without branches or calls so loops of it autovectorize to NEON / SSE2 / AVX2. Uses Estrin's
+/// scheme to halve the dependency chain depth.
+#[inline(always)]
+pub fn ln(x: f32) -> f32 {
+  const SQRT_HALF: u32 = 0x3f35_04f3;
+  let bits = x.to_bits().wrapping_sub(SQRT_HALF);
+  let e = (bits as i32 >> 23) as f32;
+  let m = f32::from_bits((bits & 0x007f_ffff) + SQRT_HALF);
+  let f = m - 1.0;
+  let f2 = f * f;
+  let f4 = f2 * f2;
+  let p01 = fma(-2.499_999_4e-1, f, 3.333_333e-1);
+  let p23 = fma(-1.666_805_7e-1, f, 2.000_071_5e-1);
+  let p45 = fma(-1.242_014_1e-1, f, 1.424_932_3e-1);
+  let p67 = fma(-1.151_461e-1, f, 1.167_699_9e-1);
+  let p03 = fma(p23, f2, p01);
+  let p47 = fma(p67, f2, p45);
+  let p48 = fma(7.037_683_6e-2, f4, p47);
+  let p = fma(p48, f4, p03);
+  let poly = fma(p * f, f2, fma(-0.5, f2, f));
+  fma(e, 0.693_359_4, fma(e, -2.121_944_4e-4, poly))
+}
+
+#[inline(always)]
+fn map_chunks16_inplace(xs: &mut [f32], mut f: impl FnMut(f32) -> f32) {
+  let (chunks, tail) = xs.as_chunks_mut::<16>();
+  for c in chunks {
+    for v in c.iter_mut() {
+      *v = f(*v);
+    }
+  }
+  for v in tail {
+    *v = f(*v);
+  }
+}
+
+/// Applies `ln(x.clamp(lo, hi))` in place in 16-wide chunks so NEON constants stay in registers.
+#[inline(never)]
+pub fn ln_clamp_inplace(xs: &mut [f32], lo: f32, hi: f32) {
+  map_chunks16_inplace(xs, |v| {
+    let x = if v < lo {
+      lo
+    } else if v > hi {
+      hi
+    } else {
+      v
+    };
+    ln(x)
+  });
+}
+
+/// Applies `ln(x + eps)` in place in 16-wide chunks so NEON constants stay in registers.
+#[inline(never)]
+pub fn ln_add_inplace(xs: &mut [f32], eps: f32) {
+  map_chunks16_inplace(xs, |v| ln(v + eps));
+}
+
+/// Applies `log10(max(x, floor))` in place in 16-wide chunks so NEON constants stay in registers.
+#[inline(never)]
+pub fn log10_floor_inplace(xs: &mut [f32], floor: f32) {
+  map_chunks16_inplace(xs, |v| {
+    let x = if v < floor { floor } else { v };
+    ln(x) * std::f32::consts::LOG10_E
+  });
+}
+
+/// Compacts dense `[mels][bins]` mel filterbank weights into concatenated nonzero weight spans
+/// `(first_bin, len)`, converting weights to `T` (`f32` or `f64`).
+pub fn compact_mel_filters<T: From<f32>>(
+  filters: &[f32],
+  bins: usize,
+) -> (Vec<T>, Vec<(u16, u16)>) {
+  let mut weights = Vec::new();
+  let mut spans = Vec::with_capacity(filters.len() / bins);
+  for f in filters.chunks_exact(bins) {
+    if let (Some(lo), Some(hi)) =
+      (f.iter().position(|&w| w != 0.0), f.iter().rposition(|&w| w != 0.0))
+    {
+      let len = hi + 1 - lo;
+      weights.extend(f[lo..lo + len].iter().map(|&w| T::from(w)));
+      spans.push((lo as u16, len as u16));
+    } else {
+      spans.push((0, 0));
+    }
+  }
+  (weights, spans)
+}
+
+/// Dispatches `[frames][mels]` frame batches across up to 4 performance-core threads in multiples
+/// of 8 frames when `out.len() / mels >= par_min_frames`, otherwise runs inline.
+pub fn par_frame_chunks(
+  out: &mut [f32],
+  mels: usize,
+  frame0: usize,
+  par_min_frames: usize,
+  f: impl Fn(usize, &mut [f32]) + Sync,
+) {
+  let frames = out.len() / mels;
+  if frames == 0 {
+    return;
+  }
+  if frames >= par_min_frames {
+    let n_threads = super::p_cores().clamp(1, 4);
+    let per_frames = frames.div_ceil(n_threads).next_multiple_of(8);
+    let per = per_frames * mels;
+    let chunks: Vec<(usize, &mut [f32])> =
+      out.chunks_mut(per).enumerate().map(|(i, s)| (frame0 + i * per_frames, s)).collect();
+    par_each(chunks.into_iter(), || (), |_, (f0, slice)| f(f0, slice));
+  } else {
+    f(frame0, out);
+  }
+}
+
+pub(crate) trait MelFloat: Copy {
+  const ZERO: Self;
+  fn fma(a: Self, b: Self, c: Self) -> Self;
+  fn to_f32(self) -> f32;
+}
+
+impl MelFloat for f32 {
+  const ZERO: Self = 0.0;
+
+  #[inline(always)]
+  fn fma(a: Self, b: Self, c: Self) -> Self {
+    fma(a, b, c)
+  }
+
+  #[inline(always)]
+  fn to_f32(self) -> f32 {
+    self
+  }
+}
+
+impl MelFloat for f64 {
+  const ZERO: Self = 0.0;
+
+  #[inline(always)]
+  fn fma(a: Self, b: Self, c: Self) -> Self {
+    fma64(a, b, c)
+  }
+
+  #[inline(always)]
+  fn to_f32(self) -> f32 {
+    self as f32
+  }
+}
+
+#[inline(always)]
+fn mel_dot8<T: MelFloat>(ws: &[T], power_span: &[[T; 8]]) -> [T; 8] {
+  let mut acc = [T::ZERO; 8];
+  for (&w, p) in ws.iter().zip(power_span) {
+    for (a, &p) in acc.iter_mut().zip(p) {
+      *a = T::fma(w, p, *a);
+    }
+  }
+  acc
+}
+
+/// Applies compact sparse mel filterbank (`weights`, `spans`) to eight power spectra
+/// `power[bin][frame]` into `chunk` (`count` rows of `spans.len()` floats, `1..=8`), keeping
+/// exact bin-order FMA per filter and 4×8 block transposes for contiguous stores.
+pub fn mel_filter8<T: MelFloat>(
+  weights: &[T],
+  spans: &[(u16, u16)],
+  power: &[[T; 8]],
+  chunk: &mut [f32],
+  count: usize,
+) {
+  let mels = spans.len();
+  debug_assert!(chunk.len() == count * mels && (1..=8).contains(&count));
+
+  let mut off = 0usize;
+  if count == 8 {
+    let mut it = chunk.chunks_exact_mut(mels);
+    let rows: [&mut [f32]; 8] = std::array::from_fn(|_| it.next().unwrap());
+    let (spans4, spans_tail) = spans.as_chunks::<4>();
+    let mut parts = rows.map(|r| r.as_chunks_mut::<4>());
+    for (idx, sp) in spans4.iter().enumerate() {
+      let mut blk = [[0f32; 8]; 4];
+      for (slot, &(lo, len)) in blk.iter_mut().zip(sp) {
+        let (lo, len) = (lo as usize, len as usize);
+        let ws = &weights[off..off + len];
+        off += len;
+        let e = mel_dot8(ws, &power[lo..lo + len]);
+        for (dst, v) in slot.iter_mut().zip(e) {
+          *dst = v.to_f32();
+        }
+      }
+      for (l, (d, _)) in parts.iter_mut().enumerate() {
+        d[idx] = [blk[0][l], blk[1][l], blk[2][l], blk[3][l]];
+      }
+    }
+    for (m, &(lo, len)) in spans_tail.iter().enumerate() {
+      let (lo, len) = (lo as usize, len as usize);
+      let ws = &weights[off..off + len];
+      off += len;
+      let e = mel_dot8(ws, &power[lo..lo + len]);
+      for (l, (_, t)) in parts.iter_mut().enumerate() {
+        t[m] = e[l].to_f32();
+      }
+    }
+  } else {
+    for (m, &(lo, len)) in spans.iter().enumerate() {
+      let (lo, len) = (lo as usize, len as usize);
+      let ws = &weights[off..off + len];
+      off += len;
+      let e = mel_dot8(ws, &power[lo..lo + len]);
+      for (l, row) in chunk.chunks_exact_mut(mels).enumerate() {
+        row[m] = e[l].to_f32();
+      }
+    }
+  }
+}
+
+/// e^x as Cephes' `expf` computes it (relative error ~1e-7) without branches or calls, using
+/// Estrin's scheme so loops autovectorize cleanly on NEON and SSE2/AVX2.
+#[inline(always)]
+pub fn exp(x: f32) -> f32 {
+  const MAGIC: f32 = 12_582_912.0;
+  let x = x.clamp(-87.0, 88.0);
+  let t = fma(x, std::f32::consts::LOG2_E, MAGIC);
+  let n = t - MAGIC;
+  let r = fma(n, 2.121_944_4e-4, fma(n, -0.693_359_4, x));
+  let r2 = r * r;
+  let p01 = fma(0.166_666_65, r, 0.5);
+  let p23 = fma(8.333_452e-3, r, 4.166_579_6e-2);
+  let p45 = fma(1.987_569_1e-4, r, 1.398_199_9e-3);
+  let p = fma(fma(fma(p45, r2, p23), r2, p01), r2, r) + 1.0;
+  let scale = f32::from_bits(((t.to_bits() as i32 - 0x4B40_0000 + 127) << 23) as u32);
+  p * scale
+}
+
+#[inline(always)]
 pub fn silu(x: f32) -> f32 {
   x / (1.0 + exp(-x))
 }
 
 /// GELU with erf as the GPU's `gelu` computes it: Abramowitz–Stegun 7.1.26, as ggml-metal.
-#[inline]
+#[inline(always)]
 pub fn gelu(x: f32) -> f32 {
   let z = (std::f32::consts::FRAC_1_SQRT_2 * x).abs();
-  let t = 1.0 / (1.0 + 0.327_591_1 * z);
-  let p = (((1.061_405_4 * t - 1.453_152) * t + 1.421_413_8) * t - 0.284_496_74) * t + 0.254_829_6;
-  0.5 * x * (1.0 + x.signum() * (1.0 - p * t * exp(-z * z)))
+  let t = 1.0 / fma(0.327_591_1, z, 1.0);
+  let t2 = t * t;
+  let p01 = fma(-0.284_496_74, t, 0.254_829_6);
+  let p23 = fma(-1.453_152, t, 1.421_413_8);
+  let p = fma(fma(1.061_405_4, t2, p23), t2, p01);
+  let s = 1.0f32.copysign(x);
+  0.5 * x * (1.0 + s * (1.0 - p * t * exp(-z * z)))
 }
 
 /// Rows per job for `rows` rows: about four jobs per thread.
@@ -44,22 +292,48 @@ fn chunk(rows: usize) -> usize {
   rows.div_ceil(4 * super::threads()).max(1)
 }
 
-/// Mean and 1/√(variance + 1e-5) of a row.
-fn moments(x: &[f32]) -> (f32, f32) {
-  let n = x.len() as f32;
-  let mean = sum(x.iter().copied()) / n;
-  let var = sum(x.iter().map(|v| (v - mean) * (v - mean))) / n;
-  (mean, 1.0 / (var + 1e-5).sqrt())
+/// Pairwise reduction of 16 lanes in 4-float vectors so LLVM emits full 128-bit
+/// `fadd.4s`/`fmla.4s`.
+#[inline]
+fn reduce16(acc: [f32; 16]) -> f32 {
+  let mut s = [0.0f32; 4];
+  for i in 0..4 {
+    s[i] = (acc[i] + acc[i + 4]) + (acc[i + 8] + acc[i + 12]);
+  }
+  s[0] + s[1] + s[2] + s[3]
 }
 
-/// A sum in 8 lanes, which vectorizes.
-fn sum(v: impl Iterator<Item = f32>) -> f32 {
-  let mut acc = [0.0; 8];
-  for (i, v) in v.enumerate() {
-    acc[i % 8] += v;
+/// Mean and 1/√(variance + 1e-5) of a row, vectorized in 16-float chunks.
+fn moments(x: &[f32]) -> (f32, f32) {
+  let n = x.len() as f32;
+  let mean = sum_slice(x) / n;
+  let (chunks, tail) = x.as_chunks::<16>();
+  let mut acc = [0.0f32; 16];
+  for c in chunks {
+    for (s, &v) in acc.iter_mut().zip(c) {
+      let d = v - mean;
+      *s = fma(d, d, *s);
+    }
   }
+  let mut var = reduce16(acc);
+  for &v in tail {
+    let d = v - mean;
+    var = fma(d, d, var);
+  }
+  (mean, 1.0 / (var / n + 1e-5).sqrt())
+}
 
-  acc.iter().sum()
+/// A sum of a slice in 16 lanes (four NEON vectors), which autovectorizes cleanly.
+#[inline]
+fn sum_slice(x: &[f32]) -> f32 {
+  let (chunks, tail) = x.as_chunks::<16>();
+  let mut acc = [0.0f32; 16];
+  for c in chunks {
+    for (s, &v) in acc.iter_mut().zip(c) {
+      *s += v;
+    }
+  }
+  reduce16(acc) + tail.iter().sum::<f32>()
 }
 
 /// LayerNorm (eps 1e-5) of the rows of `x` into `y`, both `[rows][w.len()]`; with `rope` (a table
@@ -114,6 +388,38 @@ pub fn layer_norm(
 pub fn im2col(x: &[f32], t: usize, ch: usize, [kernel, stride, pad]: [usize; 3]) -> Vec<f32> {
   let rows = (t + 2 * pad - kernel) / stride + 1;
   let mut col = vec![0.0; rows * ch * kernel];
+  if ch == 1 && pad == 0 {
+    for (i, dst) in col.chunks_exact_mut(kernel).enumerate() {
+      dst.copy_from_slice(&x[stride * i..][..kernel]);
+    }
+    return col;
+  }
+  if kernel == 3 {
+    for (i, col) in col.chunks_exact_mut(ch * 3).enumerate() {
+      let s0 = stride * i;
+      if s0 >= pad && s0 - pad + 3 <= t {
+        let base = (s0 - pad) * ch;
+        let (r0, r1, r2) =
+          (&x[base..base + ch], &x[base + ch..base + 2 * ch], &x[base + 2 * ch..base + 3 * ch]);
+        for (dst, ((&a, &b), &c)) in
+          col.as_chunks_mut::<3>().0.iter_mut().zip(r0.iter().zip(r1).zip(r2))
+        {
+          *dst = [a, b, c];
+        }
+      } else {
+        for k in 0..3 {
+          let s = s0 + k;
+          if s < pad || s - pad >= t {
+            continue;
+          }
+          for (dst, &v) in col.as_chunks_mut::<3>().0.iter_mut().zip(&x[(s - pad) * ch..][..ch]) {
+            dst[k] = v;
+          }
+        }
+      }
+    }
+    return col;
+  }
   for (i, col) in col.chunks_exact_mut(ch * kernel).enumerate() {
     for k in 0..kernel {
       let s = stride * i + k;
@@ -168,7 +474,7 @@ pub fn conv_glu(
           // Source frame plus the padding.
           let Some(src) = (i + k).checked_sub(kernel / 2).filter(|&s| s < t) else { continue };
           for ((a, w), x) in acc.iter_mut().zip(taps).zip(&h[src * 2 * ch..][..ch]) {
-            *a += w * x;
+            *a = fma(*w, *x, *a);
           }
         }
 
@@ -272,16 +578,60 @@ pub fn relative_attention(
   gather(&outs, o, hd, hd);
 }
 
+/// Branchless maximum of finite `x` in 16-wide chunks (returns `f32::NEG_INFINITY` if empty).
+#[inline]
+pub fn max_slice(x: &[f32]) -> f32 {
+  let mut acc = [f32::NEG_INFINITY; 16];
+  let (chunks, tail) = x.as_chunks::<16>();
+  for c in chunks {
+    for (m, &v) in acc.iter_mut().zip(c) {
+      if v > *m {
+        *m = v;
+      }
+    }
+  }
+  let mut max = acc.into_iter().fold(f32::NEG_INFINITY, |a, b| if b > a { b } else { a });
+  for &v in tail {
+    if v > max {
+      max = v;
+    }
+  }
+  max
+}
+
+/// Replaces each element `x` with `exp((x - bias) * scale)` in 16-wide chunks and returns the sum.
+#[inline(always)]
+fn exp_sum_inplace(xs: &mut [f32], bias: f32, scale: f32) -> f32 {
+  let (chunks, tail) = xs.as_chunks_mut::<16>();
+  let mut sum16 = [0.0f32; 16];
+  for c in chunks {
+    for (s, x) in sum16.iter_mut().zip(c.iter_mut()) {
+      let e = exp((*x - bias) * scale);
+      *x = e;
+      *s += e;
+    }
+  }
+  let mut total = reduce16(sum16);
+  for x in tail {
+    let e = exp((*x - bias) * scale);
+    *x = e;
+    total += e;
+  }
+  total
+}
+
 /// Softmax of `scores` × `scale` over the first `t` of each of `m` rows; the rest of a row is
 /// zeroed.
+#[inline(never)]
 fn softmax(scores: &mut [f32], m: usize, t: usize, scale: f32) {
   let tp = t.next_multiple_of(NR);
   for row in scores.chunks_exact_mut(tp).take(m) {
     let (row, pad) = row.split_at_mut(t);
-    let max = row.iter().fold(f32::NEG_INFINITY, |m, &x| m.max(x)) * scale;
-    row.iter_mut().for_each(|x| *x = exp(*x * scale - max));
-    let inv = 1.0 / sum(row.iter().copied());
-    row.iter_mut().for_each(|x| *x *= inv);
+    let max = max_slice(row);
+    let inv = 1.0 / exp_sum_inplace(row, max, scale);
+    for x in row {
+      *x *= inv;
+    }
     pad.fill(0.0);
   }
 }
@@ -322,15 +672,18 @@ pub fn attend(q: &[f32], kv: &[f32], cols: usize, n: usize, o: &mut [f32], heads
           *s = dot(qh, k) * scale;
         }
 
-        let max = s.iter().fold(f32::NEG_INFINITY, |m, &x| m.max(x));
-        s.iter_mut().for_each(|x| *x = exp(*x - max));
-        let inv = 1.0 / sum(s.iter().copied());
+        let max = max_slice(s);
+        let inv = 1.0 / exp_sum_inplace(s, max, 1.0);
         o.fill(0.0);
-        for (s, v) in s.iter().zip(v.chunks_exact(hd)) {
-          o.iter_mut().zip(v).for_each(|(o, v)| *o += s * v);
+        for (&s, v) in s.iter().zip(v.chunks_exact(hd)) {
+          for (o, &v) in o.iter_mut().zip(v) {
+            *o = fma(s, v, *o);
+          }
         }
 
-        o.iter_mut().for_each(|o| *o *= inv);
+        for o in o.iter_mut() {
+          *o *= inv;
+        }
       }
     },
   );
@@ -341,14 +694,22 @@ pub fn attend(q: &[f32], kv: &[f32], cols: usize, n: usize, o: &mut [f32], heads
 /// pairs (2i, 2i + 1) for 2i < `rot` rotate, or with `neox` (i, i + rot / 2), as the GPU's `rope`.
 pub fn rope(qkv: &mut [f32], table: &[f32], [heads, hd, rot]: [usize; 3], neox: bool) {
   let half = rot / 2;
-  let (pair, step) = if neox { (half, 1) } else { (1, 2) };
   for (row, t) in qkv.chunks_exact_mut(3 * heads * hd).zip(table.chunks_exact(rot)) {
     let (cos, sin) = t.split_at(half);
     for head in row[..2 * heads * hd].chunks_exact_mut(hd) {
-      for i in 0..half {
-        let (a, b) = (head[step * i], head[step * i + pair]);
-        head[step * i] = a * cos[i] - b * sin[i];
-        head[step * i + pair] = a * sin[i] + b * cos[i];
+      if neox {
+        let (lo, hi) = head[..rot].split_at_mut(half);
+        for (((a, b), &c), &s) in lo.iter_mut().zip(hi.iter_mut()).zip(cos).zip(sin) {
+          let (x, y) = (*a, *b);
+          *a = x * c - y * s;
+          *b = x * s + y * c;
+        }
+      } else {
+        for ((pair, &c), &s) in head[..rot].as_chunks_mut::<2>().0.iter_mut().zip(cos).zip(sin) {
+          let (x, y) = (pair[0], pair[1]);
+          pair[0] = x * c - y * s;
+          pair[1] = x * s + y * c;
+        }
       }
     }
   }
@@ -358,9 +719,33 @@ pub fn rope(qkv: &mut [f32], table: &[f32], [heads, hd, rot]: [usize; 3], neox: 
 /// `eps`), then times `w` and plus `b` per channel. The moments are summed in f64.
 pub fn group_norm(x: &mut [f32], (w, b): (&[f32], &[f32]), eps: f32) {
   let n = x.len() as f64;
-  let mean = x.iter().map(|&v| v as f64).sum::<f64>() / n;
-  let var = x.iter().map(|&v| (v as f64 - mean).powi(2)).sum::<f64>() / n;
-  let (mean, rstd) = (mean as f32, 1.0 / (var as f32 + eps).sqrt());
+  let (chunks, tail) = x.as_chunks::<8>();
+  let mut sum8 = [0.0f64; 8];
+  for c in chunks {
+    for (s, &v) in sum8.iter_mut().zip(c) {
+      *s += v as f64;
+    }
+  }
+  let mut sum =
+    ((sum8[0] + sum8[4]) + (sum8[2] + sum8[6])) + ((sum8[1] + sum8[5]) + (sum8[3] + sum8[7]));
+  for &v in tail {
+    sum += v as f64;
+  }
+  let mean = sum / n;
+  let mut var8 = [0.0f64; 8];
+  for c in chunks {
+    for (s, &v) in var8.iter_mut().zip(c) {
+      let d = v as f64 - mean;
+      *s = fma64(d, d, *s);
+    }
+  }
+  let mut var =
+    ((var8[0] + var8[4]) + (var8[2] + var8[6])) + ((var8[1] + var8[5]) + (var8[3] + var8[7]));
+  for &v in tail {
+    let d = v as f64 - mean;
+    var = fma64(d, d, var);
+  }
+  let (mean, rstd) = (mean as f32, 1.0 / ((var / n) as f32 + eps).sqrt());
   for row in x.chunks_exact_mut(w.len()) {
     for ((x, w), b) in row.iter_mut().zip(w).zip(b) {
       *x = (*x - mean) * rstd * w + b;
