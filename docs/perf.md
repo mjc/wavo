@@ -346,6 +346,13 @@ two numbers (A/B/A, warm median unless stated), kept or rejected and why.
 
 ### Attention
 
+- 2026-11-30, Moonshine Base decoder, AMD Radeon 760M (RADV PHOENIX, Wave64): reduce the
+  per-subgroup partial values in `subgroup.wgsl` (`reduce` / `reduce_at`) using `subgroupAdd` /
+  `subgroupMax` when `count <= width` instead of a serialized shared-memory read loop. On top of
+  `decode.wgsl:attend` loop unrolling (`--device 760M`, `wavo bench -n 10` A/B/C/A on Moonshine
+  Base `dots`), warm median improved from `227.4` (min `226.1`) to `226.4` (min `225.5`) ms vs
+  `232.4 / 232.9` ms baseline, matching transcripts byte-for-byte. Kept.
+
 - 2026-10-12, Parakeet V2 and V3, portable flash attention with relative positions (head_dim ≤
   128, a multiple of 4) instead of the scores, softmax and values kernels: the flash kernel's
   layout (32 queries × 32 keys, 128 threads, each on 2 queries × 4 keys), with q + u, q + v, k and
