@@ -375,6 +375,14 @@ fn stage_w(n0: u32, k0: u32, i: u32) {
   put_w4(r, kk, v);
 }
 
+fn put_wf16_4(r: u32, kk: u32, v: vec4<f16>) {
+  let t = AT + (kk / F * 8u + r / F) * F * TF + kk % F * TF + r % F;
+  tile[t] = v.x;
+  tile[t + TF] = v.y;
+  tile[t + 2u * TF] = v.z;
+  tile[t + 3u * TF] = v.w;
+}
+
 // Stages F16 W[n0 + i / (KS / 4)][k0 + i % (KS / 4) · 4 ..+4] directly as f16.
 fn stage_w_f16(n0: u32, k0: u32, i: u32) {
   let r = i / (KS / 4u);
@@ -384,11 +392,7 @@ fn stage_w_f16(n0: u32, k0: u32, i: u32) {
   if (!WIDE || n0 + r < p.n) {
     v = wf16[x / 4u];
   }
-  let t = AT + (kk / F * 8u + r / F) * F * TF + kk % F * TF + r % F;
-  tile[t] = v.x;
-  tile[t + TF] = v.y;
-  tile[t + 2u * TF] = v.z;
-  tile[t + 3u * TF] = v.w;
+  put_wf16_4(r, kk, v);
 }
 
 fn stage_w16_f16(n0: u32, k0: u32, i: u32) {
@@ -406,11 +410,24 @@ fn stage_w16_f16(n0: u32, k0: u32, i: u32) {
     v2 = wf16[q + 2u];
     v3 = wf16[q + 3u];
   }
-  let t = AT + (kk / F * 8u + r / F) * F * TF + kk % F * TF + r % F;
-  tile[t] = v0.x; tile[t + TF] = v0.y; tile[t + 2u * TF] = v0.z; tile[t + 3u * TF] = v0.w;
-  tile[t + 4u * TF] = v1.x; tile[t + 5u * TF] = v1.y; tile[t + 6u * TF] = v1.z; tile[t + 7u * TF] = v1.w;
-  tile[t + 8u * TF] = v2.x; tile[t + 9u * TF] = v2.y; tile[t + 10u * TF] = v2.z; tile[t + 11u * TF] = v2.w;
-  tile[t + 12u * TF] = v3.x; tile[t + 13u * TF] = v3.y; tile[t + 14u * TF] = v3.z; tile[t + 15u * TF] = v3.w;
+  put_wf16_4(r, kk, v0);
+  put_wf16_4(r, kk + 4u, v1);
+  put_wf16_4(r, kk + 8u, v2);
+  put_wf16_4(r, kk + 12u, v3);
+}
+
+fn stage_a_tile(m0: u32, k0: u32, lane: u32, m_off: u32) {
+  if (KS >= 32u) {
+    stage_a8(m0, k0, lane, m_off);
+    for (var j = 1u; j < ROWS * KS / (8u * WG); j++) {
+      stage_a8(m0, k0, lane + j * WG, m_off);
+    }
+  } else {
+    stage_a(m0, k0, lane, m_off);
+    for (var j = 1u; j < ROWS * KS / (4u * WG); j++) {
+      stage_a(m0, k0, lane + j * WG, m_off);
+    }
+  }
 }
 
 // Writes `ct`, rows q·F.. of two quadrants (columns half·F..), through the epilogue.
@@ -508,17 +525,7 @@ fn gemm(
   for (var k0 = 0u; k0 < p.k; k0 += KS) {
     // Each thread stages a vec4 per WG of a and of W. The first ones stay out of the loops: with
     // them inside, GigaAM on 4.5 s took 3% longer on an M2.
-    if (KS >= 32u) {
-      stage_a8(m0, k0, lane, m_off);
-      for (var j = 1u; j < ROWS * KS / (8u * WG); j++) {
-        stage_a8(m0, k0, lane + j * WG, m_off);
-      }
-    } else {
-      stage_a(m0, k0, lane, m_off);
-      for (var j = 1u; j < ROWS * KS / (4u * WG); j++) {
-        stage_a(m0, k0, lane + j * WG, m_off);
-      }
-    }
+    stage_a_tile(m0, k0, lane, m_off);
     if (WTYPE == 7u && KS >= 32u) {
       stage_q4k16(n0, k0, lane, sl);
       for (var j = 1u; j < F * KS / (2u * WG); j++) {
@@ -627,21 +634,14 @@ fn gemm_f16(
   var c32: CM;
   var c33: CM;
   for (var k0 = 0u; k0 < p.k; k0 += KS) {
+    stage_a_tile(m0, k0, lane, m_off);
     if (KS >= 32u) {
-      stage_a8(m0, k0, lane, m_off);
-      for (var j = 1u; j < ROWS * KS / (8u * WG); j++) {
-        stage_a8(m0, k0, lane + j * WG, m_off);
-      }
       stage_w16_f16(n0, k0, lane);
       for (var j = 1u; j < F * KS / (2u * WG); j++) {
         stage_w16_f16(n0, k0, lane + j * WG);
       }
     } else {
-      stage_a(m0, k0, lane, m_off);
       stage_w_f16(n0, k0, lane);
-      for (var j = 1u; j < ROWS * KS / (4u * WG); j++) {
-        stage_a(m0, k0, lane + j * WG, m_off);
-      }
       for (var j = 1u; j < 2u * F * KS / WG; j++) {
         stage_w_f16(n0, k0, lane + j * WG);
       }
