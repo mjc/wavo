@@ -92,97 +92,30 @@ impl Linear {
       match &self.w {
         Weights::Q8(q8) => {
           let blocks = k / 32;
-          for (blk, out_blk) in out.as_chunks_mut::<{ 32 * NR }>().0.iter_mut().enumerate() {
-            for g in 0..4 {
-              let r0 = base + 4 * g;
-              let mut tmp = [[0.0f32; 32]; 4];
-              for (r, dst_row) in tmp.iter_mut().enumerate() {
-                let row = r0 + r;
-                let d = q8.d[row * blocks + blk];
-                let qs = &q8.q[row * k + blk * 32..][..32];
-                for (dst, &q) in dst_row.iter_mut().zip(qs) {
-                  *dst = to_half(q as f32 * d);
-                }
-              }
-              for b4 in (0..32).step_by(4) {
-                let r0 = [tmp[0][b4], tmp[0][b4 + 1], tmp[0][b4 + 2], tmp[0][b4 + 3]];
-                let r1 = [tmp[1][b4], tmp[1][b4 + 1], tmp[1][b4 + 2], tmp[1][b4 + 3]];
-                let r2 = [tmp[2][b4], tmp[2][b4 + 1], tmp[2][b4 + 2], tmp[2][b4 + 3]];
-                let r3 = [tmp[3][b4], tmp[3][b4 + 1], tmp[3][b4 + 2], tmp[3][b4 + 3]];
-                for t in 0..4 {
-                  out_blk[(b4 + t) * NR + 4 * g..][..4]
-                    .copy_from_slice(&[r0[t], r1[t], r2[t], r3[t]]);
-                }
-              }
+          pack_blocks(out, base, |blk, row, dst_row| {
+            let d = q8.d[row * blocks + blk];
+            let qs = &q8.q[row * k + blk * 32..][..32];
+            for (dst, &q) in dst_row.iter_mut().zip(qs) {
+              *dst = to_half(q as f32 * d);
             }
-          }
+          });
           return;
         }
         Weights::F16(w) => {
-          let blocks = k / 32;
-          for (blk, out_blk) in out.as_chunks_mut::<{ 32 * NR }>().0.iter_mut().enumerate() {
-            for g in 0..4 {
-              let r0 = base + 4 * g;
-              let mut tmp = [[0.0f32; 32]; 4];
-              for (r, dst_row) in tmp.iter_mut().enumerate() {
-                w[(r0 + r) * k + blk * 32..][..32].convert_to_f32_slice(dst_row);
-              }
-              for b4 in (0..32).step_by(4) {
-                let r0 = [tmp[0][b4], tmp[0][b4 + 1], tmp[0][b4 + 2], tmp[0][b4 + 3]];
-                let r1 = [tmp[1][b4], tmp[1][b4 + 1], tmp[1][b4 + 2], tmp[1][b4 + 3]];
-                let r2 = [tmp[2][b4], tmp[2][b4 + 1], tmp[2][b4 + 2], tmp[2][b4 + 3]];
-                let r3 = [tmp[3][b4], tmp[3][b4 + 1], tmp[3][b4 + 2], tmp[3][b4 + 3]];
-                for t in 0..4 {
-                  out_blk[(b4 + t) * NR + 4 * g..][..4]
-                    .copy_from_slice(&[r0[t], r1[t], r2[t], r3[t]]);
-                }
-              }
-            }
-          }
-          let rem = blocks * 32;
-          if rem < k {
-            for j in 0..NR {
-              let row = base + j;
-              for kk in rem..k {
-                out[kk * NR + j] = w[row * k + kk].to_f32();
-              }
-            }
-          }
+          pack_blocks(out, base, |blk, row, dst_row| {
+            w[row * k + blk * 32..][..32].convert_to_f32_slice(dst_row);
+          });
+          pack_tail(w, base, k, out, f16::to_f32);
           return;
         }
         Weights::F32(w) => {
-          let blocks = k / 32;
-          for (blk, out_blk) in out.as_chunks_mut::<{ 32 * NR }>().0.iter_mut().enumerate() {
-            for g in 0..4 {
-              let r0 = base + 4 * g;
-              let mut tmp = [[0.0f32; 32]; 4];
-              for (r, dst_row) in tmp.iter_mut().enumerate() {
-                let src = &w[(r0 + r) * k + blk * 32..][..32];
-                for (dst, &v) in dst_row.iter_mut().zip(src) {
-                  *dst = to_half(v);
-                }
-              }
-              for b4 in (0..32).step_by(4) {
-                let r0 = [tmp[0][b4], tmp[0][b4 + 1], tmp[0][b4 + 2], tmp[0][b4 + 3]];
-                let r1 = [tmp[1][b4], tmp[1][b4 + 1], tmp[1][b4 + 2], tmp[1][b4 + 3]];
-                let r2 = [tmp[2][b4], tmp[2][b4 + 1], tmp[2][b4 + 2], tmp[2][b4 + 3]];
-                let r3 = [tmp[3][b4], tmp[3][b4 + 1], tmp[3][b4 + 2], tmp[3][b4 + 3]];
-                for t in 0..4 {
-                  out_blk[(b4 + t) * NR + 4 * g..][..4]
-                    .copy_from_slice(&[r0[t], r1[t], r2[t], r3[t]]);
-                }
-              }
+          pack_blocks(out, base, |blk, row, dst_row| {
+            let src = &w[row * k + blk * 32..][..32];
+            for (dst, &v) in dst_row.iter_mut().zip(src) {
+              *dst = to_half(v);
             }
-          }
-          let rem = blocks * 32;
-          if rem < k {
-            for j in 0..NR {
-              let row = base + j;
-              for kk in rem..k {
-                out[kk * NR + j] = to_half(w[row * k + kk]);
-              }
-            }
-          }
+          });
+          pack_tail(w, base, k, out, to_half);
           return;
         }
       }
@@ -216,6 +149,46 @@ impl Linear {
             out[j] = to_half(*w);
           }
         }
+      }
+    }
+  }
+}
+
+#[inline(always)]
+fn transpose_panel4(tmp: &[[f32; 32]; 4], out_blk: &mut [f32], g: usize) {
+  for b4 in (0..32).step_by(4) {
+    let r0 = [tmp[0][b4], tmp[0][b4 + 1], tmp[0][b4 + 2], tmp[0][b4 + 3]];
+    let r1 = [tmp[1][b4], tmp[1][b4 + 1], tmp[1][b4 + 2], tmp[1][b4 + 3]];
+    let r2 = [tmp[2][b4], tmp[2][b4 + 1], tmp[2][b4 + 2], tmp[2][b4 + 3]];
+    let r3 = [tmp[3][b4], tmp[3][b4 + 1], tmp[3][b4 + 2], tmp[3][b4 + 3]];
+    for t in 0..4 {
+      out_blk[(b4 + t) * NR + 4 * g..][..4].copy_from_slice(&[r0[t], r1[t], r2[t], r3[t]]);
+    }
+  }
+}
+
+#[inline(always)]
+fn pack_blocks(out: &mut [f32], base: usize, mut load: impl FnMut(usize, usize, &mut [f32; 32])) {
+  for (blk, out_blk) in out.as_chunks_mut::<{ 32 * NR }>().0.iter_mut().enumerate() {
+    for g in 0..4 {
+      let r0 = base + 4 * g;
+      let mut tmp = [[0.0f32; 32]; 4];
+      for (r, dst_row) in tmp.iter_mut().enumerate() {
+        load(blk, r0 + r, dst_row);
+      }
+      transpose_panel4(&tmp, out_blk, g);
+    }
+  }
+}
+
+#[inline(always)]
+fn pack_tail<T: Copy>(w: &[T], base: usize, k: usize, out: &mut [f32], to_f32: impl Fn(T) -> f32) {
+  let rem = (k / 32) * 32;
+  if rem < k {
+    for j in 0..NR {
+      let row = base + j;
+      for kk in rem..k {
+        out[kk * NR + j] = to_f32(w[row * k + kk]);
       }
     }
   }

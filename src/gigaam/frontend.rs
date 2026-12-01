@@ -29,19 +29,7 @@ impl Frontend {
       bail!("gigaam frontend mel count must be nonzero");
     }
     let filters = g.tensor("frontend.mel_filterbank", &[BINS, mels])?.to_f32()?;
-    let mut weights = Vec::new();
-    let mut spans = Vec::with_capacity(mels);
-    for f in filters.as_chunks::<BINS>().0 {
-      if let (Some(lo), Some(hi)) =
-        (f.iter().position(|&w| w != 0.0), f.iter().rposition(|&w| w != 0.0))
-      {
-        let len = hi + 1 - lo;
-        weights.extend_from_slice(&f[lo..lo + len]);
-        spans.push((lo as u16, len as u16));
-      } else {
-        spans.push((0, 0));
-      }
-    }
+    let (weights, spans) = ops::compact_mel_filters(&filters, BINS);
     Ok(Self {
       mels,
       window: g.tensor("frontend.window", &[N_FFT])?.to_f32()?,
@@ -64,22 +52,9 @@ impl Frontend {
     let frames = (pcm.len() - N_FFT) / HOP + 1;
     let mels = self.mels;
     let mut out = vec![0f32; frames * mels];
-    if frames >= PAR_MIN_FRAMES {
-      let n_threads = crate::cpu::p_cores().clamp(1, 4);
-      let per_frames = frames.div_ceil(n_threads).next_multiple_of(8);
-      let per = per_frames * mels;
-      let chunks: Vec<(usize, &mut [f32])> =
-        out.chunks_mut(per).enumerate().map(|(i, s)| (i * per_frames, s)).collect();
-      crate::cpu::par_each(
-        chunks.into_iter(),
-        || (),
-        |_, (frame0, slice)| {
-          self.compute_range(pcm, frame0, slice);
-        },
-      );
-    } else {
-      self.compute_range(pcm, 0, &mut out);
-    }
+    ops::par_frame_chunks(&mut out, mels, 0, PAR_MIN_FRAMES, |frame0, slice| {
+      self.compute_range(pcm, frame0, slice);
+    });
     out
   }
 
@@ -92,16 +67,7 @@ impl Frontend {
       let base = frame0 + batch * 8;
       let count = chunk.len() / mels;
       let last = count - 1;
-      let fs = [
-        &pcm[base * HOP..][..N_FFT],
-        &pcm[(base + 1.min(last)) * HOP..][..N_FFT],
-        &pcm[(base + 2.min(last)) * HOP..][..N_FFT],
-        &pcm[(base + 3.min(last)) * HOP..][..N_FFT],
-        &pcm[(base + 4.min(last)) * HOP..][..N_FFT],
-        &pcm[(base + 5.min(last)) * HOP..][..N_FFT],
-        &pcm[(base + 6.min(last)) * HOP..][..N_FFT],
-        &pcm[(base + 7.min(last)) * HOP..][..N_FFT],
-      ];
+      let fs = std::array::from_fn(|l| &pcm[(base + l.min(last)) * HOP..][..N_FFT]);
       self.fft.power_windowed(fs, &self.window, &mut re, &mut im, &mut power);
       ops::mel_filter8_f32(&self.weights, &self.spans, &power, chunk, count);
       ops::ln_clamp_inplace(chunk, 1e-9, 1e9);
