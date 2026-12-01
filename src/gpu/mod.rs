@@ -434,13 +434,15 @@ struct Portable {
 }
 
 impl Portable {
-  fn new(
+  /// Compiles the portable kernels other than `attention.wgsl`, returning a constructor that
+  /// finishes `Portable` once `[flash, relative, scores, values]` are ready.
+  fn compile(
     device: &wgpu::Device,
     gemm_tile: [usize; 2],
     cpu: bool,
     subgroup: bool,
     f16_gemm: bool,
-  ) -> Self {
+  ) -> impl FnOnce([Pipeline; 4]) -> Self {
     let gemm = match cpu {
       true => module(device, &[include_str!("gemm.wgsl"), include_str!("gemm_cpu.wgsl")].concat()),
       false => module(device, include_str!("gemm.wgsl")),
@@ -450,60 +452,77 @@ impl Portable {
       true => module(device, &swap_fns(include_str!("ops.wgsl"), include_str!("subgroup.wgsl"))),
       false => module(device, include_str!("ops.wgsl")),
     };
-    let attention = module(device, include_str!("attention.wgsl"));
     let spatial = module(device, include_str!("spatial.wgsl"));
-    Self {
-      gemm: (0..WEIGHT_TYPES)
-        .map(|ty| match cpu {
-          true => pipeline(device, &gemm, "gemm64", &[("WTYPE", ty as f64)]),
-          false => {
-            if ty == 7 {
-              if let Some(m) = &gemm_f16 {
-                pipeline(device, m, "gemm_q4k", &[("WTYPE", 7.0), ("ROWS", gemm_tile[1] as f64)])
-              } else {
-                let constants =
-                  [("WTYPE", 7.0), ("ROWS", gemm_tile[1] as f64), ("COLS", 64.0), ("WT", 512.0)];
-                pipeline(device, &gemm, "gemm", &constants)
-              }
+    let gemm_pipelines: Vec<_> = (0..WEIGHT_TYPES)
+      .map(|ty| match cpu {
+        true => pipeline(device, &gemm, "gemm64", &[("WTYPE", ty as f64)]),
+        false => {
+          if ty == 7 {
+            if let Some(m) = &gemm_f16 {
+              pipeline(device, m, "gemm_q4k", &[("WTYPE", 7.0), ("ROWS", gemm_tile[1] as f64)])
             } else {
-              let constants = [
-                ("WTYPE", ty as f64),
-                ("ROWS", gemm_tile[1] as f64),
-                ("COLS", gemm_tile[0] as f64),
-                ("WT", (gemm_tile[0] * 8) as f64),
-              ];
+              let constants =
+                [("WTYPE", 7.0), ("ROWS", gemm_tile[1] as f64), ("COLS", 64.0), ("WT", 512.0)];
               pipeline(device, &gemm, "gemm", &constants)
             }
+          } else {
+            let constants = [
+              ("WTYPE", ty as f64),
+              ("ROWS", gemm_tile[1] as f64),
+              ("COLS", gemm_tile[0] as f64),
+              ("WT", (gemm_tile[0] * 8) as f64),
+            ];
+            pipeline(device, &gemm, "gemm", &constants)
           }
-        })
-        .collect(),
-      gemm_q4k_32: (!cpu && f16_gemm && gemm_tile[1] == 64).then(|| {
-        pipeline(device, gemm_f16.as_ref().unwrap(), "gemm_q4k", &[("WTYPE", 7.0), ("ROWS", 32.0)])
-      }),
+        }
+      })
+      .collect();
+    let gemm_q4k_32 = (!cpu && f16_gemm && gemm_tile[1] == 64).then(|| {
+      pipeline(device, gemm_f16.as_ref().unwrap(), "gemm_q4k", &[("WTYPE", 7.0), ("ROWS", 32.0)])
+    });
+    let layer_norm = pipeline(device, &ops, "layer_norm", &[]);
+    let im2col = pipeline(device, &ops, "im2col", &[]);
+    let glu = pipeline(device, &ops, "glu", &[]);
+    let conv_glu = [
+      pipeline(device, &ops, "conv_glu", &[("LAYER_NORM", 0.0)]),
+      pipeline(device, &ops, "conv_glu", &[("LAYER_NORM", 1.0)]),
+    ];
+    let softmax = pipeline(device, &ops, "softmax", &[]);
+    let depthwise = pipeline(device, &spatial, "depthwise", &[]);
+    let first_depthwise = pipeline(device, &spatial, "first_depthwise", &[]);
+    let flatten = pipeline(device, &spatial, "flatten", &[]);
+    let rope = pipeline(device, &ops, "rotary", &[]);
+    let group_norm_stats = pipeline(device, &ops, "group_norm_stats", &[]);
+    let group_norm = pipeline(device, &ops, "group_norm", &[]);
+    let swiglu = pipeline(device, &ops, "swiglu", &[]);
+    let relu = pipeline(device, &ops, "relu", &[]);
+    let scale = pipeline(device, &ops, "scale", &[]);
+    let argmax = pipeline(device, &ops, "argmax", &[]);
+    let mark = pipeline(device, &ops, "mark", &[]);
+    move |[flash, relative, scores, values]| Self {
+      gemm: gemm_pipelines,
+      gemm_q4k_32,
       gemm_tile,
-      layer_norm: pipeline(device, &ops, "layer_norm", &[]),
-      im2col: pipeline(device, &ops, "im2col", &[]),
-      glu: pipeline(device, &ops, "glu", &[]),
-      conv_glu: [
-        pipeline(device, &ops, "conv_glu", &[("LAYER_NORM", 0.0)]),
-        pipeline(device, &ops, "conv_glu", &[("LAYER_NORM", 1.0)]),
-      ],
-      flash: pipeline(device, &attention, "flash", &[]),
-      relative: pipeline(device, &attention, "relative", &[]),
-      scores: pipeline(device, &attention, "scores", &[]),
-      softmax: pipeline(device, &ops, "softmax", &[]),
-      values: pipeline(device, &attention, "values", &[]),
-      depthwise: pipeline(device, &spatial, "depthwise", &[]),
-      first_depthwise: pipeline(device, &spatial, "first_depthwise", &[]),
-      flatten: pipeline(device, &spatial, "flatten", &[]),
-      rope: pipeline(device, &ops, "rotary", &[]),
-      group_norm_stats: pipeline(device, &ops, "group_norm_stats", &[]),
-      group_norm: pipeline(device, &ops, "group_norm", &[]),
-      swiglu: pipeline(device, &ops, "swiglu", &[]),
-      relu: pipeline(device, &ops, "relu", &[]),
-      scale: pipeline(device, &ops, "scale", &[]),
-      argmax: pipeline(device, &ops, "argmax", &[]),
-      mark: pipeline(device, &ops, "mark", &[]),
+      layer_norm,
+      im2col,
+      glu,
+      conv_glu,
+      flash,
+      relative,
+      scores,
+      softmax,
+      values,
+      depthwise,
+      first_depthwise,
+      flatten,
+      rope,
+      group_norm_stats,
+      group_norm,
+      swiglu,
+      relu,
+      scale,
+      argmax,
+      mark,
       gemm_module: gemm,
       decoder: OnceLock::new(),
       subgroup,
@@ -581,9 +600,15 @@ fn compile_fast(
   })
 }
 
-/// Compiles `attention.wgsl`'s `flash` and `relative` with subgroup shuffle reductions; `None` if
-/// either fails validation.
-fn compile_subgroup_attention(device: &wgpu::Device) -> Option<[Pipeline; 2]> {
+/// Compiles `attention.wgsl`'s `flash`, `relative`, `scores`, and `values` without subgroup ops.
+fn compile_attention_portable(device: &wgpu::Device) -> [Pipeline; 4] {
+  let attention = module(device, include_str!("attention.wgsl"));
+  ["flash", "relative", "scores", "values"].map(|name| pipeline(device, &attention, name, &[]))
+}
+
+/// Compiles `attention.wgsl` with subgroup shuffle reductions for `flash` and `relative`; `None`
+/// if compilation or validation fails.
+fn compile_subgroup_attention(device: &wgpu::Device) -> Option<[Pipeline; 4]> {
   compile_checked(device, || {
     let source = swap_fns(include_str!("attention.wgsl"), include_str!("subgroup.wgsl"))
       .replace(
@@ -592,7 +617,7 @@ fn compile_subgroup_attention(device: &wgpu::Device) -> Option<[Pipeline; 2]> {
       )
       .replace("probe_reduce(l.xy, lid, 0u)", "probe_reduce(l.xy, lid, sg_size)");
     let attention = module(device, &source);
-    [pipeline(device, &attention, "flash", &[]), pipeline(device, &attention, "relative", &[])]
+    ["flash", "relative", "scores", "values"].map(|name| pipeline(device, &attention, name, &[]))
   })
 }
 
@@ -733,8 +758,10 @@ impl Gpu {
     let adapter_info = adapter.get_info();
     let info = Device::new(&adapter_info, Kernels::Portable);
     let portable = matches!(forced, Some(Forced::Portable(_)));
-    let has_sg = fast_arg && adapter.features().contains(wgpu::Features::SUBGROUP);
-    let sg_ops = has_sg && !portable && info.api != Api::Dx12;
+    let sg_ops = fast_arg
+      && !portable
+      && info.api != Api::Dx12
+      && adapter.features().contains(wgpu::Features::SUBGROUP);
     let (size, wave) = match (fast_arg && !portable).then(|| fast_size(&adapter)).flatten() {
       Some((s, w)) => (Some(s), w),
       None => (None, 32),
@@ -742,7 +769,7 @@ impl Gpu {
     let use_fast = size.is_some();
     let tensor = size == Some(8) && tensor_gpu(&adapter) && forced != Some(Forced::Matrix8);
     let cpu = adapter_info.device_type == wgpu::DeviceType::Cpu;
-    let sg_attn = has_sg && !cpu && adapter_info.subgroup_max_size >= 8;
+    let sg_attn = sg_ops && !cpu && adapter_info.subgroup_min_size >= 8;
     let mappable = adapter_info.device_type == wgpu::DeviceType::IntegratedGpu
       && adapter.features().contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS);
     let f16_gemm =
@@ -754,7 +781,7 @@ impl Gpu {
     }
     if use_fast {
       features |= COOP;
-    } else if sg_attn || sg_ops {
+    } else if sg_ops {
       features |= wgpu::Features::SUBGROUP;
     }
     if f16_gemm {
@@ -794,7 +821,7 @@ impl Gpu {
     let f = failure.clone();
     device.set_device_lost_callback(move |_, message| fail(&f, format!("device lost: {message}")));
 
-    // The fast kernels compile on a second thread meanwhile.
+    // The fast and subgroup attention kernels compile on a second thread meanwhile.
     let (kernels, (compiled, tensor, sg_attn)) = std::thread::scope(|s| {
       let compiled = s.spawn(|| {
         let fast = size.and_then(|f| compile_fast(&device, &adapter_info, f, wave));
@@ -810,7 +837,18 @@ impl Gpu {
         (_, Some(16), _) => ([128, 32], false),
         _ => ([64, 64], false),
       };
-      (Portable::new(&device, tile, cpu_shader, sg_ops, f16_gemm), compiled.join().unwrap())
+      let portable = Portable::compile(&device, tile, cpu_shader, sg_ops, f16_gemm);
+      let portable_attn = (!sg_attn).then(|| compile_attention_portable(&device));
+      let (fast, tensor, sg_compiled) = compiled.join().unwrap();
+      let (attn, sg_probe) = match (portable_attn, sg_compiled) {
+        (Some(attn), _) => (attn, None),
+        (None, Some([flash, relative, scores, values])) => {
+          let probe = [flash.clone(), relative.clone()];
+          ([flash, relative, scores, values], Some(probe))
+        }
+        (None, None) => (compile_attention_portable(&device), None),
+      };
+      (portable(attn), (fast, tensor, sg_probe))
     });
     let weights = wgpu::BufferUsages::STORAGE
       | if mappable { wgpu::BufferUsages::MAP_WRITE } else { wgpu::BufferUsages::COPY_DST };
@@ -848,12 +886,15 @@ impl Gpu {
     };
     let (fast, sg_attn) = gpu.probe_all(size.zip(compiled), wave, sg_attn);
     gpu.fast = fast;
-    if let Some([flash, relative]) = sg_attn {
-      if let Some(flash) = flash {
-        gpu.kernels.flash = flash;
+    if let Some([flash, relative]) = sg_attn
+      && (flash.is_none() || relative.is_none())
+    {
+      let [p_flash, p_relative, ..] = compile_attention_portable(&gpu.device);
+      if flash.is_none() {
+        gpu.kernels.flash = p_flash;
       }
-      if let Some(relative) = relative {
-        gpu.kernels.relative = relative;
+      if relative.is_none() {
+        gpu.kernels.relative = p_relative;
       }
     }
     gpu.fast.tensor = tensor;
@@ -2363,7 +2404,7 @@ impl<'a> Pass<'a> {
   pub fn im2col(&mut self, x: &Buffer, col: &Buffer, t: usize, ch: usize, conv: [usize; 3]) {
     let [kernel, stride, pad] = conv;
     let rows = (t + 2 * pad - kernel) / stride + 1;
-    let params = [t, ch, 0, 0, kernel, 0, stride, pad].map(|v| v as u32);
+    let params = [t, ch, 0, 0, kernel, stride, pad].map(|v| v as u32);
     let width = (ch * kernel).next_multiple_of(32);
     self.run(&self.gpu.kernels.im2col, &[x, col], &params, [width.div_ceil(256), rows, 1]);
   }
@@ -2393,7 +2434,7 @@ impl<'a> Pass<'a> {
     );
     let buffers = [scratch, &dw.w, &dw.b, &n.w, &n.b, y];
     let ln = (norm == ConvNorm::LayerNorm) as usize;
-    let params = [t as u32, ch as u32, 0, 0, kernel as u32, ln as u32];
+    let params = [t as u32, ch as u32, 0, 0, kernel as u32];
     self.run(&gpu.kernels.conv_glu[ln], &buffers, &params, [t, 1, 1]);
   }
 
@@ -2487,8 +2528,7 @@ impl<'a> Pass<'a> {
     neox: bool,
   ) {
     let [heads, hd, rot] = shape;
-    let params =
-      [rows, 3 * heads * hd, hd, 0, rot, neox as usize, 2 * heads, pos].map(|v| v as u32);
+    let params = [neox as usize, 3 * heads * hd, hd, 0, rot, 2 * heads, pos].map(|v| v as u32);
     let size = [(heads * rot).div_ceil(256), rows, 1];
     self.run(&self.gpu.kernels.rope, &[table, qkv], &params, size);
   }
