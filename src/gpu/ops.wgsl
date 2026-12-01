@@ -10,9 +10,8 @@ struct Params {
   ch: u32,
   head_dim: u32,
   scale: f32,
-  // conv_glu: the depthwise kernel size; rotary: neox (1) or normal (0).
+  // conv_glu: the depthwise kernel size; rotary: rot (and t = neox, stride = 2·heads, pad = pos).
   kernel: u32,
-  layer_norm: u32,
   // im2col: the conv's stride and padding (and `kernel`).
   stride: u32,
   pad: u32,
@@ -24,27 +23,17 @@ var<workgroup> red: array<f32, 256>;
 // One row of up to 1024 channels.
 var<workgroup> row: array<f32, 1024>;
 
-// Sum or max over a 256-thread workgroup. subgroup.wgsl has the fast versions.
-fn reduce_sum(v: f32, lid: u32) -> f32 {
+// Sum (or max) over a 256-thread workgroup. subgroup.wgsl has the fast version.
+fn reduce(v: f32, lid: u32, is_max: bool) -> f32 {
   red[lid] = v;
   workgroupBarrier();
   for (var s = 128u; s > 0u; s >>= 1u) {
     if (lid < s) {
-      red[lid] += red[lid + s];
-    }
-    workgroupBarrier();
-  }
-  let r = red[0];
-  workgroupBarrier();
-  return r;
-}
-
-fn reduce_max(v: f32, lid: u32) -> f32 {
-  red[lid] = v;
-  workgroupBarrier();
-  for (var s = 128u; s > 0u; s >>= 1u) {
-    if (lid < s) {
-      red[lid] = max(red[lid], red[lid + s]);
+      if (is_max) {
+        red[lid] = max(red[lid], red[lid + s]);
+      } else {
+        red[lid] += red[lid + s];
+      }
     }
     workgroupBarrier();
   }
@@ -72,13 +61,13 @@ fn layer_norm(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_in
   for (var i = lid; i < p.ch; i += 256u) {
     s += norm_x[base + i];
   }
-  let mean = reduce_sum(s, lid) / f32(p.ch);
+  let mean = reduce(s, lid, false) / f32(p.ch);
   var q = 0.0;
   for (var i = lid; i < p.ch; i += 256u) {
     let d = norm_x[base + i] - mean;
     q += d * d;
   }
-  let rstd = inverseSqrt(reduce_sum(q, lid) / f32(p.ch) + 1e-5);
+  let rstd = inverseSqrt(reduce(q, lid, false) / f32(p.ch) + 1e-5);
   for (var i = lid; i < p.ch; i += 256u) {
     let v = (norm_x[base + i] - mean) * rstd * norm_g[i] + norm_b[i];
     norm_y[base + i] = v;
@@ -195,13 +184,13 @@ fn conv_glu(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
     }
   }
   if (LAYER_NORM) {
-    let mean = reduce_sum(s, lid) / f32(p.ch);
+    let mean = reduce(s, lid, false) / f32(p.ch);
     var q = 0.0;
     for (var i = lid; i < p.ch; i += 256u) {
       let d = row[i] - mean;
       q += d * d;
     }
-    let rstd = inverseSqrt(reduce_sum(q, lid) / f32(p.ch) + 1e-5);
+    let rstd = inverseSqrt(reduce(q, lid, false) / f32(p.ch) + 1e-5);
     for (var i = lid; i < p.ch; i += 256u) {
       let y = (row[i] - mean) * rstd * conv_g[i] + conv_beta[i];
       conv_y[t * p.ch + i] = y / (1.0 + exp(-y));
@@ -221,21 +210,21 @@ fn softmax(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index
   for (var j = lid; j < p.t; j += 256u) {
     mx = max(mx, sm_s[base + j]);
   }
-  mx = reduce_max(mx, lid);
+  mx = reduce(mx, lid, true);
   var sum = 0.0;
   for (var j = lid; j < p.t; j += 256u) {
     let e = exp(sm_s[base + j] - mx);
     sm_s[base + j] = e;
     sum += e;
   }
-  let inv = 1.0 / reduce_sum(sum, lid);
+  let inv = 1.0 / reduce(sum, lid, false);
   for (var j = lid; j < p.t; j += 256u) {
     sm_s[base + j] *= inv;
   }
 }
 
 // Rotary embedding in place over rows x [t][ch]: in the first p.stride heads, for 2i < p.kernel,
-// the pair (2i, 2i + 1) (GPT-J, `GGML_ROPE_TYPE_NORMAL`), or with p.layer_norm = 1 the pair
+// the pair (2i, 2i + 1) (GPT-J, `GGML_ROPE_TYPE_NORMAL`), or with p.t = 1 the pair
 // (i, i + p.kernel / 2) (GPT-NeoX), rotates by row r's position p.pad + r, from a table of
 // p.kernel / 2 cosines, then sines, per position.
 
@@ -250,7 +239,7 @@ fn rotary(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index)
     return;
   }
   let i = e % half;
-  let neox = p.layer_norm == 1u;
+  let neox = p.t == 1u;
   let o = wg.y * p.ch + e / half * p.head_dim + select(2u * i, i, neox);
   let o2 = o + select(1u, half, neox);
   let row = (p.pad + wg.y) * p.kernel;
@@ -294,8 +283,8 @@ fn group_norm_stats(
       q += v * v;
     }
   }
-  s = reduce_sum(s, lid);
-  q = reduce_sum(q, lid);
+  s = reduce(s, lid, false);
+  q = reduce(q, lid, false);
   if (lid == 0u) {
     gns_part[wg.x] = s;
     gns_part[64u + wg.x] = q;
@@ -308,8 +297,8 @@ fn group_norm(
   @builtin(num_workgroups) num_wgs: vec3<u32>,
   @builtin(local_invocation_index) lid: u32,
 ) {
-  let s = reduce_sum(select(0.0, gn_part[lid], lid < num_wgs.x), lid);
-  let q = reduce_sum(select(0.0, gn_part[64u + lid], lid < num_wgs.x), lid);
+  let s = reduce(select(0.0, gn_part[lid], lid < num_wgs.x), lid, false);
+  let q = reduce(select(0.0, gn_part[64u + lid], lid < num_wgs.x), lid, false);
   let n = p.t * p.ch;
   let mean = s / f32(n);
   let rstd = inverseSqrt(max(q / f32(n) - mean * mean, 0.0) + p.scale);
