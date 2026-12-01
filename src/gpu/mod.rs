@@ -3,7 +3,6 @@
 //! Each kernel has a portable version; a fast one (subgroups, cooperative matrices) replaces it
 //! when the device supports it and a probe dispatch of that pipeline succeeds.
 
-use std::cell::Cell;
 use std::ffi::OsString;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, mpsc};
@@ -26,22 +25,17 @@ static PROFILE: AtomicBool = AtomicBool::new(false);
 /// Serializes Vulkan instance creation with the temporary `RADV_PERFTEST` change below.
 static RADV_INSTANCE: Mutex<()> = Mutex::new(());
 
-thread_local! {
-  static RADV_INSTANCE_HELD: Cell<bool> = const { Cell::new(false) };
-}
-
 /// Time each GPU dispatch of models loaded after this call.
 ///
 /// Each dispatch runs in its own compute pass, so the passes do not overlap and the span runs a
-/// little high. `wavo bench --profile` sets it, and so does `WAVO_GPU_PROFILE=1`. The adapter
-/// must support timestamp queries; otherwise dispatches are not timed.
+/// little high. `wavo bench --profile` sets it. The adapter must support timestamp queries;
+/// otherwise dispatches are not timed.
 pub fn profile_dispatches(enabled: bool) {
   PROFILE.store(enabled, Ordering::Relaxed);
 }
 
 fn profile_requested() -> bool {
   PROFILE.load(Ordering::Relaxed)
-    || std::env::var_os("WAVO_GPU_PROFILE").is_some_and(|v| v != "0" && v != "false")
 }
 
 /// A compute pipeline and the kernel name a profile groups it under.
@@ -160,6 +154,7 @@ pub enum Kernels {
 /// The GPU adapters for [`crate::devices`], the one `adapter()` picks first, at least up to
 /// index `upto` (see `adapters`).
 pub fn devices(upto: usize) -> Result<Vec<Device>> {
+  let _guard = RADV_INSTANCE.lock().unwrap_or_else(PoisonError::into_inner);
   Ok(adapters(upto)?.iter().map(|a| Device::new(&a.get_info(), kernels(a))).collect())
 }
 
@@ -193,27 +188,38 @@ fn adapters(upto: usize) -> Result<Vec<wgpu::Adapter>> {
 /// The previous value is restored before this returns. A later adapter in the process keeps the
 /// wave size RADV picks on its own, and an existing `cswave32` is left as it was.
 fn adapter_at(index: Option<usize>) -> Result<wgpu::Adapter> {
-  with_radv_instance(|| {
-    let adapter = adapter_selected(index)?;
-    if !radv_compute_wave32(&adapter.get_info()) || radv_perftest_enabled("cswave32") {
-      return Ok(adapter);
-    }
-    drop(adapter);
-    let previous = std::env::var_os("RADV_PERFTEST");
-    // SAFETY: `set_var` races a C `getenv` on another thread. The probe instance is already
-    // dropped. This lock is held, and every Vulkan instance create in this module takes it.
-    // The compile thread starts only after the device exists, which is after the variable is
-    // restored. Rust `std::env` reads take the lock `set_var` holds. A `getenv` in another
-    // crate during this call would still race.
-    unsafe { std::env::set_var("RADV_PERFTEST", radv_perftest_with(&previous, "cswave32")) };
-    let _restore = RadvPerftestRestore { previous };
-    adapter_selected(index)
-  })
+  let _guard = RADV_INSTANCE.lock().unwrap_or_else(PoisonError::into_inner);
+  let adapter = adapter_selected(index)?;
+  if !radv_compute_wave32(&adapter.get_info()) {
+    return Ok(adapter);
+  }
+  let previous = std::env::var_os("RADV_PERFTEST");
+  if previous
+    .as_ref()
+    .and_then(|value| value.to_str())
+    .is_some_and(|text| text.split(',').any(|part| part == "cswave32"))
+  {
+    return Ok(adapter);
+  }
+  drop(adapter);
+  let mut next = previous.clone().unwrap_or_default();
+  if !next.is_empty() {
+    next.push(",");
+  }
+  next.push("cswave32");
+  // SAFETY: `set_var` races a C `getenv` on another thread. The probe instance is already
+  // dropped. This lock is held, and every Vulkan instance create in this module takes it.
+  // The compile thread starts only after the device exists, which is after the variable is
+  // restored. Rust `std::env` reads take the lock `set_var` holds. A `getenv` in another
+  // crate during this call would still race.
+  unsafe { std::env::set_var("RADV_PERFTEST", next) };
+  let _restore = RadvPerftestRestore { previous };
+  adapter_selected(index)
 }
 
 fn adapter_selected(index: Option<usize>) -> Result<wgpu::Adapter> {
   let i = match index {
-    None | Some(0) => return adapter(),
+    None | Some(0) => return Ok(picked()?.1),
     Some(i) => i,
   };
   let mut all = adapters(i)?;
@@ -228,40 +234,6 @@ fn adapter_selected(index: Option<usize>) -> Result<wgpu::Adapter> {
 /// Whether `info` is RADV on Navi 10. Other RADV chips keep the driver's compute wave size.
 fn radv_compute_wave32(info: &wgpu::AdapterInfo) -> bool {
   info.backend == wgpu::Backend::Vulkan && info.name.contains("RADV NAVI10")
-}
-
-fn radv_perftest_enabled(flag: &str) -> bool {
-  std::env::var_os("RADV_PERFTEST").is_some_and(|value| {
-    value.to_str().is_some_and(|text| text.split(',').any(|part| part == flag))
-  })
-}
-
-fn radv_perftest_with(previous: &Option<OsString>, flag: &str) -> OsString {
-  let mut value = previous.clone().unwrap_or_default();
-  if !value.is_empty() {
-    value.push(",");
-  }
-  value.push(flag);
-  value
-}
-
-fn with_radv_instance<T>(f: impl FnOnce() -> T) -> T {
-  if RADV_INSTANCE_HELD.with(Cell::get) {
-    return f();
-  }
-  let _guard = RADV_INSTANCE.lock().unwrap_or_else(PoisonError::into_inner);
-  RADV_INSTANCE_HELD.with(|held| held.set(true));
-  let _release = RadvInstanceHeld;
-  f()
-}
-
-/// Clears the thread-local held flag if `with_radv_instance` unwinds.
-struct RadvInstanceHeld;
-
-impl Drop for RadvInstanceHeld {
-  fn drop(&mut self) {
-    RADV_INSTANCE_HELD.with(|held| held.set(false));
-  }
 }
 
 /// Puts `RADV_PERFTEST` back after the Navi 10 instance has copied it.
@@ -776,7 +748,7 @@ impl Gpu {
     let f16_gemm =
       fast_arg && !portable && !cpu && adapter.features().contains(wgpu::Features::SHADER_F16);
     let mut features = wgpu::Features::IMMEDIATES;
-    let stamp = profile_requested() && adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY);
+    let stamp = adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY);
     if stamp {
       features |= wgpu::Features::TIMESTAMP_QUERY;
     }
@@ -903,7 +875,7 @@ impl Gpu {
       _ => Kernels::Portable,
     };
     // Probes above use ordinary passes. Timing starts with the first real call.
-    gpu.profile = stamp;
+    gpu.profile = stamp && profile_requested();
     Ok(gpu)
   }
 
@@ -1798,7 +1770,9 @@ const COOP: wgpu::Features = wgpu::Features::SUBGROUP
 /// A Vulkan or Metal adapter, else DX12 (Windows without a Vulkan driver), which has no fast tier.
 /// `WGPU_BACKEND` (e.g. `dx12`) and wgpu's other `WGPU_*` variables override the choice, within
 /// these three: `Api` names no other.
+#[cfg(test)]
 fn adapter() -> Result<wgpu::Adapter> {
+  let _guard = RADV_INSTANCE.lock().unwrap_or_else(PoisonError::into_inner);
   Ok(picked()?.1)
 }
 
@@ -1818,11 +1792,9 @@ fn picked() -> Result<(wgpu::Instance, wgpu::Adapter)> {
 
 /// An instance of `backends`, within those wgpu's `WGPU_*` variables allow.
 fn instance(backends: wgpu::Backends) -> wgpu::Instance {
-  with_radv_instance(|| {
-    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle().with_env();
-    desc.backends &= backends;
-    wgpu::Instance::new(desc)
-  })
+  let mut desc = wgpu::InstanceDescriptor::new_without_display_handle().with_env();
+  desc.backends &= backends;
+  wgpu::Instance::new(desc)
 }
 
 fn is_radv(info: &wgpu::AdapterInfo) -> bool {
@@ -2781,10 +2753,6 @@ mod tests {
     info.backend = wgpu::Backend::Metal;
     info.name = "AMD Radeon RX 5700 XT (RADV NAVI10)".into();
     assert!(!radv_compute_wave32(&info));
-    let none: Option<std::ffi::OsString> = None;
-    assert_eq!(radv_perftest_with(&none, "cswave32"), "cswave32");
-    let previous = Some(std::ffi::OsString::from("sam"));
-    assert_eq!(radv_perftest_with(&previous, "cswave32"), "sam,cswave32");
   }
 
   #[test]
@@ -2896,9 +2864,12 @@ mod tests {
   /// Timestamps run each dispatch in its own pass. The numbers stay the layer norm's.
   #[test]
   fn profiled_layer_norm() {
-    profile_dispatches(true);
-    let gpu = Gpu::new(false, None).unwrap();
-    assert!(gpu.profile, "this adapter does not support timestamp queries");
+    let mut gpu = Gpu::new(false, None).unwrap();
+    assert!(
+      gpu.device.features().contains(wgpu::Features::TIMESTAMP_QUERY),
+      "this adapter does not support timestamp queries"
+    );
+    gpu.profile = true;
     let (rows, cols) = (37, 192);
     let x = random(rows * cols, 5);
     let (g, b) = (random(cols, 6), random(cols, 7));
