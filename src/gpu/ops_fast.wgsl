@@ -15,7 +15,7 @@ struct Params {
 
 var<immediate> p: Params;
 
-// LayerNorm, four rows per workgroup. With head_dim > 0 it writes [yr; y] into norm_yr;
+// LayerNorm, four rows per workgroup. With head_dim > 0 it writes [yr; y] into norm_y;
 // the rotary output recomputes the normalized partner element instead of exchanging it.
 
 @group(0) @binding(0) var<storage, read> norm_x: array<f32>;
@@ -23,7 +23,6 @@ var<immediate> p: Params;
 @group(0) @binding(2) var<storage, read> norm_b: array<f32>;
 @group(0) @binding(3) var<storage, read_write> norm_y: array<f32>;
 @group(0) @binding(4) var<storage, read> rope: array<f32>;
-@group(0) @binding(5) var<storage, read_write> norm_yr: array<f32>;
 
 fn normalized(t: u32, i: u32, st: vec2<f32>) -> f32 {
   return (norm_x[t * p.ch + i] - st.x) * st.y * norm_g[i] + norm_b[i];
@@ -80,8 +79,8 @@ fn layer_norm(
     } else {
       vr += normalized(t, i - half, st) * sn;
     }
-    norm_yr[t * p.ch + i] = vr;
-    norm_yr[(p.t + t) * p.ch + i] = v;
+    norm_y[t * p.ch + i] = vr;
+    norm_y[(p.t + t) * p.ch + i] = v;
   }
 }
 

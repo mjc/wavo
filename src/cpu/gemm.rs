@@ -141,26 +141,21 @@ pub fn gemm_split(
   let k = l.k;
   let has_split = split < l.n;
   debug_assert!(!has_split || split.is_multiple_of(NR));
-  let a_rows = if has_split { 2 * m } else { m };
+  let ins = &[a0, a1][..1 + has_split as usize];
   #[cfg(target_arch = "x86_64")]
   if let Weights::Q8(q8) = &l.w
     && let Some(vnni) = super::x86::vnni()
   {
+    let a_rows = ins.len() * m;
     let (q, d) = (&mut vec![0; a_rows * k], &mut vec![0.0; a_rows * k / 32]);
     let rows = m.div_ceil(4 * super::threads());
-    let (q0, q1) = q.split_at_mut(m * k);
-    let (d0, d1) = d.split_at_mut(m * k / 32);
-    let parts0 =
-      a0[..m * k].chunks(rows * k).zip(q0.chunks_mut(rows * k)).zip(d0.chunks_mut(rows * k / 32));
-    if has_split {
-      let parts1 =
-        a1[..m * k].chunks(rows * k).zip(q1.chunks_mut(rows * k)).zip(d1.chunks_mut(rows * k / 32));
-      // SAFETY: the CPU has AVX-VNNI.
-      par_each(parts0.chain(parts1), || (), |_, ((a, q), d)| unsafe { x86::quantize(a, q, d) });
-    } else {
-      // SAFETY: the CPU has AVX-VNNI.
-      par_each(parts0, || (), |_, ((a, q), d)| unsafe { x86::quantize(a, q, d) });
-    }
+    let parts: Vec<_> = (ins.iter().zip(q.chunks_mut(m * k)).zip(d.chunks_mut(m * k / 32)))
+      .flat_map(|((a, q), d)| {
+        a[..m * k].chunks(rows * k).zip(q.chunks_mut(rows * k)).zip(d.chunks_mut(rows * k / 32))
+      })
+      .collect();
+    // SAFETY: the CPU has AVX-VNNI.
+    par_each(parts.into_iter(), || (), |_, ((a, q), d)| unsafe { x86::quantize(a, q, d) });
     let (aq, ad) = (&*q, &*d);
     let (kq, kd) = (k * NR, k / 32 * NR);
     return jobs(
@@ -187,14 +182,10 @@ pub fn gemm_split(
       },
     );
   }
-  let a: Vec<f32> = if has_split {
-    let mut out = Vec::with_capacity(a_rows * k);
-    out.extend(a0[..m * k].iter().map(|&x| to_half(x)));
-    out.extend(a1[..m * k].iter().map(|&x| to_half(x)));
-    out
-  } else {
-    a0[..m * k].iter().map(|&x| to_half(x)).collect()
-  };
+  let mut a = Vec::with_capacity(ins.len() * m * k);
+  for src in ins {
+    a.extend(src[..m * k].iter().map(|&x| to_half(x)));
+  }
   let kb = k * NR;
   jobs(
     l,
