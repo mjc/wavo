@@ -530,6 +530,13 @@ two numbers (A/B/A, warm median unless stated), kept or rejected and why.
 
 ### Attention
 
+- 2026-11-30, Moonshine Base decoder, AMD Radeon 760M (RADV PHOENIX, Wave64): reduce the
+  per-subgroup partial values in `subgroup.wgsl` (`reduce` / `reduce_at`) using `subgroupAdd` /
+  `subgroupMax` when `count <= width` instead of a serialized shared-memory read loop. On top of
+  `decode.wgsl:attend` loop unrolling (`--device 760M`, `wavo bench -n 10` A/B/C/A on Moonshine
+  Base `dots`), warm median improved from `227.4` (min `226.1`) to `226.4` (min `225.5`) ms vs
+  `232.4 / 232.9` ms baseline, matching transcripts byte-for-byte. Kept.
+
 - 2026-11-30, Moonshine Base and Whisper Turbo decoders, AMD Radeon 760M (RADV PHOENIX, Wave64):
   unrolled 4x the `at_kv` K-dot and V-accumulation loops in `decode.wgsl:attend` to overlap
   global loads instead of stalling on `vmcnt(0)` per step. `wavo bench -n 10` A/B/A on Moonshine

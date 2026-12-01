@@ -51,6 +51,12 @@ fn reduce_at(v: f32, lid: u32, is_max: bool, off: u32) -> f32 {
     red[off + lid / width] = r;
   }
   workgroupBarrier();
+  if (count <= width) {
+    let p = red[off + select(0u, sl, sl < count)];
+    let pad = select(0.0, -3.0e38, is_max);
+    let masked = select(pad, p, sl < count);
+    return select(subgroupAdd(masked), subgroupMax(masked), is_max);
+  }
   var t = red[off];
   for (var i = 1u; i < count; i++) {
     if (is_max) {
