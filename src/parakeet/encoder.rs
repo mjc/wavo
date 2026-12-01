@@ -8,7 +8,7 @@
 
 use std::sync::{Mutex, PoisonError};
 
-use super::encoder_frames;
+use super::{Spec, encoder_frames};
 use crate::conformer::{self, Buffers, Conformer};
 use crate::error::Result;
 use crate::gguf::Gguf;
@@ -51,15 +51,8 @@ struct Arena {
 }
 
 impl Encoder {
-  pub fn new(
-    gpu: &Gpu,
-    g: &Gguf,
-    cfg: conformer::Config,
-    ch: usize,
-    joint: usize,
-    mels: usize,
-    xscale: f32,
-  ) -> Result<Self> {
+  pub fn new(gpu: &Gpu, g: &Gguf, spec: Spec) -> Result<Self> {
+    let Spec { cfg, ch, joint, mels, xscale } = spec;
     let d = cfg.d;
     let f32s = |name: String, dims: &[usize]| g.tensor(&name, dims)?.to_f32();
     // Weights from [ch][time tap][frequency tap] to [tap][ch].
