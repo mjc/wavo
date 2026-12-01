@@ -138,22 +138,15 @@ fn stage_q8_16(n0: u32, k0: u32, i: u32) {
   put_w4(r, kk + 12u, v3);
 }
 
-fn load_w4(x: u32) -> vec4<f32> {
-  switch WTYPE {
-    case 0u: { return bitcast<vec4<f32>>(vec4(w[x], w[x + 1u], w[x + 2u], w[x + 3u])); }
-    default: { return vec4<f32>(unpack4xI8(w[x / 4u])) * scale(x / 32u); }
-  }
-}
-
-fn stage_w8(n0: u32, k0: u32, i: u32) {
+fn stage_f32_8(n0: u32, k0: u32, i: u32) {
   let r = i / (KS / 8u);
   let kk = i % (KS / 8u) * 8u;
   let x = (n0 + r) * p.k + k0 + kk;
   var v0 = vec4<f32>(0.0);
   var v1 = vec4<f32>(0.0);
   if (!WIDE || n0 + r < p.n) {
-    v0 = load_w4(x);
-    v1 = load_w4(x + 4u);
+    v0 = bitcast<vec4<f32>>(vec4(w[x], w[x + 1u], w[x + 2u], w[x + 3u]));
+    v1 = bitcast<vec4<f32>>(vec4(w[x + 4u], w[x + 5u], w[x + 6u], w[x + 7u]));
   }
   put_w4(r, kk, v0);
   put_w4(r, kk + 4u, v1);
@@ -166,7 +159,10 @@ fn stage_w(n0: u32, k0: u32, i: u32) {
   let x = (n0 + r) * p.k + k0 + kk;
   var v = vec4<f32>(0.0);
   if (!WIDE || n0 + r < p.n) {
-    v = load_w4(x);
+    switch WTYPE {
+      case 0u: { v = bitcast<vec4<f32>>(vec4(w[x], w[x + 1u], w[x + 2u], w[x + 3u])); }
+      default: { v = vec4<f32>(unpack4xI8(w[x / 4u])) * scale(x / 32u); }
+    }
   }
   put_w4(r, kk, v);
 }
@@ -225,9 +221,9 @@ fn stage_w_tile(n0: u32, k0: u32, lane: u32) {
       stage_q8_16(n0, k0, lane + j * WG);
     }
   } else if (KS >= 32u) {
-    stage_w8(n0, k0, lane);
+    stage_f32_8(n0, k0, lane);
     for (var j = 1u; j < F * KS / WG; j++) {
-      stage_w8(n0, k0, lane + j * WG);
+      stage_f32_8(n0, k0, lane + j * WG);
     }
   } else {
     stage_w(n0, k0, lane);
