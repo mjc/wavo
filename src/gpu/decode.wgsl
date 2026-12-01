@@ -28,28 +28,29 @@ var<immediate> p: Params;
 // Keys per workgroup.
 const KEYS: u32 = 256u;
 
-// A key per thread, head_dim up to 128. `red` holds two 256-slot reduction regions so consecutive
-// reductions in `attend` use distinct slots and need no trailing barrier.
+// A key per thread, head_dim up to 128.
 var<workgroup> q: array<vec2<f32>, 64>;
 var<workgroup> s: array<f32, 256>;
-var<workgroup> red: array<f32, 512>;
+var<workgroup> red: array<f32, 256>;
 var<workgroup> rv: array<vec2<f32>, 256>;
 
-// Sum (or max) over the 256-thread workgroup in `red[off..]`. subgroup.wgsl has the fast version.
-fn reduce_at(v: f32, lid: u32, is_max: bool, off: u32) -> f32 {
-  red[off + lid] = v;
+// Sum (or max) over the 256-thread workgroup. subgroup.wgsl has the fast version.
+fn reduce(v: f32, lid: u32, is_max: bool) -> f32 {
+  red[lid] = v;
   workgroupBarrier();
   for (var h = 128u; h > 0u; h >>= 1u) {
     if (lid < h) {
       if (is_max) {
-        red[off + lid] = max(red[off + lid], red[off + lid + h]);
+        red[lid] = max(red[lid], red[lid + h]);
       } else {
-        red[off + lid] += red[off + lid + h];
+        red[lid] += red[lid + h];
       }
     }
     workgroupBarrier();
   }
-  return red[off];
+  let r = red[0];
+  workgroupBarrier();
+  return r;
 }
 
 // Workgroup (c, h): head h's query against its keys c·KEYS.. (up to n): the scores' maximum m,
@@ -99,13 +100,13 @@ fn attend(
     }
     x = acc * p.scale;
   }
-  let m = reduce_at(x, lid, true, 0u);
+  let m = reduce(x, lid, true);
   var e = 0.0;
   if (lid < n) {
     e = exp(x - m);
   }
   s[lid] = e;
-  let l = reduce_at(e, lid, false, 256u);
+  let l = reduce(e, lid, false);
   // Thread (g, c) sums V pair c over keys g, g + groups, ...
   let groups = 256u / pairs;
   let c = lid % pairs;

@@ -39,35 +39,6 @@ fn reduce_sum(v: f32, lid: u32) -> f32 {
   return t;
 }
 
-fn reduce_at(v: f32, lid: u32, is_max: bool, off: u32) -> f32 {
-  let width = subgroupAdd(1u);
-  let r = select(subgroupAdd(v), subgroupMax(v), is_max);
-  if (width >= 256u) {
-    return r;
-  }
-  let count = 256u / width;
-  let sl = lid % width;
-  if (sl == 0u) {
-    red[off + lid / width] = r;
-  }
-  workgroupBarrier();
-  if (count <= width) {
-    let p = red[off + select(0u, sl, sl < count)];
-    let pad = select(0.0, -3.0e38, is_max);
-    let masked = select(pad, p, sl < count);
-    return select(subgroupAdd(masked), subgroupMax(masked), is_max);
-  }
-  var t = red[off];
-  for (var i = 1u; i < count; i++) {
-    if (is_max) {
-      t = max(t, red[off + i]);
-    } else {
-      t += red[off + i];
-    }
-  }
-  return t;
-}
-
 fn max_pair(v: vec2<f32>, l: vec2<u32>) -> vec2<f32> {
   var t = max(v, subgroupShuffleXor(v, 1u));
   t = max(t, subgroupShuffleXor(t, 2u));
