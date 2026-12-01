@@ -1562,29 +1562,32 @@ impl Gpu {
     self.queue.submit([commands]);
     meanwhile();
 
-    let stamp_bytes = stamps.as_ref().map(|s| s.queries as u64 * u64::from(wgpu::QUERY_SIZE));
+    let read_slice = read.slice(..size);
+    let marks_slice = self.marks_read.slice(..marks);
+    let stamp = stamps.as_ref().map(|s| {
+      let bytes = s.queries as u64 * u64::from(wgpu::QUERY_SIZE);
+      (s, s.read.slice(..bytes))
+    });
     let (tx, rx) = mpsc::channel();
     let map = |slice: wgpu::BufferSlice<'_>| {
       let tx = tx.clone();
       slice.map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
     };
-    map(read.slice(..size));
-    map(self.marks_read.slice(..marks));
-    if let Some(s) = &stamps {
-      map(s.read.slice(..stamp_bytes.unwrap()));
+    map(read_slice);
+    map(marks_slice);
+    if let Some((_, slice)) = stamp {
+      map(slice);
     }
-    let maps = 2 + usize::from(stamps.is_some());
+    let maps = 2 + usize::from(stamp.is_some());
     self.device.poll(wgpu::PollType::wait_indefinitely())?;
     for _ in 0..maps {
       rx.recv().unwrap()?;
     }
-    let data = bytemuck::cast_slice(&read.slice(..size).get_mapped_range()?).to_vec();
-    let done = bytemuck::cast_slice::<_, u32>(&self.marks_read.slice(..marks).get_mapped_range()?)
-      .iter()
-      .all(|&m| m == call);
-    if let Some(s) = &stamps {
-      let ticks =
-        bytemuck::cast_slice(&s.read.slice(..stamp_bytes.unwrap()).get_mapped_range()?).to_vec();
+    let data = bytemuck::cast_slice(&read_slice.get_mapped_range()?).to_vec();
+    let done =
+      bytemuck::cast_slice::<_, u32>(&marks_slice.get_mapped_range()?).iter().all(|&m| m == call);
+    if let Some((s, slice)) = stamp {
+      let ticks = bytemuck::cast_slice(&slice.get_mapped_range()?).to_vec();
       report_profile(call, s, &ticks);
       s.read.unmap();
     }
@@ -1690,14 +1693,8 @@ fn report_profile(call: u32, dump: &StampDump, ticks: &[u64]) {
     n.starts_with("gemm") || n.starts_with("gemv") || n.starts_with("embed") || n == "cast"
   }
   fn is_attention(n: &str) -> bool {
-    n == "flash"
-      || n == "relative"
-      || n == "attention"
-      || n == "scores"
-      || n == "softmax"
-      || n == "values"
-      || n == "attend"
-      || n == "combine"
+    ["flash", "relative", "attention", "scores", "softmax", "values", "attend", "combine"]
+      .contains(&n)
   }
   let share = |pred: fn(&str) -> bool| -> f64 {
     totals.iter().filter(|row| pred(row.0)).map(|row| row.1).sum()
@@ -2174,11 +2171,13 @@ impl<'a> Pass<'a> {
     params: &[u32],
     [x, y, z]: [usize; 3],
   ) {
-    if self.gpu.profile {
-      self.timed(kernel, group, params, [x, y, z]);
-      return;
-    }
-    let pass = self.pass.as_mut().unwrap();
+    let mut timed;
+    let pass = if self.gpu.profile {
+      timed = self.timed(kernel.name);
+      &mut timed
+    } else {
+      self.pass.as_mut().unwrap()
+    };
     pass.set_pipeline(&kernel.inner);
     pass.set_bind_group(0, group, &[]);
     pass.set_immediates(0, bytemuck::cast_slice(params));
@@ -2186,13 +2185,12 @@ impl<'a> Pass<'a> {
   }
 
   /// One pass per dispatch, with a timestamp at each end, so the delta is that dispatch.
-  fn timed(&mut self, kernel: &Pipeline, group: &BindGroup, params: &[u32], [x, y, z]: [usize; 3]) {
+  fn timed(&mut self, name: &'static str) -> wgpu::ComputePass<'static> {
     if self.stamps.is_none() {
       self.stamps = Some(Stamps::new(self.gpu));
     }
-    let pair = self.stamps.as_mut().unwrap().slot(kernel.name);
-    self.pass.take();
-    let mut pass = match pair {
+    let pair = self.stamps.as_mut().unwrap().slot(name);
+    match pair {
       Some((start, end)) => {
         let queries = &self.stamps.as_ref().unwrap().queries;
         self
@@ -2208,11 +2206,7 @@ impl<'a> Pass<'a> {
           .forget_lifetime()
       }
       None => open_pass(&mut self.encoder),
-    };
-    pass.set_pipeline(&kernel.inner);
-    pass.set_bind_group(0, group, &[]);
-    pass.set_immediates(0, bytemuck::cast_slice(params));
-    pass.dispatch_workgroups(x as u32, y as u32, z as u32);
+    }
   }
 
   /// Resolves this call's timestamps into a buffer the caller maps after the submit.
