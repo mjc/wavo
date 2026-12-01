@@ -132,6 +132,14 @@ fn stage_q8_16(n0: u32, k0: u32, i: u32) {
   put_w4(r, kk + 12u, v3);
 }
 
+fn load_w4(x: u32) -> vec4<f32> {
+  switch WTYPE {
+    case 0u: { return bitcast<vec4<f32>>(vec4(w[x], w[x + 1u], w[x + 2u], w[x + 3u])); }
+    case 1u: { return vec4(unpack2x16float(w[x / 2u]), unpack2x16float(w[x / 2u + 1u])); }
+    default: { return vec4<f32>(unpack4xI8(w[x / 4u])) * scale(x / 32u); }
+  }
+}
+
 fn stage_w8(n0: u32, k0: u32, i: u32) {
   let r = i / (KS / 8u);
   let kk = i % (KS / 8u) * 8u;
@@ -139,14 +147,8 @@ fn stage_w8(n0: u32, k0: u32, i: u32) {
   var v0 = vec4<f32>(0.0);
   var v1 = vec4<f32>(0.0);
   if (!WIDE || n0 + r < p.n) {
-    if (WTYPE == 0u) {
-      v0 = bitcast<vec4<f32>>(vec4(w[x], w[x + 1u], w[x + 2u], w[x + 3u]));
-      v1 = bitcast<vec4<f32>>(vec4(w[x + 4u], w[x + 5u], w[x + 6u], w[x + 7u]));
-    } else {
-      let q = x / 2u;
-      v0 = vec4(unpack2x16float(w[q]), unpack2x16float(w[q + 1u]));
-      v1 = vec4(unpack2x16float(w[q + 2u]), unpack2x16float(w[q + 3u]));
-    }
+    v0 = load_w4(x);
+    v1 = load_w4(x + 4u);
   }
   put_w4(r, kk, v0);
   put_w4(r, kk + 4u, v1);
@@ -159,11 +161,7 @@ fn stage_w(n0: u32, k0: u32, i: u32) {
   let x = (n0 + r) * p.k + k0 + kk;
   var v = vec4<f32>(0.0);
   if (!WIDE || n0 + r < p.n) {
-    switch WTYPE {
-      case 0u: { v = bitcast<vec4<f32>>(vec4(w[x], w[x + 1u], w[x + 2u], w[x + 3u])); }
-      case 1u: { v = vec4(unpack2x16float(w[x / 2u]), unpack2x16float(w[x / 2u + 1u])); }
-      default: { v = vec4<f32>(unpack4xI8(w[x / 4u])) * scale(x / 32u); }
-    }
+    v = load_w4(x);
   }
   put_w4(r, kk, v);
 }
@@ -193,6 +191,13 @@ fn flush2(m0: u32, n0: u32, q: u32, half: u32, lane: u32) {
     }
   }
   workgroupBarrier();
+}
+
+// Stores two F×F output blocks into `ct` and flushes that row pair through the epilogue.
+fn flush_pair(c0: CM, c1: CM, o: u32, m0: u32, n0: u32, q: u32, half: u32, lane: u32) {
+  coopStoreT(c0, &ct[o], 4u * F);
+  coopStoreT(c1, &ct[o + F], 4u * F);
+  flush2(m0, n0, q, half, lane);
 }
 
 // Schedule two row tiles that read the same weight tile next to each other. Keep the usual order
@@ -316,31 +321,15 @@ fn gemm(
     workgroupBarrier();
   }
   let o = (sg / 2u) * 4u * ff + (sg % 2u) * 2u * F;
-  coopStoreT(c00, &ct[o], 4u * F);
-  coopStoreT(c01, &ct[o + F], 4u * F);
-  flush2(m0, n0, 0u, 0u, lane);
-  coopStoreT(c02, &ct[o], 4u * F);
-  coopStoreT(c03, &ct[o + F], 4u * F);
-  flush2(m0, n0, 0u, 2u, lane);
-  coopStoreT(c10, &ct[o], 4u * F);
-  coopStoreT(c11, &ct[o + F], 4u * F);
-  flush2(m0, n0, 1u, 0u, lane);
-  coopStoreT(c12, &ct[o], 4u * F);
-  coopStoreT(c13, &ct[o + F], 4u * F);
-  flush2(m0, n0, 1u, 2u, lane);
+  flush_pair(c00, c01, o, m0, n0, 0u, 0u, lane);
+  flush_pair(c02, c03, o, m0, n0, 0u, 2u, lane);
+  flush_pair(c10, c11, o, m0, n0, 1u, 0u, lane);
+  flush_pair(c12, c13, o, m0, n0, 1u, 2u, lane);
   if (ROWS == 4u * F) {
     return;
   }
-  coopStoreT(c20, &ct[o], 4u * F);
-  coopStoreT(c21, &ct[o + F], 4u * F);
-  flush2(m0, n0, 2u, 0u, lane);
-  coopStoreT(c22, &ct[o], 4u * F);
-  coopStoreT(c23, &ct[o + F], 4u * F);
-  flush2(m0, n0, 2u, 2u, lane);
-  coopStoreT(c30, &ct[o], 4u * F);
-  coopStoreT(c31, &ct[o + F], 4u * F);
-  flush2(m0, n0, 3u, 0u, lane);
-  coopStoreT(c32, &ct[o], 4u * F);
-  coopStoreT(c33, &ct[o + F], 4u * F);
-  flush2(m0, n0, 3u, 2u, lane);
+  flush_pair(c20, c21, o, m0, n0, 2u, 0u, lane);
+  flush_pair(c22, c23, o, m0, n0, 2u, 2u, lane);
+  flush_pair(c30, c31, o, m0, n0, 3u, 0u, lane);
+  flush_pair(c32, c33, o, m0, n0, 3u, 2u, lane);
 }
