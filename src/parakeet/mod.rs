@@ -52,7 +52,8 @@ fn encoder_frames(mel_frames: usize) -> usize {
 }
 
 /// What [`config`] reads off a Parakeet GGUF.
-struct Spec {
+#[derive(Clone, Copy)]
+pub(super) struct Spec {
   cfg: conformer::Config,
   /// Subsampling channels.
   ch: usize,
@@ -101,7 +102,6 @@ fn config(g: &Gguf) -> Result<Spec> {
 impl Parakeet {
   pub fn load(g: &Gguf, target: Target) -> Result<Self> {
     let spec = config(g)?;
-    let (mels, xscale) = (spec.mels, spec.xscale);
     let kestrel = match g.optional::<&str>("stt.parakeet.encoder.length_masking")? {
       None | Some("none") => false,
       Some("kestrel") => true,
@@ -122,17 +122,14 @@ impl Parakeet {
     // The decoder loads on the CPU while the GPU starts and the encoder uploads.
     let (backend, decoder) = std::thread::scope(|s| {
       let decoder = s.spawn(|| Decoder::new(g, vocab.len(), blank));
-      let gpu = |gpu: &_| Encoder::new(gpu, g, spec.cfg, spec.ch, spec.joint, mels, xscale);
-      let cpu = || {
-        let spec = config(g)?;
-        cpu::Encoder::new(g, spec.cfg, spec.ch, spec.joint, spec.mels, spec.xscale)
-      };
+      let gpu = |gpu: &_| Encoder::new(gpu, g, spec);
+      let cpu = || cpu::Encoder::new(g, spec);
       let backend = Backend::new(target, gpu, cpu)?;
       Ok::<_, Error>((backend, decoder.join().unwrap()?))
     })?;
     let scores = g.optional_array::<f32>("tokenizer.ggml.scores")?;
     let tok = Tokenizer::new(&vocab).spelling(&types, scores);
-    Ok(Self { backend, frontend: Frontend::new(mels), decoder, tok, special, kestrel })
+    Ok(Self { backend, frontend: Frontend::new(spec.mels), decoder, tok, special, kestrel })
   }
 
   /// The decoder's bias toward `terms`; `None` when it can spell none of them.

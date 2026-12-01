@@ -1,40 +1,24 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
 //! Encoder on the GPU: 8× subsampling of the mel image `[t][freq]` by 3×3 stride-2 convs (conv0 +
 //! ReLU, depthwise conv2, pointwise conv3 + ReLU, depthwise conv5, pointwise conv6 + ReLU),
-<<<<<<< HEAD
-//! flattened to `[t][channel · 16 + freq]` and projected to d_model, then the Conformer blocks with
-//! relative positions, then the joint's encoder projection. All dispatches of a call go into one
-=======
 //! flattened to `[t][channel · freq]` and projected to d_model. When the file sets `xscaling` that
 //! projection is multiplied by `sqrt(d_model)` before the Conformer blocks with relative positions,
 //! then the joint's encoder projection. All dispatches of a call go into one
->>>>>>> 5dc0c27 (load parakeet-unified offline)
 //! compute pass over a preallocated arena.
 
 use std::sync::{Mutex, PoisonError};
 
-use super::encoder_frames;
+use super::{Spec, encoder_frames};
 use crate::conformer::{self, Buffers, Conformer, Subsampling};
 use crate::error::Result;
 use crate::gguf::Gguf;
 use crate::gpu::{Buffer, Epilogue, Gpu, Groups, Linear, Pass, half, pos_rows};
 
 pub struct Encoder {
-<<<<<<< HEAD
-  subsampling: Subsampling,
-=======
-  /// Subsampling channels.
-  ch: usize,
   mels: usize,
   /// `sqrt(d_model)` when the file sets `xscaling`, else 1.
   xscale: f32,
-  conv0: Channels,
-  conv2: Channels,
-  conv3: Linear,
-  conv5: Channels,
-  conv6: Linear,
-  out: Linear,
->>>>>>> 5dc0c27 (load parakeet-unified offline)
+  subsampling: Subsampling,
   conformer: Conformer,
   joint: Linear,
   arena: Mutex<Option<Arena>>,
@@ -56,17 +40,11 @@ struct Arena {
 }
 
 impl Encoder {
-  pub fn new(
-    gpu: &Gpu,
-    g: &Gguf,
-    cfg: conformer::Config,
-    ch: usize,
-    joint: usize,
-    mels: usize,
-    xscale: f32,
-  ) -> Result<Self> {
+  pub fn new(gpu: &Gpu, g: &Gguf, spec: Spec) -> Result<Self> {
+    let Spec { cfg, ch, joint, mels, xscale } = spec;
     let d = cfg.d;
     Ok(Self {
+      mels,
       subsampling: Subsampling::load(gpu, g, [ch, mels, d], false)?,
       xscale,
       conformer: Conformer::load(gpu, g, cfg)?,
@@ -81,7 +59,7 @@ impl Encoder {
   /// transcribe.cpp's kestrel length masking has it: the subsampling masks its outputs past their
   /// valid lengths.
   pub fn run(&self, gpu: &Gpu, mel: &[f32], valid: usize) -> Result<(Vec<f32>, usize)> {
-    let mel_frames = mel.len() / MELS;
+    let mel_frames = mel.len() / self.mels;
     let (t, d, width) = (encoder_frames(mel_frames), self.conformer.cfg.d, self.joint.width());
     // Sized for all mel frames: the buffers hold 8 of them per encoder frame.
     let all = half(half(half(mel_frames)));
@@ -132,7 +110,7 @@ impl Encoder {
       frames,
       bufs,
       table,
-      mel: gpu.buffer(8 * frames * MELS),
+      mel: gpu.buffer(8 * frames * self.mels),
       out: gpu.buffer(frames * width),
       read: gpu.readback(frames * width),
       groups: Vec::new(),
