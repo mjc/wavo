@@ -312,8 +312,8 @@ impl Portable {
 }
 
 /// The fast GEMMs (per weight type 4F- and 8F-row tiles), LayerNorm, conv_glu, flash attention and
-/// relative attention, before their probes. With F = 16 only the GEMM and flash attention (its own
-/// kernel on f16 operands): relative attention needs 8×8 F32 matrices, and on an RTX 4060 the fast
+/// relative attention, before their probes. With F = 16 only the GEMM, flash attention, and
+/// relative attention (`relative_f16.wgsl` on packed f16 tiles) compile: on an RTX 4060 the fast
 /// LayerNorm and conv_glu were slower.
 type FastPipelines = (Vec<Pipeline>, [Option<Pipeline>; 4]);
 
