@@ -2,7 +2,10 @@
 # /// script
 # requires-python = ">=3.12"
 # ///
-"""Validate Wavo's small, hand-written translation example set.
+"""Validate Wavo's small, hand-written Russian-English smoke fixture.
+
+The paired sentences were written for this repository. They are not FLEURS,
+FLORES, audio transcripts, or a translation-quality benchmark.
 
     scripts/translation-eval.py check [--fixture PATH]
 """
@@ -13,7 +16,7 @@ import sys
 from pathlib import Path
 
 
-FIXTURE = Path(__file__).resolve().parents[1] / "docs/translation/eval-v1.tsv"
+FIXTURE = Path(__file__).resolve().parent / "translation/eval-v1.tsv"
 FIELDS = ("id", "ru", "en")
 
 
