@@ -47,6 +47,17 @@ static float gelu(float x) {
   return 0.5f * x * (1.0f + sign(x) * e);
 }
 
+// GigaAM Zapformer's SwishR and SwishL as gemm.wgsl's.
+static float swish_r(float v) {
+  const float u = 0.683202862739563f * v - 0.31602001190185547f;
+  return u / (1.0f + exp(-u)) - 0.012898006476461887f * v + 0.133248575988922f;
+}
+
+static float swish_l(float v) {
+  const float u = 0.639521598815918f * v - 2.087040662765503f;
+  return u / (1.0f + exp(-u)) - 0.021007252857089043f * v + 0.2303316444158554f;
+}
+
 // Four Q5 codes at index x (a multiple of 4). Same packing as gemm.wgsl's q5_word.
 static float4 q5_codes4(device const uchar *bytes, int x) {
   const int block = x >> 5;
@@ -232,6 +243,8 @@ kernel void gemm(constant Params &p [[buffer(0)]], device half *a [[buffer(1)]],
       case 4: o = gelu(v); break;
       case 5: o += gelu(v); break;
       case 6: o = tanh(clamp(v, -10.0f, 10.0f)); break;
+      case 7: o = swish_r(v); break;
+      case 8: o = swish_l(v); break;
       default: o = v;
     }
     if (n < p.dual) {
