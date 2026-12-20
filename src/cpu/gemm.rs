@@ -642,18 +642,38 @@ mod tests {
     let (k, split, n, m) = (64, 16, 40, 13);
     let v: Vec<f32> = (0..n * k).map(|i| (i * 7919 % 31) as f32 / 8.0 - 15.0 / 8.0).collect();
     let f32s: Vec<u8> = v.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let mut q8 = Vec::new();
+    for b in v.as_chunks::<32>().0 {
+      q8.extend(f16::from_f32(0.125).to_le_bytes());
+      q8.extend(b.map(|v| (v * 8.0) as i8 as u8));
+    }
     let a0: Vec<f32> = (0..m * k).map(|i| (i * 31 % 17) as f32 / 8.0 - 1.0).collect();
     let a1: Vec<f32> = (0..m * k).map(|i| (i * 19 % 13) as f32 / 8.0 - 0.5).collect();
     let bias: Vec<f32> = (0..n).map(|i| i as f32 / 4.0).collect();
-    let g = Gguf::with_tensors(&[("w", &[k, n], Type::F32, &f32s)]);
-    let l = super::Linear::new(&[g.tensor("w", &[k, n]).unwrap()], bias.clone()).unwrap();
-    let mut c = vec![0.0; m * n];
-    super::gemm_split(&a0, &a1, split, &l, &mut c, m, Epilogue::Bias);
-    for r in 0..m {
-      for j in 0..n {
-        let a = if j >= split { &a1[r * k..][..k] } else { &a0[r * k..][..k] };
-        let want = crate::cpu::dot(a, &v[j * k..][..k]) + bias[j];
-        assert!((c[r * n + j] - want).abs() <= 1e-4 * want.abs().max(1.0), "{r},{j}");
+    for (ty, bytes) in [(Type::F32, f32s), (Type::Q8_0, q8)] {
+      let g = Gguf::with_tensors(&[("w", &[k, n], ty, &bytes)]);
+      let l = super::Linear::new(&[g.tensor("w", &[k, n]).unwrap()], bias.clone()).unwrap();
+      let mut c = vec![0.0; m * n];
+      let (mut c0, mut c1) = (vec![0.0; m * n], vec![0.0; m * n]);
+      super::gemm(&a0, &l, &mut c0, m, Epilogue::Bias);
+      super::gemm(&a1, &l, &mut c1, m, Epilogue::Bias);
+      super::gemm_split(&a0, &a1, split, &l, &mut c, m, Epilogue::Bias);
+      for r in 0..m {
+        for j in 0..n {
+          let (a, sep) = if j >= split {
+            (&a1[r * k..][..k], c1[r * n + j])
+          } else {
+            (&a0[r * k..][..k], c0[r * n + j])
+          };
+          let want = crate::cpu::dot(a, &v[j * k..][..k]) + bias[j];
+          let got = c[r * n + j];
+          assert_eq!(got.to_bits(), sep.to_bits(), "{ty:?} {r},{j}: {got} vs {sep}");
+          let tol = if ty == Type::Q8_0 { 1e-3 } else { 1e-4 };
+          assert!(
+            (got - want).abs() <= tol * want.abs().max(1.0),
+            "{ty:?} {r},{j}: {got} vs {want}"
+          );
+        }
       }
     }
   }

@@ -110,8 +110,9 @@ impl Encoder {
       y: gpu.buffer(frames * d),
       // Also the im2col columns of both convs: frames rows of subs·d, 2·frames rows of subs·mels.
       h: gpu.buffer(frames * c.d_ff.max(self.subs * d).max(2 * self.subs * self.mels)),
-      // Also the first conv's output: 2·frames rows of d.
-      qk: gpu.buffer(frames * 3 * d),
+      // Also the first conv's output: 2·frames rows of d. Four floats past the last V row for the
+      // flash kernel's trailing 8-column cooperative load when head_dim is not a multiple of 8.
+      qk: gpu.buffer(frames * 3 * d + 4),
       s: gpu.buffer(gpu.scores_len(frames, c.heads, hd, false)),
       yr: gpu.buffer(frames * 2 * d),
       pos: gpu.upload(&super::rope(frames, hd, self.theta))?,
