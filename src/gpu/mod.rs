@@ -220,7 +220,7 @@ pub struct Gpu {
   fast: Fast,
   /// Bound for a writable output a dispatch doesn't use, so no writable binding aliases another.
   spare: Buffer,
-  /// Partial sum and sum-of-squares scratch for `Pass::group_norm` (up to 64 workgroups).
+  /// Partial count, mean and centered M2 scratch for `Pass::group_norm` (up to 64 workgroups).
   group_part: Buffer,
   /// One slot per submission of a call, set to the call's number when its work is done. A driver
   /// may cancel a long submission and report success (i915 does after 20 s), which would read
@@ -651,7 +651,7 @@ impl Gpu {
       })
     };
     let spare = buffer(4, wgpu::BufferUsages::STORAGE);
-    let group_part = buffer(128 * 4, wgpu::BufferUsages::STORAGE);
+    let group_part = buffer(192 * 4, wgpu::BufferUsages::STORAGE);
     let marks = buffer(MARKS * 4, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
     let marks_read = buffer(MARKS * 4, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
     let mut gpu = Self {
@@ -2887,6 +2887,14 @@ mod tests {
     for gpu in gpus() {
       let c = gpu.channels(&w, &b).unwrap();
       assert_close(&run(gpu, &x, |p, xb| p.group_norm(xb, &c, t, ch, 1e-5)), &norm);
+      let flat = [4096.0f32, 4097.0, 4096.0, 4097.0];
+      let unit = gpu.channels(&[1.0; 4], &[0.0; 4]).unwrap();
+      let rstd = 1.0 / (0.25f32 + 1e-5).sqrt();
+      let want_flat = [-0.5 * rstd, 0.5 * rstd, -0.5 * rstd, 0.5 * rstd];
+      assert_close(&run(gpu, &flat, |p, xb| p.group_norm(xb, &unit, 1, 4, 1e-5)), &want_flat);
+      let wide: Vec<f32> = (0..16 * 1024).map(|i| 4096.0 + (i % 2) as f32).collect();
+      let want_wide: Vec<f32> = wide.iter().map(|&v| (v - 4096.5) * rstd).collect();
+      assert_close(&run(gpu, &wide, |p, xb| p.group_norm(xb, &unit, 4096, 4, 1e-5)), &want_wide);
       assert_close(&run(gpu, h, |p, hb| p.swiglu(hb, 300)), &glu);
       let lb = up(gpu, &logits);
       let got = run(gpu, &[0.0], |p, out| p.argmax(&lb, (out, 0), 1000));

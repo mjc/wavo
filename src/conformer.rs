@@ -77,6 +77,9 @@ impl Config {
     if !d.is_multiple_of(heads) || !hd.is_multiple_of(2) || layer_norm && d > 1024 {
       bail!("unsupported attention shape: d_model {d}, {heads} heads");
     }
+    if self.d_ff < d {
+      bail!("unsupported conformer shape: d_ff {} < d_model {d}", self.d_ff);
+    }
     if self.kernel.is_multiple_of(2) {
       bail!("conv kernel {}: only odd kernels are supported", self.kernel);
     }
@@ -94,7 +97,7 @@ pub struct Buffers {
   /// The blocks' input `[t][d]`.
   pub x: Buffer,
   pub y: Buffer,
-  /// FFN hidden `[t][d_ff]`; also v for rotary attention.
+  /// FFN hidden `[t][d_ff]`; also v for rotary attention and GLU scratch `[t][d]`.
   pub h: Buffer,
   /// Attention projections, `[t][q | k]` (rotary), `[t][q + u | k | v | q + v]` (relative) or
   /// `[t][q | k | v]` (normed); also the pointwise1 output `[t][2·d]` and a gated FFN's `[t][up |

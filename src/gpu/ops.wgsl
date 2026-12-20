@@ -20,6 +20,7 @@ struct Params {
 var<immediate> p: Params;
 
 var<workgroup> red: array<f32, 256>;
+var<workgroup> red_i: array<u32, 256>;
 // One row of up to 1024 channels.
 var<workgroup> row: array<f32, 1024>;
 
@@ -250,8 +251,8 @@ fn rotary(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index)
 }
 
 // GroupNorm with one group, in place over x [t][ch], split across up to 64 workgroups:
-// `group_norm_stats` writes per-workgroup sum and sum of squares into `part` [128]; `group_norm`
-// reduces them, computes mean and variance = E[x²] − mean², and normalizes.
+// `group_norm_stats` writes per-workgroup count, mean and centered sum of squares into `part`
+// [192]; `group_norm` merges them with Chan's formula and normalizes.
 
 @group(0) @binding(0) var<storage, read_write> gn_x: array<f32>;
 @group(0) @binding(1) var<storage, read_write> gns_part: array<f32>;
@@ -268,26 +269,40 @@ fn group_norm_stats(
   let n = p.t * p.ch;
   let n4 = n / 4u;
   let gid = wg.x * 256u + lid;
+  var cnt = 0u;
   var s = 0.0;
-  var q = 0.0;
   for (var i = gid; i < n4; i += num_wgs.x * 256u) {
     let k = i * 4u;
     let v = vec4(gn_x[k], gn_x[k + 1u], gn_x[k + 2u], gn_x[k + 3u]);
     s += v.x + v.y + v.z + v.w;
-    q += dot(v, v);
+    cnt += 4u;
   }
   if (wg.x == 0u) {
     for (var i = n4 * 4u + lid; i < n; i += 256u) {
-      let v = gn_x[i];
-      s += v;
-      q += v * v;
+      s += gn_x[i];
+      cnt += 1u;
     }
   }
-  s = reduce(s, lid, false);
-  q = reduce(q, lid, false);
+  let wg_cnt = reduce(f32(cnt), lid, false);
+  let wg_sum = reduce(s, lid, false);
+  let wg_mean = select(0.0, wg_sum / wg_cnt, wg_cnt > 0.0);
+  var q = 0.0;
+  for (var i = gid; i < n4; i += num_wgs.x * 256u) {
+    let k = i * 4u;
+    let d = vec4(gn_x[k], gn_x[k + 1u], gn_x[k + 2u], gn_x[k + 3u]) - wg_mean;
+    q += dot(d, d);
+  }
+  if (wg.x == 0u) {
+    for (var i = n4 * 4u + lid; i < n; i += 256u) {
+      let d = gn_x[i] - wg_mean;
+      q += d * d;
+    }
+  }
+  let wg_m2 = reduce(q, lid, false);
   if (lid == 0u) {
-    gns_part[wg.x] = s;
-    gns_part[64u + wg.x] = q;
+    gns_part[wg.x] = wg_cnt;
+    gns_part[64u + wg.x] = wg_mean;
+    gns_part[128u + wg.x] = wg_m2;
   }
 }
 
@@ -297,11 +312,30 @@ fn group_norm(
   @builtin(num_workgroups) num_wgs: vec3<u32>,
   @builtin(local_invocation_index) lid: u32,
 ) {
-  let s = reduce(select(0.0, gn_part[lid], lid < num_wgs.x), lid, false);
-  let q = reduce(select(0.0, gn_part[64u + lid], lid < num_wgs.x), lid, false);
   let n = p.t * p.ch;
-  let mean = s / f32(n);
-  let rstd = inverseSqrt(max(q / f32(n) - mean * mean, 0.0) + p.scale);
+  if (lid == 0u) {
+    var count = 0.0;
+    var mean = 0.0;
+    var m2 = 0.0;
+    for (var i = 0u; i < num_wgs.x; i++) {
+      let ci = gn_part[i];
+      if (ci == 0.0) {
+        continue;
+      }
+      let mi = gn_part[64u + i];
+      let m2i = gn_part[128u + i];
+      let next = count + ci;
+      let delta = mi - mean;
+      mean += delta * (ci / next);
+      m2 += m2i + delta * delta * count * (ci / next);
+      count = next;
+    }
+    red[0] = mean;
+    red[1] = inverseSqrt(m2 / f32(n) + p.scale);
+  }
+  workgroupBarrier();
+  let mean = red[0];
+  let rstd = red[1];
   let gid = wg.x * 256u + lid;
   if (p.ch % 4u == 0u) {
     let n4 = n / 4u;
@@ -367,21 +401,21 @@ fn argmax(@builtin(local_invocation_index) lid: u32) {
     }
   }
   red[lid] = mx;
-  row[lid] = bitcast<f32>(idx);
+  red_i[lid] = idx;
   workgroupBarrier();
   for (var s = 128u; s > 0u; s >>= 1u) {
     if (lid < s) {
       let b = red[lid + s];
-      let ib = bitcast<u32>(row[lid + s]);
-      if (b > red[lid] || (b == red[lid] && ib < bitcast<u32>(row[lid]))) {
+      let ib = red_i[lid + s];
+      if (b > red[lid] || (b == red[lid] && ib < red_i[lid])) {
         red[lid] = b;
-        row[lid] = bitcast<f32>(ib);
+        red_i[lid] = ib;
       }
     }
     workgroupBarrier();
   }
   if (lid == 0u) {
-    am_out[p.ch] = bitcast<u32>(row[0]);
+    am_out[p.ch] = red_i[0];
   }
 }
 
