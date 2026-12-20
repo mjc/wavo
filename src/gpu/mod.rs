@@ -3,7 +3,6 @@
 //! Each kernel has a portable version; a fast one (subgroups, cooperative matrices) replaces it
 //! when the device supports it and a probe dispatch of that pipeline succeeds.
 
-use std::ffi::OsString;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, mpsc};
 
@@ -15,9 +14,6 @@ use crate::gguf::{Tensor, Type};
 
 /// Set before [`crate::Model::load`] so each later dispatch is timed.
 static PROFILE: AtomicBool = AtomicBool::new(false);
-
-/// Serializes Vulkan instance creation with the temporary `RADV_PERFTEST` change below.
-static RADV_INSTANCE: Mutex<()> = Mutex::new(());
 
 /// Time each GPU dispatch of models loaded after this call.
 ///
@@ -148,7 +144,6 @@ pub enum Kernels {
 /// The GPU adapters for [`crate::devices`], the one `adapter()` picks first, at least up to
 /// index `upto` (see `adapters`).
 pub fn devices(upto: usize) -> Result<Vec<Device>> {
-  let _guard = RADV_INSTANCE.lock().unwrap_or_else(PoisonError::into_inner);
   Ok(adapters(upto)?.iter().map(|a| Device::new(&a.get_info(), kernels(a))).collect())
 }
 
@@ -175,45 +170,9 @@ fn adapters(upto: usize) -> Result<Vec<wgpu::Adapter>> {
 }
 
 /// The adapter at `index` of [`devices`], else the one `adapter()` picks.
-///
-/// RADV on Navi 10 (`RADV NAVI10` in the device name) runs the portable GEMM faster with 32-wide
-/// compute waves. It reads `RADV_PERFTEST` in `vkCreateInstance` and stores that wave size on the
-/// physical device, so the instance is created again with `cswave32` appended to the variable.
-/// The previous value is restored before this returns. A later adapter in the process keeps the
-/// wave size RADV picks on its own, and an existing `cswave32` is left as it was.
 fn adapter_at(index: Option<usize>) -> Result<wgpu::Adapter> {
-  let _guard = RADV_INSTANCE.lock().unwrap_or_else(PoisonError::into_inner);
-  let adapter = adapter_selected(index)?;
-  if !radv_compute_wave32(&adapter.get_info()) {
-    return Ok(adapter);
-  }
-  let previous = std::env::var_os("RADV_PERFTEST");
-  if previous
-    .as_ref()
-    .and_then(|value| value.to_str())
-    .is_some_and(|text| text.split(',').any(|part| part == "cswave32"))
-  {
-    return Ok(adapter);
-  }
-  drop(adapter);
-  let mut next = previous.clone().unwrap_or_default();
-  if !next.is_empty() {
-    next.push(",");
-  }
-  next.push("cswave32");
-  // SAFETY: `set_var` races a C `getenv` on another thread. The probe instance is already
-  // dropped. This lock is held, and every Vulkan instance create in this module takes it.
-  // The compile thread starts only after the device exists, which is after the variable is
-  // restored. Rust `std::env` reads take the lock `set_var` holds. A `getenv` in another
-  // crate during this call would still race.
-  unsafe { std::env::set_var("RADV_PERFTEST", next) };
-  let _restore = RadvPerftestRestore { previous };
-  adapter_selected(index)
-}
-
-fn adapter_selected(index: Option<usize>) -> Result<wgpu::Adapter> {
   let i = match index {
-    None | Some(0) => return Ok(picked()?.1),
+    None | Some(0) => return adapter(),
     Some(i) => i,
   };
   let mut all = adapters(i)?;
@@ -223,29 +182,6 @@ fn adapter_selected(index: Option<usize>) -> Result<wgpu::Adapter> {
   }
 
   Ok(all.swap_remove(i))
-}
-
-/// Whether `info` is RADV on Navi 10. Other RADV chips keep the driver's compute wave size.
-fn radv_compute_wave32(info: &wgpu::AdapterInfo) -> bool {
-  info.backend == wgpu::Backend::Vulkan && info.name.contains("RADV NAVI10")
-}
-
-/// Puts `RADV_PERFTEST` back after the Navi 10 instance has copied it.
-struct RadvPerftestRestore {
-  previous: Option<OsString>,
-}
-
-impl Drop for RadvPerftestRestore {
-  fn drop(&mut self) {
-    // SAFETY: same critical section as the `set_var` in `adapter_at`. This runs before that lock
-    // is released.
-    unsafe {
-      match self.previous.take() {
-        Some(value) => std::env::set_var("RADV_PERFTEST", value),
-        None => std::env::remove_var("RADV_PERFTEST"),
-      }
-    }
-  }
 }
 
 /// The kernels `adapter`'s features allow, before their probes.
@@ -1387,9 +1323,7 @@ const COOP: wgpu::Features = wgpu::Features::SUBGROUP
 /// A Vulkan or Metal adapter, else DX12 (Windows without a Vulkan driver), which has no fast tier.
 /// `WGPU_BACKEND` (e.g. `dx12`) and wgpu's other `WGPU_*` variables override the choice, within
 /// these three: `Api` names no other.
-#[cfg(test)]
 fn adapter() -> Result<wgpu::Adapter> {
-  let _guard = RADV_INSTANCE.lock().unwrap_or_else(PoisonError::into_inner);
   Ok(picked()?.1)
 }
 
@@ -2493,18 +2427,6 @@ mod tests {
     let none = Fast::default();
     assert!(Forced::Portable([128, 64]).kept(&none));
     assert!(!Forced::Matrix8.kept(&none) && !Forced::Tensor.kept(&none));
-  }
-
-  #[test]
-  fn navi10_compute_wave32() {
-    let mut info = wgpu::AdapterInfo::new(wgpu::DeviceType::DiscreteGpu, wgpu::Backend::Vulkan);
-    info.name = "AMD Radeon RX 5700 XT (RADV NAVI10)".into();
-    assert!(radv_compute_wave32(&info));
-    info.name = "AMD Radeon 760M Graphics (RADV PHOENIX)".into();
-    assert!(!radv_compute_wave32(&info));
-    info.backend = wgpu::Backend::Metal;
-    info.name = "AMD Radeon RX 5700 XT (RADV NAVI10)".into();
-    assert!(!radv_compute_wave32(&info));
   }
 
   #[test]
