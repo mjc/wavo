@@ -126,7 +126,7 @@ impl Decoder {
     };
     self.predict(None, &mut sc);
     let mut at = boost.map_or(0, Boost::start);
-    let mut step = |t: usize, emitted: Option<usize>| {
+    let step = |t: usize, emitted: Option<usize>| {
       if let Some(token) = emitted {
         std::mem::swap(&mut sc.state, &mut sc.next);
         self.predict(Some(token), &mut sc);

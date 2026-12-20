@@ -66,10 +66,7 @@ pub(super) struct Spec {
 /// Checks the encoder's metadata and returns its config, subsampling channels, joint size and
 /// mel bins.
 fn config(g: &Gguf) -> Result<Spec> {
-  for (key, want) in [
-    ("general.architecture", "parakeet"),
-    ("tokenizer.ggml.model", "bpe"),
-  ] {
+  for (key, want) in [("general.architecture", "parakeet"), ("tokenizer.ggml.model", "bpe")] {
     g.check(key, &[want])?;
   }
   g.check("stt.parakeet.head_kind", &["tdt", "rnnt"])?;

@@ -30,12 +30,9 @@ pub fn check(g: &Gguf, mels: &[u32]) -> Result<()> {
     g.check(&format!("stt.frontend.{key}"), &[want])?;
   }
   g.check("stt.frontend.num_mels", mels)?;
-  for (key, want) in [
-    ("sample_rate", 16000),
-    ("n_fft", N_FFT),
-    ("win_length", WINDOW),
-    ("hop_length", HOP),
-  ] {
+  for (key, want) in
+    [("sample_rate", 16000), ("n_fft", N_FFT), ("win_length", WINDOW), ("hop_length", HOP)]
+  {
     g.check(&format!("stt.frontend.{key}"), &[want as u32])?;
   }
   for (key, want) in [("pre_emphasis", PRE_EMPHASIS), ("f_min", 0.0), ("f_max", F_MAX)] {
