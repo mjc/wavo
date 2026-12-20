@@ -818,13 +818,21 @@ impl Gpu {
     const PIECE: usize = 34 << 13;
     let (ty, weight, scales) = match w0.ty {
       _ if kp != k => {
-        let mut padded = vec![0f32; rows * kp];
-        let w = weights.iter().map(|w| w.to_f32()).collect::<Result<Vec<_>>>()?;
-        for (row, w) in padded.chunks_mut(kp).zip(w.iter().flat_map(|w| w.chunks(k))) {
-          row[..k].copy_from_slice(w);
-        }
         let mut f = self.fill(n * kp * 4, rows * kp * 4)?;
-        f.slice(0..rows * kp * 4).copy_from_slice(bytemuck::cast_slice(&padded));
+        let staged = matches!(f.view, View::Staged(_));
+        let zeros = [0u8; 31 * 4];
+        let pad = (kp - k) * 4;
+        let mut at = 0;
+        for weight in weights {
+          let values = weight.to_f32()?;
+          for row in values.chunks(k) {
+            f.slice(at..at + k * 4).copy_from_slice(bytemuck::cast_slice(row));
+            if staged {
+              f.slice(at + k * 4..at + kp * 4).copy_from_slice(&zeros[..pad]);
+            }
+            at += kp * 4;
+          }
+        }
         (0, self.filled(f), None)
       }
       Type::F32 | Type::F16 => {

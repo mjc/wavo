@@ -714,6 +714,15 @@ The reference's `load_ms` covers less than wavo's load: not its first GGUF parse
 runs before the timer) and no Metal pipelines, which ggml compiles in the first call. Compare load
 plus first call.
 
+- 2026-12-19, padded-`k` linear weight upload (`src/gpu/mod.rs`), Radeon 760M (RADV PHOENIX,
+  Vulkan, A/B/A vs `7305df3`, 7 fresh processes per leg, `jfk.wav`): rows stream directly into
+  the fill buffer instead of allocating both `padded` and collected `w` `Vec`s (`View::Staged`
+  writes explicit trailing zeros, `View::Mapped` relies on zeroed mapping). Load median (min):
+  `whisper-tiny` (`-n 5`) 82.6 (78.7) / 81.1 (79.1) / 88.9 (79.5) ms (A/A spread 7.6%), warm
+  81.1 / 81.0 / 79.2 ms; `whisper-large-v3-turbo` (`-n 3`) 266.7 (259.7) / 273.6 (252.7) /
+  263.6 (242.3) ms (A/A spread 1.2%, B1 range 252.7–307.5), warm 2192.4 / 2194.4 / 2208.6 ms.
+  Kept: removes double host `Vec` allocation with wall-clock load and warm time within noise.
+  `gpu::tests::gemm_padded_k` passed on 760M (`View::Mapped`) and RX 5700 XT (`View::Staged`).
 - 2026-10-12, all models, Windows RTX 4060 (discrete, so weights go through wgpu staging
   buffers): the first call ran the staging copies of all weights, which wgpu defers to the next
   submission (~22 ms for Parakeet V3's ~650 MB; after 20–60 s of GPU idle main's first call on
