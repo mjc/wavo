@@ -560,25 +560,25 @@ pub(crate) fn write_q5_0(src: &Path, dst: &Path) -> Result<Q5Write> {
     _ => 32,
   };
 
-  let mut r = Reader { bytes: &g.head, pos: 0 };
-  if r.take(4)? != b"GGUF" {
+  let mut r = Reader { bytes: &g.head, pos: 0, len: src_bytes };
+  if r.take(4).map_err(Parse::into_error)? != b"GGUF" {
     bail!("not a GGUF file");
   }
-  let version = r.u32()?;
+  let version = r.u32().map_err(Parse::into_error)?;
   if version != 3 {
     bail!("unsupported GGUF version {version}");
   }
-  let n_tensors = r.u64()? as usize;
-  let n_meta = r.u64()? as usize;
+  let n_tensors = r.u64().map_err(Parse::into_error)? as usize;
+  let n_meta = r.u64().map_err(Parse::into_error)? as usize;
   let mut file_type = None;
   for _ in 0..n_meta {
-    let n = r.u64()? as usize;
-    let key = std::str::from_utf8(r.take(n)?).unwrap_or("");
-    let ty = r.u32()?;
+    let n = r.u64().map_err(Parse::into_error)?;
+    let key = std::str::from_utf8(r.take(n).map_err(Parse::into_error)?).unwrap_or("");
+    let ty = r.u32().map_err(Parse::into_error)?;
     if key == "general.file_type" && (ty == 4 || ty == 5 || ty == 10 || ty == 11) {
       file_type = Some((r.pos, ty));
     }
-    r.skip(ty)?;
+    r.skip(ty).map_err(Parse::into_error)?;
   }
   let meta_end = r.pos;
 
@@ -586,12 +586,14 @@ pub(crate) fn write_q5_0(src: &Path, dst: &Path) -> Result<Q5Write> {
   let mut elements = 0;
   let mut tensors = Vec::with_capacity(n_tensors);
   for _ in 0..n_tensors {
-    let name = r.string()?;
-    let n_dims = r.u32()? as usize;
-    let dims = (0..n_dims).map(|_| r.u64().map(|d| d as usize)).collect::<Result<Vec<_>>>()?;
-    let id = r.u32()?;
+    let name = r.string().map_err(Parse::into_error)?;
+    let n_dims = r.u32().map_err(Parse::into_error)? as usize;
+    let dims = (0..n_dims)
+      .map(|_| r.u64().map(|d| d as usize).map_err(Parse::into_error))
+      .collect::<Result<Vec<_>>>()?;
+    let id = r.u32().map_err(Parse::into_error)?;
     let Some(ty) = Type::from_ggml(id) else { bail!("tensor {name}: unsupported ggml type {id}") };
-    _ = r.u64()?;
+    _ = r.u64().map_err(Parse::into_error)?;
     let n = dims.iter().product::<usize>();
     let row = match dims.last() {
       Some(&d) if d > 0 => n / d,
@@ -603,7 +605,10 @@ pub(crate) fn write_q5_0(src: &Path, dst: &Path) -> Result<Q5Write> {
       elements += n;
       (Type::Q5_0, quantize_q5_0(&tensor.to_f32()?))
     } else {
-      let mut bytes = vec![0u8; ty.size(n)];
+      let Some(len) = ty.bytes(&dims) else {
+        bail!("tensor {name}: invalid size for {dims:?} {ty:?}");
+      };
+      let mut bytes = vec![0u8; len];
       if !bytes.is_empty() {
         tensor.read(bytes.len(), |off, piece| {
           bytes[off..off + piece.len()].copy_from_slice(piece);
@@ -611,7 +616,7 @@ pub(crate) fn write_q5_0(src: &Path, dst: &Path) -> Result<Q5Write> {
       }
       (ty, bytes)
     };
-    if bytes.len() != ty.size(n) {
+    if ty.bytes(&dims) != Some(bytes.len()) {
       bail!("tensor {name}: {} bytes for {n} {ty:?} weights", bytes.len());
     }
     tensors.push((name, dims, ty, bytes));
