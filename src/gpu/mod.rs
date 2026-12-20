@@ -968,7 +968,7 @@ impl Gpu {
       (false, _) => (&self.fast.attention, 4, 64, 4),
     };
     // Apple's kernel takes wider heads in blocks of 64 v columns.
-    let wide = !relative && self.fast.attention_size == 8 && head_dim.is_multiple_of(32);
+    let wide = !relative && self.fast.coop_size == 8 && head_dim.is_multiple_of(32);
     k.as_ref().filter(|_| wide || (min..=max).contains(&head_dim) && head_dim.is_multiple_of(step))
   }
 
