@@ -91,7 +91,7 @@ impl Encoder {
     let rows = (chunks * Config::rows(c.chunk)).next_multiple_of(64);
     Buffers {
       chunks,
-      mel: gpu.buffer(chunks * c.chunk * c.mels),
+      mel: gpu.input(chunks * c.chunk * c.mels),
       col: gpu.buffer(col),
       a: gpu.buffer(GROUP * h1 * w1 * width),
       b: gpu.buffer(GROUP * h2 * w2 * width),

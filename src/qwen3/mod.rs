@@ -442,19 +442,20 @@ impl Qwen3 {
         let len = fit(len, old.as_ref().map(|a| a.len));
         drop(old);
         let table = rope_table(self.theta, self.hd, cols);
+        let (ids, read) = gpu.output_rw(len);
         arena.insert(Arena {
           enc: on.encoder.buffers(gpu, chunks),
           lm: on.lm.buffers(gpu, rows, cols, &table),
-          ids: gpu.buffer(len),
+          ids,
           len,
-          read: gpu.readback(len),
+          read,
           prefix: Vec::new(),
           first: Vec::new(),
           steps: Vec::new(),
         })
       }
     };
-    gpu.write(&a.enc.mel, mel);
+    gpu.write_input(&a.enc.mel, mel)?;
     // The encoder's conv_out adds onto each chunk's positions.
     let positions = self.positions.repeat(chunks);
     gpu.write(&a.enc.t.x, &positions);

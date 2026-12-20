@@ -776,6 +776,23 @@ plus first call.
 
 ### Memory
 
+- 2026-12-19, all models on `MAPPABLE_PRIMARY_BUFFERS` iGPUs, AMD Radeon 760M (RADV PHOENIX,
+  `1002:15bf`): zero-copy `STORAGE | MAP_READ` for `out` and `marks` (via `Gpu::output` /
+  `output_rw`, skipping duplicate `read`/`marks_read` buffers and both `copy_buffer_to_buffer`
+  commands) and zero-copy `STORAGE | MAP_WRITE` for per-call input-only buffers (`mel`, `pcm`, and
+  Parakeet's `pos`, via `Gpu::input` / `write_input`). Isolated 30-iter `wgpu` transfer microbench
+  (median ms): readback `4B 0.036 → 0.032`, `202KB 0.076 → 0.057` (`COPY_DST|MAP_READ` `0.053`),
+  `976KB 0.197 → 0.133`, `1757KB 0.294 → 0.214` (−11% to −32%); input write `275KB 0.072 → 0.050`,
+  `845KB 0.111 → 0.070`, `1500KB 0.182 → 0.102`, `2206KB 0.362 → 0.275` (−24% to −44%; noisier
+  full-read A/B/A: `845KB 0.350/0.227/0.396`, `1500KB 0.464/0.249/0.511`, `2206KB
+  1.156/0.427/1.131`). `wavo bench -n 10` A/B/A (warm median ms, host under concurrent dGPU load):
+  GigaAM v3 `ru` `64.1 / 64.4 / 64.3` (A/A 0.3%), Parakeet V3 `jfk` `276.9 / 273.3 / 277.6`
+  (−1.4%, A/A 0.3%), `dots` `746.9 / 719.1 / 725.7` (A/A 2.9%), `whisper-tiny` `jfk`
+  `82.3 / 80.1 / 80.6` (−1.7%, A/A 2.1%); `ru-long` (`409.7 / 425.6 / 409.1`, min
+  `407.0 / 407.6 / 405.7`; rerun A/A −9.6%) and `moonshine-tiny` `dots` (A/A +56% / −2.8%, min
+  `221.5 / 223.4 / 221.6`) were noisy (>3% A/A spread or median spike). Kept. Rejected:
+  `MAP_WRITE` on 4-byte decoder `ids`/`next` (`0.033 → 0.032 ms` quiet, `0.175/0.293 vs 0.189 ms`
+  noisy; tied and avoids extra `device.poll` per token).
 - 2026-10-10, all models, `MemoryHints::MemoryUsage`: Vulkan suballocates from 8–64 MiB blocks
   instead of 128–256; Metal ignores it. N100 iGPU buffers 529 → 324 (ru) / 436 (ru-long), 914 →
   777 (jfk) / 810 MiB (dots), speed within 0.35%, load and RSS unchanged; M2 unchanged; fixtures

@@ -66,7 +66,7 @@ impl Encoder {
     let cols = [t1 * 128, t2 * (STEM[1].0 * b.d).next_multiple_of(32), t * 6 * b.d];
     Buffers {
       samples,
-      pcm: gpu.buffer(samples),
+      pcm: gpu.input(samples),
       cols: gpu.buffer(cols.into_iter().max().unwrap()),
       conv: gpu.buffer((t1 * b.d).max(t2 * 2 * b.d)),
       t: transformer::Buffers {

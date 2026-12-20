@@ -127,12 +127,13 @@ impl Moonshine {
     let gpu = |gpu: &Gpu| {
       let encoder = Encoder::load(gpu, g, config("encoder")?, eps)?;
       let decoder = Decoder::load(gpu, g, config("decoder")?, vocab, context)?;
+      let (next, read) = gpu.output_rw(1);
       let arena = Arena {
         enc: encoder.buffers(gpu, 0),
         dec: decoder.steps(gpu, 0),
         rope: gpu.buffer(1),
-        next: gpu.buffer(1),
-        read: gpu.readback(1),
+        next,
+        read,
         window: Vec::new(),
         steps: Vec::new(),
       };
@@ -202,7 +203,7 @@ impl Moonshine {
     if n > a.enc.samples {
       self.grow(gpu, on, &mut a, n);
     }
-    gpu.write(&a.enc.pcm, pcm);
+    gpu.write_input(&a.enc.pcm, pcm)?;
     let Arena { enc, dec, rope, next, read, window, steps } = &mut *a;
     let (enc, dec, rope, next) = (&*enc, &*dec, &*rope, &*next);
     // Records `step` and the argmax of its logits; returns the next token.

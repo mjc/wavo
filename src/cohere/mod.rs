@@ -400,7 +400,7 @@ impl Cohere {
       }
     };
     match (&a.enc, &encoded) {
-      (Some((_, buffer)), _) => gpu.write(buffer, mel),
+      (Some((_, buffer)), _) => gpu.write_input(buffer, mel)?,
       (None, Some(x)) => gpu.write(&a.out, x),
       (None, None) => unreachable!("an encoder on neither the GPU nor the Neural Engine"),
     }
@@ -444,7 +444,8 @@ impl Cohere {
     let rope = gpu.buffer(self.dec_table.len());
     gpu.write(&rope, &self.dec_table);
     let enc = (on.encoder.as_ref())
-      .map(|e| (e.buffers(gpu, frames, d, &self.enc_table), gpu.buffer(8 * frames * MELS)));
+      .map(|e| (e.buffers(gpu, frames, d, &self.enc_table), gpu.input(8 * frames * MELS)));
+    let (ids, read) = gpu.output_rw(self.prefix.len() + 2 + AHEAD);
     Arena {
       frames,
       enc,
@@ -452,8 +453,8 @@ impl Cohere {
       cross: gpu.buffer(frames * 2 * d),
       dec: on.decoder.steps(gpu, frames),
       rope,
-      ids: gpu.buffer(self.prefix.len() + 2 + AHEAD),
-      read: gpu.readback(self.prefix.len() + 2 + AHEAD),
+      ids,
+      read,
       first: Vec::new(),
       steps: Vec::new(),
     }

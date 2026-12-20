@@ -65,8 +65,8 @@ impl Encoder {
         arena.insert(self.arena(gpu, all.next_multiple_of(64))?)
       }
     };
-    gpu.write(&a.mel, mel);
-    gpu.write(&a.bufs.pos, &a.table[(a.frames - t) * d..][..pos_rows(t) * d]);
+    gpu.write_input(&a.mel, mel)?;
+    gpu.write_input(&a.bufs.pos, &a.table[(a.frames - t) * d..][..pos_rows(t) * d])?;
     let Arena { bufs, mel, out, read, groups, .. } = a;
     let frames = [mel_frames, valid];
     let out = gpu.run(groups, out, read, t * width, |p| self.record(p, bufs, mel, out, frames))?;
@@ -94,15 +94,16 @@ impl Encoder {
       qk: gpu.buffer((frames * 4 * d).max(chunk).max(third)),
       s: gpu.buffer(gpu.scores_len(frames, c.heads, c.head_dim(), true)),
       yr: gpu.buffer(((n + 64) * d).max(chunk)),
-      pos: gpu.buffer(n * d),
+      pos: gpu.input(n * d),
     };
+    let (out, read) = gpu.output(frames * width);
     Ok(Arena {
       frames,
       bufs,
       table,
-      mel: gpu.buffer(8 * frames * MELS),
-      out: gpu.buffer(frames * width),
-      read: gpu.readback(frames * width),
+      mel: gpu.input(8 * frames * MELS),
+      out,
+      read,
       groups: Vec::new(),
     })
   }

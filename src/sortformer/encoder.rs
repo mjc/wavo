@@ -82,12 +82,13 @@ impl Encoder {
     };
     let head = linear(&m("single_hidden_to_spks"), &[width, speakers], true)?;
     let out = frames * (STACK * head.width()).max(d);
+    let (out_buf, read) = gpu.output(out);
     let arena = Arena {
       bufs,
       rope: gpu.upload(table)?,
-      mel: gpu.buffer(frames * STACK * MELS),
-      out: gpu.buffer(out),
-      read: gpu.readback(out),
+      mel: gpu.input(frames * STACK * MELS),
+      out: out_buf,
+      read,
       embed: Vec::new(),
       predict: Vec::new(),
     };
@@ -115,7 +116,7 @@ impl Encoder {
     let mut padded = mel.to_vec();
     padded.resize(t * STACK * MELS, 0.0);
     let mut a = self.arena.lock().unwrap_or_else(PoisonError::into_inner);
-    gpu.write(&a.mel, &padded);
+    gpu.write_input(&a.mel, &padded)?;
     let Arena { mel, out, read, embed, .. } = &mut *a;
     let len = t * self.blocks.cfg.d;
     gpu.run(embed, out, read, len, |p| p.gemm(mel, &self.stack, out, t, Epilogue::Bias))

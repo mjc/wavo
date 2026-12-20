@@ -49,7 +49,7 @@ impl Encoder {
     let (c, b) = (&self.cfg, &self.blocks.cfg);
     let rows = c.frames.next_multiple_of(64);
     Buffers {
-      mel: gpu.buffer(2 * c.frames * c.mels),
+      mel: gpu.input(2 * c.frames * c.mels),
       t: transformer::Buffers {
         x: gpu.buffer(rows * b.d),
         y: gpu.buffer(rows * b.d),

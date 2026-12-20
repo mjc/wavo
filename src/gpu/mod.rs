@@ -224,7 +224,8 @@ pub struct Gpu {
   /// may cancel a long submission and report success (i915 does after 20 s), which would read
   /// back the previous call's output; a slot without the number makes the call an error instead.
   marks: Buffer,
-  marks_read: Buffer,
+  /// Staging buffer for `marks` on non-mappable GPUs; `None` when `marks` itself is `MAP_READ`.
+  marks_read: Option<Buffer>,
   /// The last call's number.
   calls: AtomicU32,
   /// Bytes of weights staged since the last submission (see `Gpu::filled`).
@@ -569,8 +570,13 @@ impl Gpu {
       })
     };
     let spare = buffer(4, wgpu::BufferUsages::STORAGE);
-    let marks = buffer(MARKS * 4, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
-    let marks_read = buffer(MARKS * 4, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
+    let marks = buffer(
+      MARKS * 4,
+      wgpu::BufferUsages::STORAGE
+        | if mappable { wgpu::BufferUsages::MAP_READ } else { wgpu::BufferUsages::COPY_SRC },
+    );
+    let marks_read = (!mappable)
+      .then(|| buffer(MARKS * 4, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST));
     let mut gpu = Self {
       info,
       device,
@@ -630,7 +636,7 @@ impl Gpu {
       return false;
     };
     let l = Linear { n, cols: n, k, dual: 0, ty: 1, weight, scales: None, bias };
-    let (c, read) = (self.buffer(m * n), self.readback(m * n));
+    let (c, read) = self.output(m * n);
     let got =
       self.run(&mut Vec::new(), &c, &read, m * n, |p| p.gemm(&a, &l, &c, m, Epilogue::Bias));
     let want = (0..m * n).map(|i| (i % n % 32 + i / n % 32) as f32);
@@ -726,10 +732,39 @@ impl Gpu {
     })
   }
 
+  fn mappable(&self) -> bool {
+    self.weights.contains(wgpu::BufferUsages::MAP_WRITE)
+  }
+
+  /// An output storage buffer of `len` f32s and the buffer readback maps from. On mappable unified
+  /// memory both handles share one `STORAGE | MAP_READ` buffer, skipping the copy before readback.
+  pub fn output(&self, len: usize) -> (Buffer, Buffer) {
+    self.output_with(len, wgpu::BufferUsages::STORAGE)
+  }
+
+  /// Like [`output`](Self::output), with `COPY_DST` for buffers the CPU also writes via
+  /// [`write`](Self::write).
+  pub fn output_rw(&self, len: usize) -> (Buffer, Buffer) {
+    self.output_with(len, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST)
+  }
+
+  fn output_with(&self, len: usize, usage: wgpu::BufferUsages) -> (Buffer, Buffer) {
+    if self.mappable() {
+      let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: (len.max(1) * 4) as u64,
+        usage: usage | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+      });
+      return (buf.clone(), buf);
+    }
+    (self.buffer(len), self.readback(len))
+  }
+
   /// A weight buffer of `size` bytes whose first `len` the caller writes through `Fill::slice`,
   /// then hands to `filled`; the rest stays zero.
   fn fill(&self, size: usize, len: usize) -> Result<Fill> {
-    let staged = !self.weights.contains(wgpu::BufferUsages::MAP_WRITE);
+    let staged = !self.mappable();
     let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
       label: None,
       size: size.max(4).next_multiple_of(4) as u64,
@@ -776,6 +811,48 @@ impl Gpu {
     let mut f = self.fill(bytes.len(), bytes.len())?;
     f.slice(0..bytes.len()).copy_from_slice(bytes);
     Ok(self.filled(f))
+  }
+
+  /// An input storage buffer of `len` f32s written by [`write_input`](Self::write_input). On
+  /// mappable unified memory it is `STORAGE | MAP_WRITE`, skipping the staging buffer and copy.
+  pub fn input(&self, len: usize) -> Buffer {
+    self.device.create_buffer(&wgpu::BufferDescriptor {
+      label: None,
+      size: (len.max(1) * 4) as u64,
+      usage: self.weights,
+      mapped_at_creation: false,
+    })
+  }
+
+  /// Writes `data` into a buffer created by [`input`](Self::input). No GPU work referencing
+  /// `buffer` may be in flight when it is mapped.
+  pub fn write_input(&self, buffer: &Buffer, data: &[f32]) -> Result<()> {
+    if data.is_empty() {
+      return Ok(());
+    }
+    let bytes: &[u8] = bytemuck::cast_slice(data);
+    if !self.mappable() {
+      self.queue.write_buffer(buffer, 0, bytes);
+      return Ok(());
+    }
+    let slice = buffer.slice(..bytes.len() as u64);
+    let (tx, rx) = mpsc::channel();
+    slice.map_async(wgpu::MapMode::Write, move |r| tx.send(r).unwrap());
+    self.device.poll(wgpu::PollType::wait_indefinitely())?;
+    rx.recv().unwrap()?;
+    let range = slice.get_mapped_range_mut();
+    match range {
+      Ok(mut view) => {
+        view.copy_from_slice(bytes);
+        drop(view);
+        buffer.unmap();
+        Ok(())
+      }
+      Err(e) => {
+        buffer.unmap();
+        Err(e.into())
+      }
+    }
   }
 
   pub fn write(&self, buffer: &Buffer, data: &[f32]) {
@@ -1024,8 +1101,12 @@ impl Gpu {
     let Pass { mut encoder, pass, marked, .. } = p;
     drop(pass);
     let (size, marks) = ((len * 4) as u64, marked as u64 * 4);
-    encoder.copy_buffer_to_buffer(out, 0, read, 0, size);
-    encoder.copy_buffer_to_buffer(&self.marks, 0, &self.marks_read, 0, marks);
+    if out != read {
+      encoder.copy_buffer_to_buffer(out, 0, read, 0, size);
+    }
+    if let Some(marks_read) = &self.marks_read {
+      encoder.copy_buffer_to_buffer(&self.marks, 0, marks_read, 0, marks);
+    }
     Recorded { commands: encoder.finish(), call, size, marks }
   }
 
@@ -1040,7 +1121,8 @@ impl Gpu {
     self.queue.submit([commands]);
     meanwhile();
 
-    let slices = [read.slice(..size), self.marks_read.slice(..marks)];
+    let marks_read = self.marks_read.as_ref().unwrap_or(&self.marks);
+    let slices = [read.slice(..size), marks_read.slice(..marks)];
     let (tx, rx) = mpsc::channel();
     for slice in &slices {
       let tx = tx.clone();
@@ -1054,7 +1136,7 @@ impl Gpu {
     let done =
       bytemuck::cast_slice::<_, u32>(&slices[1].get_mapped_range()?).iter().all(|&m| m == call);
     read.unmap();
-    self.marks_read.unmap();
+    marks_read.unmap();
     if let Some(failure) = self.failure.lock().unwrap_or_else(PoisonError::into_inner).take() {
       return Err(Error::Gpu(failure));
     }
@@ -2030,9 +2112,8 @@ mod tests {
 
   /// Runs `record` with an output buffer that starts as `init`, and returns the output.
   fn run(gpu: &Gpu, init: &[f32], record: impl FnOnce(&mut Pass, &Buffer)) -> Vec<f32> {
-    let out = gpu.buffer(init.len());
+    let (out, read) = gpu.output_rw(init.len());
     gpu.write(&out, init);
-    let read = gpu.readback(init.len());
     gpu.run(&mut Vec::new(), &out, &read, init.len(), |p| record(p, &out)).unwrap()
   }
 

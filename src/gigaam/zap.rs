@@ -836,7 +836,7 @@ impl Gpu {
         arena.insert(self.arena(gpu, frames.next_multiple_of(64))?)
       }
     };
-    gpu.write(&a.mel, mel);
+    gpu.write_input(&a.mel, mel)?;
     let mut groups = std::mem::take(&mut a.groups);
     let ar = &*a;
     let res =
@@ -972,9 +972,10 @@ impl Gpu {
     let scores =
       st.iter().map(|s| gpu.scores_len(frames, s.heads, s.qdim, false)).max().unwrap_or(1);
     let width = self.head.width();
+    let (out_buf, read_buf) = gpu.output(frames * width);
     Ok(Arena {
       frames,
-      mel: gpu.buffer(t0 * c.mels),
+      mel: gpu.input(t0 * c.mels),
       big: gpu.buffer(big),
       fa: gpu.buffer(front),
       fb: gpu.buffer(front),
@@ -993,8 +994,8 @@ impl Gpu {
       z: gpu.buffer(frames * emax),
       s: gpu.buffer(scores),
       pos: gpu.upload(&rope(frames, st[0].qdim, c.rope_base))?,
-      out: gpu.buffer(frames * width),
-      read: gpu.readback(frames * width),
+      out: out_buf,
+      read: read_buf,
       groups: Vec::new(),
     })
   }

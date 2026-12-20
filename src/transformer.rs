@@ -285,6 +285,16 @@ impl Decoder {
   }
 
   pub fn steps(&self, gpu: &Gpu, frames: usize) -> Steps {
+    self.steps_with(gpu, frames, gpu.buffer(self.embed.width()))
+  }
+
+  /// Like [`steps`](Self::steps), with a readback-capable `logits` buffer and its read handle.
+  pub fn steps_read(&self, gpu: &Gpu, frames: usize) -> (Steps, Buffer) {
+    let (logits, read) = gpu.output(self.embed.width());
+    (self.steps_with(gpu, frames, logits), read)
+  }
+
+  fn steps_with(&self, gpu: &Gpu, frames: usize, logits: Buffer) -> Steps {
     let c = &self.cfg;
     let cache = |words: usize| (0..c.layers).map(|_| gpu.buffer(words)).collect();
     Steps {
@@ -294,7 +304,7 @@ impl Decoder {
       h: gpu.buffer(if c.gated { 2 * c.d_ff } else { c.d_ff }),
       att: gpu.buffer(c.d),
       part: gpu.buffer(attend_len(frames.max(self.context), c.heads, c.head_dim())),
-      logits: gpu.buffer(self.embed.width()),
+      logits,
       own: cache(self.context * c.kv_dim()),
       cross: cache(frames * c.d),
     }

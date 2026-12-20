@@ -160,11 +160,12 @@ impl Whisper {
     let gpu = |gpu: &Gpu| {
       let encoder = Encoder::load(gpu, g, cfg(), config("encoder")?)?;
       let decoder = Decoder::load(gpu, g, config("decoder")?, vocab, context)?;
+      let (dec, read) = decoder.steps_read(gpu, FRAMES);
       let arena = Arena {
         enc: encoder.buffers(gpu),
-        dec: decoder.steps(gpu, FRAMES),
+        dec,
         ids: gpu.buffer(2),
-        read: gpu.readback(vocab),
+        read,
         window: Vec::new(),
         steps: Vec::new(),
         next: None,
@@ -289,7 +290,7 @@ impl Whisper {
       }
     };
     let Arena { enc, dec, ids, read, window, .. } = a;
-    gpu.write(&enc.mel, mel);
+    gpu.write_input(&enc.mel, mel)?;
     gpu.write(&enc.t.x, &on.encoder.positions);
     gpu.write(ids, &[f32::from_bits(self.sot as u32)]);
     gpu.run(window, &dec.logits, read, on.decoder.vocab, |p| {
