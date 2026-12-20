@@ -113,13 +113,9 @@ static float4 q4k_4(device const uchar *bytes, device const half *scales, int x)
   const uint bits = (word >> ((local % 8) * 4)) & 0xFFFFu;
   const float4 codes = float4(float(bits & 15u), float((bits >> 4) & 15u), float((bits >> 8) & 15u),
                               float((bits >> 12) & 15u));
-  const int sub = local >> 5;
-  device const uint *sc = (device const uint *)(scales + block * 10);
-  const float d = float(scales[block * 10]);
-  const float dmin = float(scales[block * 10 + 1]);
-  const uint scale = (sc[1 + sub / 4] >> ((sub % 4) * 8)) & 255u;
-  const uint min = (sc[3 + sub / 4] >> ((sub % 4) * 8)) & 255u;
-  return codes * (d * float(scale)) - dmin * float(min);
+  const int g = (x >> 5) << 1;
+  device const float *dm = (device const float *)scales;
+  return codes * dm[g] - dm[g + 1];
 }
 
 // WTYPE 0: F32, 1: F16, 2: Q8_0 (int8 and an f16 scale per 32), 3: Q5_0, 4: Q4_0 (4-bit codes,
