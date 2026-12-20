@@ -117,8 +117,9 @@ fn put_w4(r: u32, kk: u32, v: vec4<f32>) {
 }
 
 fn stage_q8_16(n0: u32, k0: u32, i: u32) {
-  let r = i / (KS / 16u);
-  let kk = i % (KS / 16u) * 16u;
+  let ks16 = max(KS / 16u, 1u);
+  let r = i / ks16;
+  let kk = i % ks16 * 16u;
   let x = (n0 + r) * p.k + k0 + kk;
   var v0 = vec4<f32>(0.0);
   var v1 = vec4<f32>(0.0);
@@ -190,8 +191,9 @@ fn stage_w_f16(n0: u32, k0: u32, i: u32) {
 }
 
 fn stage_w16_f16(n0: u32, k0: u32, i: u32) {
-  let r = i / (KS / 16u);
-  let kk = i % (KS / 16u) * 16u;
+  let ks16 = max(KS / 16u, 1u);
+  let r = i / ks16;
+  let kk = i % ks16 * 16u;
   let x = (n0 + r) * p.k + k0 + kk;
   var v0 = vec4<f16>(0.0);
   var v1 = vec4<f16>(0.0);
