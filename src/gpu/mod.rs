@@ -966,6 +966,20 @@ impl Gpu {
     (encoder, pass)
   }
 
+  /// Layers per submission in [`Pass::layers`]: `None` keeps one submission (Apple's fast
+  /// kernels), `Some(8)` batches 8 layers per submission on discrete GPUs to cut preemption
+  /// stalls while bounding submit length, and `Some(1)` flushes each layer elsewhere so slow
+  /// integrated GPUs stay under driver timeouts such as i915's 20 s.
+  fn layer_batch(&self) -> Option<usize> {
+    if self.fast.size == 8 {
+      None
+    } else if self.info.kind == DeviceKind::DiscreteGpu {
+      Some(8)
+    } else {
+      Some(1)
+    }
+  }
+
   /// Records the dispatches of `record` (one submission, or more with `Pass::layers`), runs them,
   /// and reads back `len` f32s of `out` through the `read` buffer. `groups` caches bind groups by
   /// dispatch index, so a caller must record the same dispatch sequence over the same buffers each
@@ -1352,6 +1366,14 @@ fn gemms(device: &wgpu::Device, module: &wgpu::ShaderModule, entry: &str) -> Vec
   (0..3).map(|ty| pipeline(device, module, entry, &[("WTYPE", ty as f64)])).collect()
 }
 
+fn should_flush_layer(batch: Option<usize>, index: usize, total: usize) -> bool {
+  match batch {
+    Some(1) => true,
+    Some(n) => (index + 1).is_multiple_of(n) && index + 1 < total,
+    None => false,
+  }
+}
+
 /// Records kernel dispatches into a compute pass.
 pub struct Pass<'a> {
   gpu: &'a Gpu,
@@ -1373,23 +1395,23 @@ impl<'a> Pass<'a> {
   }
 
   /// Records an encoder's layers, `layer(pass, item)` for each item, each returning the buffer it
-  /// wrote last; on the portable path each layer is its own submission (see `flush`).
+  /// wrote last; discrete GPUs batch layers per submission, Apple's fast kernels keep one
+  /// submission, and other adapters flush each layer (see `flush`).
   pub fn layers<'b, T>(&mut self, items: &[T], mut layer: impl FnMut(&mut Self, &T) -> &'b Buffer) {
-    for item in items {
+    let batch = self.gpu.layer_batch();
+    for (i, item) in items.iter().enumerate() {
       let out = layer(self, item);
-      self.flush(out);
+      if should_flush_layer(batch, i, items.len()) {
+        self.flush(out);
+      }
     }
   }
 
   /// Submits the work recorded so far, marked done once `after` is written, and waits for the
   /// submission before it. A driver may cancel a long request (i915 20 s after it was queued,
   /// while a slow GPU runs a minute of Parakeet for longer), so each request is short and at
-  /// most two are queued. Errors show in `Gpu::run`'s last poll. With Apple's fast kernels (F = 8)
-  /// a call stays one submission: splitting costs ~1% there, and a 20 s call ran fine.
+  /// most two are queued. Errors show in `Gpu::run`'s last poll.
   fn flush(&mut self, after: &Buffer) {
-    if self.gpu.fast.size == 8 {
-      return;
-    }
     self.mark(after);
     let (encoder, pass) = self.gpu.begin();
     drop(std::mem::replace(&mut self.pass, pass));
@@ -2747,5 +2769,17 @@ mod tests {
       let got = run(gpu, &[0.0; 3], |p, out| p.argmax(&lb, (out, 2), 500));
       assert_eq!((got[0], got[1], got[2].to_bits()), (0.0, 0.0, 300));
     }
+  }
+
+  #[test]
+  fn layer_batching_flushes() {
+    let flushes = |batch, total| -> Vec<usize> {
+      (0..total).filter(|&i| super::should_flush_layer(batch, i, total)).collect()
+    };
+    assert_eq!(flushes(None, 24), Vec::<usize>::new());
+    assert_eq!(flushes(Some(1), 4), vec![0, 1, 2, 3]);
+    assert_eq!(flushes(Some(8), 16), vec![7]);
+    assert_eq!(flushes(Some(8), 24), vec![7, 15]);
+    assert_eq!(flushes(Some(8), 10), vec![7]);
   }
 }

@@ -796,6 +796,24 @@ plus first call.
 
 ### Submissions and drivers
 
+- 2026-12-19, Parakeet Ultra and GigaAM v3 RNN-T, AMD Radeon RX 5700 XT (RADV NAVI10, `1002:731f`,
+  `card1` at 99% busy, 2045 MHz SCLK, 875 MHz MCLK sharing its GFX queue with a running game):
+  `Pass::layers` batches 8 layers per submission on `DeviceKind::DiscreteGpu` (skipping a trailing
+  flush on the last layer), while keeping `None` (one submission) for Apple's fast kernels
+  (`fast.size == 8`) and `Some(1)` (per-layer flushes) on `IntegratedGpu`/`OtherGpu`/`SoftwareGpu`
+  for i915's 20 s TDR clock. `wavo bench -n 10` A/B/A sweep (`b=1 / 4 / 6 / 8 / 12 / all / 1`, warm
+  median ms, Wave64): Parakeet Ultra `dots` `703.3 / 402.0 / 412.6 / 734.8 / 711.7 / 702.0 / 1079.6`,
+  `jfk` `618.2 / 316.3 / 280.7 / 284.5 / 250.7 / 251.2 / 605.9`, GigaAM v3 `ru-long`
+  `487.5 / 270.6 / 255.6 / 210.5 / 256.1 / 267.0 / 458.3`; with `cswave32` (`b=1 / 4 / 6 / 8 / 12 /
+  all / 1`): `dots` `1064.4 / 750.3 / 746.5 / 764.2 / 729.1 / 730.5 / 1077.5`, `jfk` `619.6 / 314.0 /
+  279.0 / 215.7 / 284.2 / 244.4 / 622.8`, `ru-long` `463.8 / 227.7 / 204.6 / 180.0 / 174.7 / 176.1 /
+  415.4`. Interleaved rounds (`cswave32`, `b=1 / 4 / 6 / 8 / all`): `dots` r1 `711.0 / 389.2 /
+  376.9 / 366.0 / 334.0`, r2 `721.9 / 445.3 / 479.2 / 408.3 / 390.5`, r3 `1000.0 / 435.2 / 381.7 /
+  387.9 / 318.4`; `ru-long` r1 `552.2 / 251.0 / 234.5 / 201.9 / 199.5`, r2 `561.8 / 253.0 / 234.4 /
+  190.2 / 194.8`. High spread on `dots` reflects concurrent game-frame preemption. Chose `8`: splits
+  GigaAM v3 (16 layers) into 2 submits matching `all`, Parakeet (24) into 3, and Whisper (32) into 4
+  without one unbounded submission. Radeon 760M (`1002:15bf`, `IntegratedGpu`) unchanged: `jfk`
+  `260.7` vs `259.7` ms. Kept.
 - 2026-10-10, all models, `Pass::layers` submits each encoder layer on its own on the portable
   path (Whisper had one submission per window, which i915 cancelled on the N100). M2 unchanged:
   ru 41.3 / 41.4, jfk 137.8 / 137.9, Whisper jfk 1246 / 1245 ms. Kept.
