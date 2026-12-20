@@ -160,6 +160,40 @@ fn im2col(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index)
 fn conv_glu(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
   let t = wg.x;
   let pad = p.kernel / 2u;
+  if (p.layer_norm == 0u && p.ch == 1024u) {
+    let i = lid * 4u;
+    var acc = vec4(conv_b[i], conv_b[i + 1u], conv_b[i + 2u], conv_b[i + 3u]);
+    for (var k = 0u; k < p.kernel; k++) {
+      let src = t + k;
+      if (src >= pad && src - pad < p.t) {
+        let base = (src - pad) * 2048u + i;
+        let wv = vec4(
+          conv_w[i * p.kernel + k],
+          conv_w[(i + 1u) * p.kernel + k],
+          conv_w[(i + 2u) * p.kernel + k],
+          conv_w[(i + 3u) * p.kernel + k],
+        );
+        let hv = vec4(conv_h[base], conv_h[base + 1u], conv_h[base + 2u], conv_h[base + 3u]);
+        let gv = vec4(
+          conv_h[base + 1024u],
+          conv_h[base + 1025u],
+          conv_h[base + 1026u],
+          conv_h[base + 1027u],
+        );
+        acc += wv * hv / (vec4(1.0) + exp(-gv));
+      }
+    }
+    let g = vec4(conv_g[i], conv_g[i + 1u], conv_g[i + 2u], conv_g[i + 3u]);
+    let b = vec4(conv_beta[i], conv_beta[i + 1u], conv_beta[i + 2u], conv_beta[i + 3u]);
+    let y = acc * g + b;
+    let out = y / (vec4(1.0) + exp(-y));
+    let o = t * 1024u + i;
+    conv_y[o] = out.x;
+    conv_y[o + 1u] = out.y;
+    conv_y[o + 2u] = out.z;
+    conv_y[o + 3u] = out.w;
+    return;
+  }
   var s = 0.0;
   for (var i = lid; i < p.ch; i += 256u) {
     var acc = conv_b[i];
