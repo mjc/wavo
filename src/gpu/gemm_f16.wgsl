@@ -116,6 +116,9 @@ fn gemm_q8(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index
   let w_base = n * (p.k >> 3u) + kw;
   let s_base = n * (p.k >> 5u);
   let total_steps = p.k >> 5u;
+  if (total_steps == 0u) {
+    return;
+  }
   let at_row = ty << 3u;
   // Prefetch step 0 into buffer 0 before the loop so each iteration runs one barrier.
   var av0 = vec4<f16>(0.0);
@@ -142,7 +145,9 @@ fn gemm_q8(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index
   wt[(2u * kw) * 64u + col] = w0;
   wt[(2u * kw + 1u) * 64u + col] = w1;
   workgroupBarrier();
-  for (var k_step = 0u; k_step < total_steps; k_step++) {
+  // Peel the final step so the loop skips both next_step guards and the trailing barrier.
+  let last_step = total_steps - 1u;
+  for (var k_step = 0u; k_step < last_step; k_step++) {
     let cur = (k_step & 1u) << 9u;
     let nxt = cur ^ 512u;
     let next_step = k_step + 1u;
@@ -150,20 +155,18 @@ fn gemm_q8(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index
     var nav1 = vec4<f16>(0.0);
     var nwb = vec2<u32>(0u);
     var ns = 0.0;
-    if (next_step < total_steps) {
-      let a_off = next_step << 3u;
-      if (r < p.m) {
-        nav0 = vec4<f16>(a4[a_row0 + a_off]);
-      }
-      if (ROWS == 64u && r + 32u < p.m) {
-        nav1 = vec4<f16>(a4[a_row1 + a_off]);
-      }
-      if (n < p.n) {
-        nwb = w2[w_base + (next_step << 2u)];
-        let s_idx = s_base + next_step;
-        let sp = unpack2x16float(scales_u32[s_idx >> 1u]);
-        ns = select(sp.x, sp.y, (s_idx & 1u) != 0u);
-      }
+    let a_off = next_step << 3u;
+    if (r < p.m) {
+      nav0 = vec4<f16>(a4[a_row0 + a_off]);
+    }
+    if (ROWS == 64u && r + 32u < p.m) {
+      nav1 = vec4<f16>(a4[a_row1 + a_off]);
+    }
+    if (n < p.n) {
+      nwb = w2[w_base + (next_step << 2u)];
+      let s_idx = s_base + next_step;
+      let sp = unpack2x16float(scales_u32[s_idx >> 1u]);
+      ns = select(sp.x, sp.y, (s_idx & 1u) != 0u);
     }
     for (var kq = 0u; kq < 8u; kq++) {
       let a_k = cur + at_row + kq;
@@ -193,14 +196,43 @@ fn gemm_q8(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index
       c1.w += dot(a1, b3);
       if (ROWS == 64u) { c2.w += dot(a2, b3); c3.w += dot(a3, b3); }
     }
-    if (next_step < total_steps) {
-      at[nxt + (ar << 3u) + ak] = nav0;
+    at[nxt + (ar << 3u) + ak] = nav0;
+    if (ROWS == 64u) {
+      at[nxt + ((ar + 32u) << 3u) + ak] = nav1;
+    }
+    wt[nxt + (2u * kw) * 64u + col] = vec4<f16>(vec4<f32>(unpack4xI8(nwb.x)) * ns);
+    wt[nxt + (2u * kw + 1u) * 64u + col] = vec4<f16>(vec4<f32>(unpack4xI8(nwb.y)) * ns);
+    workgroupBarrier();
+  }
+  {
+    let cur = (last_step & 1u) << 9u;
+    for (var kq = 0u; kq < 8u; kq++) {
+      let a_k = cur + at_row + kq;
+      let a0 = vec4<f32>(at[a_k]);
+      let a1 = vec4<f32>(at[a_k + 128u]);
+      var a2: vec4<f32>;
+      var a3: vec4<f32>;
       if (ROWS == 64u) {
-        at[nxt + ((ar + 32u) << 3u) + ak] = nav1;
+        a2 = vec4<f32>(at[a_k + 256u]);
+        a3 = vec4<f32>(at[a_k + 384u]);
       }
-      wt[nxt + (2u * kw) * 64u + col] = vec4<f16>(vec4<f32>(unpack4xI8(nwb.x)) * ns);
-      wt[nxt + (2u * kw + 1u) * 64u + col] = vec4<f16>(vec4<f32>(unpack4xI8(nwb.y)) * ns);
-      workgroupBarrier();
+      let w_k = cur + kq * 64u + tx;
+      let b0 = vec4<f32>(wt[w_k]);
+      c0.x += dot(a0, b0);
+      c1.x += dot(a1, b0);
+      if (ROWS == 64u) { c2.x += dot(a2, b0); c3.x += dot(a3, b0); }
+      let b1 = vec4<f32>(wt[w_k + 16u]);
+      c0.y += dot(a0, b1);
+      c1.y += dot(a1, b1);
+      if (ROWS == 64u) { c2.y += dot(a2, b1); c3.y += dot(a3, b1); }
+      let b2 = vec4<f32>(wt[w_k + 32u]);
+      c0.z += dot(a0, b2);
+      c1.z += dot(a1, b2);
+      if (ROWS == 64u) { c2.z += dot(a2, b2); c3.z += dot(a3, b2); }
+      let b3 = vec4<f32>(wt[w_k + 48u]);
+      c0.w += dot(a0, b3);
+      c1.w += dot(a1, b3);
+      if (ROWS == 64u) { c2.w += dot(a2, b3); c3.w += dot(a3, b3); }
     }
   }
   store_strided(m0 + ty, n0 + tx, c0);
@@ -232,6 +264,9 @@ fn gemm_w_f16(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_in
   let n = n0 + col;
   let w_base = n * (p.k >> 2u) + (kw << 1u);
   let total_steps = p.k >> 5u;
+  if (total_steps == 0u) {
+    return;
+  }
   let at_row = ty << 3u;
   var av0 = vec4<f16>(0.0);
   var av1 = vec4<f16>(0.0);
@@ -254,7 +289,8 @@ fn gemm_w_f16(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_in
   wt[(2u * kw) * 64u + col] = w0;
   wt[(2u * kw + 1u) * 64u + col] = w1;
   workgroupBarrier();
-  for (var k_step = 0u; k_step < total_steps; k_step++) {
+  let last_step = total_steps - 1u;
+  for (var k_step = 0u; k_step < last_step; k_step++) {
     let cur = (k_step & 1u) << 9u;
     let nxt = cur ^ 512u;
     let next_step = k_step + 1u;
@@ -262,18 +298,16 @@ fn gemm_w_f16(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_in
     var nav1 = vec4<f16>(0.0);
     var nw0 = vec4<f16>(0.0);
     var nw1 = vec4<f16>(0.0);
-    if (next_step < total_steps) {
-      let a_off = next_step << 3u;
-      if (r < p.m) {
-        nav0 = vec4<f16>(a4[a_row0 + a_off]);
-      }
-      if (ROWS == 64u && r + 32u < p.m) {
-        nav1 = vec4<f16>(a4[a_row1 + a_off]);
-      }
-      if (n < p.n) {
-        nw0 = wf16[w_base + a_off];
-        nw1 = wf16[w_base + a_off + 1u];
-      }
+    let a_off = next_step << 3u;
+    if (r < p.m) {
+      nav0 = vec4<f16>(a4[a_row0 + a_off]);
+    }
+    if (ROWS == 64u && r + 32u < p.m) {
+      nav1 = vec4<f16>(a4[a_row1 + a_off]);
+    }
+    if (n < p.n) {
+      nw0 = wf16[w_base + a_off];
+      nw1 = wf16[w_base + a_off + 1u];
     }
     for (var kq = 0u; kq < 8u; kq++) {
       let a_k = cur + at_row + kq;
@@ -303,14 +337,43 @@ fn gemm_w_f16(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_in
       c1.w += dot(a1, b3);
       if (ROWS == 64u) { c2.w += dot(a2, b3); c3.w += dot(a3, b3); }
     }
-    if (next_step < total_steps) {
-      at[nxt + (ar << 3u) + ak] = nav0;
+    at[nxt + (ar << 3u) + ak] = nav0;
+    if (ROWS == 64u) {
+      at[nxt + ((ar + 32u) << 3u) + ak] = nav1;
+    }
+    wt[nxt + (2u * kw) * 64u + col] = nw0;
+    wt[nxt + (2u * kw + 1u) * 64u + col] = nw1;
+    workgroupBarrier();
+  }
+  {
+    let cur = (last_step & 1u) << 9u;
+    for (var kq = 0u; kq < 8u; kq++) {
+      let a_k = cur + at_row + kq;
+      let a0 = vec4<f32>(at[a_k]);
+      let a1 = vec4<f32>(at[a_k + 128u]);
+      var a2: vec4<f32>;
+      var a3: vec4<f32>;
       if (ROWS == 64u) {
-        at[nxt + ((ar + 32u) << 3u) + ak] = nav1;
+        a2 = vec4<f32>(at[a_k + 256u]);
+        a3 = vec4<f32>(at[a_k + 384u]);
       }
-      wt[nxt + (2u * kw) * 64u + col] = nw0;
-      wt[nxt + (2u * kw + 1u) * 64u + col] = nw1;
-      workgroupBarrier();
+      let w_k = cur + kq * 64u + tx;
+      let b0 = vec4<f32>(wt[w_k]);
+      c0.x += dot(a0, b0);
+      c1.x += dot(a1, b0);
+      if (ROWS == 64u) { c2.x += dot(a2, b0); c3.x += dot(a3, b0); }
+      let b1 = vec4<f32>(wt[w_k + 16u]);
+      c0.y += dot(a0, b1);
+      c1.y += dot(a1, b1);
+      if (ROWS == 64u) { c2.y += dot(a2, b1); c3.y += dot(a3, b1); }
+      let b2 = vec4<f32>(wt[w_k + 32u]);
+      c0.z += dot(a0, b2);
+      c1.z += dot(a1, b2);
+      if (ROWS == 64u) { c2.z += dot(a2, b2); c3.z += dot(a3, b2); }
+      let b3 = vec4<f32>(wt[w_k + 48u]);
+      c0.w += dot(a0, b3);
+      c1.w += dot(a1, b3);
+      if (ROWS == 64u) { c2.w += dot(a2, b3); c3.w += dot(a3, b3); }
     }
   }
   store_strided(m0 + ty, n0 + tx, c0);
@@ -342,6 +405,9 @@ fn gemm_w_f32(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_in
   let n = n0 + col;
   let w_base = n * (p.k >> 2u) + (kw << 1u);
   let total_steps = p.k >> 5u;
+  if (total_steps == 0u) {
+    return;
+  }
   let at_row = ty << 3u;
   var av0 = vec4<f16>(0.0);
   var av1 = vec4<f16>(0.0);
@@ -364,7 +430,8 @@ fn gemm_w_f32(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_in
   wt[(2u * kw) * 64u + col] = w0;
   wt[(2u * kw + 1u) * 64u + col] = w1;
   workgroupBarrier();
-  for (var k_step = 0u; k_step < total_steps; k_step++) {
+  let last_step = total_steps - 1u;
+  for (var k_step = 0u; k_step < last_step; k_step++) {
     let cur = (k_step & 1u) << 9u;
     let nxt = cur ^ 512u;
     let next_step = k_step + 1u;
@@ -372,18 +439,16 @@ fn gemm_w_f32(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_in
     var nav1 = vec4<f16>(0.0);
     var nw0 = vec4<f16>(0.0);
     var nw1 = vec4<f16>(0.0);
-    if (next_step < total_steps) {
-      let a_off = next_step << 3u;
-      if (r < p.m) {
-        nav0 = vec4<f16>(a4[a_row0 + a_off]);
-      }
-      if (ROWS == 64u && r + 32u < p.m) {
-        nav1 = vec4<f16>(a4[a_row1 + a_off]);
-      }
-      if (n < p.n) {
-        nw0 = vec4<f16>(wf32[w_base + a_off]);
-        nw1 = vec4<f16>(wf32[w_base + a_off + 1u]);
-      }
+    let a_off = next_step << 3u;
+    if (r < p.m) {
+      nav0 = vec4<f16>(a4[a_row0 + a_off]);
+    }
+    if (ROWS == 64u && r + 32u < p.m) {
+      nav1 = vec4<f16>(a4[a_row1 + a_off]);
+    }
+    if (n < p.n) {
+      nw0 = vec4<f16>(wf32[w_base + a_off]);
+      nw1 = vec4<f16>(wf32[w_base + a_off + 1u]);
     }
     for (var kq = 0u; kq < 8u; kq++) {
       let a_k = cur + at_row + kq;
@@ -413,14 +478,43 @@ fn gemm_w_f32(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_in
       c1.w += dot(a1, b3);
       if (ROWS == 64u) { c2.w += dot(a2, b3); c3.w += dot(a3, b3); }
     }
-    if (next_step < total_steps) {
-      at[nxt + (ar << 3u) + ak] = nav0;
+    at[nxt + (ar << 3u) + ak] = nav0;
+    if (ROWS == 64u) {
+      at[nxt + ((ar + 32u) << 3u) + ak] = nav1;
+    }
+    wt[nxt + (2u * kw) * 64u + col] = nw0;
+    wt[nxt + (2u * kw + 1u) * 64u + col] = nw1;
+    workgroupBarrier();
+  }
+  {
+    let cur = (last_step & 1u) << 9u;
+    for (var kq = 0u; kq < 8u; kq++) {
+      let a_k = cur + at_row + kq;
+      let a0 = vec4<f32>(at[a_k]);
+      let a1 = vec4<f32>(at[a_k + 128u]);
+      var a2: vec4<f32>;
+      var a3: vec4<f32>;
       if (ROWS == 64u) {
-        at[nxt + ((ar + 32u) << 3u) + ak] = nav1;
+        a2 = vec4<f32>(at[a_k + 256u]);
+        a3 = vec4<f32>(at[a_k + 384u]);
       }
-      wt[nxt + (2u * kw) * 64u + col] = nw0;
-      wt[nxt + (2u * kw + 1u) * 64u + col] = nw1;
-      workgroupBarrier();
+      let w_k = cur + kq * 64u + tx;
+      let b0 = vec4<f32>(wt[w_k]);
+      c0.x += dot(a0, b0);
+      c1.x += dot(a1, b0);
+      if (ROWS == 64u) { c2.x += dot(a2, b0); c3.x += dot(a3, b0); }
+      let b1 = vec4<f32>(wt[w_k + 16u]);
+      c0.y += dot(a0, b1);
+      c1.y += dot(a1, b1);
+      if (ROWS == 64u) { c2.y += dot(a2, b1); c3.y += dot(a3, b1); }
+      let b2 = vec4<f32>(wt[w_k + 32u]);
+      c0.z += dot(a0, b2);
+      c1.z += dot(a1, b2);
+      if (ROWS == 64u) { c2.z += dot(a2, b2); c3.z += dot(a3, b2); }
+      let b3 = vec4<f32>(wt[w_k + 48u]);
+      c0.w += dot(a0, b3);
+      c1.w += dot(a1, b3);
+      if (ROWS == 64u) { c2.w += dot(a2, b3); c3.w += dot(a3, b3); }
     }
   }
   store_strided(m0 + ty, n0 + tx, c0);

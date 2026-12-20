@@ -241,6 +241,20 @@ two numbers (A/B/A, warm median unless stated), kept or rejected and why.
 ### GEMM
 
 - 2026-12-19, Parakeet Ultra and GigaAM v3 RNN-T (Q8_0/F16/F32), AMD Radeon RX 5700 XT (RADV
+  NAVI10, `shader-f16`): peeled the final K step out of `gemm_q8`, `gemm_w_f16`, and `gemm_w_f32` in
+  `gemm_f16.wgsl` (with an early `total_steps == 0u` guard) to drop both `next_step < total_steps`
+  branches and the conditional trailing barrier inside the loop. `--profile` call 2 GPU timestamps
+  on `integrate/open-prs` (`bf6962e` → peeled, ms, `gemm` sum): with `cswave32`, Parakeet Ultra
+  `dots` `89.973 → 88.889` (`gemm_q8` `78.680 → 77.939`, `gemm_w_f16` `10.515 → 10.170`), `jfk`
+  `41.559 → 41.367`, GigaAM v3 `ru-long` `55.260 → 54.574`; on Wave64, `dots` `98.651 → 96.670`
+  (−2.0%), `jfk` `43.220 → 42.911`, `ru-long` `61.237 → 60.060` (−1.9%). Kept. Rejected on the same
+  GPU (all regressed `gemm_q8` on `dots` with `cswave32` vs `78.6–79.0 ms`): double-buffered 64×128
+  tiles (`24 KiB` LDS, `100` VGPRs, `94.5 ms`, halved WGs/WGP and grid parallelism), single-buffered
+  64×128 tiles (`12 KiB` LDS, `93.3 ms`), `workgroup_size(128)` 4×8 tiling on 64×64 (`84.5 ms`,
+  halved wave occupancy, `7413` ACO instructions), and `wt` column XOR-swizzle `col ^ (kw << 3u)`
+  combined with peeling (`78.36` vs `77.94 ms` peel-only).
+
+- 2026-12-19, Parakeet Ultra and GigaAM v3 RNN-T (Q8_0/F16/F32), AMD Radeon RX 5700 XT (RADV
   NAVI10, `shader-f16`): added `gemm_f16.wgsl` for portable adapters with `shader-f16` (double-
   buffered `vec4<f16>` LDS, prefetch + one barrier per K step, `at` stride 8, streamed `b0..b3`,
   `tile_origin` row-tile pairing at `ROWS = 64` for `n >= 1024 && k >= 1024`, and adaptive 32-row
