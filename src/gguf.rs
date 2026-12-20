@@ -465,12 +465,25 @@ pub(crate) fn quantize_q4_k_gptq(w: &[f32], row: usize, hinv: &[f64]) -> Vec<u8>
       for t in 0..32 {
         block[t] = values[i0 + t] as f32;
       }
-      let (scale, stored, codes) = rtn_group(&block);
+      let (scale, stored, _) = rtn_group(&block);
+      let inv = if scale == 0.0 { 0.0 } else { 1.0 / scale };
       let mut delta = [0f64; 32];
       for t in 0..32 {
-        let rec = codes[t] as f64 * scale as f64 - stored as f64;
+        let code = if scale == 0.0 {
+          0
+        } else {
+          ((values[i0 + t] as f32 + stored) * inv + 0.5).trunc().clamp(0.0, 15.0) as u8
+        };
+        let rec = code as f64 * scale as f64 - stored as f64;
         let pivot = hinv[(i0 + t) * row + i0 + t];
-        delta[t] = if pivot.abs() < 1e-18 { 0.0 } else { (values[i0 + t] - rec) / pivot };
+        let d = if pivot.abs() < 1e-18 { 0.0 } else { (values[i0 + t] - rec) / pivot };
+        delta[t] = d;
+        if d != 0.0 {
+          let hrow = &hinv[(i0 + t) * row + i0 + t + 1..(i0 + t) * row + i0 + 32];
+          for (slot, &h) in values[i0 + t + 1..i0 + 32].iter_mut().zip(hrow) {
+            *slot -= d * h;
+          }
+        }
       }
       for t in 0..32 {
         let d = delta[t];
@@ -2083,6 +2096,20 @@ pub(crate) mod tests {
       hinv[i * row + i] = 1.0;
     }
     assert_eq!(quantize_q4_k_gptq(&w, row, &hinv), quantize_q4_k(&w));
+  }
+
+  /// With a single 32-column group per row, off-diagonal `hinv` entries still compensate later
+  /// columns inside the group instead of degrading to round-to-nearest.
+  #[test]
+  fn q4_k_gptq_compensates_within_group() {
+    let row = 32;
+    let w: Vec<f32> = (0..256).map(|i| ((i * 3) % 19) as f32 * 0.37 - 3.3).collect();
+    let mut hinv = vec![0.0; row * row];
+    for i in 0..row {
+      hinv[i * row + i] = 1.0;
+    }
+    hinv[1..row].fill(0.5);
+    assert_ne!(quantize_q4_k_gptq(&w, row, &hinv), quantize_q4_k(&w));
   }
 
   /// A non-uniform channel weight changes the packed block. The 6-bit snap can still raise the
