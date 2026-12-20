@@ -338,8 +338,8 @@ impl Portable {
 }
 
 /// The fast GEMMs (per weight type 4F- and 8F-row tiles), LayerNorm, conv_glu, flash attention and
-/// relative attention, before their probes. With F = 16 only the GEMM and flash attention (its own
-/// kernel on f16 operands): relative attention needs 8×8 F32 matrices, and on an RTX 4060 the fast
+/// relative attention, before their probes. With F = 16 only the GEMM, flash attention, and
+/// relative attention (`relative_f16.wgsl` on packed f16 tiles) compile: on an RTX 4060 the fast
 /// LayerNorm and conv_glu were slower.
 type FastPipelines = (Vec<Pipeline>, [Option<Pipeline>; 4]);
 
@@ -371,10 +371,26 @@ fn compile_fast(device: &wgpu::Device, f: usize) -> Option<FastPipelines> {
   });
   let kernels = kernels.map(|k| k.map(Some)).unwrap_or_else(|| {
     let flash = module(device, include_str!("flash_f16.wgsl"));
-    [None, None, Some(pipeline(device, &flash, "flash", &[])), None]
+    let rel = module(device, include_str!("relative_f16.wgsl"));
+    [
+      None,
+      None,
+      Some(pipeline(device, &flash, "flash", &[])),
+      Some(pipeline(device, &rel, "relative", &[])),
+    ]
   });
   let errors = scopes.into_iter().rev().filter_map(|s| pollster::block_on(s.pop())).count();
   (errors == 0).then_some((gemm, kernels))
+}
+
+/// Compiles `relative_f16.wgsl` inside error scopes for non-cooperative adapters with subgroups.
+fn compile_relative_f16(device: &wgpu::Device) -> Option<Pipeline> {
+  let scopes = [wgpu::ErrorFilter::Internal, wgpu::ErrorFilter::Validation]
+    .map(|f| device.push_error_scope(f));
+  let rel = module(device, include_str!("relative_f16.wgsl"));
+  let pipe = pipeline(device, &rel, "relative", &[]);
+  let errors = scopes.into_iter().rev().filter_map(|s| pollster::block_on(s.pop())).count();
+  (errors == 0).then_some(pipe)
 }
 
 /// Kernels for one decoder token: `gemv` and `embed` per weight type, `attend`, `combine`, `pack`
@@ -393,15 +409,18 @@ struct Decoder {
 struct Fast {
   /// F of the GEMM's F×F cooperative matrices: 8 (Apple) or 16; 0 without the fast GEMM.
   size: usize,
+  /// F of the probed cooperative-matrix kernels (`8` or `16`), kept even when the GEMM fails its
+  /// probe; 0 when no fast kernels were probed.
+  coop_size: usize,
   gemm: Option<Vec<Pipeline>>,
   layer_norm: Option<Pipeline>,
   conv_glu: Option<Pipeline>,
   /// Flash attention: `flash.wgsl` (F = 8, head_dim 32..64) or `flash_f16.wgsl` (F = 16,
   /// head_dim ≤ 64), both in steps of 4.
   attention: Option<Pipeline>,
-  /// F of the kept flash attention, independent of the GEMM's probe; 0 without it.
-  attention_size: usize,
-  /// Flash attention with relative positions for head_dim ≤ 128.
+  /// Flash attention with relative positions: `attention_fast.wgsl` (F = 8, head_dim 8..=128 in
+  /// steps of 8) or `relative_f16.wgsl` (F = 16 or subgroup-capable portable adapters, head_dim ≤
+  /// 128 in steps of 4).
   relative: Option<Pipeline>,
   /// The GEMM on the Metal 4 tensor API, in place of the 8×8 one at any size.
   tensor: Option<TensorGemm>,
@@ -502,14 +521,23 @@ impl Gpu {
     let info = Device::new(&adapter.get_info(), Kernels::Portable);
     let portable = matches!(forced, Some(Forced::Portable(_)));
     let size = if fast && !portable { fast_size(&adapter) } else { None };
+    let cpu = adapter.get_info().device_type == wgpu::DeviceType::Cpu;
+    let sg_rel = fast
+      && !portable
+      && !cpu
+      && size.is_none()
+      && info.api != Api::Dx12
+      && adapter.features().contains(wgpu::Features::SUBGROUP)
+      && adapter.get_info().subgroup_min_size >= 8;
     let fast = size.is_some();
     let tensor = size == Some(8) && tensor_gpu(&adapter) && forced != Some(Forced::Matrix8);
-    let cpu = adapter.get_info().device_type == wgpu::DeviceType::Cpu;
     let mappable = adapter.get_info().device_type == wgpu::DeviceType::IntegratedGpu
       && adapter.features().contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS);
     let mut features = wgpu::Features::IMMEDIATES;
     if fast {
       features |= COOP;
+    } else if sg_rel {
+      features |= wgpu::Features::SUBGROUP;
     }
     if mappable {
       features |= wgpu::Features::MAPPABLE_PRIMARY_BUFFERS;
@@ -545,10 +573,11 @@ impl Gpu {
     device.set_device_lost_callback(move |_, message| fail(&f, format!("device lost: {message}")));
 
     // The fast kernels compile on a second thread meanwhile.
-    let (kernels, (compiled, tensor)) = std::thread::scope(|s| {
+    let (kernels, (compiled, sg_rel, tensor)) = std::thread::scope(|s| {
       let compiled = s.spawn(|| {
         let fast = size.and_then(|f| compile_fast(&device, f));
-        (fast, if tensor { compile_tensor(&device) } else { None })
+        let sg_rel = sg_rel.then(|| compile_relative_f16(&device)).flatten();
+        (fast, sg_rel, if tensor { compile_tensor(&device) } else { None })
       });
       let tile = match (forced, size, cpu) {
         (Some(Forced::Portable(tile)), ..) => tile,
@@ -589,6 +618,9 @@ impl Gpu {
     };
     if let (Some(size), Some(compiled)) = (size, compiled) {
       gpu.fast = gpu.probe(size, compiled);
+    }
+    if let Some(rel) = sg_rel {
+      gpu.fast.relative = gpu.probe_relative(rel);
     }
     gpu.fast.tensor = tensor;
     if gpu.fast.tensor.is_some() && !gpu.probe_tensor() {
@@ -657,7 +689,7 @@ impl Gpu {
       (layer_norm, 6, 3, 4, 4.0),
       (conv_glu, 6, 5, 6, 4.0),
       (attention, 3, 2, 7, 4.0),
-      (relative, 4, 3, 8, 1.0),
+      (relative, 4, 3, 8, if size == 8 { 1.0 } else { 4.0 }),
     ]);
     let read = self.readback(2 * probes.len());
     let mut groups = Vec::new();
@@ -694,14 +726,38 @@ impl Gpu {
     let (layer_norm, conv_glu, attention, relative) = (next(), next(), next(), next());
     Fast {
       size: if gemm.is_some() { size } else { 0 },
+      coop_size: size,
       gemm,
       layer_norm,
       conv_glu,
-      attention_size: if attention.is_some() { size } else { 0 },
       attention,
       relative,
       tensor: None,
     }
+  }
+
+  /// Keeps `relative_f16.wgsl` on a non-cooperative adapter when its probe reports a subgroup
+  /// layout of at least 8 lanes covering the 128-thread workgroup.
+  fn probe_relative(&self, relative: Pipeline) -> Option<Pipeline> {
+    let buffers: Vec<Buffer> = (0..4).map(|_| self.buffer(16)).collect();
+    let read = self.readback(2);
+    let mut groups = Vec::new();
+    let mut p = Pass::new(self, &mut groups, 0);
+    p.run(&relative, &buffers.iter().collect::<Vec<_>>(), &[0; 8], [1, 1, 1]);
+    let Pass { mut encoder, pass, .. } = p;
+    drop(pass);
+    encoder.copy_buffer_to_buffer(&buffers[3], 0, &read, 0, 8);
+    self.queue.submit([encoder.finish()]);
+    let (tx, rx) = mpsc::channel();
+    read.slice(..).map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
+    let mapped = self.device.poll(wgpu::PollType::wait_indefinitely()).is_ok()
+      && rx.recv().unwrap().is_ok()
+      && self.failure.lock().unwrap_or_else(PoisonError::into_inner).take().is_none();
+    let range = mapped.then(|| read.slice(..).get_mapped_range().ok()).flatten()?;
+    let got: &[f32] = bytemuck::cast_slice(&range);
+    let ok = got.len() >= 2 && got[0] >= 8.0 && got[0] * got[1] == 128.0;
+    drop(range);
+    ok.then_some(relative)
   }
 
   /// An uninitialized storage buffer of `len` f32s.
@@ -936,13 +992,14 @@ impl Gpu {
   }
 
   fn flash(&self, head_dim: usize, relative: bool) -> Option<&Pipeline> {
-    let (k, min, max, step) = match (relative, self.fast.attention_size) {
-      (true, _) => (&self.fast.relative, 8, 128, 8),
+    let (k, min, max, step) = match (relative, self.fast.coop_size) {
+      (true, 8) => (&self.fast.relative, 8, 128, 8),
+      (true, _) => (&self.fast.relative, 4, 128, 4),
       (false, 8) => (&self.fast.attention, 32, 64, 4),
       (false, _) => (&self.fast.attention, 4, 64, 4),
     };
     // Apple's kernel takes wider heads in blocks of 64 v columns.
-    let wide = !relative && self.fast.attention_size == 8 && head_dim.is_multiple_of(32);
+    let wide = !relative && self.fast.coop_size == 8 && head_dim.is_multiple_of(32);
     k.as_ref().filter(|_| wide || (min..=max).contains(&head_dim) && head_dim.is_multiple_of(step))
   }
 
@@ -1694,11 +1751,14 @@ impl<'a> Pass<'a> {
   ) {
     let ch = (heads * head_dim) as u32;
     // attention.wgsl's params: stride, v_stride, v_offset and relative after t, ch, head_dim and
-    // the scale. A flash workgroup takes 64 queries, with relative positions 16.
+    // the scale. A flash workgroup takes 64 queries; with relative positions, 16 (F = 8 /
+    // portable) or 32 (`relative_f16.wgsl` fast path).
     let (v, [a, b, c, d], queries) = match (v, pos) {
       (Some(v), _) => (v, [2 * ch, ch, 0, 0], 64),
       (None, None) => (qk, [3 * ch, 3 * ch, 2 * ch, 0], 64),
-      (None, Some(_)) => (qk, [4 * ch, 4 * ch, 2 * ch, 1], 16),
+      (None, Some(_)) => {
+        (qk, [4 * ch, 4 * ch, 2 * ch, 1], if self.gpu.fast.coop_size != 8 { 32 } else { 16 })
+      }
     };
     let scale = (1.0 / (head_dim as f32).sqrt()).to_bits();
     let params = [t as u32, ch, head_dim as u32, scale, a, b, c, d];
@@ -1992,16 +2052,22 @@ mod tests {
       let fast = Gpu::new(true, None).unwrap();
       let f = &fast.fast;
       let ops = [&f.layer_norm, &f.conv_glu, &f.attention, &f.relative];
-      // With 16×16 matrices only the GEMM and flash attention.
+      // With 16×16 matrices the GEMM, flash attention, and relative attention are fast.
       let adapter = adapter().unwrap();
       if let Some(size) = fast_size(&adapter) {
-        let want = [size == 8, size == 8, true, size == 8];
+        let want = [size == 8, size == 8, true, true];
         assert!(
           f.gemm.is_some() && ops.iter().zip(want).all(|(k, w)| k.is_some() == w),
           "a fast kernel failed its probe"
         );
         let tensor = size == 8 && tensor_gpu(&adapter);
         assert_eq!(f.tensor.is_some(), tensor, "the tensor GEMM failed its probe");
+      } else if adapter.get_info().device_type != wgpu::DeviceType::Cpu
+        && adapter.get_info().backend != wgpu::Backend::Dx12
+        && adapter.features().contains(wgpu::Features::SUBGROUP)
+        && adapter.get_info().subgroup_min_size >= 8
+      {
+        assert!(f.relative.is_some(), "relative_f16 failed its subgroup probe");
       }
       [Gpu::new(false, None).unwrap(), fast]
     })
@@ -2172,8 +2238,8 @@ mod tests {
     gemm[0] = gpu.kernels.gemm[0].clone();
     let fast = gpu.probe(size, (gemm, kernels.clone()));
     assert!(fast.gemm.is_none() && fast.size == 0);
-    // Flash attention keeps its own F, which picks its head sizes.
-    assert_eq!(fast.attention_size, if fast.attention.is_some() { size } else { 0 });
+    // Fast attention keeps its cooperative-matrix F, which picks its head sizes.
+    assert_eq!(fast.coop_size, size);
     assert!([fast.layer_norm, fast.conv_glu, fast.attention, fast.relative] == kernels);
   }
 
@@ -2578,7 +2644,7 @@ mod tests {
         let got = run(gpu, &vec![0.0; t * d], |p, o| {
           p.attention(&qb, Some(&vb), None, &s, o, t, heads, hd)
         });
-        let wide = gpu.fast.attention_size == 16 && gpu.flash(hd, false).is_some();
+        let wide = gpu.fast.coop_size == 16 && gpu.flash(hd, false).is_some();
         assert_near(&got, &want, if wide { 1e-3 } else { 2e-5 });
       }
     }
@@ -2617,7 +2683,8 @@ mod tests {
         let got = run(gpu, &vec![0.0; t * d], |p, o| {
           p.attention(&qb, None, Some(&pb), &s, o, t, heads, hd)
         });
-        assert_close(&got, &want);
+        let wide = gpu.fast.coop_size != 8 && gpu.flash(hd, true).is_some();
+        assert_near(&got, &want, if wide { 1e-3 } else { 2e-5 });
       }
     }
   }

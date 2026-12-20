@@ -377,6 +377,15 @@ two numbers (A/B/A, warm median unless stated), kept or rejected and why.
 
 ### Attention
 
+- 2026-12-19, Parakeet Conformer models, AMD Radeon RX 5700 XT (RADV NAVI10) and Radeon 760M (RADV
+  PHOENIX): added `relative_f16.wgsl` (`f16`-packed shared tiles with `rr2` 64-bit position row
+  packing, `exp2` softmax, and 8-lane `subgroupShuffleXor` reductions) for both `F = 16`
+  cooperative-matrix adapters and non-cooperative subgroup-capable adapters (`SUBGROUP`,
+  `subgroup_min_size >= 8`, probed for `width >= 8 && width * count == 128`). `wavo bench -n 10`
+  A/B/A (`WAVO_KERNELS=portable` / this / `portable`) on Parakeet Ultra `dots`: RX 5700 XT warm
+  median `255.1 / 244.0 / 255.1` (min `253.2 / 243.4 / 254.0`, −11.1 ms / −4.4%), Radeon 760M min
+  `544.7 / 529.0 / 546.1` (−16.4 ms). `gpu::tests` and Parakeet fixtures match on both GPUs. Kept.
+
 - 2026-12-08, Cohere Transcribe 2 (heads of 96 and 160), M5 (a MacBook Air, which throttles, so
   A/B/A): Apple's 8×8 flash kernel for heads of a multiple of 32 in blocks of 64 v columns
   (`wg.z`), each block scoring every key again, instead of the scores, softmax and values kernels,
