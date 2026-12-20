@@ -240,6 +240,16 @@ two numbers (A/B/A, warm median unless stated), kept or rejected and why.
 
 ### GEMM
 
+- 2026-12-19, Parakeet Ultra and GigaAM v3 RNN-T (Q8_0/F16/F32), AMD Radeon RX 5700 XT (RADV
+  NAVI10, `shader-f16`): added `gemm_f16.wgsl` for portable adapters with `shader-f16` (double-
+  buffered `vec4<f16>` LDS, prefetch + one barrier per K step, `at` stride 8, streamed `b0..b3`,
+  `tile_origin` row-tile pairing at `ROWS = 64` for `n >= 1024 && k >= 1024`, and adaptive 32-row
+  tiles for `m <= 128 || (m <= 224 && m.div_ceil(32) * 32 < m.div_ceil(64) * 64)`). `wavo bench -n 10`
+  A/B/A vs `v0.10.0` (`7305df3`, `--device 0`, warm median ms): Parakeet Ultra `dots` `257.0 / 202.6 /
+  255.6` (−20.9%, with `cswave32` `250.9 / 196.3 / 250.7`, −21.7%), `jfk` `110.2 / 65.5 / 110.8`
+  (−40.7%); GigaAM v3 `ru-long` `143.0 / 102.8 / 143.4` (−28.2%). `gpu::tests` pass on RX 5700 XT
+  and Radeon 760M; smoke models + `parakeet_ultra` match fixtures exactly. Kept.
+
 - 2026-11-07, all models, the portable GEMM rounds `a` to f16 as `kernel_mul_mm` does (PR #88):
   without it ivrit he-long gave `החללה` where the fixture has `החלאה`, a near-tie. This reverses
   the rejection of rounding `a` in the 2026-10-09 entry on rounding W below, now that a fixture
