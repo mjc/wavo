@@ -378,6 +378,18 @@ two numbers (A/B/A, warm median unless stated), kept or rejected and why.
 ### Attention
 
 - 2026-12-19, Parakeet Conformer models, AMD Radeon RX 5700 XT (RADV NAVI10) and Radeon 760M (RADV
+  PHOENIX): hoisted `(q + u, q + v)` out of the `j0` key loop into registers (`Q4` per lane, shared
+  across the 8 key lanes via `subgroupShuffle` on 1D `@workgroup_size(128)`), reused `rr2` for
+  `stage_v`, and dropped `rq` (`14 → 10 KiB` LDS, `0` spills, probe checks
+  `subgroupAll((sg_lane & 7u) == l.x)`). `--profile` call 2 GPU timestamps on `integrate/open-prs`
+  (`bf6962e` → this, `relative` ms): RX 5700 XT `dots` `13.271 → 8.387` (`cswave32`, −36.8%) and
+  `13.49 → 8.489` (Wave64, −37.1%), `jfk` `2.372 → 2.148` (`cswave32`) and `2.396 → 2.148` (Wave64);
+  Radeon 760M Wave64 `dots` `48.063 → 23.093` (**−52.0%**), `jfk` `5.597 → 4.441` (−20.7%). Kept.
+  Rejected switching `relative_f16.wgsl` to `enable f16;` (`vec4<f16>` LDS and registers): slightly
+  slower on RX 5700 XT (`8.387 → 8.608` `cswave32`, `8.489 → 8.566` Wave64) and tied on 760M
+  (`23.093 → 23.024`).
+
+- 2026-12-19, Parakeet Conformer models, AMD Radeon RX 5700 XT (RADV NAVI10) and Radeon 760M (RADV
   PHOENIX): added `relative_f16.wgsl` (`f16`-packed shared tiles with `rr2` 64-bit position row
   packing, `exp2` softmax, and 8-lane `subgroupShuffleXor` reductions) for both `F = 16`
   cooperative-matrix adapters and non-cooperative subgroup-capable adapters (`SUBGROUP`,

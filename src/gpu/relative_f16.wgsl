@@ -21,16 +21,45 @@ var<immediate> p: Params;
 @group(0) @binding(2) var<storage, read> rl_pos: array<vec4<f32>>;
 @group(0) @binding(3) var<storage, read_write> rl_o: array<vec4<f32>>;
 
-// A chunk of 32 columns of (q + u, q + v) packed as 4×f16 [column][query pair] (q + u of both
-// queries, then q + v of both); later half a block of v, 64 columns packed as [key][column quad].
-var<workgroup> rq: array<vec2<u32>, 512>;
 // The chunk's k as [column][key quad] packed as 4×f16.
 var<workgroup> rk: array<vec2<u32>, 256>;
-// The chunk's 64 rows of positions as [column][row quad] packed as 2×(2×f16) so each thread reads
-// its 5-row window with two 64-bit loads instead of three 32-bit loads.
+// The chunk's 64 rows of positions as [column][row quad] packed as 2×(2×f16); later reused for
+// half a block of v (64 columns packed as [key][column quad]).
 var<workgroup> rr2: array<vec2<u32>, 512>;
 // Exponentiated block probabilities P[32 keys][16 query pairs].
 var<workgroup> fp: array<vec2<f32>, 512>;
+
+// Four scalar columns of (q + u, q + v) for one query pair, packed as 4×f16 per column.
+struct Q4 {
+  x: vec2<u32>,
+  y: vec2<u32>,
+  z: vec2<u32>,
+  w: vec2<u32>,
+}
+
+fn load_q(c0: u32, r: u32, h4: u32, s4: u32, ch4: u32, head4: u32, lx: u32) -> Q4 {
+  let c = c0 + lx;
+  var u0 = vec4(0.0);
+  var u1 = vec4(0.0);
+  var v0 = vec4(0.0);
+  var v1 = vec4(0.0);
+  if (c < h4) {
+    if (r < p.t) {
+      u0 = rl_qk[r * s4 + head4 + c];
+      v0 = rl_qk[r * s4 + 3u * ch4 + head4 + c];
+    }
+    if (r + 1u < p.t) {
+      u1 = rl_qk[(r + 1u) * s4 + head4 + c];
+      v1 = rl_qk[(r + 1u) * s4 + 3u * ch4 + head4 + c];
+    }
+  }
+  return Q4(
+    pack4(vec4(u0.x, u1.x, v0.x, v1.x)),
+    pack4(vec4(u0.y, u1.y, v0.y, v1.y)),
+    pack4(vec4(u0.z, u1.z, v0.z, v1.z)),
+    pack4(vec4(u0.w, u1.w, v0.w, v1.w)),
+  );
+}
 
 fn pack4(v: vec4<f32>) -> vec2<u32> {
   return vec2(pack2x16float(v.xy), pack2x16float(v.zw));
@@ -52,7 +81,7 @@ fn sum_lanes(v: vec2<f32>) -> vec2<f32> {
   return r + subgroupShuffleXor(r, 4u);
 }
 
-// Stages columns 64·half.. of v for keys j0.. into rq.
+// Stages columns 64·half.. of v for keys j0.. into rr2 (dead after the QK loop).
 fn stage_v(half: u32, j0: u32, head4: u32, lid: u32) {
   for (var e = lid; e < 512u; e += 128u) {
     let r = e / 16u;
@@ -61,22 +90,24 @@ fn stage_v(half: u32, j0: u32, head4: u32, lid: u32) {
     if (j0 + r < p.t && c < p.head_dim / 4u) {
       x = rl_v[(j0 + r) * p.v_stride / 4u + p.v_offset / 4u + head4 + c];
     }
-    rq[e] = pack4(x);
+    rr2[e] = pack4(x);
   }
   workgroupBarrier();
 }
 
-@compute @workgroup_size(8, 16)
+@compute @workgroup_size(128)
 fn relative(
   @builtin(workgroup_id) wg: vec3<u32>,
-  @builtin(local_invocation_id) l: vec3<u32>,
   @builtin(local_invocation_index) lid: u32,
+  @builtin(subgroup_invocation_id) sg_lane: u32,
   @builtin(subgroup_size) width: u32,
   @builtin(num_subgroups) count: u32,
 ) {
+  let l = vec2(lid & 7u, lid >> 3u);
   if (p.t == 0u) {
+    let aligned = subgroupAll((sg_lane & 7u) == l.x);
     if (lid == 0u) {
-      rl_o[0] = vec4(f32(width), f32(count), 0.0, 0.0);
+      rl_o[0] = vec4(select(0.0, f32(width), aligned), f32(count), 0.0, 0.0);
     }
     return;
   }
@@ -86,6 +117,12 @@ fn relative(
   let q0 = wg.x * 32u;
   let head4 = wg.y * h4;
   let r0 = 2u * l.y;
+  let row_base = sg_lane & ~7u;
+  // Hoist (q + u, q + v) into registers once per query tile (head_dim <= 128 -> h4 <= 32).
+  let qc0 = load_q(0u, q0 + r0, h4, s4, ch4, head4, l.x);
+  let qc1 = load_q(8u, q0 + r0, h4, s4, ch4, head4, l.x);
+  let qc2 = load_q(16u, q0 + r0, h4, s4, ch4, head4, l.x);
+  let qc3 = load_q(24u, q0 + r0, h4, s4, ch4, head4, l.x);
   let even_y = (l.y & 1u) == 0u;
   let rr_idx = l.x + select(7u, 8u, even_y) - (l.y >> 1u);
   let rr_edge_idx = select(rr_idx + 1u, rr_idx - 1u, even_y);
@@ -108,30 +145,10 @@ fn relative(
     var b0 = vec4(0.0);
     var b1 = vec4(0.0);
     for (var c0 = 0u; c0 < h4; c0 += 8u) {
-      {
-        // Query pair lid % 16, column quad lid / 16.
-        let r = q0 + 2u * (lid % 16u);
-        let c = c0 + lid / 16u;
-        var u0 = vec4(0.0);
-        var u1 = vec4(0.0);
-        var v0 = vec4(0.0);
-        var v1 = vec4(0.0);
-        if (c < h4) {
-          if (r < p.t) {
-            u0 = rl_qk[r * s4 + head4 + c];
-            v0 = rl_qk[r * s4 + 3u * ch4 + head4 + c];
-          }
-          if (r + 1u < p.t) {
-            u1 = rl_qk[(r + 1u) * s4 + head4 + c];
-            v1 = rl_qk[(r + 1u) * s4 + 3u * ch4 + head4 + c];
-          }
-        }
-        let o = 4u * (lid / 16u) * 16u + lid % 16u;
-        rq[o] = pack4(vec4(u0.x, u1.x, v0.x, v1.x));
-        rq[o + 16u] = pack4(vec4(u0.y, u1.y, v0.y, v1.y));
-        rq[o + 32u] = pack4(vec4(u0.z, u1.z, v0.z, v1.z));
-        rq[o + 48u] = pack4(vec4(u0.w, u1.w, v0.w, v1.w));
-      }
+      var qc = qc0;
+      if (c0 == 8u) { qc = qc1; }
+      else if (c0 == 16u) { qc = qc2; }
+      else if (c0 == 24u) { qc = qc3; }
       if (lid < 64u) {
         // Key quad lid % 8, column quad lid / 8.
         let r = j0 + 4u * (lid % 8u);
@@ -178,18 +195,28 @@ fn relative(
         rr2[o + 48u] = vec2(pack2x16float(vec2(x0.w, y0.w)), pack2x16float(vec2(x1.w, y1.w)));
       }
       workgroupBarrier();
-      for (var c = 0u; c < 32u; c++) {
-        let q = unpack4(rq[c * 16u + l.y]);
-        let k = unpack4(rk[c * 8u + l.x]);
-        let d = rr2[c * 16u + rr_idx];
-        let ev = rr2[c * 16u + rr_edge_idx];
-        let pa = unpack2x16float(select(d.x, ev.y, even_y));
-        let pb = unpack2x16float(select(d.y, d.x, even_y));
-        let pc = unpack2x16float(select(ev.x, d.y, even_y));
-        a0 += q.x * k;
-        a1 += q.y * k;
-        b0 += q.z * vec4(pa.y, pb.x, pb.y, pc.x);
-        b1 += q.w * vec4(pa.x, pa.y, pb.x, pb.y);
+      for (var col = 0u; col < 8u; col++) {
+        let src = row_base + col;
+        let qv = array(
+          subgroupShuffle(qc.x, src),
+          subgroupShuffle(qc.y, src),
+          subgroupShuffle(qc.z, src),
+          subgroupShuffle(qc.w, src),
+        );
+        for (var i = 0u; i < 4u; i++) {
+          let c = col * 4u + i;
+          let q = unpack4(qv[i]);
+          let k = unpack4(rk[c * 8u + l.x]);
+          let d = rr2[c * 16u + rr_idx];
+          let ev = rr2[c * 16u + rr_edge_idx];
+          let pa = unpack2x16float(select(d.x, ev.y, even_y));
+          let pb = unpack2x16float(select(d.y, d.x, even_y));
+          let pc = unpack2x16float(select(ev.x, d.y, even_y));
+          a0 += q.x * k;
+          a1 += q.y * k;
+          b0 += q.z * vec4(pa.y, pb.x, pb.y, pc.x);
+          b1 += q.w * vec4(pa.x, pa.y, pb.x, pb.y);
+        }
       }
       if (c0 + 8u < h4) {
         workgroupBarrier();
@@ -224,8 +251,8 @@ fn relative(
     stage_v(0u, j0, head4, lid);
     for (var j = 0u; j < 32u; j++) {
       let pj = fp[j * 16u + l.y];
-      let va = unpack4(rq[j * 16u + l.x]);
-      let vb = unpack4(rq[j * 16u + 8u + l.x]);
+      let va = unpack4(rr2[j * 16u + l.x]);
+      let vb = unpack4(rr2[j * 16u + 8u + l.x]);
       oa0 += pj.x * va;
       ob0 += pj.x * vb;
       oa1 += pj.y * va;
@@ -236,8 +263,8 @@ fn relative(
       stage_v(1u, j0, head4, lid);
       for (var j = 0u; j < 32u; j++) {
         let pj = fp[j * 16u + l.y];
-        let va = unpack4(rq[j * 16u + l.x]);
-        let vb = unpack4(rq[j * 16u + 8u + l.x]);
+        let va = unpack4(rr2[j * 16u + l.x]);
+        let vb = unpack4(rr2[j * 16u + 8u + l.x]);
         oc0 += pj.x * va;
         od0 += pj.x * vb;
         oc1 += pj.y * va;
