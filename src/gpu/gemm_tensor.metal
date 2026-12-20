@@ -19,6 +19,7 @@ struct Params {
   uint mode;
   float alpha;
   uint dual;
+  uint offset;
 };
 
 constant constexpr int ROWS = 128;
@@ -26,12 +27,17 @@ constant constexpr int COLS = 64;
 // The K step: one Q8_0 block.
 constant constexpr int KS = 32;
 
+struct CastParams {
+  uint n4;
+  uint offset;
+};
+
 // `n4` vectors of 4 floats of a to f16.
-kernel void cast(constant uint &n4 [[buffer(0)]], device const float4 *a [[buffer(1)]],
+kernel void cast(constant CastParams &p [[buffer(0)]], device const float4 *a [[buffer(1)]],
                  device half4 *h [[buffer(2)]], uint i [[thread_position_in_grid]],
                  uint grid [[threads_per_grid]]) {
-  for (; i < n4; i += grid) {
-    h[i] = half4(a[i]);
+  for (; i < p.n4; i += grid) {
+    h[i] = half4(a[i + p.offset]);
   }
 }
 
@@ -69,7 +75,7 @@ kernel void gemm(constant Params &p [[buffer(0)]], device half *a [[buffer(1)]],
       mm;
   // A K step of a's rows m0.., and the staged W.
   const int rows = p.m - m0;
-  auto ta = tensor(a + m0 * k, dextents<int32_t, 2>(KS, rows), array<int, 2>({1, k}));
+  auto ta = tensor(a + (m0 + p.offset) * k, dextents<int32_t, 2>(KS, rows), array<int, 2>({1, k}));
   auto tw = tensor(sw, dextents<int32_t, 2>(KS, COLS), array<int, 2>({1, KS}));
   auto ct = mm.get_destination_cooperative_tensor<decltype(ta), decltype(tw), float>();
   for (uint16_t i = 0; i < ct.get_capacity(); i++) {

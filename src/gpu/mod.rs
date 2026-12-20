@@ -661,7 +661,7 @@ impl Gpu {
     ]);
     let read = self.readback(2 * probes.len());
     let mut groups = Vec::new();
-    let mut p = Pass::new(self, &mut groups, 0);
+    let mut p = Pass::new(self, &mut groups, 0, &[]);
     let outs: Vec<Buffer> = (probes.iter())
       .map(|(k, bindings, out, params, _)| {
         let mut buffers: Vec<Buffer> = (0..*bindings).map(|_| self.buffer(16)).collect();
@@ -979,7 +979,22 @@ impl Gpu {
     record: impl FnOnce(&mut Pass),
   ) -> Result<Vec<f32>> {
     let busy = self.busy();
-    let r = self.record_call(groups, out, read, len, record);
+    let r = self.record_call(groups, out, read, len, &[], record);
+    self.complete(busy, r, read, || ())
+  }
+
+  /// As [`run`](Self::run), with buffer copies recorded before its compute pass.
+  pub(crate) fn run_copies(
+    &self,
+    groups: &mut Groups,
+    out: &Buffer,
+    read: &Buffer,
+    len: usize,
+    copies: &[BufferCopy<'_>],
+    record: impl FnOnce(&mut Pass),
+  ) -> Result<Vec<f32>> {
+    let busy = self.busy();
+    let r = self.record_call(groups, out, read, len, copies, record);
     self.complete(busy, r, read, || ())
   }
 
@@ -993,7 +1008,7 @@ impl Gpu {
     len: usize,
     record: impl FnOnce(&mut Pass),
   ) -> Recorded {
-    self.record_call(groups, out, read, len, |p| {
+    self.record_call(groups, out, read, len, &[], |p| {
       record(p);
       assert!(p.queued.is_none(), "Gpu::record of a call with Pass::layers");
     })
@@ -1015,10 +1030,11 @@ impl Gpu {
     out: &Buffer,
     read: &Buffer,
     len: usize,
+    copies: &[BufferCopy<'_>],
     record: impl FnOnce(&mut Pass),
   ) -> Recorded {
     let call = self.calls.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-    let mut p = Pass::new(self, groups, call);
+    let mut p = Pass::new(self, groups, call, copies);
     record(&mut p);
     p.mark(out);
     let Pass { mut encoder, pass, marked, .. } = p;
@@ -1352,6 +1368,17 @@ fn gemms(device: &wgpu::Device, module: &wgpu::ShaderModule, entry: &str) -> Vec
   (0..3).map(|ty| pipeline(device, module, entry, &[("WTYPE", ty as f64)])).collect()
 }
 
+/// A buffer copy encoded before a compute pass.
+pub(crate) struct BufferCopy<'a> {
+  pub(crate) src: &'a Buffer,
+  pub(crate) src_offset: u64,
+  pub(crate) dst: &'a Buffer,
+  pub(crate) dst_offset: u64,
+  pub(crate) len: u64,
+  pub(crate) count: usize,
+  pub(crate) dst_stride: u64,
+}
+
 /// Records kernel dispatches into a compute pass.
 pub struct Pass<'a> {
   gpu: &'a Gpu,
@@ -1367,8 +1394,20 @@ pub struct Pass<'a> {
 }
 
 impl<'a> Pass<'a> {
-  fn new(gpu: &'a Gpu, groups: &'a mut Groups, call: u32) -> Self {
-    let (encoder, pass) = gpu.begin();
+  fn new(gpu: &'a Gpu, groups: &'a mut Groups, call: u32, copies: &[BufferCopy<'_>]) -> Self {
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    for copy in copies {
+      for i in 0..copy.count {
+        encoder.copy_buffer_to_buffer(
+          copy.src,
+          copy.src_offset,
+          copy.dst,
+          copy.dst_offset + i as u64 * copy.dst_stride,
+          copy.len,
+        );
+      }
+    }
+    let pass = encoder.begin_compute_pass(&Default::default()).forget_lifetime();
     Self { gpu, encoder, pass, groups, next: 0, call, marked: 0, queued: None }
   }
 
@@ -1456,16 +1495,33 @@ impl<'a> Pass<'a> {
 
   /// `c = epilogue(a·Wᵀ + b)` for `m` rows of `a`.
   pub fn gemm(&mut self, a: &Buffer, l: &Linear, c: &Buffer, m: usize, epilogue: Epilogue) {
+    self.gemm_offset(a, l, c, m, epilogue, 0);
+  }
+
+  /// As [`gemm`](Self::gemm), reading `a` starting at row `row_offset`.
+  pub(crate) fn gemm_offset(
+    &mut self,
+    a: &Buffer,
+    l: &Linear,
+    c: &Buffer,
+    m: usize,
+    epilogue: Epilogue,
+    row_offset: usize,
+  ) {
     let gpu = self.gpu;
     let [mode, alpha] = epilogue.params();
-    let params = [m as u32, l.cols as u32, l.k as u32, mode, alpha, l.dual as u32];
+    let params =
+      [m as u32, l.cols as u32, l.k as u32, mode, alpha, l.dual as u32, row_offset as u32];
     // Only Q8_0 reads scales; other types bind the bias in their place.
     let scales = l.scales.as_ref().unwrap_or(&l.bias);
     if let Some(t) = &gpu.fast.tensor {
       // The tensor GEMM reads a as f16 from device memory (k is a multiple of 32 by `linear`).
       let (h, n4) = (gpu.halves(m * l.k), m * l.k / 4);
-      self.run(&t.cast, &[a, &h], &[n4 as u32], [n4.div_ceil(256).min(65535), 1, 1]);
+      let cast = [n4 as u32, (row_offset * l.k / 4) as u32];
+      self.run(&t.cast, &[a, &h], &cast, [n4.div_ceil(256).min(65535), 1, 1]);
       let size = [l.n / 64, m.div_ceil(128), 1];
+      let mut params = params;
+      params[6] = 0;
       return self.run(&t.gemm[l.ty], &[&h, &l.bias, c, &l.weight, scales], &params, size);
     }
     let buffers = [a, &l.bias, c, &l.weight, scales];
@@ -2238,6 +2294,15 @@ mod tests {
                   })
                   .collect();
                 assert_close(&run(gpu, &c, |p, out| p.gemm(&ab, &l, out, m, e)), &want);
+                if ty == Type::F32 && b.len() == n && m == 37 && matches!(e, Epilogue::Bias) {
+                  let offset = 2;
+                  let shifted = [random(offset * k, 9), a.clone()].concat();
+                  let ab = up(gpu, &shifted);
+                  assert_close(
+                    &run(gpu, &c, |p, out| p.gemm_offset(&ab, &l, out, m, e, offset)),
+                    &want,
+                  );
+                }
               }
             }
           }

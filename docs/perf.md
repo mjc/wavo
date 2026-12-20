@@ -42,8 +42,9 @@ joint weights; CTC is an argmax and collapse per frame.
 `[q | k | v]` whose epilogue writes `[q + u | k | v | q + v]`, `P = linear_pos(pos_emb)` per block,
 then flash attention that scores each 16-query × 64-key block against the 80 positions it needs
 and skews them onto the keys in shared memory (Apple), or the portable flash kernel, which reads
-the 63 position rows of a 32 × 32 block and indexes each score's row directly. The sinusoidal table is cached on the CPU for the
-longest T so far; its 2T + 15 rows are written per call. Subsampling runs in 8 chunks of output
+the 63 position rows of a 32 × 32 block and indexes each score's row directly. The sinusoidal table
+is stored on the GPU for the longest T so far; relative-position GEMMs read the needed rows by
+offset, with no per-call table upload. Subsampling runs in 8 chunks of output
 rows, with conv0 + ReLU fused into the first depthwise conv and the pointwise convs through the
 GEMM; BatchNorm is folded into a per-channel affine at load. The TDT loop and two LSTM layers run
 on the CPU over Q8_0 weights (`cpu::Q8`: int8 values and an f32 scale per 32) dequantized in NEON
@@ -53,8 +54,9 @@ product goes out in blocks of 64 rows to four scoped threads that take the next 
 (`matvecs`); a layer's `Wx·x` and `Wh·h` share one queue.
 
 **Whisper.** CPU log-mel; per 30 s window one submission: the conv stem (im2col and GEMM with GELU,
-conv2 added onto the positions), pre-LN blocks with one `[q | k | v]` GEMM and flash attention, the
-cross `[K | V]` of every decoder layer packed into F16 caches, and the SOT step. Shapes are fixed
+conv2 added onto the positions from a static table uploaded once and copied on the GPU), pre-LN
+blocks with one `[q | k | v]` GEMM and flash attention, the cross `[K | V]` of every decoder layer
+packed into F16 caches, and the SOT step. Shapes are fixed
 (1500 frames, 448 positions), so the arena is allocated at load. The decoder runs on the GPU, one
 pass per token (gemv on Q8_0 rows, attention over the F16 self and cross caches with K transposed,
 the tied head over the vocabulary), and reads the logits back; the next pass is recorded while the
@@ -78,7 +80,8 @@ width straight into the LM's rows), the prompt after its prefix as one causal pa
 `audio + suffix − 1` rows (GEMMs, q/k head RMS norms with NeoX rotary, rows packed into the F16
 cache, `attend_rows` in groups whose scratch fits 64 MB) and 4 decoder steps (gemv, `attend`, the
 tied head, argmax). The prefix's K/V stay in the cache across calls until hotwords change it. The
-repetition guard and the budget run on the CPU.
+repetition guard and the budget run on the CPU. Chunk positions are uploaded once and copied to
+the encoder rows on the GPU; calls no longer allocate the repeated CPU table.
 
 **Neural Engine (Parakeet, GigaAM).** `Model::prepare` writes the encoder (subsampling, blocks,
 head projection) as one Core ML ML Program (`src/ane/`, opset CoreML8) over a fixed 15 s window:
@@ -237,6 +240,20 @@ Log), whose verdicts came from a busy machine.
 
 Each entry sits under its topic, newest first: date, model, what was tried, the result in one or
 two numbers (A/B/A, warm median unless stated), kept or rejected and why.
+
+### Static positions
+
+- 2026-12-19, Parakeet, Whisper and Qwen3, keep GPU-resident position tables: Parakeet's relative
+  GEMM reads the table by row offset, eliminating 3,682,304 bytes per call at T = 442, d = 1024;
+  Whisper and Qwen3 upload their tables once, then copy on the GPU, eliminating repeated host writes
+  of 7,680,000 bytes per turbo window, 2,304,000 per tiny window, and `chunks × rows × d × 4` for
+  Qwen3. The Whisper/Qwen3 device copies still move those bytes. Radeon 760M A/B/A warm medians:
+  Parakeet ultra `dots` 701.7 / 700.5 / 720.9 ms; Whisper tiny `jfk` 77.5 / 76.8 / 77.1 ms. The
+  `dots` A runs differ by 2.7%; these show no clear speed change. Parakeet `jfk` A runs ranged
+  254.4–370.8 ms, with candidate medians 263.4 and 282.8 ms. Turbo A runs ranged 2160.8–2413.2 ms,
+  with candidate medians 2239.5 and 2469.6 ms. The repeated A runs exceed the 3% repeatability
+  limit, so these runs do not establish a speed result. Kept for the eliminated per-call table
+  uploads, with no speedup claimed.
 
 ### GEMM
 

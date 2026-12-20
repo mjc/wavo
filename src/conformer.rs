@@ -125,9 +125,20 @@ impl Conformer {
 
   /// Records the blocks over `t` frames of `b.x`; returns the buffer that holds their output.
   pub fn record<'b>(&self, p: &mut Pass, b: &'b Buffers, t: usize) -> &'b Buffer {
+    self.record_offset(p, b, t, 0)
+  }
+
+  /// As [`record`](Self::record), with relative positions starting at `pos_offset` rows.
+  pub(crate) fn record_offset<'b>(
+    &self,
+    p: &mut Pass,
+    b: &'b Buffers,
+    t: usize,
+    pos_offset: usize,
+  ) -> &'b Buffer {
     let (mut x, mut y) = (&b.x, &b.y);
     p.layers(&self.blocks, |p, k| {
-      k.record(p, &self.cfg, b, x, y, t);
+      k.record(p, &self.cfg, b, x, y, [t, pos_offset]);
       // A block with a norm after it leaves its output in y.
       if k.norm_out.is_some() {
         std::mem::swap(&mut x, &mut y);
@@ -280,7 +291,16 @@ impl Block {
   }
 
   /// Records the block from `x` into `y`, or in place with no norm after it; `x` is scratch.
-  fn record(&self, p: &mut Pass, c: &Config, b: &Buffers, x: &Buffer, y: &Buffer, t: usize) {
+  fn record(
+    &self,
+    p: &mut Pass,
+    c: &Config,
+    b: &Buffers,
+    x: &Buffer,
+    y: &Buffer,
+    frames: [usize; 2],
+  ) {
+    let [t, pos_offset] = frames;
     let (d, hd) = (c.d, c.head_dim());
     let norm = |p: &mut Pass, n: &Channels| match c.rms {
       Some(eps) => p.rms_norm(x, n, y, None, t, d, eps),
@@ -310,7 +330,7 @@ impl Block {
       Mhsa::Relative { qkv, pos } => {
         p.layer_norm(x, &self.norm_attn, y, t, d, None);
         p.gemm(y, qkv, &b.qk, t, Epilogue::Bias);
-        p.gemm(&b.pos, pos, &b.yr, pos_rows(t), Epilogue::Bias);
+        p.gemm_offset(&b.pos, pos, &b.yr, pos_rows(t), Epilogue::Bias, pos_offset);
         p.attention(&b.qk, None, Some(&b.yr), &b.s, y, t, c.heads, hd);
       }
       Mhsa::Normed { qkv, norms } => {

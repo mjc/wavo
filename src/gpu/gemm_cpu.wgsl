@@ -33,7 +33,7 @@ fn gemm64(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index)
       let r = e / 32u;
       var v = 0.0;
       if (m0 + r < p.m) {
-        v = a[(m0 + r) * p.k + k0 + e % 32u];
+        v = a[(m0 + r + p.offset) * p.k + k0 + e % 32u];
       }
       at64[r * S + e % 32u] = to_half(v);
     }

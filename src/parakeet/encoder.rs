@@ -27,9 +27,6 @@ pub struct Encoder {
 struct Arena {
   frames: usize,
   bufs: Buffers,
-  /// Sinusoidal positions for `frames`: `pos_rows(frames)` rows of d, row r is position
-  /// `frames + 15 − r`. A call over t frames takes its `pos_rows(t)` rows from row `frames − t`.
-  table: Vec<f32>,
   mel: Buffer,
   out: Buffer,
   read: Buffer,
@@ -54,7 +51,7 @@ impl Encoder {
   /// valid lengths.
   pub fn run(&self, gpu: &Gpu, mel: &[f32], valid: usize) -> Result<(Vec<f32>, usize)> {
     let mel_frames = mel.len() / MELS;
-    let (t, d, width) = (encoder_frames(mel_frames), self.conformer.cfg.d, self.joint.width());
+    let (t, width) = (encoder_frames(mel_frames), self.joint.width());
     // Sized for all mel frames: the buffers hold 8 of them per encoder frame.
     let all = half(half(half(mel_frames)));
     let mut arena = self.arena.lock().unwrap_or_else(PoisonError::into_inner);
@@ -66,18 +63,27 @@ impl Encoder {
       }
     };
     gpu.write(&a.mel, mel);
-    gpu.write(&a.bufs.pos, &a.table[(a.frames - t) * d..][..pos_rows(t) * d]);
     let Arena { bufs, mel, out, read, groups, .. } = a;
     let frames = [mel_frames, valid];
-    let out = gpu.run(groups, out, read, t * width, |p| self.record(p, bufs, mel, out, frames))?;
+    let pos_offset = a.frames - t;
+    let out = gpu
+      .run(groups, out, read, t * width, |p| self.record(p, bufs, mel, out, frames, pos_offset))?;
     Ok((out, width))
   }
 
   /// `frames` are the mel frames and the valid ones of them.
-  fn record(&self, p: &mut Pass, b: &Buffers, mel: &Buffer, out: &Buffer, frames: [usize; 2]) {
+  fn record(
+    &self,
+    p: &mut Pass,
+    b: &Buffers,
+    mel: &Buffer,
+    out: &Buffer,
+    frames: [usize; 2],
+    pos_offset: usize,
+  ) {
     let t = encoder_frames(frames[0]);
     self.subsampling.record(p, b, mel, frames, t);
-    let x = self.conformer.record(p, b, t);
+    let x = self.conformer.record_offset(p, b, t, pos_offset);
     p.gemm(x, &self.joint, out, t, Epilogue::Bias);
   }
 
@@ -94,12 +100,11 @@ impl Encoder {
       qk: gpu.buffer((frames * 4 * d).max(chunk).max(third)),
       s: gpu.buffer(gpu.scores_len(frames, c.heads, c.head_dim(), true)),
       yr: gpu.buffer(((n + 64) * d).max(chunk)),
-      pos: gpu.buffer(n * d),
+      pos: gpu.upload(&table)?,
     };
     Ok(Arena {
       frames,
       bufs,
-      table,
       mel: gpu.buffer(8 * frames * MELS),
       out: gpu.buffer(frames * width),
       read: gpu.readback(frames * width),

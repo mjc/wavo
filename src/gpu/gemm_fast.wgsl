@@ -71,7 +71,7 @@ fn stage_a(m0: u32, k0: u32, i: u32) {
   let kk = i % (KS / 4u) * 4u;
   var v = vec4<f32>(0.0);
   if (m0 + r < p.m) {
-    v = a[((m0 + r) * p.k + k0 + kk) / 4u];
+    v = a[((m0 + r + p.offset) * p.k + k0 + kk) / 4u];
   }
   let o = (kk / F * ROWS + r) * F + kk % F;
   tile[o] = f16(v.x);

@@ -22,7 +22,7 @@ use crate::ane::{Backend, Target};
 use crate::cpu::transformer::{self as on_cpu, Cache};
 use crate::error::{Result, bail};
 use crate::gguf::Gguf;
-use crate::gpu::{Buffer, Gpu, Groups, Recorded};
+use crate::gpu::{Buffer, BufferCopy, Gpu, Groups, Recorded};
 use crate::transformer::{self, Decoder, Steps};
 use crate::{Token, Transcript};
 
@@ -65,6 +65,7 @@ enum Run<'a> {
 /// Activations, caches and the bind groups recorded over them, one list per kind of pass.
 struct Arena {
   enc: encoder::Buffers,
+  positions: Buffer,
   dec: Steps,
   /// The tokens of a pass's steps, as u32 bits.
   ids: Buffer,
@@ -160,8 +161,11 @@ impl Whisper {
     let gpu = |gpu: &Gpu| {
       let encoder = Encoder::load(gpu, g, cfg(), config("encoder")?)?;
       let decoder = Decoder::load(gpu, g, config("decoder")?, vocab, context)?;
+      let positions = gpu.buffer(encoder.positions.len());
+      gpu.write(&positions, &encoder.positions);
       let arena = Arena {
         enc: encoder.buffers(gpu),
+        positions,
         dec: decoder.steps(gpu, FRAMES),
         ids: gpu.buffer(2),
         read: gpu.readback(vocab),
@@ -288,11 +292,19 @@ impl Whisper {
         return Ok(on.decoder.step(c, self.sot, 0, None, true));
       }
     };
-    let Arena { enc, dec, ids, read, window, .. } = a;
+    let Arena { enc, positions, dec, ids, read, window, .. } = a;
     gpu.write(&enc.mel, mel);
-    gpu.write(&enc.t.x, &on.encoder.positions);
     gpu.write(ids, &[f32::from_bits(self.sot as u32)]);
-    gpu.run(window, &dec.logits, read, on.decoder.vocab, |p| {
+    let copy = BufferCopy {
+      src: positions,
+      src_offset: 0,
+      dst: &enc.t.x,
+      dst_offset: 0,
+      len: (on.encoder.positions.len() * 4) as u64,
+      count: 1,
+      dst_stride: 0,
+    };
+    gpu.run_copies(window, &dec.logits, read, on.decoder.vocab, &[copy], |p| {
       on.encoder.record(p, enc, FRAMES);
       on.decoder.record_cross(p, dec, &enc.t.y, &enc.t.h, FRAMES);
       on.decoder.record_step(p, dec, (ids, 0), 0, FRAMES, None, true);

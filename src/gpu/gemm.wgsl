@@ -163,10 +163,10 @@ fn fetch(m0: u32, n0: u32, k0: u32, lid: u32) -> Fetch {
   let r = m0 + lid / 8u;
   let k = k0 + 4u * (lid % 8u);
   if (r < p.m) {
-    f.a0 = half4(a4[(r * p.k + k) / 4u]);
+    f.a0 = half4(a4[((r + p.offset) * p.k + k) / 4u]);
   }
   if (ROWS == 64u && r + 32u < p.m) {
-    f.a1 = half4(a4[((r + 32u) * p.k + k) / 4u]);
+    f.a1 = half4(a4[((r + 32u + p.offset) * p.k + k) / 4u]);
   }
   let n = n0 + 4u * (lid / 8u);
   f.w0 = w_words(n, k);

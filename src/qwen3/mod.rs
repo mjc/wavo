@@ -21,7 +21,7 @@ use lm::Lm;
 use crate::ane::{Backend, Target};
 use crate::error::{Error, Result, bail};
 use crate::gguf::Gguf;
-use crate::gpu::{Buffer, Gpu, Groups};
+use crate::gpu::{Buffer, BufferCopy, Gpu, Groups};
 use crate::transformer::{self, rope_table};
 use crate::whisper::frontend::{Frontend, HOP, N_FFT};
 use crate::whisper::tokenizer::{self, Merges, Tokenizer};
@@ -95,6 +95,7 @@ pub struct Qwen3 {
 struct OnGpu {
   encoder: Encoder,
   lm: Lm,
+  positions: Buffer,
   arena: Mutex<Option<Arena>>,
 }
 
@@ -234,9 +235,12 @@ impl Qwen3 {
     let frontend = Frontend::new(g, mels, 0)?;
     let positions = sinusoids(d, encoder::Config::rows(enc.chunk));
     let gpu = |gpu: &Gpu| {
+      let position_buffer = gpu.buffer(positions.len());
+      gpu.write(&position_buffer, &positions);
       Ok(OnGpu {
         encoder: Encoder::load(gpu, g, enc, blocks)?,
         lm: Lm::load(gpu, g, lm, vocab)?,
+        positions: position_buffer,
         arena: Mutex::new(None),
       })
     };
@@ -456,8 +460,7 @@ impl Qwen3 {
     };
     gpu.write(&a.enc.mel, mel);
     // The encoder's conv_out adds onto each chunk's positions.
-    let positions = self.positions.repeat(chunks);
-    gpu.write(&a.enc.t.x, &positions);
+    let position_bytes = (self.positions.len() * 4) as u64;
     let bits: Vec<f32> =
       prompt.prefix.iter().chain(&prompt.suffix).map(|&id| f32::from_bits(id)).collect();
     gpu.write(&a.ids, &bits);
@@ -478,7 +481,17 @@ impl Qwen3 {
         gpu.write(ids, &[f32::from_bits(token)]);
       }
       let groups = if first_pass { &mut *first } else { &mut *steps };
-      let got = gpu.run(groups, ids, read, at + n + 1, |pass| {
+      let copy = BufferCopy {
+        src: &on.positions,
+        src_offset: 0,
+        dst: &enc.t.x,
+        dst_offset: 0,
+        len: position_bytes,
+        count: chunks,
+        dst_stride: position_bytes,
+      };
+      let copies = if first_pass { std::slice::from_ref(&copy) } else { &[] };
+      let got = gpu.run_copies(groups, ids, read, at + n + 1, copies, |pass| {
         if first_pass {
           if fresh {
             on.lm.record_embed(pass, lm, (ids, 0), p, 0);
