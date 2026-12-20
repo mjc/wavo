@@ -377,6 +377,17 @@ two numbers (A/B/A, warm median unless stated), kept or rejected and why.
 
 ### Attention
 
+- 2026-12-19, GigaAM v3 RNN-T (`ru-long.wav`, `head_dim = 64`), AMD Radeon RX 5700 XT (RADV
+  NAVI10): added `flash_sg.wgsl` for non-cooperative adapters with `SUBGROUP` and
+  `subgroup_min_size >= 8` (register-hoisted `f16`-packed queries shared via `subgroupShuffle`,
+  `f16`-packed `k`/`v` tiles in `8 KiB` total LDS, single-barrier `k` staging, `exp2` softmax, and
+  8-lane `subgroupShuffleXor` reductions; probe checks `subgroupAll((sg_lane & 7u) == l.x)` and
+  `width >= 8 && width * count == 128`). `shaderstats`: `8192 B` LDS, `0` spills, `0` scratch,
+  `1926` instructions. `--profile` call 2 GPU timestamps on `integrate/open-prs` (`bf6962e` →
+  this, `flash` ms): `11.947 → 7.903` (`cswave32`, −33.8%) and `11.959 → 7.902` (Wave64, −33.9%).
+  `gpu::tests::attention` passes on Wave64, `cswave32`, and `portable`; GigaAM v3 RNN-T/CTC,
+  Moonshine Tiny, and Whisper Tiny match fixtures exactly. Kept.
+
 - 2026-12-08, Cohere Transcribe 2 (heads of 96 and 160), M5 (a MacBook Air, which throttles, so
   A/B/A): Apple's 8×8 flash kernel for heads of a multiple of 32 in blocks of 64 v columns
   (`wg.z`), each block scoring every key again, instead of the scores, softmax and values kernels,
