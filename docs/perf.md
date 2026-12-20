@@ -486,6 +486,12 @@ two numbers (A/B/A, warm median unless stated), kept or rejected and why.
 
 ### Other encoder kernels and dispatches
 
+- 2026-12-19, GigaAM v3 e2e-rnnt, Radeon 760M (RADV PHOENIX, Vulkan): register-cached `ch == 768`
+  fast paths in `ops.wgsl` (`layer_norm` with `head_dim == 0`, `conv_glu` with `layer_norm == 0`,
+  3 channels per thread), A/B/A/B against `feat/ops-vec4-reduce-split` (`3fb18d3`, `wavo bench -n
+  10`): `ru-long` 399.7 / 408.3 → 400.0 / 407.4 ms (min 398.6 / 401.0 → 398.4 / 404.0, A/A spread
+  2.1%), `ru` 65.2 / 65.1 → 64.8 / 64.8 ms (min 63.2 / 61.8 → 60.6 / 60.8). Kept (flat on
+  `ru-long`, −0.5% on `ru`).
 - 2026-10-11, all models, Windows RTX 4060: the subgroup LayerNorm and conv_glu next to the 16×16
   GEMM: LayerNorm 5.0 → 8.2 ms on turbo `jfk`, conv_glu 0.89 → 1.16 ms on Parakeet V3 `dots` (GPU
   timestamps). Rejected there.

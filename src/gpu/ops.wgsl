@@ -83,6 +83,21 @@ fn layer_norm(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_in
     norm_y[o + 3u] = y.w;
     return;
   }
+  if (p.head_dim == 0u && p.ch == 768u) {
+    let i = lid * 3u;
+    let o = base + i;
+    let x = vec3(norm_x[o], norm_x[o + 1u], norm_x[o + 2u]);
+    let mean = reduce_sum(x.x + x.y + x.z, lid) / 768.0;
+    let d = x - mean;
+    let rstd = inverseSqrt(reduce_sum(dot(d, d), lid) / 768.0 + 1e-5);
+    let g = vec3(norm_g[i], norm_g[i + 1u], norm_g[i + 2u]);
+    let b = vec3(norm_b[i], norm_b[i + 1u], norm_b[i + 2u]);
+    let y = d * rstd * g + b;
+    norm_y[o] = y.x;
+    norm_y[o + 1u] = y.y;
+    norm_y[o + 2u] = y.z;
+    return;
+  }
   var s = 0.0;
   for (var i = lid; i < p.ch; i += 256u) {
     s += norm_x[base + i];
@@ -192,6 +207,33 @@ fn conv_glu(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
     conv_y[o + 1u] = out.y;
     conv_y[o + 2u] = out.z;
     conv_y[o + 3u] = out.w;
+    return;
+  }
+  if (p.layer_norm == 0u && p.ch == 768u) {
+    let i = lid * 3u;
+    var acc = vec3(conv_b[i], conv_b[i + 1u], conv_b[i + 2u]);
+    for (var k = 0u; k < p.kernel; k++) {
+      let src = t + k;
+      if (src >= pad && src - pad < p.t) {
+        let base = (src - pad) * 1536u + i;
+        let wv = vec3(
+          conv_w[i * p.kernel + k],
+          conv_w[(i + 1u) * p.kernel + k],
+          conv_w[(i + 2u) * p.kernel + k],
+        );
+        let hv = vec3(conv_h[base], conv_h[base + 1u], conv_h[base + 2u]);
+        let gv = vec3(conv_h[base + 768u], conv_h[base + 769u], conv_h[base + 770u]);
+        acc += wv * hv / (vec3(1.0) + exp(-gv));
+      }
+    }
+    let g = vec3(conv_g[i], conv_g[i + 1u], conv_g[i + 2u]);
+    let b = vec3(conv_beta[i], conv_beta[i + 1u], conv_beta[i + 2u]);
+    let y = acc * g + b;
+    let out = y / (vec3(1.0) + exp(-y));
+    let o = t * 768u + i;
+    conv_y[o] = out.x;
+    conv_y[o + 1u] = out.y;
+    conv_y[o + 2u] = out.z;
     return;
   }
   var s = 0.0;
