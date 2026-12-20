@@ -25,7 +25,7 @@ var<workgroup> red_i: array<u32, 256>;
 var<workgroup> row: array<f32, 1024>;
 
 // Sum (or max) over a 256-thread workgroup. subgroup.wgsl has the fast version.
-fn reduce(v: f32, lid: u32, is_max: bool) -> f32 {
+fn reduce(v: f32, lid: u32, sg: vec2<u32>, dims: vec2<u32>, is_max: bool) -> f32 {
   red[lid] = v;
   workgroupBarrier();
   for (var s = 128u; s > 0u; s >>= 1u) {
@@ -56,19 +56,21 @@ fn reduce(v: f32, lid: u32, is_max: bool) -> f32 {
 
 @compute @workgroup_size(256)
 fn layer_norm(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+  let sg = vec2(0u);
+  let dims = vec2(0u);
   let t = wg.x;
   let base = t * p.ch;
   var s = 0.0;
   for (var i = lid; i < p.ch; i += 256u) {
     s += norm_x[base + i];
   }
-  let mean = reduce(s, lid, false) / f32(p.ch);
+  let mean = reduce(s, lid, sg, dims, false) / f32(p.ch);
   var q = 0.0;
   for (var i = lid; i < p.ch; i += 256u) {
     let d = norm_x[base + i] - mean;
     q += d * d;
   }
-  let rstd = inverseSqrt(reduce(q, lid, false) / f32(p.ch) + 1e-5);
+  let rstd = inverseSqrt(reduce(q, lid, sg, dims, false) / f32(p.ch) + 1e-5);
   for (var i = lid; i < p.ch; i += 256u) {
     let v = (norm_x[base + i] - mean) * rstd * norm_g[i] + norm_b[i];
     norm_y[base + i] = v;
@@ -164,6 +166,8 @@ fn glu(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li
 
 @compute @workgroup_size(256)
 fn conv_glu(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+  let sg = vec2(0u);
+  let dims = vec2(0u);
   let t = wg.x;
   let pad = p.kernel / 2u;
   var s = 0.0;
@@ -185,13 +189,13 @@ fn conv_glu(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
     }
   }
   if (LAYER_NORM) {
-    let mean = reduce(s, lid, false) / f32(p.ch);
+    let mean = reduce(s, lid, sg, dims, false) / f32(p.ch);
     var q = 0.0;
     for (var i = lid; i < p.ch; i += 256u) {
       let d = row[i] - mean;
       q += d * d;
     }
-    let rstd = inverseSqrt(reduce(q, lid, false) / f32(p.ch) + 1e-5);
+    let rstd = inverseSqrt(reduce(q, lid, sg, dims, false) / f32(p.ch) + 1e-5);
     for (var i = lid; i < p.ch; i += 256u) {
       let y = (row[i] - mean) * rstd * conv_g[i] + conv_beta[i];
       conv_y[t * p.ch + i] = y / (1.0 + exp(-y));
@@ -206,19 +210,21 @@ fn conv_glu(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
 // One workgroup per row (query wg.x, head wg.y).
 @compute @workgroup_size(256)
 fn softmax(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+  let sg = vec2(0u);
+  let dims = vec2(0u);
   let base = (wg.y * p.t + wg.x) * p.t;
   var mx = -3.0e38;
   for (var j = lid; j < p.t; j += 256u) {
     mx = max(mx, sm_s[base + j]);
   }
-  mx = reduce(mx, lid, true);
+  mx = reduce(mx, lid, sg, dims, true);
   var sum = 0.0;
   for (var j = lid; j < p.t; j += 256u) {
     let e = exp(sm_s[base + j] - mx);
     sm_s[base + j] = e;
     sum += e;
   }
-  let inv = 1.0 / reduce(sum, lid, false);
+  let inv = 1.0 / reduce(sum, lid, sg, dims, false);
   for (var j = lid; j < p.t; j += 256u) {
     sm_s[base + j] *= inv;
   }
@@ -266,6 +272,8 @@ fn group_norm_stats(
   @builtin(num_workgroups) num_wgs: vec3<u32>,
   @builtin(local_invocation_index) lid: u32,
 ) {
+  let sg = vec2(0u);
+  let dims = vec2(0u);
   let n = p.t * p.ch;
   let n4 = n / 4u;
   let gid = wg.x * 256u + lid;
@@ -283,8 +291,8 @@ fn group_norm_stats(
       cnt += 1u;
     }
   }
-  let wg_cnt = reduce(f32(cnt), lid, false);
-  let wg_sum = reduce(s, lid, false);
+  let wg_cnt = reduce(f32(cnt), lid, sg, dims, false);
+  let wg_sum = reduce(s, lid, sg, dims, false);
   let wg_mean = select(0.0, wg_sum / wg_cnt, wg_cnt > 0.0);
   var q = 0.0;
   for (var i = gid; i < n4; i += num_wgs.x * 256u) {
@@ -298,7 +306,7 @@ fn group_norm_stats(
       q += d * d;
     }
   }
-  let wg_m2 = reduce(q, lid, false);
+  let wg_m2 = reduce(q, lid, sg, dims, false);
   if (lid == 0u) {
     gns_part[wg.x] = wg_cnt;
     gns_part[64u + wg.x] = wg_mean;

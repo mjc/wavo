@@ -312,7 +312,7 @@ impl Portable {
       false => module(device, include_str!("gemm.wgsl")),
     };
     let ops = match subgroup {
-      true => module(device, &swap_fns(include_str!("ops.wgsl"), include_str!("subgroup.wgsl"))),
+      true => module(device, &swap_reduce(include_str!("ops.wgsl"))),
       false => module(device, include_str!("ops.wgsl")),
     };
     let spatial = module(device, include_str!("spatial.wgsl"));
@@ -1003,14 +1003,16 @@ impl Gpu {
     self.kernels.decoder.get_or_init(|| {
       let device = &self.device;
       let fast = self.fast.size != 0;
-      let swap = |use_sg: bool, s: &str| {
-        if use_sg { swap_fns(s, include_str!("subgroup.wgsl")) } else { s.into() }
-      };
       let gemm = match fast {
-        true => &module(device, &swap(true, include_str!("gemm.wgsl"))),
+        true => {
+          &module(device, &swap_fns(include_str!("gemm.wgsl"), include_str!("subgroup.wgsl")))
+        }
         false => &self.kernels.gemm_module,
       };
-      let decode = module(device, &swap(self.kernels.subgroup, include_str!("decode.wgsl")));
+      let decode = match self.kernels.subgroup {
+        true => module(device, &swap_reduce(include_str!("decode.wgsl"))),
+        false => module(device, include_str!("decode.wgsl")),
+      };
       Decoder {
         gemv: gemms(device, gemm, "gemv"),
         embed: gemms(device, gemm, "embed"),
@@ -1233,6 +1235,42 @@ fn swap_fns(source: &str, fns: &str) -> String {
     let end = start + out[start..].find("\n}").unwrap() + 2;
     out.replace_range(start..end, &format!("\nfn {}", &f[..f.find("\n}").unwrap() + 2]));
   }
+  out
+}
+
+/// `source` with `subgroup.wgsl`'s functions and subgroup builtins injected into every `@compute`
+/// entry point that binds `sg`/`dims` for `reduce`.
+fn swap_reduce(source: &str) -> String {
+  const BUILTINS: &str = "\
+  @builtin(subgroup_id) sg_id: u32,\n\
+  @builtin(subgroup_invocation_id) sg_lane: u32,\n\
+  @builtin(subgroup_size) sg_size: u32,\n\
+  @builtin(num_subgroups) sg_count: u32,";
+  let swapped = swap_fns(source, include_str!("subgroup.wgsl"));
+  let mut out = String::with_capacity(swapped.len() + 512);
+  let mut rest = swapped.as_str();
+  while let Some(pos) = rest.find("\n@compute") {
+    let fn_start = pos + rest[pos..].find("\nfn ").unwrap();
+    let body_open = fn_start + rest[fn_start..].find(") {").unwrap();
+    let fn_end = body_open + rest[body_open..].find("\n}").unwrap() + 2;
+    let body = &rest[body_open..fn_end];
+    if body.contains("let sg = vec2(0u);") {
+      let header = rest[..body_open].trim_end();
+      let sep = if header.ends_with(',') || header.ends_with('(') { "\n" } else { ",\n" };
+      out.push_str(header);
+      out.push_str(sep);
+      out.push_str(BUILTINS);
+      out.push('\n');
+      let replaced = body
+        .replace("let sg = vec2(0u);", "let sg = vec2(sg_id, sg_lane);")
+        .replace("let dims = vec2(0u);", "let dims = vec2(sg_size, sg_count);");
+      out.push_str(&replaced);
+    } else {
+      out.push_str(&rest[..fn_end]);
+    }
+    rest = &rest[fn_end..];
+  }
+  out.push_str(rest);
   out
 }
 
@@ -2248,6 +2286,26 @@ mod tests {
       })
       .collect();
     [(Type::F32, f32s), (Type::F16, f16s), (Type::Q8_0, q8)]
+  }
+
+  #[test]
+  fn swap_reduce_injects_only_reducing_entries() {
+    let ops_raw = include_str!("ops.wgsl");
+    let decode_raw = include_str!("decode.wgsl");
+    assert!(!ops_raw.contains("@builtin(subgroup_"));
+    assert!(!decode_raw.contains("@builtin(subgroup_"));
+    assert!(!include_str!("subgroup.wgsl").contains("lid /"));
+    assert!(!include_str!("subgroup.wgsl").contains("lid %"));
+
+    for (raw, want_injected) in [(ops_raw, 4), (decode_raw, 1)] {
+      let sg = swap_reduce(raw);
+      assert!(!sg.contains("let sg = vec2(0u);"));
+      assert!(!sg.contains("let dims = vec2(0u);"));
+      assert_eq!(sg.matches("@builtin(subgroup_id) sg_id: u32,").count(), want_injected);
+      assert_eq!(sg.matches("@builtin(num_subgroups) sg_count: u32,").count(), want_injected);
+      assert_eq!(sg.matches("let sg = vec2(sg_id, sg_lane);").count(), want_injected);
+      assert_eq!(sg.matches("let dims = vec2(sg_size, sg_count);").count(), want_injected);
+    }
   }
 
   #[test]

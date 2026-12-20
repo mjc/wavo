@@ -8,20 +8,21 @@ fn group_sums(s: vec4<f32>, lid: u32) -> vec4<f32> {
   return subgroupAdd(s);
 }
 
-fn reduce(v: f32, lid: u32, is_max: bool) -> f32 {
-  let width = subgroupAdd(1u);
+fn reduce(v: f32, lid: u32, sg: vec2<u32>, dims: vec2<u32>, is_max: bool) -> f32 {
+  let sg_id = sg.x;
+  let sl = sg.y;
+  let width = dims.x;
+  let count = dims.y;
   let r = select(subgroupAdd(v), subgroupMax(v), is_max);
-  if (width >= 256u) {
+  if (count <= 1u) {
     return r;
   }
-  let count = 256u / width;
-  let sl = lid % width;
-  if (sl == 0u) {
-    red[lid / width] = r;
+  if (sl == subgroupBroadcastFirst(sl)) {
+    red[sg_id] = r;
   }
   workgroupBarrier();
   var t: f32;
-  if (count <= width) {
+  if (count <= width && subgroupAdd(1u) == width) {
     let p = red[select(0u, sl, sl < count)];
     t = select(subgroupAdd(select(0.0, p, sl < count)), subgroupMax(p), is_max);
   } else {

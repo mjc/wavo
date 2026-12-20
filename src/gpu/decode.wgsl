@@ -39,7 +39,7 @@ var<workgroup> red: array<f32, 256>;
 var<workgroup> rv: array<vec2<f32>, 256>;
 
 // Sum (or max) over the 256-thread workgroup. subgroup.wgsl has the fast version.
-fn reduce(v: f32, lid: u32, is_max: bool) -> f32 {
+fn reduce(v: f32, lid: u32, sg: vec2<u32>, dims: vec2<u32>, is_max: bool) -> f32 {
   red[lid] = v;
   workgroupBarrier();
   for (var h = 128u; h > 0u; h >>= 1u) {
@@ -68,6 +68,8 @@ fn attend(
   @builtin(num_workgroups) num_workgroups: vec3<u32>,
   @builtin(local_invocation_index) lid: u32,
 ) {
+  let sg = vec2(0u);
+  let dims = vec2(0u);
   let hd = p.dim;
   let pairs = hd / 2u;
   let h = wg.y;
@@ -96,13 +98,13 @@ fn attend(
     }
     x = acc * p.scale;
   }
-  let m = reduce(x, lid, true);
+  let m = reduce(x, lid, sg, dims, true);
   var e = 0.0;
   if (lid < n) {
     e = exp(x - m);
   }
   s[lid] = e;
-  let l = reduce(e, lid, false);
+  let l = reduce(e, lid, sg, dims, false);
   // Thread (g, c) sums V pair c over keys g, g + groups, ...
   let groups = 256u / pairs;
   let c = lid % pairs;
