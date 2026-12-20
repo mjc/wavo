@@ -1792,8 +1792,14 @@ impl<'a> Pass<'a> {
 
   /// Multiplies `x[..n]` by `scale`, in place.
   pub fn scale(&mut self, x: &Buffer, n: usize, scale: f32) {
+    if n == 0 {
+      return;
+    }
     let params = [n as u32, 0, 0, scale.to_bits()];
-    self.run(&self.gpu.kernels.scale, &[x], &params, [n.div_ceil(256), 1, 1]);
+    let groups = n.div_ceil(256);
+    let wx = groups.min(65535);
+    let wy = groups.div_ceil(wx);
+    self.run(&self.gpu.kernels.scale, &[x], &params, [wx, wy, 1]);
   }
 
   /// The index of the largest of `x[..n]` (the lowest on a tie), as the bits of `out[i]`.

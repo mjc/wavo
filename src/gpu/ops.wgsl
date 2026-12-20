@@ -276,9 +276,13 @@ fn relu(@builtin(global_invocation_id) id: vec3<u32>) {
 @group(0) @binding(0) var<storage, read_write> sc_x: array<f32>;
 
 @compute @workgroup_size(256)
-fn scale(@builtin(global_invocation_id) id: vec3<u32>) {
-  if (id.x < p.t) {
-    sc_x[id.x] = sc_x[id.x] * p.scale;
+fn scale(
+  @builtin(global_invocation_id) id: vec3<u32>,
+  @builtin(num_workgroups) num_wgs: vec3<u32>,
+) {
+  let i = id.y * num_wgs.x * 256u + id.x;
+  if (i < p.t) {
+    sc_x[i] = sc_x[i] * p.scale;
   }
 }
 

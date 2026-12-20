@@ -238,7 +238,18 @@ impl Block {
       Attention::Relative => {
         let w = ["q", "k", "v"].map(|n| g.tensor(&p(&format!("attn.linear_{n}.weight")), &[d, d]));
         let uv = |n: &str| f32s(&format!("attn.pos_bias_{n}"), &[c.head_dim(), c.heads]);
-        let bias = [uv("u")?, vec![0.0; 2 * d], uv("v")?].concat();
+        let (mut qu, mut qv) = (uv("u")?, uv("v")?);
+        let (kb, vb) = if c.bias {
+          let qb = f32s("attn.linear_q.bias", &[d])?;
+          for ((u, v), q) in qu.iter_mut().zip(&mut qv).zip(qb) {
+            *u += q;
+            *v += q;
+          }
+          (f32s("attn.linear_k.bias", &[d])?, f32s("attn.linear_v.bias", &[d])?)
+        } else {
+          (vec![0.0; d], vec![0.0; d])
+        };
+        let bias = [qu, kb, vb, qv].concat();
         Mhsa::Relative {
           qkv: gpu.linear(&w.into_iter().collect::<Result<Vec<_>>>()?, &bias)?,
           pos: self::linear(gpu, g, &[p("attn.linear_pos")], &[d, d], false)?,
