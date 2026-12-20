@@ -1008,7 +1008,7 @@ impl Gpu {
     self.kernels.zap.get_or_init(|| {
       let device = &self.device;
       let m = module(device, include_str!("zap.wgsl"));
-      let k = |entry: &str| pipeline(device, &m, entry, &[]);
+      let k = |entry: &'static str| pipeline(device, &m, entry, &[]);
       Zap {
         im2col2d: k("im2col2d"),
         dw2d: k("dw2d"),
@@ -1027,7 +1027,7 @@ impl Gpu {
   fn cohere(&self) -> &Cohere {
     self.kernels.cohere.get_or_init(|| {
       let m = module(&self.device, include_str!("cohere.wgsl"));
-      let k = |entry: &str| pipeline(&self.device, &m, entry, &[]);
+      let k = |entry: &'static str| pipeline(&self.device, &m, entry, &[]);
       Cohere { head_norm: k("head_norm"), swiglu_rows: k("swiglu_rows") }
     })
   }
