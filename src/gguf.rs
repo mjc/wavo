@@ -608,7 +608,10 @@ impl Gguf {
     let ty = match t.ty {
       Ok(ty) => ty,
       Err(id) => {
-        bail!("tensor {name} is {}: wavo reads F32, F16, Q8_0, Q5_0, Q4_0, Q4_1 and Q5_1", type_name(id))
+        bail!(
+          "tensor {name} is {}: wavo reads F32, F16, Q8_0, Q5_0, Q4_0, Q4_1 and Q5_1",
+          type_name(id)
+        )
       }
     };
     Ok(Tensor { dims: &t.dims, ty, gguf: self, start: self.data + t.offset, size: t.size })
