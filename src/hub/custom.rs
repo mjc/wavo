@@ -292,7 +292,7 @@ pub(super) mod tests {
   use super::*;
   use crate::gguf::tests::Builder;
 
-  /// A GigaAM CTC model of one block of 32 channels, for Russian, its tensors zeros: the smallest
+  /// A GigaAM CTC model of one block of 64 channels, for Russian, its tensors zeros: the smallest
   /// GGUF `Model::load`'s checks pass.
   pub(in crate::hub) fn gigaam() -> Vec<u8> {
     let tokens = [" ", "а", "б", "в", "<blank>"];
@@ -305,9 +305,9 @@ pub(super) mod tests {
       .str("tokenizer.ggml.model", "char")
       .u32("tokenizer.ggml.blank_token_id", 4)
       .u32("stt.gigaam.encoder.n_layers", 1)
-      .u32("stt.gigaam.encoder.d_model", 32)
+      .u32("stt.gigaam.encoder.d_model", 64)
       .u32("stt.gigaam.encoder.n_heads", 2)
-      .u32("stt.gigaam.encoder.d_ff", 64)
+      .u32("stt.gigaam.encoder.d_ff", 128)
       .u32("stt.gigaam.encoder.conv_kernel", 5)
       .u32("stt.gigaam.encoder.subsampling_factor", 4)
       .u32("stt.gigaam.encoder.subs_kernel_size", 5)
@@ -315,7 +315,7 @@ pub(super) mod tests {
       .u32("stt.gigaam.encoder.feat_in", 64)
       .str("stt.gigaam.encoder.self_attention_model", "rotary")
       .str("stt.gigaam.encoder.conv_norm_type", "layer_norm")
-      .u32("stt.gigaam.head.feat_in", 32)
+      .u32("stt.gigaam.head.feat_in", 64)
       .u32("stt.gigaam.head.num_classes", 5)
       .str("stt.frontend.type", "mel")
       .u32("stt.frontend.num_mels", 64)
@@ -337,11 +337,11 @@ pub(super) mod tests {
       .i32s("tokenizer.ggml.token_type", &[1, 1, 1, 1, 3])
       .tensor("frontend.mel_filterbank", &[161, 64])
       .tensor("frontend.window", &[320])
-      .tensor("enc.pre_encode.conv.0.weight", &[5, 64, 32])
-      .tensor("enc.pre_encode.conv.0.bias", &[32])
-      .tensor("enc.pre_encode.conv.2.weight", &[5, 32, 32])
-      .tensor("enc.pre_encode.conv.2.bias", &[32]);
-    let (d, ff) = (32, 64);
+      .tensor("enc.pre_encode.conv.0.weight", &[5, 64, 64])
+      .tensor("enc.pre_encode.conv.0.bias", &[64])
+      .tensor("enc.pre_encode.conv.2.weight", &[5, 64, 64])
+      .tensor("enc.pre_encode.conv.2.bias", &[64]);
+    let (d, ff) = (64, 128);
     let block: &[(&str, &[usize])] = &[
       ("norm_ff1.weight", &[d]),
       ("norm_ff1.bias", &[d]),

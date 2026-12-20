@@ -218,6 +218,8 @@ pub struct Gpu {
   weights: wgpu::BufferUsages,
   kernels: Portable,
   fast: Fast,
+  /// Bound for a writable output a dispatch doesn't use, so no writable binding aliases another.
+  spare: Buffer,
   /// One slot per submission of a call, set to the call's number when its work is done. A driver
   /// may cancel a long submission and report success (i915 does after 20 s), which would read
   /// back the previous call's output; a slot without the number makes the call an error instead.
@@ -566,6 +568,7 @@ impl Gpu {
         mapped_at_creation: false,
       })
     };
+    let spare = buffer(4, wgpu::BufferUsages::STORAGE);
     let marks = buffer(MARKS * 4, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
     let marks_read = buffer(MARKS * 4, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
     let mut gpu = Self {
@@ -575,6 +578,7 @@ impl Gpu {
       weights,
       kernels,
       fast: Fast::default(),
+      spare,
       marks,
       marks_read,
       calls: AtomicU32::new(0),
