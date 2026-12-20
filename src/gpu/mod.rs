@@ -967,17 +967,12 @@ impl Gpu {
   }
 
   /// Layers per submission in [`Pass::layers`]: `None` keeps one submission (Apple's fast
-  /// kernels), `Some(8)` batches 8 layers per submission on discrete GPUs to cut preemption
-  /// stalls while bounding submit length, and `Some(1)` flushes each layer elsewhere so slow
-  /// integrated GPUs stay under driver timeouts such as i915's 20 s.
+  /// kernels), `Some(8)` batches 8 layers per submission on discrete GPUs, `Matrix16` adapters,
+  /// and RADV to cut per-submit overhead and preemption stalls while bounding submit length, and
+  /// `Some(1)` flushes each layer elsewhere so slow integrated GPUs stay under driver timeouts
+  /// such as i915's 20 s.
   fn layer_batch(&self) -> Option<usize> {
-    if self.fast.size == 8 {
-      None
-    } else if self.info.kind == DeviceKind::DiscreteGpu {
-      Some(8)
-    } else {
-      Some(1)
-    }
+    layer_batch_for(self.fast.size, self.info.kind, &self.info.driver)
   }
 
   /// Records the dispatches of `record` (one submission, or more with `Pass::layers`), runs them,
@@ -1366,6 +1361,17 @@ fn gemms(device: &wgpu::Device, module: &wgpu::ShaderModule, entry: &str) -> Vec
   (0..3).map(|ty| pipeline(device, module, entry, &[("WTYPE", ty as f64)])).collect()
 }
 
+fn layer_batch_for(fast_size: usize, kind: DeviceKind, driver: &str) -> Option<usize> {
+  let radv = driver.split_whitespace().next().is_some_and(|d| d.eq_ignore_ascii_case("radv"));
+  if fast_size == 8 {
+    None
+  } else if fast_size == 16 || kind == DeviceKind::DiscreteGpu || radv {
+    Some(8)
+  } else {
+    Some(1)
+  }
+}
+
 fn should_flush_layer(batch: Option<usize>, index: usize, total: usize) -> bool {
   match batch {
     Some(1) => true,
@@ -1395,8 +1401,8 @@ impl<'a> Pass<'a> {
   }
 
   /// Records an encoder's layers, `layer(pass, item)` for each item, each returning the buffer it
-  /// wrote last; discrete GPUs batch layers per submission, Apple's fast kernels keep one
-  /// submission, and other adapters flush each layer (see `flush`).
+  /// wrote last; discrete GPUs, `Matrix16` adapters, and RADV batch 8 layers per submission,
+  /// Apple's fast kernels keep one submission, and other adapters flush each layer (see `flush`).
   pub fn layers<'b, T>(&mut self, items: &[T], mut layer: impl FnMut(&mut Self, &T) -> &'b Buffer) {
     let batch = self.gpu.layer_batch();
     for (i, item) in items.iter().enumerate() {
@@ -2773,13 +2779,26 @@ mod tests {
 
   #[test]
   fn layer_batching_flushes() {
+    use super::{DeviceKind, layer_batch_for, should_flush_layer};
     let flushes = |batch, total| -> Vec<usize> {
-      (0..total).filter(|&i| super::should_flush_layer(batch, i, total)).collect()
+      (0..total).filter(|&i| should_flush_layer(batch, i, total)).collect()
     };
     assert_eq!(flushes(None, 24), Vec::<usize>::new());
     assert_eq!(flushes(Some(1), 4), vec![0, 1, 2, 3]);
     assert_eq!(flushes(Some(8), 16), vec![7]);
     assert_eq!(flushes(Some(8), 24), vec![7, 15]);
     assert_eq!(flushes(Some(8), 10), vec![7]);
+
+    assert_eq!(layer_batch_for(8, DeviceKind::IntegratedGpu, ""), None);
+    assert_eq!(layer_batch_for(8, DeviceKind::DiscreteGpu, "radv Mesa 26.3.2"), None);
+    assert_eq!(layer_batch_for(16, DeviceKind::IntegratedGpu, "Intel open-source"), Some(8));
+    assert_eq!(layer_batch_for(16, DeviceKind::DiscreteGpu, "NVIDIA 591.44"), Some(8));
+    assert_eq!(layer_batch_for(0, DeviceKind::DiscreteGpu, "NVIDIA 591.44"), Some(8));
+    assert_eq!(layer_batch_for(0, DeviceKind::IntegratedGpu, "radv Mesa 26.3.2"), Some(8));
+    assert_eq!(layer_batch_for(0, DeviceKind::IntegratedGpu, "RADV"), Some(8));
+    assert_eq!(layer_batch_for(0, DeviceKind::IntegratedGpu, "radv-other Mesa 26.3.2"), Some(1));
+    assert_eq!(layer_batch_for(0, DeviceKind::IntegratedGpu, "Intel open-source"), Some(1));
+    assert_eq!(layer_batch_for(0, DeviceKind::OtherGpu, "llvmpipe Mesa 26.3.2"), Some(1));
+    assert_eq!(layer_batch_for(0, DeviceKind::SoftwareGpu, "llvmpipe Mesa 26.3.2"), Some(1));
   }
 }

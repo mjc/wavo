@@ -796,6 +796,23 @@ plus first call.
 
 ### Submissions and drivers
 
+- 2026-12-19, GigaAM v3 RNN-T, Parakeet Ultra, and Whisper Tiny, AMD Radeon 760M (RADV PHOENIX,
+  `1002:15bf`, `IntegratedGpu`, `radv Mesa 26.3.2`, portable path on `feat/batch-layer-submits`):
+  extended `layer_batch` to return `Some(8)` when `fast.size == 16` or the driver token is `radv`
+  (case-insensitive), keeping `None` for `fast.size == 8` and `Some(1)` for i915 and other
+  non-RADV integrated/software/other adapters. `wavo bench -n 10` A/B/A sweep (`b=1 / 4 / 8 / all /
+  1`, warm median ms, min in parens; A/A spread <= 2.4% on all five clips, start loadavg `11.78`):
+  GigaAM v3 `ru-long` `397.3 (394.2) / 380.2 (377.2) / 381.6 (379.4) / 376.2 (373.8) / 396.3 (395.3)`,
+  `ru` `62.8 (61.1) / 63.3 (61.1) / 61.1 (60.0) / 61.0 (59.6) / 61.5 (60.1)`; Parakeet Ultra `dots`
+  `689.6 (686.0) / 695.2 (687.1) / 687.7 (630.8) / 673.4 (659.9) / 705.0 (692.1)`, `jfk`
+  `266.1 (261.5) / 254.0 (252.2) / 256.4 (250.2) / 249.2 (227.8) / 272.7 (264.3)`; Whisper Tiny
+  `jfk` `79.3 (75.2) / 78.4 (76.6) / 79.2 (77.6) / 78.5 (78.3) / 79.3 (78.1)`. Second interleaved
+  round (`b=1 / 8 / all / 4 / 8 / all / 1`, loadavg drifted `3.40 -> 8.33`, A/A spread > 3% on
+  `ru-long` and `jfk`): `ru-long` `424.2 / 389.6 / 403.2 / 403.9 / 426.0 / 429.9 / 448.5`, `dots`
+  `847.7 / 699.6 / 691.1 / 693.5 / 774.4 / 801.7 / 827.6`, `jfk` `284.4 / 260.9 / 263.7 / 263.7 /
+  263.1 / 260.7 / 275.8`. Chose `Some(8)`: cuts `ru-long` by ~3.8% and `jfk` by ~4.8% (vs `all`
+  ~5.2% / ~7.5% in sweep 1, while matching/beating `all` in 4 of 6 paired rounds in sweep 2) and
+  keeps submission length bounded (2 submits for GigaAM v3, 3 for Parakeet, 4 for Whisper). Kept.
 - 2026-12-19, Parakeet Ultra and GigaAM v3 RNN-T, AMD Radeon RX 5700 XT (RADV NAVI10, `1002:731f`,
   `card1` at 99% busy, 2045 MHz SCLK, 875 MHz MCLK sharing its GFX queue with a running game):
   `Pass::layers` batches 8 layers per submission on `DeviceKind::DiscreteGpu` (skipping a trailing
