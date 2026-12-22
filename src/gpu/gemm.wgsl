@@ -510,7 +510,10 @@ fn load_w4(row: u32, j: u32) -> vec4<f32> {
 // one 32-weight block (each lane reads 8 contiguous weights = 2 u32 words, so 32 lanes read 256
 // contiguous bytes = 2 exact cache lines, unpacking each weight once and reusing across `m` rows).
 // Grid: (min(ceil(n / 8), 65535), ceil(ceil(n / 8) / 65535), 1).
-var<workgroup> a_lds: array<vec4<f32>, 512>;
+// Split into even (`a_lds_lo`) and odd (`a_lds_hi`) vec4 planes (8,192 B total) so each
+// subgroup's `lane`-indexed reads hit stride-1 vec4s with zero 2×/8-way bank conflicts.
+var<workgroup> a_lds_lo: array<vec4<f32>, 256>;
+var<workgroup> a_lds_hi: array<vec4<f32>, 256>;
 
 // Batched Q8_0/F16/F32 GEMV for up to 8 rows (`M_MAX` = 2/4/8): 8 output rows per 128-thread
 // workgroup (4 subgroups × 2 rows/subgroup), staging 256 K-elements × up to 8 batch rows into
@@ -541,13 +544,20 @@ fn gemv_b8(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index
     let r1_w2 = r1w * nj;
     let l_row = lid >> 6u;
     let l_col = lid & 63u;
+    let is_hi = (l_col & 1u) != 0u;
+    let col_h = l_col >> 1u;
     for (var base = 0u; base < nj; base += 32u) {
       let tile_q = 2u * base;
       let load_ok = (tile_q + l_col) < a_stride;
       for (var mr = 0u; mr < M_MAX; mr += 2u) {
         let rr = mr + l_row;
         if (rr < m && load_ok) {
-          a_lds[rr * 64u + l_col] = a4[(r0 + rr) * a_stride + tile_q + l_col];
+          let xv = a4[(r0 + rr) * a_stride + tile_q + l_col];
+          if (is_hi) {
+            a_lds_hi[rr * 32u + col_h] = xv;
+          } else {
+            a_lds_lo[rr * 32u + col_h] = xv;
+          }
         }
       }
       workgroupBarrier();
@@ -563,47 +573,48 @@ fn gemv_b8(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index
         let w0b = vec4<f32>(unpack4xI8(wp0.y)) * sc0;
         let w1a = vec4<f32>(unpack4xI8(wp1.x)) * sc1;
         let w1b = vec4<f32>(unpack4xI8(wp1.y)) * sc1;
-        let l2 = 2u * lane;
-        let va0 = a_lds[l2]; let vb0 = a_lds[l2 + 1u];
+        let va0 = a_lds_lo[lane]; let vb0 = a_lds_hi[lane];
         s0_0 += dot(w0a, va0) + dot(w0b, vb0);
         s1_0 += dot(w1a, va0) + dot(w1b, vb0);
         if (M_MAX > 1u && m > 1u) {
-          let va = a_lds[64u + l2]; let vb = a_lds[64u + l2 + 1u];
+          let va = a_lds_lo[32u + lane]; let vb = a_lds_hi[32u + lane];
           s0_1 += dot(w0a, va) + dot(w0b, vb);
           s1_1 += dot(w1a, va) + dot(w1b, vb);
         }
         if (M_MAX > 2u && m > 2u) {
-          let va = a_lds[128u + l2]; let vb = a_lds[128u + l2 + 1u];
+          let va = a_lds_lo[64u + lane]; let vb = a_lds_hi[64u + lane];
           s0_2 += dot(w0a, va) + dot(w0b, vb);
           s1_2 += dot(w1a, va) + dot(w1b, vb);
         }
         if (M_MAX > 3u && m > 3u) {
-          let va = a_lds[192u + l2]; let vb = a_lds[192u + l2 + 1u];
+          let va = a_lds_lo[96u + lane]; let vb = a_lds_hi[96u + lane];
           s0_3 += dot(w0a, va) + dot(w0b, vb);
           s1_3 += dot(w1a, va) + dot(w1b, vb);
         }
         if (M_MAX > 4u && m > 4u) {
-          let va = a_lds[256u + l2]; let vb = a_lds[256u + l2 + 1u];
+          let va = a_lds_lo[128u + lane]; let vb = a_lds_hi[128u + lane];
           s0_4 += dot(w0a, va) + dot(w0b, vb);
           s1_4 += dot(w1a, va) + dot(w1b, vb);
         }
         if (M_MAX > 5u && m > 5u) {
-          let va = a_lds[320u + l2]; let vb = a_lds[320u + l2 + 1u];
+          let va = a_lds_lo[160u + lane]; let vb = a_lds_hi[160u + lane];
           s0_5 += dot(w0a, va) + dot(w0b, vb);
           s1_5 += dot(w1a, va) + dot(w1b, vb);
         }
         if (M_MAX > 6u && m > 6u) {
-          let va = a_lds[384u + l2]; let vb = a_lds[384u + l2 + 1u];
+          let va = a_lds_lo[192u + lane]; let vb = a_lds_hi[192u + lane];
           s0_6 += dot(w0a, va) + dot(w0b, vb);
           s1_6 += dot(w1a, va) + dot(w1b, vb);
         }
         if (M_MAX > 7u && m > 7u) {
-          let va = a_lds[448u + l2]; let vb = a_lds[448u + l2 + 1u];
+          let va = a_lds_lo[224u + lane]; let vb = a_lds_hi[224u + lane];
           s0_7 += dot(w0a, va) + dot(w0b, vb);
           s1_7 += dot(w1a, va) + dot(w1b, vb);
         }
       }
-      workgroupBarrier();
+      if (base + 32u < nj) {
+        workgroupBarrier();
+      }
     }
   } else {
     let nq = p.k / 4u;
@@ -680,13 +691,9 @@ fn gemv_b8(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index
   }
 }
 
-var<workgroup> q_half: array<f32, 16>;
-var<workgroup> inv_r: array<f32, 8>;
-
 // Single-pass fused RMSNorm (`eps` in `p.alpha`, `norm_w4` in binding 1, no bias) + batched GEMV
-// for up to 8 rows (`M_MAX` = 2/4/8): stages 256 K-elements of `x * norm_w` into 8 KiB LDS once
-// per workgroup while accumulating per-row sum-of-squares across all 128 threads, so all 4
-// subgroups read pre-weighted activations from LDS with zero inner-loop `norm_w` loads or muls.
+// for up to 8 rows (`M_MAX` = 2/4/8): stages 256 K-elements of `x * norm_w` into 8 KiB LDS
+// (reusing `a_lds_lo`/`a_lds_hi` for final RMS reduction so total LDS stays 8,192 B = 8 WGs/CU).
 @compute @workgroup_size(128)
 fn gemv_b8_rms(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
   let lane = lid % 32u;
@@ -713,6 +720,8 @@ fn gemv_b8_rms(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_i
   let r1_w2 = r1w * nj;
   let l_row = lid >> 6u;
   let l_col = lid & 63u;
+  let is_hi = (l_col & 1u) != 0u;
+  let col_h = l_col >> 1u;
   for (var base = 0u; base < nj; base += 32u) {
     let tile_q = 2u * base;
     let load_ok = (tile_q + l_col) < a_stride;
@@ -723,25 +732,25 @@ fn gemv_b8_rms(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_i
     if (l_row < m && load_ok) {
       let xv = a4[(r0 + l_row) * a_stride + tile_q + l_col];
       q0 += dot(xv, xv);
-      a_lds[l_row * 64u + l_col] = xv * nw;
+      if (is_hi) { a_lds_hi[l_row * 32u + col_h] = xv * nw; } else { a_lds_lo[l_row * 32u + col_h] = xv * nw; }
     }
     if (M_MAX > 2u && (2u + l_row) < m && load_ok) {
       let rr = 2u + l_row;
       let xv = a4[(r0 + rr) * a_stride + tile_q + l_col];
       q1 += dot(xv, xv);
-      a_lds[rr * 64u + l_col] = xv * nw;
+      if (is_hi) { a_lds_hi[rr * 32u + col_h] = xv * nw; } else { a_lds_lo[rr * 32u + col_h] = xv * nw; }
     }
     if (M_MAX > 4u && (4u + l_row) < m && load_ok) {
       let rr = 4u + l_row;
       let xv = a4[(r0 + rr) * a_stride + tile_q + l_col];
       q2 += dot(xv, xv);
-      a_lds[rr * 64u + l_col] = xv * nw;
+      if (is_hi) { a_lds_hi[rr * 32u + col_h] = xv * nw; } else { a_lds_lo[rr * 32u + col_h] = xv * nw; }
     }
     if (M_MAX > 6u && (6u + l_row) < m && load_ok) {
       let rr = 6u + l_row;
       let xv = a4[(r0 + rr) * a_stride + tile_q + l_col];
       q3 += dot(xv, xv);
-      a_lds[rr * 64u + l_col] = xv * nw;
+      if (is_hi) { a_lds_hi[rr * 32u + col_h] = xv * nw; } else { a_lds_lo[rr * 32u + col_h] = xv * nw; }
     }
     workgroupBarrier();
     let j = base + lane;
@@ -766,42 +775,41 @@ fn gemv_b8_rms(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_i
         w1a = load_w4(r1w, aj);
         w1b = load_w4(r1w, aj + 1u);
       }
-      let l2 = 2u * lane;
-      let va0 = a_lds[l2]; let vb0 = a_lds[l2 + 1u];
+      let va0 = a_lds_lo[lane]; let vb0 = a_lds_hi[lane];
       s0_0 += dot(w0a, va0) + dot(w0b, vb0);
       s1_0 += dot(w1a, va0) + dot(w1b, vb0);
       if (M_MAX > 1u && m > 1u) {
-        let va = a_lds[64u + l2]; let vb = a_lds[64u + l2 + 1u];
+        let va = a_lds_lo[32u + lane]; let vb = a_lds_hi[32u + lane];
         s0_1 += dot(w0a, va) + dot(w0b, vb);
         s1_1 += dot(w1a, va) + dot(w1b, vb);
       }
       if (M_MAX > 2u && m > 2u) {
-        let va = a_lds[128u + l2]; let vb = a_lds[128u + l2 + 1u];
+        let va = a_lds_lo[64u + lane]; let vb = a_lds_hi[64u + lane];
         s0_2 += dot(w0a, va) + dot(w0b, vb);
         s1_2 += dot(w1a, va) + dot(w1b, vb);
       }
       if (M_MAX > 3u && m > 3u) {
-        let va = a_lds[192u + l2]; let vb = a_lds[192u + l2 + 1u];
+        let va = a_lds_lo[96u + lane]; let vb = a_lds_hi[96u + lane];
         s0_3 += dot(w0a, va) + dot(w0b, vb);
         s1_3 += dot(w1a, va) + dot(w1b, vb);
       }
       if (M_MAX > 4u && m > 4u) {
-        let va = a_lds[256u + l2]; let vb = a_lds[256u + l2 + 1u];
+        let va = a_lds_lo[128u + lane]; let vb = a_lds_hi[128u + lane];
         s0_4 += dot(w0a, va) + dot(w0b, vb);
         s1_4 += dot(w1a, va) + dot(w1b, vb);
       }
       if (M_MAX > 5u && m > 5u) {
-        let va = a_lds[320u + l2]; let vb = a_lds[320u + l2 + 1u];
+        let va = a_lds_lo[160u + lane]; let vb = a_lds_hi[160u + lane];
         s0_5 += dot(w0a, va) + dot(w0b, vb);
         s1_5 += dot(w1a, va) + dot(w1b, vb);
       }
       if (M_MAX > 6u && m > 6u) {
-        let va = a_lds[384u + l2]; let vb = a_lds[384u + l2 + 1u];
+        let va = a_lds_lo[192u + lane]; let vb = a_lds_hi[192u + lane];
         s0_6 += dot(w0a, va) + dot(w0b, vb);
         s1_6 += dot(w1a, va) + dot(w1b, vb);
       }
       if (M_MAX > 7u && m > 7u) {
-        let va = a_lds[448u + l2]; let vb = a_lds[448u + l2 + 1u];
+        let va = a_lds_lo[224u + lane]; let vb = a_lds_hi[224u + lane];
         s0_7 += dot(w0a, va) + dot(w0b, vb);
         s1_7 += dot(w1a, va) + dot(w1b, vb);
       }
@@ -810,36 +818,36 @@ fn gemv_b8_rms(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_i
   }
 
   let gq0 = group_sum(q0, lid);
-  if (lane == 0u) { q_half[grp] = gq0; }
+  if (lane == 0u) { a_lds_lo[0u][grp] = gq0; }
   if (M_MAX > 2u) {
     let gq1 = group_sum(q1, lid);
-    if (lane == 0u) { q_half[4u + grp] = gq1; }
+    if (lane == 0u) { a_lds_lo[1u][grp] = gq1; }
   }
   if (M_MAX > 4u) {
     let gq2 = group_sum(q2, lid);
-    if (lane == 0u) { q_half[8u + grp] = gq2; }
+    if (lane == 0u) { a_lds_lo[2u][grp] = gq2; }
   }
   if (M_MAX > 6u) {
     let gq3 = group_sum(q3, lid);
-    if (lane == 0u) { q_half[12u + grp] = gq3; }
+    if (lane == 0u) { a_lds_lo[3u][grp] = gq3; }
   }
   workgroupBarrier();
   let inv_k = 1.0 / f32(p.k);
   if (lid < M_MAX) {
-    let idx = lid >> 1u;
-    let half = lid & 1u;
-    let ss = q_half[idx * 4u + half * 2u] + q_half[idx * 4u + half * 2u + 1u];
-    inv_r[lid] = inverseSqrt(ss * inv_k + p.alpha);
+    let qv = a_lds_lo[lid >> 1u];
+    let ss = select(qv.x + qv.y, qv.z + qv.w, (lid & 1u) != 0u);
+    a_lds_hi[lid >> 2u][lid & 3u] = inverseSqrt(ss * inv_k + p.alpha);
   }
   workgroupBarrier();
 
-  let t0_0 = group_sum(s0_0, lid) * inv_r[0]; let t1_0 = group_sum(s1_0, lid) * inv_r[0];
+  let iv0 = a_lds_hi[0u].x;
+  let t0_0 = group_sum(s0_0, lid) * iv0; let t1_0 = group_sum(s1_0, lid) * iv0;
   if (lane == 0u) {
     if (valid0) { c[r0 * c_stride + row0] = t0_0; }
     if (valid1) { c[r0 * c_stride + row1] = t1_0; }
   }
   if (M_MAX > 1u && m > 1u) {
-    let iv = inv_r[1];
+    let iv = a_lds_hi[0u].y;
     let t0 = group_sum(s0_1, lid) * iv; let t1 = group_sum(s1_1, lid) * iv;
     if (lane == 0u) {
       if (valid0) { c[(r0 + 1u) * c_stride + row0] = t0; }
@@ -847,7 +855,7 @@ fn gemv_b8_rms(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_i
     }
   }
   if (M_MAX > 2u && m > 2u) {
-    let iv = inv_r[2];
+    let iv = a_lds_hi[0u].z;
     let t0 = group_sum(s0_2, lid) * iv; let t1 = group_sum(s1_2, lid) * iv;
     if (lane == 0u) {
       if (valid0) { c[(r0 + 2u) * c_stride + row0] = t0; }
@@ -855,7 +863,7 @@ fn gemv_b8_rms(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_i
     }
   }
   if (M_MAX > 3u && m > 3u) {
-    let iv = inv_r[3];
+    let iv = a_lds_hi[0u].w;
     let t0 = group_sum(s0_3, lid) * iv; let t1 = group_sum(s1_3, lid) * iv;
     if (lane == 0u) {
       if (valid0) { c[(r0 + 3u) * c_stride + row0] = t0; }
@@ -863,7 +871,7 @@ fn gemv_b8_rms(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_i
     }
   }
   if (M_MAX > 4u && m > 4u) {
-    let iv = inv_r[4];
+    let iv = a_lds_hi[1u].x;
     let t0 = group_sum(s0_4, lid) * iv; let t1 = group_sum(s1_4, lid) * iv;
     if (lane == 0u) {
       if (valid0) { c[(r0 + 4u) * c_stride + row0] = t0; }
@@ -871,7 +879,7 @@ fn gemv_b8_rms(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_i
     }
   }
   if (M_MAX > 5u && m > 5u) {
-    let iv = inv_r[5];
+    let iv = a_lds_hi[1u].y;
     let t0 = group_sum(s0_5, lid) * iv; let t1 = group_sum(s1_5, lid) * iv;
     if (lane == 0u) {
       if (valid0) { c[(r0 + 5u) * c_stride + row0] = t0; }
@@ -879,7 +887,7 @@ fn gemv_b8_rms(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_i
     }
   }
   if (M_MAX > 6u && m > 6u) {
-    let iv = inv_r[6];
+    let iv = a_lds_hi[1u].z;
     let t0 = group_sum(s0_6, lid) * iv; let t1 = group_sum(s1_6, lid) * iv;
     if (lane == 0u) {
       if (valid0) { c[(r0 + 6u) * c_stride + row0] = t0; }
@@ -887,7 +895,7 @@ fn gemv_b8_rms(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_i
     }
   }
   if (M_MAX > 7u && m > 7u) {
-    let iv = inv_r[7];
+    let iv = a_lds_hi[1u].w;
     let t0 = group_sum(s0_7, lid) * iv; let t1 = group_sum(s1_7, lid) * iv;
     if (lane == 0u) {
       if (valid0) { c[(r0 + 7u) * c_stride + row0] = t0; }
@@ -897,8 +905,8 @@ fn gemv_b8_rms(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_i
 }
 
 // Single-pass fused RMSNorm (`eps` in `p.alpha`, `norm_w4` in binding 1, no bias) + interleaved
-// `[up_0, gate_0, ...]` batched SwiGLU GEMV for up to 8 rows (`M_MAX` = 2/4/8), staging `x * norm_w`
-// into 8 KiB LDS once per workgroup.
+// `[up_0, gate_0, ...]` batched SwiGLU GEMV for up to 8 rows (`M_MAX` = 2/4/8), reusing
+// `a_lds_lo`/`a_lds_hi` for final RMS reduction (8,192 B total LDS = 8 WGs/CU).
 @compute @workgroup_size(128)
 fn gemv_b8_rms_swiglu(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
   let lane = lid % 32u;
@@ -923,6 +931,8 @@ fn gemv_b8_rms_swiglu(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invoc
   let gate_w2 = gate_row * nj;
   let l_row = lid >> 6u;
   let l_col = lid & 63u;
+  let is_hi = (l_col & 1u) != 0u;
+  let col_h = l_col >> 1u;
   for (var base = 0u; base < nj; base += 32u) {
     let tile_q = 2u * base;
     let load_ok = (tile_q + l_col) < a_stride;
@@ -933,25 +943,25 @@ fn gemv_b8_rms_swiglu(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invoc
     if (l_row < m && load_ok) {
       let xv = a4[(r0 + l_row) * a_stride + tile_q + l_col];
       q0 += dot(xv, xv);
-      a_lds[l_row * 64u + l_col] = xv * nw;
+      if (is_hi) { a_lds_hi[l_row * 32u + col_h] = xv * nw; } else { a_lds_lo[l_row * 32u + col_h] = xv * nw; }
     }
     if (M_MAX > 2u && (2u + l_row) < m && load_ok) {
       let rr = 2u + l_row;
       let xv = a4[(r0 + rr) * a_stride + tile_q + l_col];
       q1 += dot(xv, xv);
-      a_lds[rr * 64u + l_col] = xv * nw;
+      if (is_hi) { a_lds_hi[rr * 32u + col_h] = xv * nw; } else { a_lds_lo[rr * 32u + col_h] = xv * nw; }
     }
     if (M_MAX > 4u && (4u + l_row) < m && load_ok) {
       let rr = 4u + l_row;
       let xv = a4[(r0 + rr) * a_stride + tile_q + l_col];
       q2 += dot(xv, xv);
-      a_lds[rr * 64u + l_col] = xv * nw;
+      if (is_hi) { a_lds_hi[rr * 32u + col_h] = xv * nw; } else { a_lds_lo[rr * 32u + col_h] = xv * nw; }
     }
     if (M_MAX > 6u && (6u + l_row) < m && load_ok) {
       let rr = 6u + l_row;
       let xv = a4[(r0 + rr) * a_stride + tile_q + l_col];
       q3 += dot(xv, xv);
-      a_lds[rr * 64u + l_col] = xv * nw;
+      if (is_hi) { a_lds_hi[rr * 32u + col_h] = xv * nw; } else { a_lds_lo[rr * 32u + col_h] = xv * nw; }
     }
     workgroupBarrier();
     let j = base + lane;
@@ -976,42 +986,41 @@ fn gemv_b8_rms_swiglu(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invoc
         wga = load_w4(gate_row, aj);
         wgb = load_w4(gate_row, aj + 1u);
       }
-      let l2 = 2u * lane;
-      let va0 = a_lds[l2]; let vb0 = a_lds[l2 + 1u];
+      let va0 = a_lds_lo[lane]; let vb0 = a_lds_hi[lane];
       u0 += dot(wua, va0) + dot(wub, vb0);
       g0 += dot(wga, va0) + dot(wgb, vb0);
       if (M_MAX > 1u && m > 1u) {
-        let va = a_lds[64u + l2]; let vb = a_lds[64u + l2 + 1u];
+        let va = a_lds_lo[32u + lane]; let vb = a_lds_hi[32u + lane];
         u1 += dot(wua, va) + dot(wub, vb);
         g1 += dot(wga, va) + dot(wgb, vb);
       }
       if (M_MAX > 2u && m > 2u) {
-        let va = a_lds[128u + l2]; let vb = a_lds[128u + l2 + 1u];
+        let va = a_lds_lo[64u + lane]; let vb = a_lds_hi[64u + lane];
         u2 += dot(wua, va) + dot(wub, vb);
         g2 += dot(wga, va) + dot(wgb, vb);
       }
       if (M_MAX > 3u && m > 3u) {
-        let va = a_lds[192u + l2]; let vb = a_lds[192u + l2 + 1u];
+        let va = a_lds_lo[96u + lane]; let vb = a_lds_hi[96u + lane];
         u3 += dot(wua, va) + dot(wub, vb);
         g3 += dot(wga, va) + dot(wgb, vb);
       }
       if (M_MAX > 4u && m > 4u) {
-        let va = a_lds[256u + l2]; let vb = a_lds[256u + l2 + 1u];
+        let va = a_lds_lo[128u + lane]; let vb = a_lds_hi[128u + lane];
         u4 += dot(wua, va) + dot(wub, vb);
         g4 += dot(wga, va) + dot(wgb, vb);
       }
       if (M_MAX > 5u && m > 5u) {
-        let va = a_lds[320u + l2]; let vb = a_lds[320u + l2 + 1u];
+        let va = a_lds_lo[160u + lane]; let vb = a_lds_hi[160u + lane];
         u5 += dot(wua, va) + dot(wub, vb);
         g5 += dot(wga, va) + dot(wgb, vb);
       }
       if (M_MAX > 6u && m > 6u) {
-        let va = a_lds[384u + l2]; let vb = a_lds[384u + l2 + 1u];
+        let va = a_lds_lo[192u + lane]; let vb = a_lds_hi[192u + lane];
         u6 += dot(wua, va) + dot(wub, vb);
         g6 += dot(wga, va) + dot(wgb, vb);
       }
       if (M_MAX > 7u && m > 7u) {
-        let va = a_lds[448u + l2]; let vb = a_lds[448u + l2 + 1u];
+        let va = a_lds_lo[224u + lane]; let vb = a_lds_hi[224u + lane];
         u7 += dot(wua, va) + dot(wub, vb);
         g7 += dot(wga, va) + dot(wgb, vb);
       }
@@ -1020,63 +1029,63 @@ fn gemv_b8_rms_swiglu(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invoc
   }
 
   let gq0 = group_sum(q0, lid);
-  if (lane == 0u) { q_half[grp] = gq0; }
+  if (lane == 0u) { a_lds_lo[0u][grp] = gq0; }
   if (M_MAX > 2u) {
     let gq1 = group_sum(q1, lid);
-    if (lane == 0u) { q_half[4u + grp] = gq1; }
+    if (lane == 0u) { a_lds_lo[1u][grp] = gq1; }
   }
   if (M_MAX > 4u) {
     let gq2 = group_sum(q2, lid);
-    if (lane == 0u) { q_half[8u + grp] = gq2; }
+    if (lane == 0u) { a_lds_lo[2u][grp] = gq2; }
   }
   if (M_MAX > 6u) {
     let gq3 = group_sum(q3, lid);
-    if (lane == 0u) { q_half[12u + grp] = gq3; }
+    if (lane == 0u) { a_lds_lo[3u][grp] = gq3; }
   }
   workgroupBarrier();
   let inv_k = 1.0 / f32(p.k);
   if (lid < M_MAX) {
-    let idx = lid >> 1u;
-    let half = lid & 1u;
-    let ss = q_half[idx * 4u + half * 2u] + q_half[idx * 4u + half * 2u + 1u];
-    inv_r[lid] = inverseSqrt(ss * inv_k + p.alpha);
+    let qv = a_lds_lo[lid >> 1u];
+    let ss = select(qv.x + qv.y, qv.z + qv.w, (lid & 1u) != 0u);
+    a_lds_hi[lid >> 2u][lid & 3u] = inverseSqrt(ss * inv_k + p.alpha);
   }
   workgroupBarrier();
 
-  let t0 = group_sum(u0, lid) * inv_r[0]; let v0 = group_sum(g0, lid) * inv_r[0];
+  let iv0 = a_lds_hi[0u].x;
+  let t0 = group_sum(u0, lid) * iv0; let v0 = group_sum(g0, lid) * iv0;
   if (lane == 0u && valid) { c[r0 * p.n + pair] = (v0 / (1.0 + exp(-v0))) * t0; }
   if (M_MAX > 1u && m > 1u) {
-    let iv = inv_r[1];
+    let iv = a_lds_hi[0u].y;
     let t = group_sum(u1, lid) * iv; let v = group_sum(g1, lid) * iv;
     if (lane == 0u && valid) { c[(r0 + 1u) * p.n + pair] = (v / (1.0 + exp(-v))) * t; }
   }
   if (M_MAX > 2u && m > 2u) {
-    let iv = inv_r[2];
+    let iv = a_lds_hi[0u].z;
     let t = group_sum(u2, lid) * iv; let v = group_sum(g2, lid) * iv;
     if (lane == 0u && valid) { c[(r0 + 2u) * p.n + pair] = (v / (1.0 + exp(-v))) * t; }
   }
   if (M_MAX > 3u && m > 3u) {
-    let iv = inv_r[3];
+    let iv = a_lds_hi[0u].w;
     let t = group_sum(u3, lid) * iv; let v = group_sum(g3, lid) * iv;
     if (lane == 0u && valid) { c[(r0 + 3u) * p.n + pair] = (v / (1.0 + exp(-v))) * t; }
   }
   if (M_MAX > 4u && m > 4u) {
-    let iv = inv_r[4];
+    let iv = a_lds_hi[1u].x;
     let t = group_sum(u4, lid) * iv; let v = group_sum(g4, lid) * iv;
     if (lane == 0u && valid) { c[(r0 + 4u) * p.n + pair] = (v / (1.0 + exp(-v))) * t; }
   }
   if (M_MAX > 5u && m > 5u) {
-    let iv = inv_r[5];
+    let iv = a_lds_hi[1u].y;
     let t = group_sum(u5, lid) * iv; let v = group_sum(g5, lid) * iv;
     if (lane == 0u && valid) { c[(r0 + 5u) * p.n + pair] = (v / (1.0 + exp(-v))) * t; }
   }
   if (M_MAX > 6u && m > 6u) {
-    let iv = inv_r[6];
+    let iv = a_lds_hi[1u].z;
     let t = group_sum(u6, lid) * iv; let v = group_sum(g6, lid) * iv;
     if (lane == 0u && valid) { c[(r0 + 6u) * p.n + pair] = (v / (1.0 + exp(-v))) * t; }
   }
   if (M_MAX > 7u && m > 7u) {
-    let iv = inv_r[7];
+    let iv = a_lds_hi[1u].w;
     let t = group_sum(u7, lid) * iv; let v = group_sum(g7, lid) * iv;
     if (lane == 0u && valid) { c[(r0 + 7u) * p.n + pair] = (v / (1.0 + exp(-v))) * t; }
   }

@@ -332,7 +332,10 @@ fn attend_b(
 
     for (var t = 0u; t < tpw; t++) {
       let j0 = part_start + t * KEYS;
-      let n = select(0u, min(keys - j0, KEYS), keys > j0);
+      if (j0 >= keys) {
+        break;
+      }
+      let n = min(keys - j0, KEYS);
       var x0 = -3.0e38;
       var x1 = -3.0e38;
       if (lid < n) {
@@ -486,7 +489,10 @@ fn attend_b(
     var acc_o = vec2(0.0);
     for (var t = 0u; t < tpw; t++) {
       let j0 = part_start + t * KEYS;
-      let n = select(0u, min(keys - j0, KEYS), keys > j0);
+      if (j0 >= keys) {
+        break;
+      }
+      let n = min(keys - j0, KEYS);
       var x = -3.0e38;
       if (lid < n) {
         var acc = 0.0;
@@ -627,6 +633,28 @@ fn combine_b(
   }
 }
 
+// Max over each 32-thread half of a 64-thread workgroup. Replaced with subgroupMax on SUBGROUP GPUs.
+fn max32(v: f32, lid: u32) -> f32 {
+  red[lid] = v;
+  workgroupBarrier();
+  let half_off = lid & 32u;
+  let sub = lid & 31u;
+  for (var s = 16u; s > 0u; s >>= 1u) {
+    if (sub < s) {
+      red[half_off + sub] = max(red[half_off + sub], red[half_off + sub + s]);
+    }
+    workgroupBarrier();
+  }
+  let r = red[half_off];
+  workgroupBarrier();
+  return r;
+}
+
+// Clamps to finite binary16 max so extreme outliers never pack `inf` scales and poison softmax.
+fn half_scale(amax: f32) -> f32 {
+  return to_half(min(amax / 127.0, 65504.0));
+}
+
 fn pack_i8x4(a: i32, b: i32, c: i32, d: i32) -> u32 {
   return (u32(a) & 0xffu)
     | ((u32(b) & 0xffu) << 8u)
@@ -674,21 +702,15 @@ fn pack_q8_at(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_in
   if (valid) {
     val = pq8_x[row_base + dim0 + lid];
   }
-  pq8_abs[lid] = abs(val);
-  workgroupBarrier();
-
   let half_off = lid & 32u;
   let sub = lid & 31u;
-  for (var s = 16u; s > 0u; s >>= 1u) {
-    if (sub < s) {
-      pq8_abs[half_off + sub] = max(pq8_abs[half_off + sub], pq8_abs[half_off + sub + s]);
-    }
-    workgroupBarrier();
-  }
-  let amax = pq8_abs[half_off];
-  let sc = to_half(amax / 127.0);
+  let amax = max32(abs(val), lid);
+  let sc = half_scale(amax);
   let inv = select(0.0, 1.0 / sc, sc > 0.0);
   pq8_q[lid] = clamp(i32(round(val * inv)), -127, 127);
+  if (sub == 0u) {
+    pq8_abs[half_off] = sc;
+  }
   workgroupBarrier();
 
   let kv_lane = lane * 2u * kv_quads * cols;
@@ -708,8 +730,8 @@ fn pack_q8_at(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_in
     }
   }
   if (lid == 0u) {
-    let sc0 = to_half(pq8_abs[0] / 127.0);
-    let sc1 = select(0.0, to_half(pq8_abs[32] / 127.0), dim0 + 32u < hd);
+    let sc0 = pq8_abs[0];
+    let sc1 = select(0.0, pq8_abs[32], dim0 + 32u < hd);
     let packed = pack2x16float(vec2(sc0, sc1));
     if (!is_v) {
       pq8_sc[sc_lane + kh * sc_pairs * cols + sp * cols + pos] = packed;
@@ -769,17 +791,13 @@ fn qkv_norm_pack_b_q8(
       if (valid) {
         val = qnp_x[src + dim0 + lid];
       }
-      qnp_abs[lid] = abs(val);
-      workgroupBarrier();
-      for (var s = 16u; s > 0u; s >>= 1u) {
-        if (sub < s) {
-          qnp_abs[half_off + sub] = max(qnp_abs[half_off + sub], qnp_abs[half_off + sub + s]);
-        }
-        workgroupBarrier();
-      }
-      let sc = to_half(qnp_abs[half_off] / 127.0);
+      let amax = max32(abs(val), lid);
+      let sc = half_scale(amax);
       let inv = select(0.0, 1.0 / sc, sc > 0.0);
       qnp_q[lid] = clamp(i32(round(val * inv)), -127, 127);
+      if (sub == 0u) {
+        qnp_abs[half_off] = sc;
+      }
       workgroupBarrier();
       let q_base = sp * 16u;
       if (lid < 16u && q_base + lid < quads) {
@@ -791,8 +809,8 @@ fn qkv_norm_pack_b_q8(
         );
       }
       if (lid == 0u) {
-        let sc0 = to_half(qnp_abs[0] / 127.0);
-        let sc1 = select(0.0, to_half(qnp_abs[32] / 127.0), dim0 + 32u < hd);
+        let sc0 = qnp_abs[0];
+        let sc1 = select(0.0, qnp_abs[32], dim0 + 32u < hd);
         qnp_sc[vs_dst + sp] = pack2x16float(vec2(sc0, sc1));
       }
       if (sp + 1u < sc_pairs) {
@@ -908,17 +926,13 @@ fn qkv_norm_pack_b_q8(
     if (valid) {
       val = qnp_tmp[dim0 + lid];
     }
-    qnp_abs[lid] = abs(val);
-    workgroupBarrier();
-    for (var s = 16u; s > 0u; s >>= 1u) {
-      if (sub < s) {
-        qnp_abs[half_off + sub] = max(qnp_abs[half_off + sub], qnp_abs[half_off + sub + s]);
-      }
-      workgroupBarrier();
-    }
-    let sc = to_half(qnp_abs[half_off] / 127.0);
+    let amax = max32(abs(val), lid);
+    let sc = half_scale(amax);
     let inv = select(0.0, 1.0 / sc, sc > 0.0);
     qnp_q[lid] = clamp(i32(round(val * inv)), -127, 127);
+    if (sub == 0u) {
+      qnp_abs[half_off] = sc;
+    }
     workgroupBarrier();
     let q_base = sp * 16u;
     if (lid < 16u && q_base + lid < quads) {
@@ -930,8 +944,8 @@ fn qkv_norm_pack_b_q8(
       );
     }
     if (lid == 0u) {
-      let sc0 = to_half(qnp_abs[0] / 127.0);
-      let sc1 = select(0.0, to_half(qnp_abs[32] / 127.0), dim0 + 32u < hd);
+      let sc0 = qnp_abs[0];
+      let sc1 = select(0.0, qnp_abs[32], dim0 + 32u < hd);
       qnp_sc[ks_dst + sp * cols] = pack2x16float(vec2(sc0, sc1));
     }
     if (sp + 1u < sc_pairs) {
@@ -944,7 +958,7 @@ fn qkv_norm_pack_b_q8(
 
 var<workgroup> q0v: array<vec4<f32>, 32>;
 var<workgroup> q1v: array<vec4<f32>, 32>;
-var<workgroup> vsc: array<vec4<f32>, 256>;
+var<workgroup> vsc: array<vec2<u32>, 256>;
 var<workgroup> rv0q: array<vec4<f32>, 256>;
 var<workgroup> rv1q: array<vec4<f32>, 256>;
 
@@ -1022,7 +1036,10 @@ fn attend_b_q8(
 
     for (var t = 0u; t < tpw; t++) {
       let j0 = part_start + t * KEYS;
-      let n = select(0u, min(keys - j0, KEYS), keys > j0);
+      if (j0 >= keys) {
+        break;
+      }
+      let n = min(keys - j0, KEYS);
       var x0 = -3.0e38;
       var x1 = -3.0e38;
       if (lid < n) {
@@ -1079,12 +1096,12 @@ fn attend_b_q8(
         x1 = acc1 * scale;
 
         let vsp = vs0 + (j0 + lid) * vs_stride;
-        let vs01 = unpack2x16float(at_sc[vsp]);
-        var vs23 = vec2(0.0);
+        let vs01 = at_sc[vsp];
+        var vs23 = 0u;
         if (sc_pairs > 1u) {
-          vs23 = unpack2x16float(at_sc[vsp + 1u]);
+          vs23 = at_sc[vsp + 1u];
         }
-        vsc[lid] = vec4(vs01.x, vs01.y, vs23.x, vs23.y);
+        vsc[lid] = vec2(vs01, vs23);
       }
 
       let mv = reduce256_pair(x0, x1, lid, true);
@@ -1102,6 +1119,8 @@ fn attend_b_q8(
       var o1 = vec4(0.0);
       if (g < groups) {
         let vp = v0 + j0 * kv_quads + c;
+        let v_word = blk_v >> 1u;
+        let v_lane = blk_v & 1u;
         var j = g;
         let step = groups;
         for (; j + 3u * step < n; j += 4u * step) {
@@ -1109,10 +1128,10 @@ fn attend_b_q8(
           let w1 = vec4<f32>(unpack4xI8(at_kv[vp + (j + step) * kv_quads]));
           let w2 = vec4<f32>(unpack4xI8(at_kv[vp + (j + 2u * step) * kv_quads]));
           let w3 = vec4<f32>(unpack4xI8(at_kv[vp + (j + 3u * step) * kv_quads]));
-          let sc0 = vsc[j][blk_v];
-          let sc1 = vsc[j + step][blk_v];
-          let sc2 = vsc[j + 2u * step][blk_v];
-          let sc3 = vsc[j + 3u * step][blk_v];
+          let sc0 = unpack2x16float(vsc[j][v_word])[v_lane];
+          let sc1 = unpack2x16float(vsc[j + step][v_word])[v_lane];
+          let sc2 = unpack2x16float(vsc[j + 2u * step][v_word])[v_lane];
+          let sc3 = unpack2x16float(vsc[j + 3u * step][v_word])[v_lane];
           o0 += (s0[j] * sc0) * w0
             + (s0[j + step] * sc1) * w1
             + (s0[j + 2u * step] * sc2) * w2
@@ -1124,7 +1143,7 @@ fn attend_b_q8(
         }
         for (; j < n; j += step) {
           let wv = vec4<f32>(unpack4xI8(at_kv[vp + j * kv_quads]));
-          let sc = vsc[j][blk_v];
+          let sc = unpack2x16float(vsc[j][v_word])[v_lane];
           o0 += (s0[j] * sc) * wv;
           o1 += (s1[j] * sc) * wv;
         }
@@ -1221,7 +1240,10 @@ fn attend_b_q8(
     var acc_o = vec4(0.0);
     for (var t = 0u; t < tpw; t++) {
       let j0 = part_start + t * KEYS;
-      let n = select(0u, min(keys - j0, KEYS), keys > j0);
+      if (j0 >= keys) {
+        break;
+      }
+      let n = min(keys - j0, KEYS);
       var x = -3.0e38;
       if (lid < n) {
         let kp = k0 + j0 + lid;
@@ -1246,12 +1268,12 @@ fn attend_b_q8(
         }
         x = acc * scale;
         let vsp = vs0 + (j0 + lid) * vs_stride;
-        let vs01 = unpack2x16float(at_sc[vsp]);
-        var vs23 = vec2(0.0);
+        let vs01 = at_sc[vsp];
+        var vs23 = 0u;
         if (sc_pairs > 1u) {
-          vs23 = unpack2x16float(at_sc[vsp + 1u]);
+          vs23 = at_sc[vsp + 1u];
         }
-        vsc[lid] = vec4(vs01.x, vs01.y, vs23.x, vs23.y);
+        vsc[lid] = vec2(vs01, vs23);
       }
       let mt = reduce256(x, lid, true);
       let e = select(0.0, exp(x - mt), lid < n);
@@ -1260,9 +1282,12 @@ fn attend_b_q8(
       var o = vec4(0.0);
       if (g < groups) {
         let vp = v0 + j0 * kv_quads + c;
+        let v_word = blk_v >> 1u;
+        let v_lane = blk_v & 1u;
         for (var j = g; j < n; j += groups) {
           let wv = vec4<f32>(unpack4xI8(at_kv[vp + j * kv_quads]));
-          o += (s0[j] * vsc[j][blk_v]) * wv;
+          let sc = unpack2x16float(vsc[j][v_word])[v_lane];
+          o += (s0[j] * sc) * wv;
         }
       }
       if (t == 0u) {
