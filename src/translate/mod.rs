@@ -6,7 +6,6 @@
 #![allow(dead_code)]
 
 pub(crate) mod adapter_cache;
-pub(crate) mod batch;
 pub(crate) mod dialogue;
 pub(crate) mod gemma3;
 pub(crate) mod gemma4;
@@ -342,6 +341,15 @@ pub(crate) enum Arch {
   Llama,
 }
 
+/// Family-specific validated model configuration, replacing parallel `Option` fields.
+#[derive(Clone, Debug)]
+pub(crate) enum FamilyConfig {
+  Dense,
+  Qwen35(qwen35::Config),
+  Gemma3(gemma3::Config),
+  Gemma4(gemma4::Config),
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Config {
   pub arch: Arch,
@@ -369,9 +377,7 @@ pub(crate) struct Config {
   /// Control tokens below this id are left out of the decoded text (Tekken keeps its 1000
   /// control tokens at the bottom of the vocabulary).
   pub special_below: u32,
-  pub qwen35: Option<qwen35::Config>,
-  pub gemma3: Option<gemma3::Config>,
-  pub gemma4: Option<gemma4::Config>,
+  pub family: FamilyConfig,
 }
 
 impl Config {
@@ -402,9 +408,7 @@ impl Config {
         think_end: None,
         special_from: 0,
         special_below: 0,
-        qwen35: None,
-        gemma3: Some(m),
-        gemma4: None,
+        family: FamilyConfig::Gemma3(m),
       });
     }
     if arch_str == "qwen35" {
@@ -432,9 +436,7 @@ impl Config {
         think_end: Some(q.think_end),
         special_from: q.special_from,
         special_below: 0,
-        qwen35: Some(q),
-        gemma3: None,
-        gemma4: None,
+        family: FamilyConfig::Qwen35(q),
       });
     }
     if arch_str == gemma4::ARCH {
@@ -462,9 +464,7 @@ impl Config {
         think_end: None,
         special_from: 0,
         special_below: 0,
-        qwen35: None,
-        gemma3: None,
-        gemma4: Some(m),
+        family: FamilyConfig::Gemma4(m),
       });
     }
     let (arch, prefix, expected_pre): (Arch, &str, &[&str]) = match arch_str {
@@ -623,9 +623,7 @@ impl Config {
       think_end,
       special_from,
       special_below,
-      qwen35: None,
-      gemma3: None,
-      gemma4: None,
+      family: FamilyConfig::Dense,
     })
   }
 
@@ -1332,17 +1330,17 @@ impl Engine {
       let tok = s.spawn(move || Tok::load(g, arch, special_from, special_below, bos, eos));
       let backend = DeviceBackend::new(
         target,
-        |gpu| match (&cfg.qwen35, &cfg.gemma3, &cfg.gemma4) {
-          (_, _, Some(mcfg)) => {
+        |gpu| match &cfg.family {
+          FamilyConfig::Gemma4(mcfg) => {
             Ok(OnGpu::Gemma4(Box::new(gemma4::GpuModel::load(gpu, g, mcfg.clone())?)))
           }
-          (_, Some(mcfg), _) => {
+          FamilyConfig::Gemma3(mcfg) => {
             Ok(OnGpu::Gemma3(Box::new(gemma3::GpuModel::load(gpu, g, mcfg.clone())?)))
           }
-          (Some(qcfg), _, _) => {
+          FamilyConfig::Qwen35(qcfg) => {
             Ok(OnGpu::Qwen35(Box::new(qwen35::GpuModel::load(gpu, g, qcfg.clone())?)))
           }
-          _ => Ok(OnGpu::Dense(Box::new(GpuLm::load_with_head(
+          FamilyConfig::Dense => Ok(OnGpu::Dense(Box::new(GpuLm::load_with_head(
             gpu,
             g,
             cfg.lm_config(),
@@ -1353,13 +1351,13 @@ impl Engine {
             lm_layer_name,
           )?))),
         },
-        || match (&cfg.qwen35, &cfg.gemma3, &cfg.gemma4) {
-          (_, _, Some(mcfg)) => Ok(OnCpu::Gemma4(gemma4::CpuModel::load(g, mcfg.clone())?)),
-          (_, Some(mcfg), _) => {
+        || match &cfg.family {
+          FamilyConfig::Gemma4(mcfg) => Ok(OnCpu::Gemma4(gemma4::CpuModel::load(g, mcfg.clone())?)),
+          FamilyConfig::Gemma3(mcfg) => {
             Ok(OnCpu::Gemma3(Box::new(gemma3::CpuModel::load(g, mcfg.clone())?)))
           }
-          (Some(qcfg), _, _) => Ok(OnCpu::Qwen35(qwen35::CpuModel::load(g, qcfg.clone())?)),
-          _ => Ok(OnCpu::Dense(CpuLm::load_with(
+          FamilyConfig::Qwen35(qcfg) => Ok(OnCpu::Qwen35(qwen35::CpuModel::load(g, qcfg.clone())?)),
+          FamilyConfig::Dense => Ok(OnCpu::Dense(CpuLm::load_with(
             g,
             cfg.lm_config(),
             cfg.vocab_size,
@@ -1486,9 +1484,8 @@ impl Engine {
         }
         _ => unreachable!(),
       },
-      Arch::Gemma4 => match &self.tok {
-        Tok::Gemma4(t) => {
-          let cfg = self.cfg.gemma4.as_ref().expect("gemma4 config");
+      Arch::Gemma4 => match (&self.tok, &self.cfg.family) {
+        (Tok::Gemma4(t), FamilyConfig::Gemma4(cfg)) => {
           ids = t.encode_chat(cfg, prompt);
         }
         _ => unreachable!(),
@@ -2426,9 +2423,7 @@ mod tests {
       think_end: None,
       special_from: 0,
       special_below: 0,
-      qwen35: None,
-      gemma3: None,
-      gemma4: None,
+      family: FamilyConfig::Dense,
     }
   }
 
