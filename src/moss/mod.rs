@@ -1168,10 +1168,13 @@ impl Moss {
     }
   }
 
-  /// Lanes that fit `cols` position caches within the backend's KV budget, up to [`MAX_LANES`].
+  /// Lanes that fit `cols` Q8_0 KV caches within the backend's KV budget, up to [`MAX_LANES`].
   fn lanes_for(&self, cols: usize) -> usize {
-    let per_lane =
-      self.cfg.text.layers * self.cfg.text.kv_heads * self.cfg.text.head_dim * cols * 4;
+    let sc_pairs = (self.cfg.text.head_dim / 32).div_ceil(2);
+    let per_lane = self.cfg.text.layers
+      * self.cfg.text.kv_heads
+      * cols
+      * (2 * self.cfg.text.head_dim + 8 * sc_pairs);
     (self.kv_budget() / per_lane.max(1)).clamp(1, MAX_LANES)
   }
 
@@ -1256,6 +1259,7 @@ impl Moss {
           && a.max_audio >= total_audio
           && a.lm.rows >= prefill
           && a.lm.cols >= cols
+          && !a.lm.is_q8()
           && a.ids_len >= ids_len =>
       {
         guard.insert(a)
@@ -1268,9 +1272,6 @@ impl Moss {
         let rows = fit(prefill, old.as_ref().map(|a| a.lm.rows));
         let cols = fit(cols, old.as_ref().map(|a| a.lm.cols)).min(self.max_ctx);
         let ids_len = fit(ids_len, old.as_ref().map(|a| a.ids_len));
-        // Keep the lanes a batched call allocated when they still fit `cols`, so single and
-        // batched calls do not reallocate the KV caches back and forth.
-        let lanes = old.as_ref().map_or(1, |a| a.lm.lanes).min(self.lanes_for(cols)).max(1);
         drop(old);
 
         let audio_rows = max_audio.next_multiple_of(64);
@@ -1301,7 +1302,7 @@ impl Moss {
           enc,
           adaptor_h: gpu.buffer(audio_rows * h),
           max_audio,
-          lm: on.lm.batch_buffers(gpu, rows, cols, lanes, &table),
+          lm: on.lm.buffers(gpu, rows, cols, &table),
           ids: gpu.buffer(ids_len),
           ids_len,
           read: gpu.readback(ids_len),
@@ -1476,6 +1477,7 @@ impl Moss {
           && a.lm.rows >= max_prefill
           && a.lm.cols >= cap
           && a.lm.lanes >= lanes
+          && a.lm.is_q8()
           && a.ids_len >= ids_len =>
       {
         guard.insert(a)
@@ -1518,7 +1520,7 @@ impl Moss {
           enc,
           adaptor_h: gpu.buffer(audio_rows * h),
           max_audio,
-          lm: on.lm.batch_buffers(gpu, rows, cols, lanes, &table),
+          lm: on.lm.batch_buffers_q8(gpu, rows, cols, lanes, &table),
           ids: gpu.buffer(ids_len),
           ids_len,
           read: gpu.readback(ids_len),
