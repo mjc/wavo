@@ -781,8 +781,7 @@ impl GpuModel {
     let (d, f, hd) = (c.d, c.d_ff, c.hd);
     let (q_dim, kv_dim) = (c.q_dim(), c.kv_dim());
     let group = c.group();
-    let items: Vec<usize> = (0..self.layers.len()).collect();
-    p.layers(&items, |p, &li| {
+    p.layers_range(self.layers.len(), |p, li| {
       let l = &self.layers[li];
       let rope = if c.is_global(li) { &b.rope_global } else { &b.rope_local };
       let window = c.window(li);
