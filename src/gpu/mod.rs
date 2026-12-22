@@ -462,7 +462,7 @@ struct Qwen35 {
 /// `gemma3.wgsl`.
 struct Gemma3 {
   geglu: Pipeline,
-  add: Pipeline,
+  rms_add: Pipeline,
   scale: Pipeline,
   kv_pack: Pipeline,
   attend: Pipeline,
@@ -2244,7 +2244,7 @@ impl Gpu {
       let k = |entry: &str| pipeline(&self.device, &m, entry, &[]);
       Gemma3 {
         geglu: k("geglu"),
-        add: k("add"),
+        rms_add: k("rms_add"),
         scale: k("scale"),
         kv_pack: k("kv_pack"),
         attend: k("attend"),
@@ -5051,10 +5051,20 @@ impl<'a> Pass<'a> {
     self.run(&self.gpu.gemma3().geglu, &[up, gate, out], &params, [ch.div_ceil(256), rows, 1]);
   }
 
-  /// `x[offset..offset + n] += y[offset..offset + n]`.
-  pub(crate) fn g3_add(&mut self, x: &Buffer, y: &Buffer, offset: usize, n: usize) {
-    let params = [n as u32, offset as u32, 0, 0, 0, 0, 0, 0];
-    self.run(&self.gpu.gemma3().add, &[x, y], &params, [n.div_ceil(256).min(65535), 1, 1]);
+  /// `x[offset..] += RMSNorm(t, w, eps)` over `rows` rows of `cols`, in place on `x`.
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn g3_rms_add(
+    &mut self,
+    x: &Buffer,
+    t: &Buffer,
+    w: &Channels,
+    rows: usize,
+    cols: usize,
+    offset: usize,
+    eps: f32,
+  ) {
+    let params = [cols as u32, offset as u32, eps.to_bits(), 0, 0, 0, 0, 0];
+    self.run(&self.gpu.gemma3().rms_add, &[x, t, &w.w], &params, [rows, 1, 1]);
   }
 
   /// `x[offset..offset + n] *= s`.
@@ -6287,6 +6297,25 @@ mod tests {
       let got =
         run(gpu, &vec![0.0; rows * ch], |p, out| p.swiglu_rows_layout(&hb, out, rows, ch, true));
       assert_close(&got, &want);
+    }
+  }
+
+  #[test]
+  fn gemma3_rms_add_matches_norm_then_add() {
+    let eps = 1e-6f32;
+    for cols in [256, 300, 1024] {
+      let x = random(cols, 21 + cols as u32);
+      let t = random(cols, 22 + cols as u32);
+      let w = random(cols, 23 + cols as u32);
+      let mean = t.iter().map(|v| v * v).sum::<f32>() / cols as f32;
+      let r = 1.0 / (mean + eps).sqrt();
+      let want: Vec<f32> = x.iter().zip(&t).zip(&w).map(|((x, t), w)| x + t * r * w).collect();
+      for gpu in gpus() {
+        let tb = up(gpu, &t);
+        let ch = gpu.channels(&w, &vec![0.0; cols]).unwrap();
+        let got = run(gpu, &x, |p, out| p.g3_rms_add(out, &tb, &ch, 1, cols, 0, eps));
+        assert_close(&got, &want);
+      }
     }
   }
 

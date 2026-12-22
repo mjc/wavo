@@ -1046,6 +1046,8 @@ struct PrefixState {
   session: prefix::SessionPrefix,
   /// The GPU buffers of the last `Dense` run, whose KV cache holds `session`'s prefix.
   gpu_dense: Option<GpuBuffers>,
+  /// The GPU buffers of the last `Gemma3` run, reused when its rows and columns still fit.
+  gpu_gemma3: Option<gemma3::GpuBuffers>,
   /// The CPU cache of the last `Dense` run, holding `session`'s prefix.
   cpu_dense: Option<crate::qwen3::cpu::Cache>,
 }
@@ -1114,6 +1116,7 @@ impl Engine {
     let prefix = Mutex::new(PrefixState {
       session: prefix::SessionPrefix::new(budget),
       gpu_dense: None,
+      gpu_gemma3: None,
       cpu_dense: None,
     });
     Ok(Self { cfg, tok: tok_res?, rope, prefix, backend: backend? })
@@ -1132,6 +1135,7 @@ impl Engine {
     let mut state = self.prefix_state();
     state.session.clear();
     state.gpu_dense = None;
+    state.gpu_gemma3 = None;
     state.cpu_dense = None;
   }
 
@@ -1830,10 +1834,15 @@ impl Engine {
           },
         )
       }
-      // Sliding-window KV is a plain append-only cache, but it runs without prefix reuse for now.
+      // Sliding-window KV is a plain append-only cache, but it runs without prefix reuse for now;
+      // its buffers (34 layers of KV and the RoPE tables) are still reused across calls.
       OnGpu::Gemma3(lm) => {
-        let bufs = lm.buffers(gpu, prefill.max(1), cols, &self.rope);
-        decode(
+        let cached = self.prefix_state().gpu_gemma3.take();
+        let bufs = match cached {
+          Some(b) if b.rows >= prefill.max(1) && b.cols >= cols => b,
+          _ => lm.buffers(gpu, prefill.max(1), cols, &self.rope),
+        };
+        let out = decode(
           &|pass| {
             lm.record_embed(pass, &bufs, (&id_buf, 0), last_slot, 0);
             lm.record_rows(pass, &bufs, last_slot, 0);
@@ -1842,7 +1851,11 @@ impl Engine {
             lm.record_step(pass, &bufs, (&id_buf, slot), slot);
             pass.argmax(&bufs.logits, (&id_buf, slot + 1), vocab);
           },
-        )
+        );
+        // A failed run may leave partial rows in the cache, but stale positions are never read:
+        // keep the buffers either way.
+        self.prefix_state().gpu_gemma3 = Some(bufs);
+        out
       }
     }
   }

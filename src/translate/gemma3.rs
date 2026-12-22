@@ -795,15 +795,13 @@ impl GpuModel {
         window,
       );
       p.gemm(&b.att, &l.out, &b.t, rows, Epilogue::Bias);
-      p.rms_norm(&b.t, &l.post_attn, &b.y, None, rows, d, c.rms_eps);
-      p.g3_add(&b.x, &b.y, 0, rows * d);
+      p.g3_rms_add(&b.x, &b.t, &l.post_attn, rows, d, 0, c.rms_eps);
       p.rms_norm(&b.x, &l.norm_ffn, &b.y, None, rows, d, c.rms_eps);
       p.gemm(&b.y, &l.up, &b.up, rows, Epilogue::Bias);
       p.gemm(&b.y, &l.gate, &b.gate, rows, Epilogue::Bias);
       p.g3_geglu(&b.up, &b.gate, &b.act, rows, f);
       p.gemm(&b.act, &l.down, &b.t, rows, Epilogue::Bias);
-      p.rms_norm(&b.t, &l.post_ffw, &b.y, None, rows, d, c.rms_eps);
-      p.g3_add(&b.x, &b.y, 0, rows * d);
+      p.g3_rms_add(&b.x, &b.t, &l.post_ffw, rows, d, 0, c.rms_eps);
       &b.x
     });
   }
@@ -843,15 +841,13 @@ impl GpuModel {
         window,
       );
       p.gemv(&b.att, &l.out, &b.t, Epilogue::Bias, 0);
-      p.rms_norm(&b.t, &l.post_attn, &b.y, None, 1, d, c.rms_eps);
-      p.g3_add(&b.x, &b.y, 0, d);
+      p.g3_rms_add(&b.x, &b.t, &l.post_attn, 1, d, 0, c.rms_eps);
       p.rms_norm(&b.x, &l.norm_ffn, &b.y, None, 1, d, c.rms_eps);
       p.gemv(&b.y, &l.up, &b.up, Epilogue::Bias, 0);
       p.gemv(&b.y, &l.gate, &b.gate, Epilogue::Bias, 0);
       p.g3_geglu(&b.up, &b.gate, &b.act, 1, f);
       p.gemv(&b.act, &l.down, &b.t, Epilogue::Bias, 0);
-      p.rms_norm(&b.t, &l.post_ffw, &b.y, None, 1, d, c.rms_eps);
-      p.g3_add(&b.x, &b.y, 0, d);
+      p.g3_rms_add(&b.x, &b.t, &l.post_ffw, 1, d, 0, c.rms_eps);
     }
     p.rms_norm(&b.x, &self.norm, &b.y, None, 1, d, c.rms_eps);
     p.gemv(&b.y, &self.embed, &b.logits, Epilogue::Bias, 0);

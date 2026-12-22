@@ -51,22 +51,6 @@ fn geglu(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) 
   gl_out[at] = gelu_tanh(gl_gate[at]) * gl_up[at];
 }
 
-// --- add ---------------------------------------------------------------------
-// a: n, b: offset. Grid: (ceil(n / 256), 1, 1).
-// x[offset + i] += y[offset + i].
-
-@group(0) @binding(0) var<storage, read_write> ad_x: array<f32>;
-@group(0) @binding(1) var<storage, read> ad_y: array<f32>;
-
-@compute @workgroup_size(256)
-fn add(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
-  let i = wg.x * 256u + lid;
-  if (i >= p.a) {
-    return;
-  }
-  ad_x[p.b + i] += ad_y[p.b + i];
-}
-
 // --- scale -------------------------------------------------------------------
 // a: n, b: factor bits, c: offset. Grid: (ceil(n / 256), 1, 1).
 // x[offset + i] *= factor.
@@ -301,5 +285,28 @@ fn combine(
       }
     }
     cb_o[out_base + lid] = o * inv;
+  }
+}
+
+// --- rms_add -----------------------------------------------------------------
+// a: cols, b: offset, c: eps bits. Grid: (rows, 1, 1).
+// x[offset + row·cols + i] += RMSNorm(t, w)[i], in place on x (one binding, no aliasing).
+
+@group(0) @binding(0) var<storage, read_write> ra_x: array<f32>;
+@group(0) @binding(1) var<storage, read> ra_t: array<f32>;
+@group(0) @binding(2) var<storage, read> ra_w: array<f32>;
+
+@compute @workgroup_size(256)
+fn rms_add(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+  let cols = p.a;
+  let base = p.b + wg.x * cols;
+  var s = 0.0;
+  for (var i = lid; i < cols; i += 256u) {
+    let v = ra_t[base + i];
+    s += v * v;
+  }
+  let r = inverseSqrt(reduce256(s, lid, false) / f32(cols) + bitcast<f32>(p.c));
+  for (var i = lid; i < cols; i += 256u) {
+    ra_x[base + i] += ra_t[base + i] * r * ra_w[i];
   }
 }
