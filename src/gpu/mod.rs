@@ -413,6 +413,8 @@ struct Portable {
   qwen35: OnceLock<Qwen35>,
   /// Compiled on first use: batched Qwen3/MOSS decoder kernels.
   qwen3_batch: OnceLock<Qwen3Batch>,
+  /// Compiled on first use: only Gemma 4 translation models need them.
+  gemma4: OnceLock<Gemma4>,
 }
 
 /// `zap.wgsl`.
@@ -435,6 +437,15 @@ struct Cohere {
   head_norm: Pipeline,
   qkv_norm_pack: Pipeline,
   swiglu_rows: Pipeline,
+}
+
+/// `gemma4.wgsl`.
+struct Gemma4 {
+  gelu_mul: Pipeline,
+  add: Pipeline,
+  ple: Pipeline,
+  softcap: Pipeline,
+  attend: Pipeline,
 }
 
 /// `qwen35.wgsl`.
@@ -595,6 +606,7 @@ impl Portable {
       cohere: OnceLock::new(),
       qwen35: OnceLock::new(),
       qwen3_batch: OnceLock::new(),
+      gemma4: OnceLock::new(),
     }
   }
 }
@@ -2045,6 +2057,18 @@ impl Gpu {
           scales: self.filled(sv),
         }
       }
+      Type::BF16 => {
+        // Stored as the high 16 bits of f32: widen to F32 once at load.
+        let mut f = self.fill(n * k * 4, rows * k * 4)?;
+        let mut at = 0;
+        for w in weights {
+          let v = w.to_f32()?;
+          let bytes: &[u8] = bytemuck::cast_slice(&v);
+          f.slice(at * 4..(at + v.len()) * 4).copy_from_slice(bytes);
+          at += v.len();
+        }
+        LinearWeight::F32(self.filled(f))
+      }
     };
     let dual = bias.len().saturating_sub(rows);
     if !bias.is_empty() && bias.len() < rows || dual > rows {
@@ -2221,6 +2245,20 @@ impl Gpu {
         argmax_b_part: k("argmax_b_part"),
         argmax_b_merge: k("argmax_b_merge"),
         inc_pos: k("inc_pos"),
+      }
+    })
+  }
+
+  fn gemma4(&self) -> &Gemma4 {
+    self.kernels.gemma4.get_or_init(|| {
+      let m = module(&self.device, include_str!("gemma4.wgsl"));
+      let k = |entry: &str| pipeline(&self.device, &m, entry, &[]);
+      Gemma4 {
+        gelu_mul: k("g4_gelu_mul"),
+        add: k("g4_add"),
+        ple: k("g4_ple"),
+        softcap: k("g4_softcap"),
+        attend: k("g4_attend"),
       }
     })
   }
@@ -4193,6 +4231,76 @@ impl<'a> Pass<'a> {
     self.run(&self.gpu.zap().zero, &[x], &params, [n.div_ceil(256).max(1), 1, 1]);
   }
 
+  /// `o[r][i] = gelu(a[r][i]) · b[r · stride + off + i]` for `rows` rows of `n` columns.
+  pub(crate) fn g4_gelu_mul(
+    &mut self,
+    a: &Buffer,
+    b: &Buffer,
+    o: &Buffer,
+    (rows, n): (usize, usize),
+    (stride, off): (usize, usize),
+  ) {
+    let p = [n as u32, stride as u32, off as u32, 0, 0, 0, 0, 0];
+    self.run(&self.gpu.gemma4().gelu_mul, &[a, b, o], &p, [n.div_ceil(256), rows, 1]);
+  }
+
+  /// `o = a + b` over `n` floats.
+  pub(crate) fn g4_add(&mut self, a: &Buffer, b: &Buffer, o: &Buffer, n: usize) {
+    let p = [n as u32, 0, 0, 0, 0, 0, 0, 0];
+    let groups = n.div_ceil(256);
+    let size = [groups.min(65535), groups.div_ceil(65535), 1];
+    self.run(&self.gpu.gemma4().add, &[a, b, o], &p, size);
+  }
+
+  /// `o = (ctx + tok · tok_scale) · scale` over `n` floats.
+  pub(crate) fn g4_ple(
+    &mut self,
+    ctx: &Buffer,
+    tok: &Buffer,
+    o: &Buffer,
+    n: usize,
+    (tok_scale, scale): (f32, f32),
+  ) {
+    let p = [n as u32, tok_scale.to_bits(), scale.to_bits(), 0, 0, 0, 0, 0];
+    let groups = n.div_ceil(256);
+    let size = [groups.min(65535), groups.div_ceil(65535), 1];
+    self.run(&self.gpu.gemma4().ple, &[ctx, tok, o], &p, size);
+  }
+
+  /// `o = cap · tanh((a + zero) / cap)` over `n` floats: the final logit softcap.
+  pub(crate) fn g4_softcap(&mut self, a: &Buffer, zero: &Buffer, o: &Buffer, n: usize, cap: f32) {
+    let p = [n as u32, cap.to_bits(), 0, 0, 0, 0, 0, 0];
+    self.run(&self.gpu.gemma4().softcap, &[a, zero, o], &p, [n.div_ceil(256), 1, 1]);
+  }
+
+  /// Causal attention of one query row `row` over plain F32 caches `k` and `v` of `cols`
+  /// positions, `window` keys at most (0: all), one head per workgroup.
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn g4_attend(
+    &mut self,
+    q: &Buffer,
+    k: &Buffer,
+    v: &Buffer,
+    o: &Buffer,
+    [heads, kv_heads, hd]: [usize; 3],
+    cols: usize,
+    pos: usize,
+    window: usize,
+    row: usize,
+  ) {
+    let p = [
+      hd as u32,
+      heads as u32,
+      kv_heads as u32,
+      cols as u32,
+      pos as u32,
+      window as u32,
+      row as u32,
+      0,
+    ];
+    self.run(&self.gpu.gemma4().attend, &[q, k, v, o], &p, [heads, 1, 1]);
+  }
+
   /// Interleaved rotary embedding in place over the first `heads` heads of `hd` of `rows` rows of
   /// `x`, `stride` floats apart: pairs (2i, 2i + 1) rotate by the table's per-position `hd` / 2
   /// cosines, then as many sines.
@@ -5891,7 +5999,7 @@ mod tests {
           assert_eq!(l.src_k, if packed { k } else { 0 });
           // F16 and Q8_0 take the same F32 pad as F32. Q4 and Q5 keep their pipeline index.
           let expect_ty = match ty {
-            Type::F32 | Type::F16 | Type::Q8_0 => 0,
+            Type::F32 | Type::F16 | Type::BF16 | Type::Q8_0 => 0,
             Type::Q5_0 => 3,
             Type::Q4_0 => 4,
             Type::Q4_1 => 5,
