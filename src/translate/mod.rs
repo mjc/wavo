@@ -1387,12 +1387,9 @@ impl Engine {
           return Ok(out);
         }
         OnGpu::Dense(lm) => {
-          // The batched step fuses the head norm into its kernel; a model without one runs
-          // sequentially.
-          if prompts.len() >= 2
-            && lm.cfg.qk_norm
-            && self.cfg.head_dim.is_multiple_of(32)
-            && self.cfg.head_dim <= 128
+          // The batched step handles a model with or without learned Q/K head norms (the kernel
+          // skips them and rotates interleaved pairs); the Q8_0 KV pack needs hd %32 == 0.
+          if prompts.len() >= 2 && self.cfg.head_dim.is_multiple_of(32) && self.cfg.head_dim <= 128
           {
             return self.translate_dense_batched(&g.0, lm, prompts);
           }
