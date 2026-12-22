@@ -187,13 +187,9 @@ impl Translator {
     if text.trim().is_empty() {
       return Ok(String::new());
     }
-    let target = options.target.trim();
-    if target.is_empty() {
-      bail!("translation target language must not be empty");
-    }
-    let max_new = if options.max_tokens == 0 { DEFAULT_MAX_TOKENS } else { options.max_tokens };
-    let prompt = self.format_prompt_for(text, options, target);
-    self.0.translate_prompt(&prompt, max_new)
+    let opts = ValidatedOptions::try_from(options)?;
+    let prompt = self.format_prompt_for(text, &opts);
+    self.0.translate_prompt(&prompt, opts.max_new)
   }
 
   /// Translates `texts` into `target` (an ISO 639-1 code such as `"en"`, `"ru"`, or `"es"`)
@@ -222,35 +218,7 @@ impl Translator {
     texts: &[&str],
     options: &TranslateOptions,
   ) -> Result<Vec<String>> {
-    if texts.is_empty() {
-      return Ok(Vec::new());
-    }
-    let mut out = vec![String::new(); texts.len()];
-    let mut slots = Vec::with_capacity(texts.len());
-    let mut prompts = Vec::with_capacity(texts.len());
-    let mut caps = Vec::with_capacity(texts.len());
-    let target = options.target.trim();
-    let max_new = if options.max_tokens == 0 { DEFAULT_MAX_TOKENS } else { options.max_tokens };
-    for (i, text) in texts.iter().enumerate() {
-      if text.trim().is_empty() {
-        continue;
-      }
-      if target.is_empty() {
-        bail!("translation target language must not be empty");
-      }
-      slots.push(i);
-      caps.push(cue_max_new(text, max_new));
-      prompts.push(self.format_prompt_for(text, options, target));
-    }
-    if prompts.is_empty() {
-      return Ok(out);
-    }
-    let items: Vec<(&str, usize)> = prompts.iter().map(String::as_str).zip(caps).collect();
-    let translated = self.0.translate_batch_prompts_capped(&items)?;
-    for (slot, text) in slots.into_iter().zip(translated) {
-      out[slot] = text;
-    }
-    Ok(out)
+    self.translate_batch_iter(texts.iter().map(|&text| (text, options)))
   }
 
   /// Translates `(text, options)` items together, batching independent prompts on the GPU when the
@@ -265,25 +233,29 @@ impl Translator {
     &self,
     items: &[(&str, &TranslateOptions)],
   ) -> Result<Vec<String>> {
-    if items.is_empty() {
+    self.translate_batch_iter(items.iter().copied())
+  }
+
+  fn translate_batch_iter<'a>(
+    &self,
+    items: impl ExactSizeIterator<Item = (&'a str, &'a TranslateOptions)>,
+  ) -> Result<Vec<String>> {
+    let len = items.len();
+    if len == 0 {
       return Ok(Vec::new());
     }
-    let mut out = vec![String::new(); items.len()];
-    let mut slots = Vec::with_capacity(items.len());
-    let mut prompts = Vec::with_capacity(items.len());
-    let mut caps = Vec::with_capacity(items.len());
-    for (i, (text, options)) in items.iter().enumerate() {
+    let mut out = vec![String::new(); len];
+    let mut slots = Vec::with_capacity(len);
+    let mut prompts = Vec::with_capacity(len);
+    let mut caps = Vec::with_capacity(len);
+    for (i, (text, options)) in items.enumerate() {
       if text.trim().is_empty() {
         continue;
       }
-      let target = options.target.trim();
-      if target.is_empty() {
-        bail!("translation target language must not be empty");
-      }
-      let item_max = if options.max_tokens == 0 { DEFAULT_MAX_TOKENS } else { options.max_tokens };
-      caps.push(cue_max_new(text, item_max));
+      let opts = ValidatedOptions::try_from(options)?;
       slots.push(i);
-      prompts.push(self.format_prompt_for(text, options, target));
+      caps.push(cue_max_new(text, opts.max_new));
+      prompts.push(self.format_prompt_for(text, &opts));
     }
     if prompts.is_empty() {
       return Ok(out);
@@ -296,37 +268,49 @@ impl Translator {
     Ok(out)
   }
 
-  fn format_prompt_for(&self, text: &str, options: &TranslateOptions, target: &str) -> String {
-    match self.0.cfg.arch {
-      Arch::Qwen35 => format_inst_trans(
-        text,
-        options.source.as_deref(),
-        target,
-        options.context.as_deref(),
-        &options.glossary,
-      ),
+  fn format_prompt_for(&self, text: &str, opts: &ValidatedOptions<'_>) -> String {
+    match self.0.family.arch() {
+      Arch::Qwen35 => {
+        format_inst_trans(text, opts.source, opts.target, opts.context, opts.glossary)
+      }
       Arch::HunyuanDense | Arch::Qwen3 | Arch::Gemma3 => format_prompt_with(
         text,
-        options.source.as_deref().unwrap_or(""),
-        target,
-        options.context.as_deref(),
-        &options.glossary,
+        opts.source.unwrap_or(""),
+        opts.target,
+        opts.context,
+        opts.glossary,
       ),
-      Arch::Gemma4 => gemma4::format_prompt(
-        text,
-        options.source.as_deref(),
-        target,
-        options.context.as_deref(),
-        &options.glossary,
-      ),
-      Arch::Llama => format_riva(
-        text,
-        options.source.as_deref(),
-        target,
-        options.context.as_deref(),
-        &options.glossary,
-      ),
+      Arch::Gemma4 => {
+        gemma4::format_prompt(text, opts.source, opts.target, opts.context, opts.glossary)
+      }
+      Arch::Llama => format_riva(text, opts.source, opts.target, opts.context, opts.glossary),
     }
+  }
+}
+
+struct ValidatedOptions<'a> {
+  source: Option<&'a str>,
+  target: &'a str,
+  context: Option<&'a str>,
+  glossary: &'a [(String, String)],
+  max_new: usize,
+}
+
+impl<'a> TryFrom<&'a TranslateOptions> for ValidatedOptions<'a> {
+  type Error = crate::Error;
+
+  fn try_from(options: &'a TranslateOptions) -> Result<Self> {
+    let target = options.target.trim();
+    if target.is_empty() {
+      bail!("translation target language must not be empty");
+    }
+    Ok(Self {
+      source: options.source.as_deref(),
+      target,
+      context: options.context.as_deref(),
+      glossary: &options.glossary,
+      max_new: if options.max_tokens == 0 { DEFAULT_MAX_TOKENS } else { options.max_tokens },
+    })
   }
 }
 
@@ -342,18 +326,68 @@ pub(crate) enum Arch {
   Llama,
 }
 
-/// Family-specific validated model configuration, replacing parallel `Option` fields.
+/// Special token IDs for each dense decoder family.
+#[derive(Clone, Debug)]
+pub(crate) enum DenseTokens {
+  Hunyuan {
+    bos: u32,
+    user: u32,
+    assistant: u32,
+    eot: Option<u32>,
+    end_of_sentence: Option<u32>,
+    eos: u32,
+  },
+  Qwen3 {
+    im_start: u32,
+    im_end: u32,
+    eot: Option<u32>,
+    think: Option<(u32, u32)>,
+    eos: u32,
+  },
+  Llama {
+    bos: u32,
+    eos: u32,
+    /// Control tokens below this id are left out of the decoded text (Tekken keeps its control
+    /// tokens at the bottom of the vocabulary).
+    special_below: u32,
+  },
+}
+
+/// Configuration unique to the shared dense decoder (`HunyuanDense`, `Qwen3`, `Llama`).
+#[derive(Clone, Debug)]
+pub(crate) struct DenseConfig {
+  pub tokens: DenseTokens,
+  /// Control tokens at or above this id are left out of the decoded text.
+  pub special_from: u32,
+}
+
+/// Family-specific validated model configuration, the single discriminant for model dispatch.
 #[derive(Clone, Debug)]
 pub(crate) enum FamilyConfig {
-  Dense,
+  Dense(DenseConfig),
   Qwen35(qwen35::Config),
   Gemma3(gemma3::Config),
   Gemma4(gemma4::Config),
 }
 
+impl FamilyConfig {
+  pub(super) fn arch(&self) -> Arch {
+    match self {
+      Self::Dense(d) => match d.tokens {
+        DenseTokens::Hunyuan { .. } => Arch::HunyuanDense,
+        DenseTokens::Qwen3 { .. } => Arch::Qwen3,
+        DenseTokens::Llama { .. } => Arch::Llama,
+      },
+      Self::Qwen35(_) => Arch::Qwen35,
+      Self::Gemma3(_) => Arch::Gemma3,
+      Self::Gemma4(_) => Arch::Gemma4,
+    }
+  }
+}
+
+/// Validated model geometry shared by every translation family.
 #[derive(Clone, Debug)]
-pub(crate) struct Config {
-  pub arch: Arch,
+pub(crate) struct ModelGeom {
   pub layers: usize,
   pub hidden: usize,
   pub ffn: usize,
@@ -365,113 +399,104 @@ pub(crate) struct Config {
   pub vocab_size: usize,
   pub rms_eps: f32,
   pub rope_theta: f32,
-  pub bos: Option<u32>,
-  pub eos: u32,
-  pub user: u32,
-  pub assistant: u32,
-  pub eot: Option<u32>,
-  pub end_of_sentence: Option<u32>,
-  pub think_start: Option<u32>,
-  pub think_end: Option<u32>,
-  /// Control tokens at or above this id are left out of the decoded text.
-  pub special_from: u32,
-  /// Control tokens below this id are left out of the decoded text (Tekken keeps its 1000
-  /// control tokens at the bottom of the vocabulary).
-  pub special_below: u32,
+}
+
+impl ModelGeom {
+  fn lm_config(&self, dense: &DenseConfig) -> LmConfig {
+    LmConfig {
+      d: self.hidden,
+      heads: self.heads,
+      kv_heads: self.kv_heads,
+      hd: self.head_dim,
+      layers: self.layers,
+      d_ff: self.ffn,
+      eps: self.rms_eps,
+      rope_first: matches!(dense.tokens, DenseTokens::Hunyuan { .. }),
+      qk_norm: !matches!(dense.tokens, DenseTokens::Llama { .. }),
+    }
+  }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Config {
+  pub geom: ModelGeom,
   pub family: FamilyConfig,
 }
 
 impl Config {
+  pub(super) fn arch(&self) -> Arch {
+    self.family.arch()
+  }
+
   pub fn load(g: &Gguf) -> Result<Self> {
     let arch_str = g.get::<&str>("general.architecture")?;
     if arch_str == "gemma3" {
       let m = gemma3::Config::load(g)?;
       return Ok(Self {
-        arch: Arch::Gemma3,
-        layers: m.layers,
-        hidden: m.d,
-        ffn: m.d_ff,
-        heads: m.heads,
-        kv_heads: m.kv_heads,
-        head_dim: m.hd,
-        rope_dim: m.hd,
-        max_pos: m.max_pos,
-        vocab_size: m.vocab_size,
-        rms_eps: m.rms_eps,
-        rope_theta: m.rope_theta,
-        bos: Some(m.bos),
-        eos: m.eos,
-        user: m.start_of_turn,
-        assistant: m.end_of_turn,
-        eot: Some(m.end_of_turn),
-        end_of_sentence: None,
-        think_start: None,
-        think_end: None,
-        special_from: 0,
-        special_below: 0,
+        geom: ModelGeom {
+          layers: m.layers,
+          hidden: m.d,
+          ffn: m.d_ff,
+          heads: m.heads,
+          kv_heads: m.kv_heads,
+          head_dim: m.hd,
+          rope_dim: m.hd,
+          max_pos: m.max_pos,
+          vocab_size: m.vocab_size,
+          rms_eps: m.rms_eps,
+          rope_theta: m.rope_theta,
+        },
         family: FamilyConfig::Gemma3(m),
       });
     }
     if arch_str == "qwen35" {
       let q = qwen35::Config::load(g)?;
       return Ok(Self {
-        arch: Arch::Qwen35,
-        layers: q.layers,
-        hidden: q.d,
-        ffn: q.d_ff,
-        heads: q.heads,
-        kv_heads: q.kv_heads,
-        head_dim: q.hd,
-        rope_dim: q.rope_dim,
-        max_pos: q.max_pos,
-        vocab_size: q.vocab_size,
-        rms_eps: q.rms_eps,
-        rope_theta: q.rope_theta,
-        bos: None,
-        eos: q.eos,
-        user: q.im_start,
-        assistant: q.im_end,
-        eot: None,
-        end_of_sentence: None,
-        think_start: Some(q.think_start),
-        think_end: Some(q.think_end),
-        special_from: q.special_from,
-        special_below: 0,
+        geom: ModelGeom {
+          layers: q.layers,
+          hidden: q.d,
+          ffn: q.d_ff,
+          heads: q.heads,
+          kv_heads: q.kv_heads,
+          head_dim: q.hd,
+          rope_dim: q.rope_dim,
+          max_pos: q.max_pos,
+          vocab_size: q.vocab_size,
+          rms_eps: q.rms_eps,
+          rope_theta: q.rope_theta,
+        },
         family: FamilyConfig::Qwen35(q),
       });
     }
     if arch_str == gemma4::ARCH {
       let m = gemma4::Config::load(g)?;
       return Ok(Self {
-        arch: Arch::Gemma4,
-        layers: m.layers,
-        hidden: m.d,
-        ffn: m.d_ff,
-        heads: m.heads,
-        kv_heads: m.kv_heads,
-        head_dim: m.hd_full.max(m.hd_swa),
-        rope_dim: m.hd_full,
-        max_pos: m.max_pos,
-        vocab_size: m.vocab,
-        rms_eps: m.rms_eps,
-        rope_theta: m.rope_theta_full,
-        bos: Some(m.bos),
-        eos: m.eos,
-        user: m.turn_start,
-        assistant: m.turn_end,
-        eot: None,
-        end_of_sentence: None,
-        think_start: None,
-        think_end: None,
-        special_from: 0,
-        special_below: 0,
+        geom: ModelGeom {
+          layers: m.layers,
+          hidden: m.d,
+          ffn: m.d_ff,
+          heads: m.heads,
+          kv_heads: m.kv_heads,
+          head_dim: m.hd_full.max(m.hd_swa),
+          rope_dim: m.hd_full,
+          max_pos: m.max_pos,
+          vocab_size: m.vocab,
+          rms_eps: m.rms_eps,
+          rope_theta: m.rope_theta_full,
+        },
         family: FamilyConfig::Gemma4(m),
       });
     }
-    let (arch, prefix, expected_pre): (Arch, &str, &[&str]) = match arch_str {
-      "hunyuan-dense" => (Arch::HunyuanDense, "hunyuan-dense", &["hunyuan-dense", "hunyuan"]),
-      "qwen3" => (Arch::Qwen3, "qwen3", &["qwen2"]),
-      "llama" => (Arch::Llama, "llama", &["tekken"]),
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum DenseArch {
+      HunyuanDense,
+      Qwen3,
+      Llama,
+    }
+    let (arch, prefix, expected_pre): (DenseArch, &str, &[&str]) = match arch_str {
+      "hunyuan-dense" => (DenseArch::HunyuanDense, "hunyuan-dense", &["hunyuan-dense", "hunyuan"]),
+      "qwen3" => (DenseArch::Qwen3, "qwen3", &["qwen2"]),
+      "llama" => (DenseArch::Llama, "llama", &["tekken"]),
       other => bail!("unsupported translator architecture: {other:?}"),
     };
     g.check("tokenizer.ggml.model", &["gpt2"])?;
@@ -502,7 +527,7 @@ impl Config {
     if !rms_eps.is_finite() || rms_eps <= 0.0 || !rope_theta.is_finite() || rope_theta <= 0.0 {
       bail!("invalid {prefix} rms_eps ({rms_eps}) or rope_theta ({rope_theta})");
     }
-    if arch == Arch::Llama
+    if arch == DenseArch::Llama
       && let Ok(rot) = g.get::<u32>(&key("rope.dimension_count"))
       && rot as usize != head_dim
     {
@@ -516,7 +541,7 @@ impl Config {
     let max_pos = u("context_length")?;
     let tokens = g.array::<&str>("tokenizer.ggml.tokens")?;
     let vocab_size = tokens.len();
-    let mut eos = g.get::<u32>("tokenizer.ggml.eos_token_id")?;
+    let eos = g.get::<u32>("tokenizer.ggml.eos_token_id")?;
     let tok = Tokenizer::from_tokens(&tokens)?;
     let find = |piece: &str| {
       tok
@@ -524,68 +549,60 @@ impl Config {
         .map(|id| id as u32)
         .ok_or_else(|| crate::Error::Model(format!("{prefix} vocabulary lacks {piece:?}")))
     };
-    let (mut think_start, mut think_end) = (None, None);
-    let (bos, user, assistant, eot, end_of_sentence) = match arch {
-      Arch::HunyuanDense => {
+    let (tokens, special_from) = match arch {
+      DenseArch::HunyuanDense => {
         let bos = g.get::<u32>("tokenizer.ggml.bos_token_id")?;
         if bos as usize >= vocab_size {
           bail!("{prefix} bos token out of vocab range ({vocab_size})");
         }
-        if let Some(hy_user) = tok.find("<｜hy_User｜>").map(|id| id as u32) {
-          (
-            Some(bos),
-            hy_user,
-            find("<｜hy_Assistant｜>")?,
-            tok.find("<｜hy_EOT｜>").map(|id| id as u32),
-            tok.find("<｜hy_end▁of▁sentence｜>").map(|id| id as u32),
-          )
+        let tokens = if let Some(hy_user) = tok.find("<｜hy_User｜>").map(|id| id as u32) {
+          DenseTokens::Hunyuan {
+            bos,
+            user: hy_user,
+            assistant: find("<｜hy_Assistant｜>")?,
+            eot: tok.find("<｜hy_EOT｜>").map(|id| id as u32),
+            end_of_sentence: tok.find("<｜hy_end▁of▁sentence｜>").map(|id| id as u32),
+            eos,
+          }
         } else {
           // Hy-MT2-7B / Hy-MT3-7B template: `<|startoftext|>{prompt}<|extra_0|>`, stop `<|eos|>`.
           let start = tok.find("<|startoftext|>").map_or(bos, |id| id as u32);
           let extra0 = find("<|extra_0|>")?;
-          if let Some(hy_eos) = tok.find("<|eos|>").map(|id| id as u32) {
-            eos = hy_eos;
+          let hy_eos = tok.find("<|eos|>").map_or(eos, |id| id as u32);
+          DenseTokens::Hunyuan {
+            bos: start,
+            user: start,
+            assistant: extra0,
+            eot: tok.find("<|endoftext|>").map(|id| id as u32),
+            end_of_sentence: None,
+            eos: hy_eos,
           }
-          (Some(start), start, extra0, tok.find("<|endoftext|>").map(|id| id as u32), None)
-        }
+        };
+        (tokens, 120_000)
       }
-      Arch::Qwen3 => {
-        if g.get::<&str>("tokenizer.chat_template").is_ok_and(|t| t.contains("enable_thinking")) {
-          think_start = tok.find("<think>").map(|id| id as u32);
-          think_end = tok.find("</think>").map(|id| id as u32);
-        }
-        (
-          None,
-          find("<|im_start|>")?,
-          find("<|im_end|>")?,
-          tok.find("<|endoftext|>").map(|id| id as u32),
-          None,
-        )
+      DenseArch::Qwen3 => {
+        let think = g
+          .get::<&str>("tokenizer.chat_template")
+          .ok()
+          .filter(|t| t.contains("enable_thinking"))
+          .and_then(|_| tok.find("<think>").zip(tok.find("</think>")))
+          .map(|(s, e)| (s as u32, e as u32));
+        let tokens = DenseTokens::Qwen3 {
+          im_start: find("<|im_start|>")?,
+          im_end: find("<|im_end|>")?,
+          eot: tok.find("<|endoftext|>").map(|id| id as u32),
+          think,
+          eos,
+        };
+        (tokens, 151_643)
       }
-      Arch::Llama => {
+      DenseArch::Llama => {
         let bos = g.get::<u32>("tokenizer.ggml.bos_token_id")?;
         if bos as usize >= vocab_size {
           bail!("{prefix} bos token out of vocab range ({vocab_size})");
         }
-        // The chat template wraps turns in the bos/eos control tags; no other token is a turn.
-        (Some(bos), bos, bos, None, None)
-      }
-      Arch::Qwen35 | Arch::Gemma3 | Arch::Gemma4 => unreachable!(),
-    };
-    if eos as usize >= vocab_size {
-      bail!("{prefix} eos token out of vocab range ({vocab_size})");
-    }
-    let special_from = match arch {
-      Arch::HunyuanDense => 120_000,
-      Arch::Qwen3 => 151_643,
-      // Tekken's control tokens are at the bottom of the vocabulary, so none is at the top.
-      Arch::Llama => vocab_size as u32,
-      Arch::Qwen35 | Arch::Gemma3 | Arch::Gemma4 => unreachable!(),
-    };
-    // Tekken keeps its control tokens as a low contiguous range: everything below the last
-    // non-normal token is a control token, and decode leaves those out.
-    let special_below = match arch {
-      Arch::Llama => {
+        // Tekken keeps its control tokens as a low contiguous range: everything below the last
+        // non-normal token is a control token, and decode leaves those out.
         let types = g.array::<i32>("tokenizer.ggml.token_type")?;
         if types.len() != vocab_size {
           bail!(
@@ -593,66 +610,143 @@ impl Config {
             types.len()
           );
         }
-        let below = types.iter().rposition(|&t| t != 1).map_or(0, |i| i as u32 + 1);
-        if types[..below as usize].contains(&1) {
+        let special_below = types.iter().rposition(|&t| t != 1).map_or(0, |i| i as u32 + 1);
+        if types[..special_below as usize].contains(&1) {
           bail!("{prefix} special tokens are not a low contiguous range of the vocabulary");
         }
-        below
+        // Tekken's control tokens are at the bottom of the vocabulary, so none is at the top.
+        (DenseTokens::Llama { bos, eos, special_below }, vocab_size as u32)
       }
-      _ => 0,
     };
+    let final_eos = match tokens {
+      DenseTokens::Hunyuan { eos, .. }
+      | DenseTokens::Qwen3 { eos, .. }
+      | DenseTokens::Llama { eos, .. } => eos,
+    };
+    if final_eos as usize >= vocab_size {
+      bail!("{prefix} eos token out of vocab range ({vocab_size})");
+    }
     Ok(Self {
-      arch,
-      layers,
-      hidden,
-      ffn,
-      heads,
-      kv_heads,
-      head_dim,
-      rope_dim: head_dim,
-      max_pos,
-      vocab_size,
-      rms_eps,
-      rope_theta,
-      bos,
-      eos,
-      user,
-      assistant,
-      eot,
-      end_of_sentence,
-      think_start,
-      think_end,
-      special_from,
-      special_below,
-      family: FamilyConfig::Dense,
+      geom: ModelGeom {
+        layers,
+        hidden,
+        ffn,
+        heads,
+        kv_heads,
+        head_dim,
+        rope_dim: head_dim,
+        max_pos,
+        vocab_size,
+        rms_eps,
+        rope_theta,
+      },
+      family: FamilyConfig::Dense(DenseConfig { tokens, special_from }),
     })
   }
+}
 
-  fn lm_config(&self) -> LmConfig {
-    LmConfig {
-      d: self.hidden,
-      heads: self.heads,
-      kv_heads: self.kv_heads,
-      hd: self.head_dim,
-      layers: self.layers,
-      d_ff: self.ffn,
-      eps: self.rms_eps,
-      rope_first: self.arch == Arch::HunyuanDense,
-      qk_norm: self.arch != Arch::Llama,
+/// Validated family config paired with its matching tokenizer so prompt encoding matches
+/// exhaustively without `unreachable!()` arms.
+enum FamilyTok {
+  Dense(DenseConfig, HunyuanTokenizer),
+  Qwen35(qwen35::Config, HunyuanTokenizer),
+  Gemma3(gemma3::Config, gemma3::Tokenizer),
+  Gemma4(gemma4::Config, Box<gemma4::Tokenizer>),
+}
+
+impl FamilyTok {
+  fn arch(&self) -> Arch {
+    match self {
+      Self::Dense(d, _) => match d.tokens {
+        DenseTokens::Hunyuan { .. } => Arch::HunyuanDense,
+        DenseTokens::Qwen3 { .. } => Arch::Qwen3,
+        DenseTokens::Llama { .. } => Arch::Llama,
+      },
+      Self::Qwen35(..) => Arch::Qwen35,
+      Self::Gemma3(..) => Arch::Gemma3,
+      Self::Gemma4(..) => Arch::Gemma4,
     }
   }
 
   fn is_stop(&self, id: u32) -> bool {
-    match self.arch {
-      Arch::HunyuanDense => {
-        id == self.eos || self.eot == Some(id) || self.end_of_sentence == Some(id)
-      }
-      Arch::Qwen3 | Arch::Qwen35 | Arch::Gemma3 => {
-        id == self.eos || id == self.assistant || self.eot == Some(id)
-      }
-      Arch::Gemma4 => id == self.eos || id == self.assistant,
-      Arch::Llama => id == self.eos,
+    match self {
+      Self::Dense(d, _) => match d.tokens {
+        DenseTokens::Hunyuan { eos, eot, end_of_sentence, .. } => {
+          id == eos || eot == Some(id) || end_of_sentence == Some(id)
+        }
+        DenseTokens::Qwen3 { eos, im_end, eot, .. } => id == eos || id == im_end || eot == Some(id),
+        DenseTokens::Llama { eos, .. } => id == eos,
+      },
+      Self::Qwen35(q, _) => q.is_stop(id),
+      Self::Gemma3(m, _) => id == m.eos || id == m.end_of_turn,
+      Self::Gemma4(m, _) => id == m.eos || id == m.turn_end,
     }
+  }
+
+  fn decode(&self, ids: &[u32]) -> String {
+    match self {
+      Self::Dense(_, t) | Self::Qwen35(_, t) => t.decode(ids),
+      Self::Gemma3(_, t) => t.decode(ids),
+      Self::Gemma4(_, t) => t.decode(ids),
+    }
+  }
+
+  fn encode_prompt(&self, prompt: &str) -> Vec<u32> {
+    let mut ids = Vec::with_capacity(prompt.len() + 16);
+    match self {
+      Self::Dense(
+        DenseConfig { tokens: DenseTokens::Hunyuan { bos, user, assistant, .. }, .. },
+        t,
+      ) => {
+        ids.push(*bos);
+        if *user != *bos {
+          ids.push(*user);
+        }
+        ids.extend(t.encode(prompt));
+        ids.push(*assistant);
+      }
+      Self::Dense(
+        DenseConfig { tokens: DenseTokens::Qwen3 { im_start, im_end, think, .. }, .. },
+        t,
+      ) => {
+        ids.push(*im_start);
+        ids.extend(t.encode("user\n"));
+        ids.extend(t.encode(prompt));
+        ids.push(*im_end);
+        ids.extend(t.encode("\n"));
+        ids.push(*im_start);
+        ids.extend(t.encode("assistant\n"));
+        if let Some((ts, te)) = *think {
+          ids.push(ts);
+          ids.extend(t.encode("\n\n"));
+          ids.push(te);
+          ids.extend(t.encode("\n\n"));
+        }
+      }
+      Self::Qwen35(q, t) => {
+        ids.push(q.im_start);
+        ids.extend(t.encode("user\n"));
+        ids.extend(t.encode(prompt));
+        ids.push(q.im_end);
+        ids.extend(t.encode("\n"));
+        ids.push(q.im_start);
+        ids.extend(t.encode("assistant\n"));
+        ids.push(q.think_start);
+        ids.extend(t.encode("\n\n"));
+        ids.push(q.think_end);
+        ids.extend(t.encode("\n\n"));
+      }
+      // The Gemma chat templates live in their tokenizers, and Gemma 4's reads the model config.
+      Self::Gemma3(m, t) => {
+        ids.extend(t.encode_chat(prompt, m.bos, m.start_of_turn, m.end_of_turn));
+      }
+      Self::Gemma4(m, t) => ids = t.encode_chat(m, prompt),
+      // The prompt already is the whole chat template, its turn tags included.
+      Self::Dense(DenseConfig { tokens: DenseTokens::Llama { .. }, .. }, t) => {
+        ids.extend(t.encode(prompt));
+      }
+    }
+    ids
   }
 }
 
@@ -680,43 +774,13 @@ fn lm_layer_name(i: usize, key: &str) -> String {
 /// 3. Apply the byte-BPE word/punctuation/whitespace split within each remaining span.
 pub(crate) fn hunyuan_pieces(text: &str) -> Vec<&str> {
   let mut out = Vec::new();
-  for span in split_numbers(text) {
-    if is_number_chunk(span) {
-      out.push(span);
-      continue;
-    }
-    for sub in split_cjk(span) {
-      if is_cjk_chunk(sub) {
-        out.push(sub);
-      } else {
-        split_word_punct_ws(sub, &mut out);
-      }
-    }
-  }
-  out
-}
-
-fn is_number_chunk(s: &str) -> bool {
-  !s.is_empty() && s.chars().all(char::is_numeric)
-}
-
-fn is_cjk(c: char) -> bool {
-  matches!(c, '\u{4e00}'..='\u{9fa5}' | '\u{3040}'..='\u{309f}' | '\u{30a0}'..='\u{30ff}')
-}
-
-fn is_cjk_chunk(s: &str) -> bool {
-  !s.is_empty() && s.chars().all(is_cjk)
-}
-
-fn split_numbers(text: &str) -> Vec<&str> {
-  let mut out = Vec::new();
   let mut chars = text.char_indices().peekable();
-  let mut start = 0;
-  let mut cur_end = 0;
+  let mut plain_start = 0;
+  let mut plain_end = 0;
   while let Some(&(i, c)) = chars.peek() {
     if c.is_numeric() {
-      if cur_end > start {
-        out.push(&text[start..cur_end]);
+      if plain_end > plain_start {
+        split_word_punct_ws(&text[plain_start..plain_end], &mut out);
       }
       let num_start = i;
       let mut num_end = i;
@@ -730,28 +794,11 @@ fn split_numbers(text: &str) -> Vec<&str> {
         count += 1;
       }
       out.push(&text[num_start..num_end]);
-      start = num_end;
-      cur_end = num_end;
-    } else {
-      chars.next();
-      cur_end = i + c.len_utf8();
-    }
-  }
-  if cur_end > start {
-    out.push(&text[start..cur_end]);
-  }
-  out
-}
-
-fn split_cjk(text: &str) -> Vec<&str> {
-  let mut out = Vec::new();
-  let mut chars = text.char_indices().peekable();
-  let mut start = 0;
-  let mut cur_end = 0;
-  while let Some(&(i, c)) = chars.peek() {
-    if is_cjk(c) {
-      if cur_end > start {
-        out.push(&text[start..cur_end]);
+      plain_start = num_end;
+      plain_end = num_end;
+    } else if is_cjk(c) {
+      if plain_end > plain_start {
+        split_word_punct_ws(&text[plain_start..plain_end], &mut out);
       }
       let cjk_start = i;
       let mut cjk_end = i;
@@ -762,17 +809,21 @@ fn split_cjk(text: &str) -> Vec<&str> {
         cjk_end = j + cc.len_utf8();
       }
       out.push(&text[cjk_start..cjk_end]);
-      start = cjk_end;
-      cur_end = cjk_end;
+      plain_start = cjk_end;
+      plain_end = cjk_end;
     } else {
       chars.next();
-      cur_end = i + c.len_utf8();
+      plain_end = i + c.len_utf8();
     }
   }
-  if cur_end > start {
-    out.push(&text[start..cur_end]);
+  if plain_end > plain_start {
+    split_word_punct_ws(&text[plain_start..plain_end], &mut out);
   }
   out
+}
+
+fn is_cjk(c: char) -> bool {
+  matches!(c, '\u{4e00}'..='\u{9fa5}' | '\u{3040}'..='\u{309f}' | '\u{30a0}'..='\u{30ff}')
 }
 
 fn is_ascii_punct_prefix(c: char) -> bool {
@@ -928,6 +979,7 @@ fn lang_name_en(code: &str) -> &str {
     "de" => "German",
     "fr" => "French",
     "es" => "Spanish",
+    "nl" => "Dutch",
     "pt" => "Portuguese",
     "it" => "Italian",
     "he" => "Hebrew",
@@ -1184,9 +1236,9 @@ struct PrefixState {
 }
 
 pub(crate) struct Engine {
-  pub cfg: Config,
-  tok: Tok,
-  rope: Vec<f32>,
+  geom: ModelGeom,
+  family: FamilyTok,
+  rope: Option<Vec<f32>>,
   prefix: Mutex<PrefixState>,
   backend: DeviceBackend<OnGpu, OnCpu>,
 }
@@ -1194,13 +1246,13 @@ pub(crate) struct Engine {
 impl Engine {
   pub fn load(g: &Gguf, target: Target) -> Result<Self> {
     let cfg = Config::load(g)?;
-    let max_ctx = cfg.max_pos.min(MAX_CTX);
-    let rope = rope_table(cfg.rope_theta, cfg.rope_dim, max_ctx);
+    let max_ctx = cfg.geom.max_pos.min(MAX_CTX);
+    let rope = match &cfg.family {
+      FamilyConfig::Gemma4(_) => None,
+      _ => Some(rope_table(cfg.geom.rope_theta, cfg.geom.rope_dim, max_ctx)),
+    };
     let (tok_res, backend) = std::thread::scope(|s| {
-      let arch = cfg.arch;
-      let (special_from, special_below) = (cfg.special_from, cfg.special_below);
-      let (bos, eos) = (cfg.bos, cfg.eos);
-      let tok = s.spawn(move || Tok::load(g, arch, special_from, special_below, bos, eos));
+      let tok = s.spawn(|| Tok::load(g, &cfg.family));
       let backend = DeviceBackend::new(
         target,
         |gpu| match &cfg.family {
@@ -1213,11 +1265,11 @@ impl Engine {
           FamilyConfig::Qwen35(qcfg) => {
             Ok(OnGpu::Qwen35(Box::new(qwen35::GpuModel::load(gpu, g, qcfg.clone())?)))
           }
-          FamilyConfig::Dense => Ok(OnGpu::Dense(Box::new(GpuLm::load_with_head(
+          FamilyConfig::Dense(dcfg) => Ok(OnGpu::Dense(Box::new(GpuLm::load_with_head(
             gpu,
             g,
-            cfg.lm_config(),
-            cfg.vocab_size,
+            cfg.geom.lm_config(dcfg),
+            cfg.geom.vocab_size,
             "token_embd.weight",
             Some("output.weight"),
             "output_norm.weight",
@@ -1230,10 +1282,10 @@ impl Engine {
             Ok(OnCpu::Gemma3(Box::new(gemma3::CpuModel::load(g, mcfg.clone())?)))
           }
           FamilyConfig::Qwen35(qcfg) => Ok(OnCpu::Qwen35(qwen35::CpuModel::load(g, qcfg.clone())?)),
-          FamilyConfig::Dense => Ok(OnCpu::Dense(CpuLm::load_with(
+          FamilyConfig::Dense(dcfg) => Ok(OnCpu::Dense(CpuLm::load_with(
             g,
-            cfg.lm_config(),
-            cfg.vocab_size,
+            cfg.geom.lm_config(dcfg),
+            cfg.geom.vocab_size,
             "token_embd.weight",
             "output_norm.weight",
             lm_layer_name,
@@ -1242,12 +1294,13 @@ impl Engine {
       );
       (tok.join().unwrap(), backend)
     });
+    let family = tok_res?.into_family(cfg.family)?;
     // The KV cache is F16 on both the GPU and the CPU, so `element_bytes` is 2.
     let budget = prefix::KvBudget {
-      layers: cfg.layers,
+      layers: cfg.geom.layers,
       max_tokens: max_ctx,
-      kv_heads: cfg.kv_heads,
-      head_dim: cfg.head_dim,
+      kv_heads: cfg.geom.kv_heads,
+      head_dim: cfg.geom.head_dim,
       element_bytes: 2,
     };
     let prefix = Mutex::new(PrefixState {
@@ -1256,7 +1309,11 @@ impl Engine {
       gpu_gemma3: None,
       cpu_dense: None,
     });
-    Ok(Self { cfg, tok: tok_res?, rope, prefix, backend: backend? })
+    Ok(Self { geom: cfg.geom, family, rope, prefix, backend: backend? })
+  }
+
+  fn rope(&self) -> &[f32] {
+    self.rope.as_deref().expect("non-Gemma4 model initialized with rope table")
   }
 
   pub fn device(&self) -> &Device {
@@ -1284,7 +1341,14 @@ impl Engine {
     target_lang: &str,
     client_scope: &str,
   ) -> prefix::PrefixKey {
-    prefix_key_for(&self.cfg, self.device(), source_lang, target_lang, client_scope)
+    prefix_key_for(
+      &self.geom,
+      self.family.arch(),
+      self.device(),
+      source_lang,
+      target_lang,
+      client_scope,
+    )
   }
 
   pub fn translate(
@@ -1307,58 +1371,7 @@ impl Engine {
   }
 
   fn encode_prompt(&self, prompt: &str) -> Vec<u32> {
-    let cfg = &self.cfg;
-    let enc = |text: &str| self.tok.encode(text);
-    let mut ids = Vec::with_capacity(prompt.len() + 16);
-    match (&cfg.arch, &self.tok, &cfg.family) {
-      (Arch::HunyuanDense, _, _) => {
-        let bos = cfg.bos.unwrap();
-        ids.push(bos);
-        if cfg.user != bos {
-          ids.push(cfg.user);
-        }
-        ids.extend(enc(prompt));
-        ids.push(cfg.assistant);
-      }
-      (Arch::Qwen3, _, _) => {
-        ids.push(cfg.user); // <|im_start|>
-        ids.extend(enc("user\n"));
-        ids.extend(enc(prompt));
-        ids.push(cfg.assistant); // <|im_end|>
-        ids.extend(enc("\n"));
-        ids.push(cfg.user); // <|im_start|>
-        ids.extend(enc("assistant\n"));
-        if let (Some(ts), Some(te)) = (cfg.think_start, cfg.think_end) {
-          ids.push(ts);
-          ids.extend(enc("\n\n"));
-          ids.push(te);
-          ids.extend(enc("\n\n"));
-        }
-      }
-      (Arch::Qwen35, _, FamilyConfig::Qwen35(q)) => {
-        ids.push(cfg.user); // <|im_start|>
-        ids.extend(enc("user\n"));
-        ids.extend(enc(prompt));
-        ids.push(cfg.assistant); // <|im_end|>
-        ids.extend(enc("\n"));
-        ids.push(cfg.user); // <|im_start|>
-        ids.extend(enc("assistant\n"));
-        ids.push(q.think_start); // <think>
-        ids.extend(enc("\n\n"));
-        ids.push(q.think_end); // </think>
-        ids.extend(enc("\n\n"));
-      }
-      // The Gemma chat templates live in their tokenizers, and Gemma 4's reads the model config.
-      (Arch::Gemma3, Tok::Gemma3(t), FamilyConfig::Gemma3(m)) => {
-        ids.extend(t.encode_chat(prompt, m.bos, m.start_of_turn, m.end_of_turn));
-      }
-      (Arch::Gemma4, Tok::Gemma4(t), FamilyConfig::Gemma4(m)) => ids = t.encode_chat(m, prompt),
-      // The prompt already is the whole chat template, its turn tags included.
-      (Arch::Llama, _, _) => ids.extend(enc(prompt)),
-      // `Tok` and `FamilyConfig` are chosen from `arch` in `Config::load`.
-      _ => unreachable!(),
-    }
-    ids
+    self.family.encode_prompt(prompt)
   }
 
   /// [`Engine::translate_prompt`], reusing the KV prefix `key` identifies across calls.
@@ -1369,7 +1382,7 @@ impl Engine {
     max_new: usize,
   ) -> Result<String> {
     let ids = self.encode_prompt(prompt);
-    let cols = self.cfg.max_pos.min(MAX_CTX);
+    let cols = self.geom.max_pos.min(MAX_CTX);
     if ids.len() + 1 >= cols {
       bail!("translation prompt ({} tokens) exceeds context limit ({cols})", ids.len());
     }
@@ -1378,14 +1391,13 @@ impl Engine {
     // KV prefix, so a reused prefix would carry the wrong recurrent state. It always runs from
     // token 0 with fresh state, and its state is never stored. Gemma 3/4 run without prefix reuse
     // for now.
-    let key =
-      if matches!(self.cfg.arch, Arch::Qwen35 | Arch::Gemma3 | Arch::Gemma4) { None } else { key };
+    let key = if matches!(self.family, FamilyTok::Dense(..)) { key } else { None };
     let out_ids = match &self.backend {
       DeviceBackend::Gpu(g) => self.run_gpu(&g.0, &g.1, &ids, limit, key)?,
       DeviceBackend::Cpu(on) => self.run_cpu(on, &ids, limit, key),
       DeviceBackend::Ane(..) => bail!("translator does not run on ANE"),
     };
-    Ok(self.tok.decode(&out_ids).trim().to_string())
+    Ok(self.family.decode(&out_ids).trim().to_string())
   }
 
   /// Translates independent prompts together on GPU when supported; falls back to sequential
@@ -1429,50 +1441,58 @@ impl Engine {
     if let DeviceBackend::Gpu(g) = &self.backend {
       match &g.1 {
         OnGpu::Qwen35(lm) => {
-          let cols = self.cfg.max_pos.min(MAX_CTX);
+          let cols = self.geom.max_pos.min(MAX_CTX);
           let items = self.encode_batch_prompts(prompts, cols)?;
           // `generate_batch_stream` schedules longest-first itself and returns caller order.
           let refs: Vec<&[u32]> = items.iter().map(|(ids, _)| ids.as_slice()).collect();
           let caps: Vec<usize> =
             items.iter().map(|(ids, cap)| (*cap).min(cols.saturating_sub(ids.len() + 1))).collect();
-          let outs =
-            lm.generate_batch_stream(&g.0, &refs, &caps, 8, |id| self.cfg.is_stop(id), &self.rope)?;
-          return Ok(outs.iter().map(|ids| self.tok.decode(ids).trim().to_string()).collect());
+          let outs = lm.generate_batch_stream(
+            &g.0,
+            &refs,
+            &caps,
+            8,
+            |id| self.family.is_stop(id),
+            self.rope(),
+          )?;
+          return Ok(outs.iter().map(|ids| self.family.decode(ids).trim().to_string()).collect());
         }
         OnGpu::Dense(lm) => {
           // The batched step handles a model with or without learned Q/K head norms (the kernel
           // skips them and rotates interleaved pairs); the Q8_0 KV pack needs hd %32 == 0.
-          if prompts.len() >= 2 && self.cfg.head_dim.is_multiple_of(32) && self.cfg.head_dim <= 128
+          if prompts.len() >= 2
+            && self.geom.head_dim.is_multiple_of(32)
+            && self.geom.head_dim <= 128
           {
             return self.translate_dense_batched(&g.0, lm, prompts);
           }
         }
         OnGpu::Gemma3(lm) => {
-          let cols = self.cfg.max_pos.min(MAX_CTX);
+          let cols = self.geom.max_pos.min(MAX_CTX);
           let items = self.encode_batch_prompts(prompts, cols)?;
           let refs: Vec<&[u32]> = items.iter().map(|(ids, _)| ids.as_slice()).collect();
           let caps: Vec<usize> = items.iter().map(|(_, cap)| *cap).collect();
-          let lanes = dense_batch_lanes(&self.cfg, items.len());
+          let lanes = dense_batch_lanes(&self.geom, items.len());
           let outs = lm.generate_batch_stream(
             &g.0,
             &refs,
             &caps,
             lanes,
-            |id| self.cfg.is_stop(id),
-            &self.rope,
+            |id| self.family.is_stop(id),
+            self.rope(),
           )?;
-          return Ok(outs.iter().map(|ids| self.tok.decode(ids).trim().to_string()).collect());
+          return Ok(outs.iter().map(|ids| self.family.decode(ids).trim().to_string()).collect());
         }
         OnGpu::Gemma4(lm) => {
-          let cols = self.cfg.max_pos.min(MAX_CTX);
+          let cols = self.geom.max_pos.min(MAX_CTX);
           let items = self.encode_batch_prompts(prompts, cols)?;
-          let lanes = dense_batch_lanes(&self.cfg, items.len());
+          let lanes = dense_batch_lanes(&self.geom, items.len());
           let refs: Vec<&[u32]> = items.iter().map(|(ids, _)| ids.as_slice()).collect();
           let caps: Vec<usize> = items.iter().map(|(_, cap)| *cap).collect();
           let outs =
-            lm.generate_batch_stream(&g.0, &refs, &caps, lanes, |id| self.cfg.is_stop(id))?;
+            lm.generate_batch_stream(&g.0, &refs, &caps, lanes, |id| self.family.is_stop(id))?;
           return Ok(
-            outs.into_iter().map(|ids| self.tok.decode(&ids).trim().to_string()).collect(),
+            outs.into_iter().map(|ids| self.family.decode(&ids).trim().to_string()).collect(),
           );
         }
       }
@@ -1486,9 +1506,9 @@ impl Engine {
     lm: &GpuLm,
     prompts: &[(&str, usize)],
   ) -> Result<Vec<String>> {
-    let cols = self.cfg.max_pos.min(MAX_CTX);
+    let cols = self.geom.max_pos.min(MAX_CTX);
     let items = self.encode_batch_prompts(prompts, cols)?;
-    let lanes = dense_batch_lanes(&self.cfg, items.len());
+    let lanes = dense_batch_lanes(&self.geom, items.len());
     let keys: Vec<usize> = items.iter().map(|(ids, _)| ids.len()).collect();
     let order: Vec<usize> = lanes::plan_lpt(&keys, lanes).into_iter().flatten().collect();
     let max_prompt_all = items.iter().map(|(ids, _)| ids.len()).max().unwrap_or(1);
@@ -1498,55 +1518,51 @@ impl Engine {
       .max()
       .unwrap_or(1);
     let buf_cols = max_need.min(cols);
-    let bufs = lm.batch_buffers_q8(gpu, max_prompt_all, buf_cols, lanes, &self.rope);
+    let bufs = lm.batch_buffers_q8(gpu, max_prompt_all, buf_cols, lanes, self.rope());
     let width = lm.logits_width();
-    let vocab = self.cfg.vocab_size;
+    let vocab = self.geom.vocab_size;
 
     let mut out: Vec<Vec<u32>> = vec![Vec::new(); items.len()];
-    let mut slot_item: Vec<Option<usize>> = vec![None; lanes];
-    let mut cur_tok = vec![0u32; lanes];
-    let mut cur_pos = vec![0usize; lanes];
-    let mut limits = vec![0usize; lanes];
-    let mut active_mask: u32 = 0;
+    let mut slots: Vec<Option<lanes::ActiveLane>> = vec![None; lanes];
     let mut next_order = 0usize;
 
-    let prefill_one = |lane: usize, ids: &[u32]| -> Result<()> {
+    let prefill_id_buf = gpu.buffer(max_prompt_all.max(1));
+    let prefill_read = gpu.readback(1);
+    let mut pre_groups = Groups::new();
+    let mut bits_buf = Vec::with_capacity(max_prompt_all);
+    let mut prefill_one = |lane: usize, ids: &[u32]| -> Result<()> {
       let last_slot = ids.len() - 1;
-      let mut bits: Vec<f32> = ids[..last_slot].iter().map(|&id| f32::from_bits(id)).collect();
-      if bits.is_empty() {
-        bits.push(0.0);
+      bits_buf.clear();
+      bits_buf.extend(ids[..last_slot].iter().map(|&id| f32::from_bits(id)));
+      if bits_buf.is_empty() {
+        bits_buf.push(0.0);
       }
-      let id_buf = gpu.buffer(bits.len());
-      gpu.write(&id_buf, &bits);
-      let read = gpu.readback(1);
-      let mut groups = Groups::new();
-      gpu.run(&mut groups, &id_buf, &read, 1, |pass| {
+      gpu.write(&prefill_id_buf, &bits_buf);
+      gpu.run(&mut pre_groups, &prefill_id_buf, &prefill_read, 1, |pass| {
         if last_slot > 0 {
-          lm.record_embed(pass, &bufs, (&id_buf, 0), last_slot, 0);
+          lm.record_embed(pass, &bufs, (&prefill_id_buf, 0), last_slot, 0);
           lm.record_rows_at(pass, &bufs, last_slot, 0, lane);
         }
       })?;
       Ok(())
     };
 
-    for lane in 0..lanes {
-      if next_order >= order.len() {
+    for (lane, slot) in slots.iter_mut().enumerate() {
+      while next_order < order.len() {
+        let oi = order[next_order];
+        next_order += 1;
+        let ids = &items[oi].0;
+        let Some(&last_tok) = ids.last() else {
+          continue;
+        };
+        let limit = items[oi].1.min(buf_cols.saturating_sub(ids.len()));
+        if limit == 0 {
+          continue;
+        }
+        prefill_one(lane, ids)?;
+        *slot = Some(lanes::ActiveLane { item: oi, cur_tok: last_tok, pos: ids.len() - 1, limit });
         break;
       }
-      let oi = order[next_order];
-      next_order += 1;
-      let ids = &items[oi].0;
-      let cap = items[oi].1;
-      let limit = cap.min(buf_cols.saturating_sub(ids.len()));
-      if ids.is_empty() || limit == 0 {
-        continue;
-      }
-      prefill_one(lane, ids)?;
-      slot_item[lane] = Some(oi);
-      cur_tok[lane] = *ids.last().unwrap();
-      cur_pos[lane] = ids.len() - 1;
-      limits[lane] = limit;
-      active_mask |= 1u32 << lane;
     }
 
     const AHEAD: usize = 4;
@@ -1559,56 +1575,54 @@ impl Engine {
     let mut pos_bits = vec![0.0f32; lanes];
     let mut ping = 0usize;
 
-    let batch_len = |slot_item: &[Option<usize>],
-                     out: &[Vec<u32>],
-                     mask: u32,
-                     after: usize,
-                     limits: &[usize]|
-     -> usize {
-      if mask == 0 {
-        return 0;
-      }
-      AHEAD.min(
-        slot_item
+    let batch_len =
+      |slots: &[Option<lanes::ActiveLane>], out: &[Vec<u32>], after: usize| -> usize {
+        slots
           .iter()
-          .enumerate()
-          .filter_map(|(l, &opt)| ((mask >> l) & 1 != 0).then_some((l, opt?)))
-          .map(|(l, oi)| limits[l].saturating_sub(out[oi].len() + after))
+          .filter_map(|&s| s)
+          .map(|st| st.limit.saturating_sub(out[st.item].len() + after))
           .min()
-          .unwrap_or(0),
-      )
-    };
+          .map_or(0, |m| AHEAD.min(m))
+      };
 
     struct Pending {
       rec: crate::gpu::Recorded,
       n: usize,
       max_pos: usize,
-      active_mask: u32,
-      active_lanes: Vec<usize>,
+      map: lanes::LaneMap,
       ping: usize,
     }
     let mut pending: Option<Pending> = None;
 
-    while active_mask != 0 {
-      let (rec, cur_n, rec_mask, rec_lanes, cur_ping) = if let Some(p) = pending.take() {
-        (p.rec, p.n, p.active_mask, p.active_lanes, p.ping)
+    while let Some(cur_map) = lanes::LaneMap::from_slots(&slots).filter(|m| !m.is_empty()) {
+      let (rec, cur_n, rec_map, cur_ping) = if let Some(p) = pending.take() {
+        (p.rec, p.n, p.map, p.ping)
       } else {
-        let n = batch_len(&slot_item, &out, active_mask, 0, &limits);
+        let n = batch_len(&slots, &out, 0);
         if n == 0 {
           break;
         }
-        let mut active_lanes = Vec::with_capacity(lanes);
+        let mut active_lanes = [0usize; 8];
         let mut max_pos = 0usize;
-        for lane in 0..lanes {
-          pos_bits[lane] = f32::from_bits(cur_pos[lane] as u32);
-          if ((active_mask >> lane) & 1) != 0 {
-            tok_bits[active_lanes.len()] = f32::from_bits(cur_tok[lane]);
-            active_lanes.push(lane);
-            max_pos = max_pos.max(cur_pos[lane]);
+        for (lane, &slot) in slots.iter().enumerate() {
+          match slot {
+            Some(st) => {
+              pos_bits[lane] = f32::from_bits(st.pos as u32);
+              max_pos = max_pos.max(st.pos);
+            }
+            None => pos_bits[lane] = 0.0,
           }
         }
-        let na = active_lanes.len();
-        let compact_mask = (1u32 << na) - 1;
+        for (ci, &lane) in cur_map.as_slice().iter().enumerate() {
+          let lane = lane as usize;
+          active_lanes[ci] = lane;
+          if let Some(st) = slots[lane] {
+            tok_bits[ci] = f32::from_bits(st.cur_tok);
+          }
+        }
+        let na = cur_map.len();
+        let compact_mask = cur_map.compact_mask();
+        let rec_mask = cur_map.physical_mask();
         gpu.write(&out_bufs[ping], &tok_bits[..na]);
         gpu.write(&pos_bufs[ping], &pos_bits);
         let rec =
@@ -1617,7 +1631,7 @@ impl Engine {
               lm.record_batch_step_fast(
                 pass,
                 &bufs,
-                &active_lanes,
+                &active_lanes[..na],
                 (&out_bufs[ping], k * na),
                 &pos_bufs[ping],
                 max_pos + k,
@@ -1632,28 +1646,34 @@ impl Engine {
                 (k + 1) * na,
                 compact_mask,
               );
-              pass.q35_inc_pos(&pos_bufs[ping], lanes, active_mask);
+              pass.q35_inc_pos(&pos_bufs[ping], lanes, rec_mask);
             }
           });
-        (rec, n, active_mask, active_lanes, ping)
+        (rec, n, cur_map, ping)
       };
 
-      let na = rec_lanes.len();
-      let compact_mask = (1u32 << na) - 1;
+      let na = rec_map.len();
+      let compact_mask = rec_map.compact_mask();
+      let rec_mask = rec_map.physical_mask();
+      let mut active_lanes = [0usize; 8];
+      for (ci, &lane) in rec_map.as_slice().iter().enumerate() {
+        active_lanes[ci] = lane as usize;
+      }
       let mut next: Option<Pending> = None;
       let got = gpu.finish(rec, &read_buf, || {
-        let next_n = batch_len(&slot_item, &out, rec_mask, cur_n, &limits);
+        let next_n = batch_len(&slots, &out, cur_n);
         if next_n == 0 {
           return;
         }
         let mut next_max_pos = 0usize;
-        for lane in 0..lanes {
-          if ((rec_mask >> lane) & 1) != 0 {
-            let pos_after = cur_pos[lane] + cur_n;
-            next_max_pos = next_max_pos.max(pos_after);
-            pos_bits[lane] = f32::from_bits(pos_after as u32);
-          } else {
-            pos_bits[lane] = f32::from_bits(cur_pos[lane] as u32);
+        for (lane, &slot) in slots.iter().enumerate() {
+          match slot {
+            Some(st) => {
+              let pos_after = st.pos + cur_n;
+              next_max_pos = next_max_pos.max(pos_after);
+              pos_bits[lane] = f32::from_bits(pos_after as u32);
+            }
+            None => pos_bits[lane] = 0.0,
           }
         }
         if next_max_pos + next_n >= bufs.cols {
@@ -1672,7 +1692,7 @@ impl Engine {
               lm.record_batch_step_fast(
                 pass,
                 &bufs,
-                &rec_lanes,
+                &active_lanes[..na],
                 (&out_bufs[next_ping], k * na),
                 &pos_bufs[next_ping],
                 next_max_pos + k,
@@ -1695,79 +1715,73 @@ impl Engine {
           rec: rec2,
           n: next_n,
           max_pos: next_max_pos,
-          active_mask: rec_mask,
-          active_lanes: rec_lanes.clone(),
+          map: rec_map,
           ping: next_ping,
         });
       })?;
 
       let mut stopped = false;
-      for (ci, &lane) in rec_lanes.iter().enumerate() {
-        let Some(oi) = slot_item[lane] else { continue };
+      for (ci, &lane) in rec_map.as_slice().iter().enumerate() {
+        let lane = lane as usize;
+        let Some(mut st) = slots[lane].take() else { continue };
+        let mut keep_lane = true;
         for s in 0..cur_n {
           let token = got[(s + 1) * na + ci].to_bits();
-          if self.cfg.is_stop(token) {
-            active_mask &= !(1u32 << lane);
-            slot_item[lane] = None;
+          let prev_len = out[st.item].len();
+          let keep =
+            lanes::accept_token(&mut out[st.item], token, st.limit, |id| self.family.is_stop(id));
+          if out[st.item].len() > prev_len
+            && let Some(trim_to) = lanes::repeat_loop_trim(&out[st.item], 4, 12, 4)
+          {
+            out[st.item].truncate(trim_to);
             stopped = true;
+            keep_lane = false;
             break;
           }
-          out[oi].push(token);
-          cur_tok[lane] = token;
-          cur_pos[lane] += 1;
-          if out[oi].len() >= limits[lane] {
-            active_mask &= !(1u32 << lane);
-            slot_item[lane] = None;
+          if !keep {
             stopped = true;
+            keep_lane = false;
             break;
           }
-          if let Some(keep) = repeat_loop_trim(&out[oi], 4, 12, 4) {
-            out[oi].truncate(keep);
-            active_mask &= !(1u32 << lane);
-            slot_item[lane] = None;
-            stopped = true;
-            break;
-          }
+          st.cur_tok = token;
+          st.pos += 1;
+        }
+        if keep_lane {
+          slots[lane] = Some(st);
         }
       }
 
       // Refill free slots (LPT queue).
       let mut refilled = false;
-      for lane in 0..lanes {
-        if slot_item[lane].is_some() {
+      for (lane, slot) in slots.iter_mut().enumerate() {
+        if slot.is_some() {
           continue;
         }
         while next_order < order.len() {
           let oi = order[next_order];
           next_order += 1;
           let ids = &items[oi].0;
-          let cap = items[oi].1;
-          let limit = cap.min(buf_cols.saturating_sub(ids.len()));
-          if ids.is_empty() || limit == 0 {
+          let Some(&last_tok) = ids.last() else {
+            continue;
+          };
+          let limit = items[oi].1.min(buf_cols.saturating_sub(ids.len()));
+          if limit == 0 {
             continue;
           }
           prefill_one(lane, ids)?;
-          slot_item[lane] = Some(oi);
-          cur_tok[lane] = *ids.last().unwrap();
-          cur_pos[lane] = ids.len() - 1;
-          limits[lane] = limit;
-          active_mask |= 1u32 << lane;
+          *slot =
+            Some(lanes::ActiveLane { item: oi, cur_tok: last_tok, pos: ids.len() - 1, limit });
           refilled = true;
           break;
         }
       }
 
-      let now = batch_len(&slot_item, &out, active_mask, 0, &limits);
+      let now = batch_len(&slots, &out, 0);
       if let Some(nr) = next {
-        let mut max_pos2 = 0usize;
-        for (lane, &pos) in cur_pos.iter().enumerate().take(lanes) {
-          if ((active_mask >> lane) & 1) != 0 {
-            max_pos2 = max_pos2.max(pos);
-          }
-        }
+        let max_pos2 = slots.iter().filter_map(|&s| s).map(|st| st.pos).max().unwrap_or(0);
         if !stopped
           && !refilled
-          && active_mask == nr.active_mask
+          && lanes::active_mask(&slots) == nr.map.physical_mask()
           && now == nr.n
           && max_pos2 == nr.max_pos
         {
@@ -1782,7 +1796,7 @@ impl Engine {
       }
     }
 
-    Ok(out.into_iter().map(|ids| self.tok.decode(&ids).trim().to_string()).collect())
+    Ok(out.into_iter().map(|ids| self.family.decode(&ids).trim().to_string()).collect())
   }
 
   fn run_cpu(
@@ -1794,8 +1808,8 @@ impl Engine {
   ) -> Vec<u32> {
     match on {
       // Gated DeltaNet keeps recurrent state, not an append-only KV cache: no prefix reuse.
-      OnCpu::Qwen35(lm) => lm.generate(prompt, max_new, &self.rope),
-      OnCpu::Gemma3(lm) => lm.generate(prompt, max_new, &self.rope),
+      OnCpu::Qwen35(lm) => lm.generate(prompt, max_new, self.rope()),
+      OnCpu::Gemma3(lm) => lm.generate(prompt, max_new, self.rope()),
       OnCpu::Gemma4(lm) => lm.generate(prompt, max_new),
       OnCpu::Dense(lm) => {
         let prefill = prompt.len();
@@ -1821,19 +1835,19 @@ impl Engine {
         let mut out = Vec::new();
         if prefill - 1 > reuse {
           let x = lm.embed(&prompt[reuse..last_slot]);
-          lm.rows(&mut cache, x, reuse, &self.rope, false);
+          lm.rows(&mut cache, x, reuse, self.rope(), false);
         }
         let mut next =
-          lm.step_argmax(&mut cache, &mut scratch, prompt[last_slot], last_slot, &self.rope);
+          lm.step_argmax(&mut cache, &mut scratch, prompt[last_slot], last_slot, self.rope());
         for step in 0..max_new {
-          if self.cfg.is_stop(next) {
+          if self.family.is_stop(next) {
             break;
           }
           out.push(next);
           if step + 1 == max_new {
             break;
           }
-          next = lm.step_argmax(&mut cache, &mut scratch, next, prefill + step, &self.rope);
+          next = lm.step_argmax(&mut cache, &mut scratch, next, prefill + step, self.rope());
         }
         if let Some(s) = state.as_mut() {
           if let Some(k) = key {
@@ -1855,7 +1869,7 @@ impl Engine {
     key: Option<&prefix::PrefixKey>,
   ) -> Result<Vec<u32>> {
     let prefill = prompt.len();
-    let cols = (prefill + max_new).min(self.cfg.max_pos.min(MAX_CTX));
+    let cols = (prefill + max_new).min(self.geom.max_pos.min(MAX_CTX));
     let limit = max_new.min(cols.saturating_sub(prefill));
     if prefill == 0 || limit == 0 {
       return Ok(Vec::new());
@@ -1868,14 +1882,14 @@ impl Engine {
     gpu.write(&id_buf, &bits);
 
     let last_slot = prefill - 1;
-    let vocab = self.cfg.vocab_size;
+    let vocab = self.geom.vocab_size;
     let mut pre_groups = Groups::new();
     let mut step_groups = Groups::new();
     let mut out = Vec::with_capacity(limit);
     let push_batch = |out: &mut Vec<u32>, vals: &[f32]| -> bool {
       for &val in vals {
         let id = val.to_bits();
-        if self.cfg.is_stop(id) {
+        if self.family.is_stop(id) {
           return true;
         }
         out.push(id);
@@ -1959,7 +1973,7 @@ impl Engine {
           Some(b) if b.rows >= (last_slot - reuse).max(1) && b.cols >= prefill + limit => b,
           _ => {
             reuse = 0;
-            lm.buffers(gpu, prefill.max(1), cols, &self.rope)
+            lm.buffers(gpu, prefill.max(1), cols, self.rope())
           }
         };
         let prefill_rows = last_slot - reuse;
@@ -1991,7 +2005,7 @@ impl Engine {
       }
       // Gated DeltaNet keeps recurrent state, not an append-only KV cache: no prefix reuse.
       OnGpu::Qwen35(lm) => {
-        let bufs = lm.buffers(gpu, prefill.max(1), cols, &self.rope);
+        let bufs = lm.buffers(gpu, prefill.max(1), cols, self.rope());
         decode(
           &|pass| {
             lm.record_embed(pass, &bufs, (&id_buf, 0), last_slot, 0);
@@ -2009,7 +2023,7 @@ impl Engine {
         let cached = self.prefix_state().gpu_gemma3.take();
         let bufs = match cached {
           Some(b) if b.rows >= prefill.max(1) && b.cols >= cols => b,
-          _ => lm.buffers(gpu, prefill.max(1), cols, &self.rope),
+          _ => lm.buffers(gpu, prefill.max(1), cols, self.rope()),
         };
         let out = decode(
           &|pass| {
@@ -2046,7 +2060,7 @@ impl Engine {
             pass.argmax(&bufs.logits, (&id_buf, slot + 1), vocab);
           })?;
           let next = got[slot + 1].to_bits();
-          if self.cfg.is_stop(next) {
+          if self.family.is_stop(next) {
             break;
           }
           tokens.push(next);
@@ -2072,10 +2086,10 @@ fn template_id(arch: Arch) -> &'static str {
 
 /// The model's identity in a [`prefix::PrefixKey`]: the family and the geometry that shapes its
 /// KV, so a differently sized model never shares a prefix.
-fn model_id(cfg: &Config) -> String {
+fn model_id(geom: &ModelGeom, arch: Arch) -> String {
   format!(
-    "wavo-translate/{:?}/{}L/{}H/{}KV/{}D/{}V",
-    cfg.arch, cfg.layers, cfg.heads, cfg.kv_heads, cfg.head_dim, cfg.vocab_size
+    "wavo-translate/{arch:?}/{}L/{}H/{}KV/{}D/{}V",
+    geom.layers, geom.heads, geom.kv_heads, geom.head_dim, geom.vocab_size
   )
 }
 
@@ -2106,36 +2120,23 @@ fn estimate_src_tokens(text: &str) -> usize {
 }
 
 /// Max concurrent dense decode lanes for a batched translation.
-fn dense_batch_lanes(cfg: &Config, prompts: usize) -> usize {
-  let max = if cfg.hidden >= 2560 { 4 } else { 8 };
+fn dense_batch_lanes(geom: &ModelGeom, prompts: usize) -> usize {
+  let max = if geom.hidden >= 2560 { 4 } else { 8 };
   prompts.min(max).max(1)
 }
 
-fn repeat_loop_trim(out: &[u32], min_p: usize, max_p: usize, times: usize) -> Option<usize> {
-  for p in min_p..=max_p {
-    let need = p * times;
-    if out.len() < need {
-      continue;
-    }
-    let tail = &out[out.len() - need..];
-    if (1..times).all(|t| tail[t * p..(t + 1) * p] == tail[0..p]) {
-      return Some(out.len() - (times - 1) * p);
-    }
-  }
-  None
-}
-
 fn prefix_key_for(
-  cfg: &Config,
+  geom: &ModelGeom,
+  arch: Arch,
   device: &Device,
   source_lang: Option<&str>,
   target_lang: &str,
   client_scope: &str,
 ) -> prefix::PrefixKey {
   prefix::PrefixKey {
-    model_id: model_id(cfg),
+    model_id: model_id(geom, arch),
     adapter_digest: None, // `Engine` holds no adapter.
-    template_id: template_id(cfg.arch).into(),
+    template_id: template_id(arch).into(),
     source_lang: source_lang.map(str::to_owned),
     target_lang: target_lang.to_owned(),
     backend: format!("{:?}", device.api),

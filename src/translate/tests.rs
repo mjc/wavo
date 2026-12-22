@@ -85,12 +85,27 @@ fn load_riva(over: &[(&'static str, crate::gguf::TestValue)]) -> Result<Config> 
 fn llama_config_loads_and_rejects_bad_metadata() {
   use crate::gguf::TestValue::{ArrI32, Str, U32};
   let cfg = load_riva(&[]).unwrap();
-  assert_eq!(cfg.arch, Arch::Llama);
-  let shape = (cfg.layers, cfg.hidden, cfg.ffn, cfg.heads, cfg.kv_heads, cfg.head_dim);
+  assert_eq!(cfg.arch(), Arch::Llama);
+  let shape = (
+    cfg.geom.layers,
+    cfg.geom.hidden,
+    cfg.geom.ffn,
+    cfg.geom.heads,
+    cfg.geom.kv_heads,
+    cfg.geom.head_dim,
+  );
   assert_eq!(shape, (2, 64, 128, 4, 2, 16));
-  assert_eq!((cfg.bos, cfg.eos), (Some(0), 1));
-  assert_eq!(cfg.special_below, 2);
-  assert_eq!(cfg.rope_dim, 16);
+  match &cfg.family {
+    FamilyConfig::Dense(d) => match &d.tokens {
+      DenseTokens::Llama { bos, eos, special_below } => {
+        assert_eq!((*bos, *eos), (0, 1));
+        assert_eq!(*special_below, 2);
+      }
+      other => panic!("expected Llama tokens, got {other:?}"),
+    },
+    other => panic!("expected Dense family, got {other:?}"),
+  }
+  assert_eq!(cfg.geom.rope_dim, 16);
 
   assert!(load_riva(&[("tokenizer.ggml.pre", Str("qwen2"))]).is_err());
   assert!(load_riva(&[("llama.attention.head_count", U32(3))]).is_err());
@@ -101,30 +116,34 @@ fn llama_config_loads_and_rejects_bad_metadata() {
 }
 
 fn test_config(arch: Arch, layers: usize, kv_heads: usize) -> Config {
+  let tokens = match arch {
+    Arch::HunyuanDense => DenseTokens::Hunyuan {
+      bos: 0,
+      user: 1,
+      assistant: 2,
+      eot: None,
+      end_of_sentence: None,
+      eos: 0,
+    },
+    Arch::Qwen3 => DenseTokens::Qwen3 { im_start: 1, im_end: 2, eot: None, think: None, eos: 0 },
+    Arch::Llama => DenseTokens::Llama { bos: 0, eos: 1, special_below: 0 },
+    other => panic!("test_config supports dense families only, got {other:?}"),
+  };
   Config {
-    arch,
-    layers,
-    hidden: 64,
-    ffn: 128,
-    heads: 4,
-    kv_heads,
-    head_dim: 16,
-    rope_dim: 16,
-    max_pos: 2048,
-    vocab_size: 1024,
-    rms_eps: 1e-6,
-    rope_theta: 10_000.0,
-    bos: None,
-    eos: 0,
-    user: 1,
-    assistant: 2,
-    eot: None,
-    end_of_sentence: None,
-    think_start: None,
-    think_end: None,
-    special_from: 0,
-    special_below: 0,
-    family: FamilyConfig::Dense,
+    geom: ModelGeom {
+      layers,
+      hidden: 64,
+      ffn: 128,
+      heads: 4,
+      kv_heads,
+      head_dim: 16,
+      rope_dim: 16,
+      max_pos: 2048,
+      vocab_size: 1024,
+      rms_eps: 1e-6,
+      rope_theta: 10_000.0,
+    },
+    family: FamilyConfig::Dense(DenseConfig { tokens, special_from: 0 }),
   }
 }
 
@@ -142,7 +161,7 @@ fn test_device(api: crate::gpu::Api) -> Device {
 fn prefix_key_fills_every_shared_field() {
   let cfg = test_config(Arch::Qwen3, 28, 8);
   let cpu = test_device(crate::gpu::Api::Cpu);
-  let key = prefix_key_for(&cfg, &cpu, Some("ru"), "en", "client-a");
+  let key = prefix_key_for(&cfg.geom, cfg.arch(), &cpu, Some("ru"), "en", "client-a");
 
   assert_eq!(key.source_lang.as_deref(), Some("ru"));
   assert_eq!(key.target_lang, "en");
@@ -151,21 +170,21 @@ fn prefix_key_fills_every_shared_field() {
   assert_eq!(key.precision, "f16");
   assert_eq!(key.backend, "Cpu");
   assert_eq!(key.template_id, "qwen3-chat");
-  assert_eq!(key.model_id, model_id(&cfg));
+  assert_eq!(key.model_id, model_id(&cfg.geom, cfg.arch()));
   assert!(key.model_id.contains("Qwen3"));
   assert!(key.model_id.contains("28L"));
 
   // Same model and device give the same identity; each shared dimension changes it.
-  assert_eq!(key, prefix_key_for(&cfg, &cpu, Some("ru"), "en", "client-a"));
-  assert_ne!(key, prefix_key_for(&cfg, &cpu, Some("ru"), "en", "client-b"));
-  assert_ne!(key, prefix_key_for(&cfg, &cpu, Some("ru"), "de", "client-a"));
-  assert_ne!(key, prefix_key_for(&cfg, &cpu, None, "en", "client-a"));
+  assert_eq!(key, prefix_key_for(&cfg.geom, cfg.arch(), &cpu, Some("ru"), "en", "client-a"));
+  assert_ne!(key, prefix_key_for(&cfg.geom, cfg.arch(), &cpu, Some("ru"), "en", "client-b"));
+  assert_ne!(key, prefix_key_for(&cfg.geom, cfg.arch(), &cpu, Some("ru"), "de", "client-a"));
+  assert_ne!(key, prefix_key_for(&cfg.geom, cfg.arch(), &cpu, None, "en", "client-a"));
   let vulkan = test_device(crate::gpu::Api::Vulkan);
-  assert_ne!(key, prefix_key_for(&cfg, &vulkan, Some("ru"), "en", "client-a"));
+  assert_ne!(key, prefix_key_for(&cfg.geom, cfg.arch(), &vulkan, Some("ru"), "en", "client-a"));
   let wider = test_config(Arch::Qwen3, 36, 8);
-  assert_ne!(key, prefix_key_for(&wider, &cpu, Some("ru"), "en", "client-a"));
+  assert_ne!(key, prefix_key_for(&wider.geom, wider.arch(), &cpu, Some("ru"), "en", "client-a"));
   let other = test_config(Arch::HunyuanDense, 28, 8);
-  assert_ne!(key, prefix_key_for(&other, &cpu, Some("ru"), "en", "client-a"));
+  assert_ne!(key, prefix_key_for(&other.geom, other.arch(), &cpu, Some("ru"), "en", "client-a"));
 }
 
 #[test]
@@ -191,15 +210,15 @@ fn cue_max_new_scales_and_clamps() {
 #[test]
 fn dense_batch_lanes_bounds_by_hidden_size() {
   let mut big = test_config(Arch::Qwen3, 1, 1);
-  big.hidden = 2560;
-  assert_eq!(dense_batch_lanes(&big, 8), 4);
-  assert_eq!(dense_batch_lanes(&big, 2), 2);
+  big.geom.hidden = 2560;
+  assert_eq!(dense_batch_lanes(&big.geom, 8), 4);
+  assert_eq!(dense_batch_lanes(&big.geom, 2), 2);
 
   let mut small = test_config(Arch::HunyuanDense, 1, 1);
-  small.hidden = 2048;
-  assert_eq!(dense_batch_lanes(&small, 8), 8);
-  assert_eq!(dense_batch_lanes(&small, 16), 8);
-  assert_eq!(dense_batch_lanes(&small, 3), 3);
+  small.geom.hidden = 2048;
+  assert_eq!(dense_batch_lanes(&small.geom, 8), 8);
+  assert_eq!(dense_batch_lanes(&small.geom, 16), 8);
+  assert_eq!(dense_batch_lanes(&small.geom, 3), 3);
 }
 
 #[test]

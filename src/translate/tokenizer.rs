@@ -2,37 +2,22 @@
 
 use super::*;
 
-/// The BPE tokenizer flavors the dense families share (`HunyuanTokenizer`); the Gemma families
-/// have their own tokenizers.
+/// The BPE tokenizer flavors shared by `HunyuanTokenizer`; the Gemma families have their own
+/// tokenizers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum DenseArch {
-  HunyuanDense,
+pub(super) enum DenseTokFlavor {
+  Hunyuan,
   Qwen3,
   Qwen35,
-  Llama,
-}
-
-impl DenseArch {
-  /// The dense flavor of `arch`, or `None` for the Gemma families.
-  fn of(arch: Arch) -> Option<Self> {
-    match arch {
-      Arch::HunyuanDense => Some(Self::HunyuanDense),
-      Arch::Qwen3 => Some(Self::Qwen3),
-      Arch::Qwen35 => Some(Self::Qwen35),
-      Arch::Llama => Some(Self::Llama),
-      Arch::Gemma3 | Arch::Gemma4 => None,
-    }
-  }
+  Tekken { bos: u32, eos: u32 },
 }
 
 pub(super) struct HunyuanTokenizer {
   tok: Tokenizer,
   merges: Merges,
-  arch: DenseArch,
+  flavor: DenseTokFlavor,
   special_from: u32,
   special_below: u32,
-  /// Control-token text the chat template emits, longest first, with its id (Tekken).
-  special_marks: Vec<(&'static str, u32)>,
 }
 
 /// The prompt tokenizer of a loaded model: BPE for the dense families, SentencePiece unigram
@@ -44,37 +29,35 @@ pub(super) enum Tok {
 }
 
 impl Tok {
-  pub(super) fn load(
-    g: &Gguf,
-    arch: Arch,
-    special_from: u32,
-    special_below: u32,
-    bos: Option<u32>,
-    eos: u32,
-  ) -> Result<Self> {
-    match arch {
-      Arch::Gemma3 => Ok(Tok::Gemma3(gemma3::Tokenizer::load(g)?)),
-      Arch::Gemma4 => Ok(Tok::Gemma4(Box::new(gemma4::Tokenizer::load(g)?))),
-      _ => {
-        let dense = DenseArch::of(arch).expect("non-Gemma architectures use the dense tokenizer");
-        Ok(Tok::Dense(HunyuanTokenizer::load(g, dense, special_from, special_below, bos, eos)?))
+  pub(super) fn load(g: &Gguf, family: &FamilyConfig) -> Result<Self> {
+    match family {
+      FamilyConfig::Gemma3(_) => Ok(Tok::Gemma3(gemma3::Tokenizer::load(g)?)),
+      FamilyConfig::Gemma4(_) => Ok(Tok::Gemma4(Box::new(gemma4::Tokenizer::load(g)?))),
+      FamilyConfig::Qwen35(q) => {
+        Ok(Tok::Dense(HunyuanTokenizer::load(g, DenseTokFlavor::Qwen35, q.special_from, 0)?))
+      }
+      FamilyConfig::Dense(d) => {
+        let (flavor, special_below) = match d.tokens {
+          DenseTokens::Hunyuan { .. } => (DenseTokFlavor::Hunyuan, 0),
+          DenseTokens::Qwen3 { .. } => (DenseTokFlavor::Qwen3, 0),
+          DenseTokens::Llama { bos, eos, special_below } => {
+            (DenseTokFlavor::Tekken { bos, eos }, special_below)
+          }
+        };
+        Ok(Tok::Dense(HunyuanTokenizer::load(g, flavor, d.special_from, special_below)?))
       }
     }
   }
 
-  pub(super) fn encode(&self, text: &str) -> Vec<u32> {
-    match self {
-      Tok::Dense(t) => t.encode(text),
-      Tok::Gemma3(t) => t.encode(text),
-      Tok::Gemma4(t) => t.encode(text),
-    }
-  }
-
-  pub(super) fn decode(&self, ids: &[u32]) -> String {
-    match self {
-      Tok::Dense(t) => t.decode(ids),
-      Tok::Gemma3(t) => t.decode(ids),
-      Tok::Gemma4(t) => t.decode(ids),
+  /// Pairs this tokenizer with the `FamilyConfig` it was loaded for so prompt encoding matches
+  /// exhaustively without `unreachable!()` arms.
+  pub(super) fn into_family(self, family: FamilyConfig) -> Result<FamilyTok> {
+    match (family, self) {
+      (FamilyConfig::Dense(d), Tok::Dense(t)) => Ok(FamilyTok::Dense(d, t)),
+      (FamilyConfig::Qwen35(q), Tok::Dense(t)) => Ok(FamilyTok::Qwen35(q, t)),
+      (FamilyConfig::Gemma3(m), Tok::Gemma3(t)) => Ok(FamilyTok::Gemma3(m, t)),
+      (FamilyConfig::Gemma4(m), Tok::Gemma4(t)) => Ok(FamilyTok::Gemma4(m, t)),
+      _ => bail!("tokenizer does not match model family"),
     }
   }
 }
@@ -82,55 +65,45 @@ impl Tok {
 impl HunyuanTokenizer {
   pub(super) fn load(
     g: &Gguf,
-    arch: DenseArch,
+    flavor: DenseTokFlavor,
     special_from: u32,
     special_below: u32,
-    bos: Option<u32>,
-    eos: u32,
   ) -> Result<Self> {
     let tokens = g.array::<&str>("tokenizer.ggml.tokens")?;
     let merges_raw = g.array::<&str>("tokenizer.ggml.merges")?;
     let tok = Tokenizer::from_tokens(&tokens)?;
-    let merges = match arch {
-      DenseArch::HunyuanDense => Merges::from_raw_partial(&tokens, &merges_raw)?,
-      DenseArch::Qwen3 | DenseArch::Qwen35 | DenseArch::Llama => {
+    let merges = match flavor {
+      DenseTokFlavor::Hunyuan => Merges::from_raw_partial(&tokens, &merges_raw)?,
+      DenseTokFlavor::Qwen3 | DenseTokFlavor::Qwen35 | DenseTokFlavor::Tekken { .. } => {
         Merges::from_raw(&tokens, &merges_raw)?
       }
     };
-    // The turn tags the chat template writes are the control tokens bos and eos.
-    let mut special_marks: Vec<(&'static str, u32)> = match arch {
-      DenseArch::Llama => vec![("<s>", bos.unwrap_or(eos)), ("</s>", eos)],
-      _ => Vec::new(),
-    };
-    special_marks.sort_by_key(|(m, _)| std::cmp::Reverse(m.len()));
-    Ok(Self { tok, merges, arch, special_from, special_below, special_marks })
+    Ok(Self { tok, merges, flavor, special_from, special_below })
   }
 
   pub(super) fn encode(&self, text: &str) -> Vec<u32> {
-    match self.arch {
-      DenseArch::HunyuanDense => {
+    match self.flavor {
+      DenseTokFlavor::Hunyuan => {
         let mut out = Vec::new();
         for piece in hunyuan_pieces(text) {
           self.merges.encode_piece(piece, &mut out);
         }
         out
       }
-      DenseArch::Qwen3 => self.merges.encode(text),
-      DenseArch::Qwen35 => {
+      DenseTokFlavor::Qwen3 => self.merges.encode(text),
+      DenseTokFlavor::Qwen35 => {
         let mut out = Vec::new();
         for piece in qwen35::qwen35_pieces(text) {
           self.merges.encode_piece(piece, &mut out);
         }
         out
       }
-      DenseArch::Llama => {
+      DenseTokFlavor::Tekken { bos, eos } => {
+        let marks = [("</s>", eos), ("<s>", bos)];
         let mut out = Vec::new();
         let mut rest = text;
-        while let Some((at, mark, id)) = self
-          .special_marks
-          .iter()
-          .filter_map(|&(m, id)| rest.find(m).map(|at| (at, m, id)))
-          .min_by_key(|&(at, _, _)| at)
+        while let Some((at, mark, id)) =
+          marks.iter().filter_map(|&(m, id)| rest.find(m).map(|at| (at, m, id))).min_by_key(|x| x.0)
         {
           self.encode_tekken(&rest[..at], &mut out);
           out.push(id);
