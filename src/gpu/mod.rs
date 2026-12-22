@@ -442,9 +442,10 @@ struct Cohere {
 /// `gemma4.wgsl`.
 struct Gemma4 {
   gelu_mul: Pipeline,
-  add: Pipeline,
   ple: Pipeline,
   softcap: Pipeline,
+  rms_add_scale: Pipeline,
+  pack: Pipeline,
   attend: Pipeline,
 }
 
@@ -2255,10 +2256,11 @@ impl Gpu {
       let k = |entry: &str| pipeline(&self.device, &m, entry, &[]);
       Gemma4 {
         gelu_mul: k("g4_gelu_mul"),
-        add: k("g4_add"),
         ple: k("g4_ple"),
         softcap: k("g4_softcap"),
-        attend: k("g4_attend"),
+        rms_add_scale: k("g4_rms_add_scale"),
+        pack: k("g4_pack"),
+        attend: k("g4_attend_rows"),
       }
     })
   }
@@ -4244,14 +4246,6 @@ impl<'a> Pass<'a> {
     self.run(&self.gpu.gemma4().gelu_mul, &[a, b, o], &p, [n.div_ceil(256), rows, 1]);
   }
 
-  /// `o = a + b` over `n` floats.
-  pub(crate) fn g4_add(&mut self, a: &Buffer, b: &Buffer, o: &Buffer, n: usize) {
-    let p = [n as u32, 0, 0, 0, 0, 0, 0, 0];
-    let groups = n.div_ceil(256);
-    let size = [groups.min(65535), groups.div_ceil(65535), 1];
-    self.run(&self.gpu.gemma4().add, &[a, b, o], &p, size);
-  }
-
   /// `o = (ctx + tok · tok_scale) · scale` over `n` floats.
   pub(crate) fn g4_ple(
     &mut self,
@@ -4268,13 +4262,41 @@ impl<'a> Pass<'a> {
   }
 
   /// `o = cap · tanh((a + zero) / cap)` over `n` floats: the final logit softcap.
+  #[allow(dead_code)]
   pub(crate) fn g4_softcap(&mut self, a: &Buffer, zero: &Buffer, o: &Buffer, n: usize, cap: f32) {
     let p = [n as u32, cap.to_bits(), 0, 0, 0, 0, 0, 0];
     self.run(&self.gpu.gemma4().softcap, &[a, zero, o], &p, [n.div_ceil(256), 1, 1]);
   }
 
-  /// Causal attention of one query row `row` over plain F32 caches `k` and `v` of `cols`
-  /// positions, `window` keys at most (0: all), one head per workgroup.
+  /// `dst = (x + scale · rms_norm(out, n))` over `rows` rows of `cols` floats, the residual add
+  /// after a post-norm with an optional output scale.
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn g4_rms_add_scale(
+    &mut self,
+    out: &Buffer,
+    n: &Channels,
+    x: &Buffer,
+    dst: &Buffer,
+    rows: usize,
+    cols: usize,
+    eps: f32,
+    scale: f32,
+  ) {
+    let p = [cols as u32, rows as u32, scale.to_bits(), eps.to_bits(), 0, 0, 0, 0];
+    self.run(&self.gpu.gemma4().rms_add_scale, &[out, &n.w, x, dst], &p, [rows, 1, 1]);
+  }
+
+  /// Packs `rows` f32 rows of `src` (`len` floats each) as F16 pairs into `dst` from row `at`:
+  /// the packed K/V cache, two halves per word.
+  pub(crate) fn g4_pack(&mut self, src: &Buffer, dst: &Buffer, len: usize, rows: usize, at: usize) {
+    let pairs = len / 2;
+    let p = [pairs as u32, len as u32, at as u32, 0, 0, 0, 0, 0];
+    self.run(&self.gpu.gemma4().pack, &[src, dst], &p, [pairs.div_ceil(256), rows, 1]);
+  }
+
+  /// Causal attention of `rows` query rows over the F16-packed caches `k` and `v` of `cols`
+  /// positions, `window` keys at most (0: all), one workgroup per (head, row); row `r` sits at
+  /// position `pos + r`.
   #[allow(clippy::too_many_arguments)]
   pub(crate) fn g4_attend(
     &mut self,
@@ -4286,19 +4308,11 @@ impl<'a> Pass<'a> {
     cols: usize,
     pos: usize,
     window: usize,
-    row: usize,
+    rows: usize,
   ) {
-    let p = [
-      hd as u32,
-      heads as u32,
-      kv_heads as u32,
-      cols as u32,
-      pos as u32,
-      window as u32,
-      row as u32,
-      0,
-    ];
-    self.run(&self.gpu.gemma4().attend, &[q, k, v, o], &p, [heads, 1, 1]);
+    let p =
+      [hd as u32, heads as u32, kv_heads as u32, cols as u32, pos as u32, window as u32, 0, 0];
+    self.run(&self.gpu.gemma4().attend, &[q, k, v, o], &p, [heads, rows, 1]);
   }
 
   /// Interleaved rotary embedding in place over the first `heads` heads of `hd` of `rows` rows of

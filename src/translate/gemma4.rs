@@ -11,7 +11,7 @@ use crate::cpu::gemm::{Linear as CpuLinear, gemm as cpu_gemm, gemv as cpu_gemv, 
 use crate::cpu::ops::{head_norm as cpu_head_norm, rms_norm as cpu_rms_norm};
 use crate::error::{Result, bail};
 use crate::gguf::{Gguf, Tensor, Type};
-use crate::gpu::{Buffer, Channels, Epilogue, Gpu, Linear as GpuLinear, Pass};
+use crate::gpu::{Buffer, Channels, Epilogue, Gpu, Groups, Linear as GpuLinear, Pass};
 use crate::transformer::parallel;
 
 /// The GGUF architecture name this module reads.
@@ -985,8 +985,22 @@ pub(crate) struct GpuModel {
   ple_tok: Rows,
   ple_norm: Channels,
   rope_freqs: Vec<f32>,
+  /// Reusable KV caches, activations, bind groups and PLE scratch, grown on demand.
+  cache: std::sync::Mutex<Option<GpuCache>>,
 }
 
+/// The state one translation keeps between its prompt and its decode steps, and across calls
+/// while they fit: every cue otherwise reallocates 15 layers of KV cache and re-uploads the RoPE
+/// tables, and the bind groups cache saves rebinding each dispatch.
+pub(crate) struct GpuCache {
+  pub buffers: GpuBuffers,
+  pub pre_groups: Groups,
+  pub step_groups: Groups,
+  /// The per-layer token embedding rows of the token(s) being run, `rows * layers * ple_dim`.
+  pub ple: Vec<f32>,
+}
+
+#[derive(Clone)]
 pub(crate) struct GpuBuffers {
   rows: usize,
   cols: usize,
@@ -1007,9 +1021,7 @@ pub(crate) struct GpuBuffers {
   ple_gate: Buffer,
   ple_act: Buffer,
   pub logits: Buffer,
-  logits_raw: Buffer,
   zeros: Buffer,
-  zero_logits: Buffer,
   ones: Buffer,
   k_cache: Vec<Option<Buffer>>,
   v_cache: Vec<Option<Buffer>>,
@@ -1074,10 +1086,39 @@ impl GpuModel {
     let ple_norm_w = g.tensor("per_layer_proj_norm.weight", &[cfg.ple_dim])?.to_f32()?;
     let ple_norm = gpu.channels(&ple_norm_w, &vec![0.0; cfg.ple_dim])?;
     let rope_freqs = g.tensor("rope_freqs.weight", &[cfg.hd_full / 2])?.to_f32()?;
-    Ok(Self { cfg, layers, norm, embed, ple_model_proj, ple_tok, ple_norm, rope_freqs })
+    Ok(Self {
+      cfg,
+      layers,
+      norm,
+      embed,
+      ple_model_proj,
+      ple_tok,
+      ple_norm,
+      rope_freqs,
+      cache: std::sync::Mutex::new(None),
+    })
   }
 
-  pub fn buffers(&self, gpu: &Gpu, rows: usize, cols: usize) -> GpuBuffers {
+  pub fn cache(
+    &self,
+    gpu: &Gpu,
+    rows: usize,
+    cols: usize,
+  ) -> std::sync::MutexGuard<'_, Option<GpuCache>> {
+    let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+    let fits = guard.as_ref().is_some_and(|c| c.buffers.rows >= rows && c.buffers.cols >= cols);
+    if !fits {
+      *guard = Some(GpuCache {
+        buffers: self.alloc_buffers(gpu, rows, cols),
+        pre_groups: Groups::new(),
+        step_groups: Groups::new(),
+        ple: Vec::new(),
+      });
+    }
+    guard
+  }
+
+  fn alloc_buffers(&self, gpu: &Gpu, rows: usize, cols: usize) -> GpuBuffers {
     let c = &self.cfg;
     let (d, heads, kv_heads) = (c.d, c.heads, c.kv_heads);
     let total_ple = c.layers * c.ple_dim;
@@ -1090,7 +1131,8 @@ impl GpuModel {
         k_cache.push(None);
         v_cache.push(None);
       } else {
-        let n = cols * kv_heads * c.hd(i);
+        // K/V are cached as F16 pairs in one word each: half the words, half the bytes.
+        let n = cols * kv_heads * c.hd(i) / 2;
         k_cache.push(Some(gpu.buffer(n)));
         v_cache.push(Some(gpu.buffer(n)));
       }
@@ -1125,9 +1167,7 @@ impl GpuModel {
       ple_gate: gpu.buffer(rows * c.ple_dim),
       ple_act: gpu.buffer(rows * c.ple_dim),
       logits: gpu.buffer(c.vocab),
-      logits_raw: gpu.buffer(c.vocab),
       zeros,
-      zero_logits: gpu.buffer(c.vocab),
       ones,
       k_cache,
       v_cache,
@@ -1200,38 +1240,29 @@ impl GpuModel {
       p.head_norm(&b.v, (&b.ones, 0), rows, [kv, 0, c.kv_heads, hd], c.rms_eps, None);
       let kc = b.k_cache[li].as_ref().unwrap();
       let vc = b.v_cache[li].as_ref().unwrap();
-      p.copy_rows(&b.k, kc, &[(0, pos, rows)], kv);
-      p.copy_rows(&b.v, vc, &[(0, pos, rows)], kv);
+      p.g4_pack(&b.k, kc, kv, rows, pos);
+      p.g4_pack(&b.v, vc, kv, rows, pos);
     }
     let src = c.kv_source(li);
     let (kc, vc) = (b.k_cache[src].as_ref().unwrap(), b.v_cache[src].as_ref().unwrap());
     let window = if l.sliding { c.sliding_window } else { 0 };
-    for r in 0..rows {
-      p.g4_attend(&b.q, kc, vc, &b.att, [c.heads, c.kv_heads, hd], b.cols, pos + r, window, r);
-    }
+    p.g4_attend(&b.q, kc, vc, &b.att, [c.heads, c.kv_heads, hd], b.cols, pos, window, rows);
     Self::mm(p, &b.att, &l.o, &b.out, rows, Epilogue::Bias);
-    p.rms_norm(&b.out, &l.post_attn_norm, &b.y, None, rows, d, c.rms_eps);
-    p.g4_add(&b.y, &b.x, &b.scratch, rows * d);
-    p.copy_rows(&b.scratch, &b.x, &[(0, 0, rows)], d);
+    p.g4_rms_add_scale(&b.out, &l.post_attn_norm, &b.x, &b.scratch, rows, d, c.rms_eps, 1.0);
 
     let ffn = c.ffn[li];
-    p.rms_norm(&b.x, &l.ffn_norm, &b.y, None, rows, d, c.rms_eps);
+    p.rms_norm(&b.scratch, &l.ffn_norm, &b.y, None, rows, d, c.rms_eps);
     Self::mm(p, &b.y, &l.gate, &b.h, rows, Epilogue::Bias);
     Self::mm(p, &b.y, &l.up, &b.f, rows, Epilogue::Bias);
     p.g4_gelu_mul(&b.h, &b.f, &b.act, (rows, ffn), (ffn, 0));
     Self::mm(p, &b.act, &l.down, &b.out, rows, Epilogue::Bias);
-    p.rms_norm(&b.out, &l.post_ffw_norm, &b.y, None, rows, d, c.rms_eps);
-    p.g4_add(&b.y, &b.x, &b.scratch, rows * d);
-    p.copy_rows(&b.scratch, &b.x, &[(0, 0, rows)], d);
+    p.g4_rms_add_scale(&b.out, &l.post_ffw_norm, &b.scratch, &b.y, rows, d, c.rms_eps, 1.0);
 
-    Self::mm(p, &b.x, &l.inp_gate, &b.ple_gate, rows, Epilogue::Bias);
+    Self::mm(p, &b.y, &l.inp_gate, &b.ple_gate, rows, Epilogue::Bias);
     let total = c.layers * c.ple_dim;
     p.g4_gelu_mul(&b.ple_gate, &b.ple_ctx, &b.ple_act, (rows, c.ple_dim), (total, li * c.ple_dim));
     Self::mm(p, &b.ple_act, &l.proj, &b.out, rows, Epilogue::Bias);
-    p.rms_norm(&b.out, &l.post_norm, &b.y, None, rows, d, c.rms_eps);
-    p.g4_add(&b.y, &b.x, &b.scratch, rows * d);
-    p.copy_rows(&b.scratch, &b.x, &[(0, 0, rows)], d);
-    p.scale2(&b.x, &b.scratch, rows * d, l.out_scale, 0.0);
+    p.g4_rms_add_scale(&b.out, &l.post_norm, &b.y, &b.x, rows, d, c.rms_eps, l.out_scale);
   }
 
   /// Records the prompt rows `ids[i..i + rows]` at positions `pos..`, leaving the residual stream
@@ -1255,7 +1286,7 @@ impl GpuModel {
     });
   }
 
-  /// Records one token `ids[i]` at position `pos`, its logits (softcapped) into `b.logits`.
+  /// Records one token `ids[i]` at position `pos`, its logits into `b.logits`.
   pub fn record_step(&self, p: &mut Pass, b: &GpuBuffers, token: (&Buffer, usize), pos: usize) {
     let c = &self.cfg;
     p.embed(&self.embed, &b.zeros, &b.x, token, 0);
@@ -1265,12 +1296,8 @@ impl GpuModel {
       self.record_layer(p, b, li, 1, pos);
     }
     p.rms_norm(&b.x, &self.norm, &b.y, None, 1, c.d, c.rms_eps);
-    if c.softcap > 0.0 {
-      p.gemv(&b.y, &self.embed, &b.logits_raw, Epilogue::Bias, 0);
-      p.g4_softcap(&b.logits_raw, &b.zero_logits, &b.logits, c.vocab, c.softcap);
-    } else {
-      p.gemv(&b.y, &self.embed, &b.logits, Epilogue::Bias, 0);
-    }
+    // Greedy decode argmaxes the logits, and the softcap is strictly monotonic: skip it.
+    p.gemv(&b.y, &self.embed, &b.logits, Epilogue::Bias, 0);
   }
 }
 

@@ -1820,21 +1820,22 @@ impl Engine {
         )
       }
       OnGpu::Gemma4(lm) => {
-        let bufs = lm.buffers(gpu, prefill.max(1), cols);
-        let mut ple_buf = Vec::new();
+        let mut guard = lm.cache(gpu, prefill.max(1), cols);
+        let gemma4::GpuCache { buffers, pre_groups, step_groups, ple } = guard.as_mut().unwrap();
+        let bufs: &gemma4::GpuBuffers = buffers;
         let mut tokens = Vec::with_capacity(limit);
         if last_slot > 0 {
-          lm.fill_ple_tok(gpu, &bufs, &prompt[..last_slot], &mut ple_buf);
-          let _ = gpu.run(&mut pre_groups, &id_buf, &read_buf, 1, |pass| {
-            lm.record_rows(pass, &bufs, (&id_buf, 0), last_slot, 0);
+          lm.fill_ple_tok(gpu, bufs, &prompt[..last_slot], ple);
+          let _ = gpu.run(pre_groups, &id_buf, &read_buf, 1, |pass| {
+            lm.record_rows(pass, bufs, (&id_buf, 0), last_slot, 0);
           })?;
         }
         let mut cur = prompt[last_slot];
         for i in 0..limit {
           let slot = last_slot + i;
-          lm.fill_ple_tok(gpu, &bufs, &[cur], &mut ple_buf);
-          let got = gpu.run(&mut step_groups, &id_buf, &read_buf, slot + 2, |pass| {
-            lm.record_step(pass, &bufs, (&id_buf, slot), slot);
+          lm.fill_ple_tok(gpu, bufs, &[cur], ple);
+          let got = gpu.run(step_groups, &id_buf, &read_buf, slot + 2, |pass| {
+            lm.record_step(pass, bufs, (&id_buf, slot), slot);
             pass.argmax(&bufs.logits, (&id_buf, slot + 1), vocab);
           })?;
           let next = got[slot + 1].to_bits();
