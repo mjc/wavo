@@ -19,10 +19,7 @@ use wgpu::BindGroup;
 pub use wgpu::Buffer;
 
 use crate::error::{Error, Result, bail};
-use crate::gguf::{
-  Tensor, Type, q4_0_packed, q4_1_packed, q4k_dm_bytes, q4k_packed, q5_1_packed, q5_packed,
-  q5k_codes, q5k_scales, q6k_packed, q6k_scales,
-};
+use crate::gguf::{Tensor, Type};
 
 /// Pipeline order: F32, F16, Q8_0, Q5_0, Q4_0, Q4_1, Q5_1, Q4_K, Q6_K, Q5_K.
 const WEIGHT_TYPES: usize = 10;
@@ -583,23 +580,8 @@ impl Gpu {
       packed: armed_weights(),
     };
     match compiled {
-      CompiledFast::None | CompiledFast::Subgroup { .. } => {
-        let (relative, flash) = match compiled {
-          CompiledFast::Subgroup { relative, flash } => (relative, flash),
-          _ => (None, None),
-        };
-        let has_f16 = matches!(gpu.kernels.gemm, PortableGemm::F16 { .. });
-        if has_f16 || relative.is_some() || flash.is_some() {
-          let (f16_ok, rel, fl) = gpu.probe_non_coop(relative, flash);
-          if has_f16 && !f16_ok {
-            let (m, g) = Portable::compile_f32_gemm(&gpu.device, PortableTile::Rows64);
-            gpu.kernels.gemm_module = Some(m);
-            gpu.kernels.gemm = g;
-          }
-          gpu.fast.relative = rel.map(|k| (AttentionTier::Subgroup, k));
-          gpu.fast.attention = fl.map(|k| (AttentionTier::Subgroup, k));
-        }
-      }
+      CompiledFast::None => gpu.probe_non_coop_fast(None, None),
+      CompiledFast::Subgroup { relative, flash } => gpu.probe_non_coop_fast(relative, flash),
       CompiledFast::Coop { tier, fast, tensor, simd } => {
         if let Some(fast) = fast {
           gpu.fast = gpu.probe(tier, *fast);
@@ -741,6 +723,22 @@ impl Gpu {
       relative.filter(|_| Self::subgroup_aligned(rel)),
       flash.filter(|_| Self::subgroup_aligned(fl)),
     )
+  }
+
+  /// Keeps the non-cooperative F16 GEMM (falling back to the F32 one when it fails its probe)
+  /// and the subgroup attention kernels that pass theirs.
+  fn probe_non_coop_fast(&mut self, relative: Option<Pipeline>, flash: Option<Pipeline>) {
+    let has_f16 = matches!(self.kernels.gemm, PortableGemm::F16 { .. });
+    if has_f16 || relative.is_some() || flash.is_some() {
+      let (f16_ok, rel, fl) = self.probe_non_coop(relative, flash);
+      if has_f16 && !f16_ok {
+        let (m, g) = Portable::compile_f32_gemm(&self.device, PortableTile::Rows64);
+        self.kernels.gemm_module = Some(m);
+        self.kernels.gemm = g;
+      }
+      self.fast.relative = rel.map(|k| (AttentionTier::Subgroup, k));
+      self.fast.attention = fl.map(|k| (AttentionTier::Subgroup, k));
+    }
   }
 
   /// Whether the Metal GEMM in use (tensor or simdgroup) computes a small product right, over
@@ -1034,6 +1032,8 @@ impl Gpu {
           self.fill(n * bpr * d_b, rows * bpr * d_b)?,
           self.fill(n * bpr * s_b, rows * bpr * s_b)?,
         );
+        let (mut data, mut scale) =
+          ([0u8; formats::MAX_DATA_BYTES], [0u8; formats::MAX_SCALE_BYTES]);
         for (side, w) in [(0, a), (1, b)] {
           w.read(chunk, |off, piece| {
             let base_row = off / row_bytes;
@@ -1044,44 +1044,9 @@ impl Gpu {
               for (bi, blk) in row_data.chunks_exact(in_b).enumerate() {
                 let mut d_out = d_dst.slice(bi * d_b..(bi + 1) * d_b);
                 let mut s_out = s_dst.slice(bi * s_b..(bi + 1) * s_b);
-                match ty {
-                  Type::Q4_0 => {
-                    let q: &[u8; 18] = blk.try_into().unwrap();
-                    d_out.copy_from_slice(&q4_0_packed(q));
-                    s_out.copy_from_slice(&q[..2]);
-                  }
-                  Type::Q4_1 => {
-                    let q: &[u8; 20] = blk.try_into().unwrap();
-                    d_out.copy_from_slice(&q4_1_packed(q));
-                    s_out.copy_from_slice(&q[..4]);
-                  }
-                  Type::Q5_0 => {
-                    let q: &[u8; 22] = blk.try_into().unwrap();
-                    d_out.copy_from_slice(&q5_packed(q));
-                    s_out.copy_from_slice(&q[..2]);
-                  }
-                  Type::Q5_1 => {
-                    let q: &[u8; 24] = blk.try_into().unwrap();
-                    d_out.copy_from_slice(&q5_1_packed(q));
-                    s_out.copy_from_slice(&q[..4]);
-                  }
-                  Type::Q4_K => {
-                    let q: &[u8; 144] = blk.try_into().unwrap();
-                    d_out.copy_from_slice(&q4k_packed(q));
-                    s_out.copy_from_slice(&q4k_dm_bytes(q));
-                  }
-                  Type::Q5_K => {
-                    let q: &[u8; 176] = blk.try_into().unwrap();
-                    d_out.copy_from_slice(&q5k_codes(q));
-                    s_out.copy_from_slice(&q5k_scales(q));
-                  }
-                  Type::Q6_K => {
-                    let q: &[u8; 210] = blk.try_into().unwrap();
-                    d_out.copy_from_slice(&q6k_packed(q));
-                    s_out.copy_from_slice(&q6k_scales(q));
-                  }
-                  _ => unreachable!(),
-                }
+                (spec.pack)(blk, &mut data[..d_b], &mut scale[..s_b]);
+                d_out.copy_from_slice(&data[..d_b]);
+                s_out.copy_from_slice(&scale[..s_b]);
               }
             }
           })?;
@@ -1193,186 +1158,43 @@ impl Gpu {
         }
         LinearWeight::Q8_0 { data: self.filled(dv), scales: self.filled(sv) }
       }
-      Type::Q5_0 => {
-        // 24 bytes of codes per block, and the f16 scale. Pieces of 8192 blocks.
+      ty @ (Type::Q4_0
+      | Type::Q4_1
+      | Type::Q5_0
+      | Type::Q5_1
+      | Type::Q4_K
+      | Type::Q5_K
+      | Type::Q6_K) => {
+        let spec = formats::packed_spec(ty).expect("packed format spec");
+        let (elems, in_b, d_b, s_b) =
+          (spec.elems, spec.file_bytes, spec.data_bytes, spec.scale_bytes);
+        if elems == 256 && weights.iter().any(|w| !w.len().is_multiple_of(elems)) {
+          bail!("linear layer {k}→{rows}: {:?} needs a multiple of {elems} weights", spec.ty);
+        }
+        // One file block unpacks to one data block and one scale/metadata block.
+        let blocks = |rows: usize| rows * k / elems;
         let (mut dv, mut sv) = (
-          self.fill(n * k / 32 * 24 + tail * 24, rows * k / 32 * 24)?,
-          self.fill(n * k / 16 + tail * 2, rows * k / 16)?,
+          self.fill(blocks(n) * d_b + tail * d_b, blocks(rows) * d_b)?,
+          self.fill(blocks(n) * s_b + tail * s_b, blocks(rows) * s_b)?,
         );
+        let (mut data, mut scale) =
+          ([0u8; formats::MAX_DATA_BYTES], [0u8; formats::MAX_SCALE_BYTES]);
         let mut block = 0;
         for w in weights {
-          w.read(22 << 13, |i, piece| {
-            let blocks = piece.as_chunks::<22>().0;
-            let (a, b) = (block + i / 22, block + i / 22 + blocks.len());
-            let d = dv.slice(a * 24..b * 24).into_chunks::<24>().0;
-            d.write_iter(blocks.iter().map(q5_packed));
-            let s = sv.slice(a * 2..b * 2).into_chunks::<2>().0;
-            s.write_iter(blocks.iter().map(|q| [q[0], q[1]]));
+          w.read(in_b << 13, |i, piece| {
+            let first = block + i / in_b;
+            for (bi, blk) in piece.chunks_exact(in_b).enumerate() {
+              let dst = first + bi;
+              let mut d_out = dv.slice(dst * d_b..(dst + 1) * d_b);
+              let mut s_out = sv.slice(dst * s_b..(dst + 1) * s_b);
+              (spec.pack)(blk, &mut data[..d_b], &mut scale[..s_b]);
+              d_out.copy_from_slice(&data[..d_b]);
+              s_out.copy_from_slice(&scale[..s_b]);
+            }
           })?;
-          block += w.len() / 32;
+          block += w.len() / elems;
         }
-        LinearWeight::Quant {
-          kind: GemmWeight::Q5_0,
-          data: self.filled(dv),
-          scales: self.filled(sv),
-        }
-      }
-      Type::Q4_0 => {
-        // 16 bytes of nibbles per block, and the f16 scale. Pieces of 8192 blocks.
-        let (mut dv, mut sv) = (
-          self.fill(n * k / 32 * 16 + tail * 16, rows * k / 32 * 16)?,
-          self.fill(n * k / 16 + tail * 2, rows * k / 16)?,
-        );
-        let mut block = 0;
-        for w in weights {
-          w.read(18 << 13, |i, piece| {
-            let blocks = piece.as_chunks::<18>().0;
-            let (a, b) = (block + i / 18, block + i / 18 + blocks.len());
-            let d = dv.slice(a * 16..b * 16).into_chunks::<16>().0;
-            d.write_iter(blocks.iter().map(q4_0_packed));
-            let s = sv.slice(a * 2..b * 2).into_chunks::<2>().0;
-            s.write_iter(blocks.iter().map(|q| [q[0], q[1]]));
-          })?;
-          block += w.len() / 32;
-        }
-        LinearWeight::Quant {
-          kind: GemmWeight::Q4_0,
-          data: self.filled(dv),
-          scales: self.filled(sv),
-        }
-      }
-      Type::Q4_1 => {
-        // 16 bytes of nibbles per block, and the f16 scale beside the f16 minimum.
-        let (mut dv, mut sv) = (
-          self.fill(n * k / 32 * 16 + tail * 16, rows * k / 32 * 16)?,
-          self.fill(n * k / 8 + tail * 4, rows * k / 8)?,
-        );
-        let mut block = 0;
-        for w in weights {
-          w.read(20 << 13, |i, piece| {
-            let blocks = piece.as_chunks::<20>().0;
-            let (a, b) = (block + i / 20, block + i / 20 + blocks.len());
-            let d = dv.slice(a * 16..b * 16).into_chunks::<16>().0;
-            d.write_iter(blocks.iter().map(q4_1_packed));
-            let s = sv.slice(a * 4..b * 4).into_chunks::<4>().0;
-            s.write_iter(blocks.iter().map(|q| [q[0], q[1], q[2], q[3]]));
-          })?;
-          block += w.len() / 32;
-        }
-        LinearWeight::Quant {
-          kind: GemmWeight::Q4_1,
-          data: self.filled(dv),
-          scales: self.filled(sv),
-        }
-      }
-      Type::Q5_1 => {
-        // 24 bytes of codes per block, and the f16 scale beside the f16 minimum.
-        let (mut dv, mut sv) = (
-          self.fill(n * k / 32 * 24 + tail * 24, rows * k / 32 * 24)?,
-          self.fill(n * k / 8 + tail * 4, rows * k / 8)?,
-        );
-        let mut block = 0;
-        for w in weights {
-          w.read(24 << 13, |i, piece| {
-            let blocks = piece.as_chunks::<24>().0;
-            let (a, b) = (block + i / 24, block + i / 24 + blocks.len());
-            let d = dv.slice(a * 24..b * 24).into_chunks::<24>().0;
-            d.write_iter(blocks.iter().map(q5_1_packed));
-            let s = sv.slice(a * 4..b * 4).into_chunks::<4>().0;
-            s.write_iter(blocks.iter().map(|q| [q[0], q[1], q[2], q[3]]));
-          })?;
-          block += w.len() / 32;
-        }
-        LinearWeight::Quant {
-          kind: GemmWeight::Q5_1,
-          data: self.filled(dv),
-          scales: self.filled(sv),
-        }
-      }
-      Type::Q4_K => {
-        if weights.iter().any(|w| !w.len().is_multiple_of(256)) {
-          bail!("linear layer {k}→{rows}: Q4_K needs a multiple of 256 weights");
-        }
-        // 128 bytes of nibbles and 64 bytes of f32 group products per block of 256. Pieces of
-        // 8192 blocks.
-        let blocks = |rows: usize| rows * k / 256;
-        let (mut dv, mut sv) = (
-          self.fill(blocks(n) * 128, blocks(rows) * 128)?,
-          self.fill(blocks(n) * 64, blocks(rows) * 64)?,
-        );
-        let mut block = 0;
-        for w in weights {
-          w.read(144 << 13, |i, piece| {
-            let blocks = piece.as_chunks::<144>().0;
-            let (a, b) = (block + i / 144, block + i / 144 + blocks.len());
-            let d = dv.slice(a * 128..b * 128).into_chunks::<128>().0;
-            d.write_iter(blocks.iter().map(q4k_packed));
-            let s = sv.slice(a * 64..b * 64).into_chunks::<64>().0;
-            s.write_iter(blocks.iter().map(q4k_dm_bytes));
-          })?;
-          block += w.len() / 256;
-        }
-        LinearWeight::Quant {
-          kind: GemmWeight::Q4_K,
-          data: self.filled(dv),
-          scales: self.filled(sv),
-        }
-      }
-      Type::Q6_K => {
-        if weights.iter().any(|w| !w.len().is_multiple_of(256)) {
-          bail!("linear layer {k}→{rows}: Q6_K needs a multiple of 256 weights");
-        }
-        // 256 bytes of i8 codes and 20 bytes of scales per block of 256. Pieces of 8192 blocks.
-        let blocks = |rows: usize| rows * k / 256;
-        let (mut dv, mut sv) = (
-          self.fill(blocks(n) * 256, blocks(rows) * 256)?,
-          self.fill(blocks(n) * 20, blocks(rows) * 20)?,
-        );
-        let mut block = 0;
-        for w in weights {
-          w.read(210 << 13, |i, piece| {
-            let blocks = piece.as_chunks::<210>().0;
-            let (a, b) = (block + i / 210, block + i / 210 + blocks.len());
-            let d = dv.slice(a * 256..b * 256).into_chunks::<256>().0;
-            d.write_iter(blocks.iter().map(q6k_packed));
-            let s = sv.slice(a * 20..b * 20).into_chunks::<20>().0;
-            s.write_iter(blocks.iter().map(q6k_scales));
-          })?;
-          block += w.len() / 256;
-        }
-        LinearWeight::Quant {
-          kind: GemmWeight::Q6_K,
-          data: self.filled(dv),
-          scales: self.filled(sv),
-        }
-      }
-      Type::Q5_K => {
-        if weights.iter().any(|w| !w.len().is_multiple_of(256)) {
-          bail!("linear layer {k}→{rows}: Q5_K needs a multiple of 256 weights");
-        }
-        // 256 bytes of codes and 20 bytes of scales per block of 256. Pieces of 8192 blocks.
-        let blocks = |rows: usize| rows * k / 256;
-        let (mut dv, mut sv) = (
-          self.fill(blocks(n) * 256, blocks(rows) * 256)?,
-          self.fill(blocks(n) * 20, blocks(rows) * 20)?,
-        );
-        let mut block = 0;
-        for w in weights {
-          w.read(176 << 13, |i, piece| {
-            let blocks = piece.as_chunks::<176>().0;
-            let (a, b) = (block + i / 176, block + i / 176 + blocks.len());
-            let d = dv.slice(a * 256..b * 256).into_chunks::<256>().0;
-            d.write_iter(blocks.iter().map(q5k_codes));
-            let s = sv.slice(a * 20..b * 20).into_chunks::<20>().0;
-            s.write_iter(blocks.iter().map(q5k_scales));
-          })?;
-          block += w.len() / 256;
-        }
-        LinearWeight::Quant {
-          kind: GemmWeight::Q5_K,
-          data: self.filled(dv),
-          scales: self.filled(sv),
-        }
+        LinearWeight::Quant { kind: spec.gemm, data: self.filled(dv), scales: self.filled(sv) }
       }
       Type::BF16 => {
         // Stored as the high 16 bits of f32: widen to F32 once at load.
@@ -1380,6 +1202,7 @@ impl Gpu {
         let mut at = 0;
         for w in weights {
           let v = w.to_f32()?;
+          fits_f16 &= v.iter().all(|&x| f32_fits_f16(x));
           let bytes: &[u8] = bytemuck::cast_slice(&v);
           f.slice(at * 4..(at + v.len()) * 4).copy_from_slice(bytes);
           at += v.len();
@@ -1515,11 +1338,8 @@ impl Gpu {
 
   fn qwen35(&self) -> &Qwen35 {
     self.kernels.qwen35.get_or_init(|| {
-      let red = if self.device.features().contains(wgpu::Features::SUBGROUP) {
-        Reduction::Subgroup
-      } else {
-        Reduction::Portable
-      };
+      let sg = self.device.features().contains(wgpu::Features::SUBGROUP) && self.subgroups[0] >= 32;
+      let red = if sg { Reduction::Subgroup } else { Reduction::Portable };
       let m = module(&self.device, &shader::qwen35_source(red));
       let k = |entry: &str| pipeline(&self.device, &m, entry, &[]);
       Qwen35 {
@@ -1834,11 +1654,6 @@ pub const fn half(n: usize) -> usize {
   (n - 1) / 2 + 1
 }
 
-const COOP: wgpu::Features = wgpu::Features::SUBGROUP
-  .union(wgpu::Features::SUBGROUP_BARRIER)
-  .union(wgpu::Features::SHADER_F16)
-  .union(wgpu::Features::EXPERIMENTAL_COOPERATIVE_MATRIX);
-
 /// A Vulkan or Metal adapter, else DX12 (Windows without a Vulkan driver), which has no fast tier.
 /// `WGPU_BACKEND` (e.g. `dx12`) and wgpu's other `WGPU_*` variables override the choice, within
 /// these three: `Api` names no other.
@@ -1880,13 +1695,6 @@ enum CompiledFast {
     tensor: Option<TensorGemm>,
     simd: Option<ByWeight<Pipeline>>,
   },
-}
-
-/// Why an 8×8 adapter does not also run the Metal 4 tensor GEMM.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TensorSkip {
-  NoPassthroughShaders,
-  ChipTooOld,
 }
 
 /// Compiles `gemm_tensor.metal` from source; `None` if it fails.

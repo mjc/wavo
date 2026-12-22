@@ -2,6 +2,12 @@
 
 use super::*;
 
+/// Features the cooperative-matrix tiers need: subgroups, their barriers, F16, and the matrices.
+pub(super) const COOP: wgpu::Features = wgpu::Features::SUBGROUP
+  .union(wgpu::Features::SUBGROUP_BARRIER)
+  .union(wgpu::Features::SHADER_F16)
+  .union(wgpu::Features::EXPERIMENTAL_COOPERATIVE_MATRIX);
+
 /// PCI hardware vendor reported by `wgpu::AdapterInfo::vendor`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Vendor {
@@ -288,6 +294,13 @@ pub(super) enum KernelChoice {
   Matrix8(TensorSkip),
   Matrix16(Matrix16),
   Portable(PortableReason),
+}
+
+/// Why an 8×8 adapter does not also run the Metal 4 tensor GEMM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TensorSkip {
+  NoPassthroughShaders,
+  ChipTooOld,
 }
 
 impl KernelChoice {
