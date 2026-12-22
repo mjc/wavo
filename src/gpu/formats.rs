@@ -1,7 +1,6 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
 //! Declarative GPU weight-format table shared across upload packing and validation.
 
-use super::GemmWeight;
 use crate::gguf::{
   Type, q4_0_packed, q4_1_packed, q4k_dm_bytes, q4k_packed, q5_1_packed, q5_packed, q5k_codes,
   q5k_scales, q6k_packed, q6k_scales,
@@ -15,33 +14,6 @@ pub(super) const MAX_SCALE_BYTES: usize = 64;
 
 /// Unpacks one file block into its device data and scale/metadata bytes.
 pub(super) type PackBlock = fn(&[u8], &mut [u8], &mut [u8]);
-
-/// Quantized weight formats unpacked into separate device code and scale/metadata buffers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(non_camel_case_types)]
-pub(super) enum PackedWeight {
-  Q5_0,
-  Q4_0,
-  Q4_1,
-  Q5_1,
-  Q4_K,
-  Q6_K,
-  Q5_K,
-}
-
-impl PackedWeight {
-  pub(super) const fn gemm_weight(self) -> GemmWeight {
-    match self {
-      Self::Q5_0 => GemmWeight::Q5_0,
-      Self::Q4_0 => GemmWeight::Q4_0,
-      Self::Q4_1 => GemmWeight::Q4_1,
-      Self::Q5_1 => GemmWeight::Q5_1,
-      Self::Q4_K => GemmWeight::Q4_K,
-      Self::Q6_K => GemmWeight::Q6_K,
-      Self::Q5_K => GemmWeight::Q5_K,
-    }
-  }
-}
 
 /// Upload classification for a GGUF tensor type.
 #[derive(Clone, Copy, Debug)]
@@ -119,104 +91,135 @@ fn pack_q6_k(blk: &[u8], data: &mut [u8], scale: &mut [u8]) {
   scale.copy_from_slice(&q6k_scales(q));
 }
 
-const Q4_0: FormatSpec = FormatSpec {
-  ty: Type::Q4_0,
-  gemm: PackedWeight::Q4_0,
-  elems: 32,
-  file_bytes: 18,
-  data_bytes: 16,
-  scale_bytes: 2,
-  pack: pack_q4_0,
-};
+/// Declares each packed weight format once: its `WTYPE` index, `gemm_tensor.metal` entry point,
+/// GGUF type, file and device layout, and upload packing. It emits the weight enums and their
+/// lookup tables, the [`FormatSpec`] constants, [`PACKED_FORMATS`], [`classify`] and
+/// [`packed_spec`], so every list stays in one place.
+///
+/// `elems` and `file_bytes` come from [`Type::layout`].
+macro_rules! packed_formats {
+  ($($variant:ident = $id:literal, $gguf:ident, $entry:literal,
+      $data_bytes:literal, $scale_bytes:literal, $pack:path;)*) => {
+    /// Packed formats in the table, kept apart from [`GemmWeight::ALL`] so its length doesn't
+    /// depend on itself.
+    const PACKED_COUNT: usize = [$(stringify!($variant)),*].len();
 
-const Q4_1: FormatSpec = FormatSpec {
-  ty: Type::Q4_1,
-  gemm: PackedWeight::Q4_1,
-  elems: 32,
-  file_bytes: 20,
-  data_bytes: 16,
-  scale_bytes: 4,
-  pack: pack_q4_1,
-};
+    /// Weight storage types compiled into the GEMM kernels, matching `WTYPE` overrides.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[repr(u8)]
+    #[allow(non_camel_case_types)]
+    pub(super) enum GemmWeight {
+      F32 = 0,
+      F16 = 1,
+      Q8_0 = 2,
+      $($variant = $id,)*
+    }
 
-const Q5_0: FormatSpec = FormatSpec {
-  ty: Type::Q5_0,
-  gemm: PackedWeight::Q5_0,
-  elems: 32,
-  file_bytes: 22,
-  data_bytes: 24,
-  scale_bytes: 2,
-  pack: pack_q5_0,
-};
+    impl GemmWeight {
+      /// Every weight type, in `WTYPE` order.
+      pub(super) const ALL: [Self; 3 + PACKED_COUNT] =
+        [Self::F32, Self::F16, Self::Q8_0, $(Self::$variant,)*];
 
-const Q5_1: FormatSpec = FormatSpec {
-  ty: Type::Q5_1,
-  gemm: PackedWeight::Q5_1,
-  elems: 32,
-  file_bytes: 24,
-  data_bytes: 24,
-  scale_bytes: 4,
-  pack: pack_q5_1,
-};
+      pub(super) const fn wtype(self) -> f64 {
+        self as u8 as f64
+      }
 
-const Q4_K: FormatSpec = FormatSpec {
-  ty: Type::Q4_K,
-  gemm: PackedWeight::Q4_K,
-  elems: 256,
-  file_bytes: 144,
-  data_bytes: 128,
-  scale_bytes: 64,
-  pack: pack_q4_k,
-};
+      /// Entry point name in `gemm_f16.wgsl`; `None` for types it doesn't read.
+      pub(super) const fn f16_entry(self) -> Option<&'static str> {
+        match self {
+          Self::F32 => Some("gemm_w_f32"),
+          Self::F16 => Some("gemm_w_f16"),
+          Self::Q8_0 => Some("gemm_q8"),
+          _ => None,
+        }
+      }
 
-const Q5_K: FormatSpec = FormatSpec {
-  ty: Type::Q5_K,
-  gemm: PackedWeight::Q5_K,
-  elems: 256,
-  file_bytes: 176,
-  data_bytes: 256,
-  scale_bytes: 20,
-  pack: pack_q5_k,
-};
+      /// Entry point name in `gemm_tensor.metal`.
+      pub(super) const fn tensor_entry(self) -> &'static str {
+        match self {
+          Self::F32 => "gemm_f32",
+          Self::F16 => "gemm_f16",
+          Self::Q8_0 => "gemm_q8",
+          $(Self::$variant => $entry,)*
+        }
+      }
 
-const Q6_K: FormatSpec = FormatSpec {
-  ty: Type::Q6_K,
-  gemm: PackedWeight::Q6_K,
-  elems: 256,
-  file_bytes: 210,
-  data_bytes: 256,
-  scale_bytes: 20,
-  pack: pack_q6_k,
-};
+      /// The GGUF type this weight format comes from.
+      #[cfg(test)]
+      pub(super) const fn gguf_type(self) -> Type {
+        match self {
+          Self::F32 => Type::F32,
+          Self::F16 => Type::F16,
+          Self::Q8_0 => Type::Q8_0,
+          $(Self::$variant => Type::$gguf,)*
+        }
+      }
+    }
 
-/// Checked device layouts for all packed block/super-block formats uploaded by `Gpu`.
-#[cfg(test)]
-pub(super) const PACKED_FORMATS: [FormatSpec; 7] = [Q4_0, Q4_1, Q5_0, Q5_1, Q4_K, Q5_K, Q6_K];
+    /// Quantized weight formats unpacked into separate device code and scale/metadata buffers.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[allow(non_camel_case_types)]
+    pub(super) enum PackedWeight {
+      $($variant,)*
+    }
 
-/// Classifies a GGUF tensor type for upload, attaching its [`FormatSpec`] for packed formats.
-pub(super) const fn classify(ty: Type) -> WeightClass {
-  match ty {
-    Type::F32 => WeightClass::F32,
-    Type::F16 => WeightClass::F16,
-    Type::BF16 => WeightClass::BF16,
-    Type::Q8_0 => WeightClass::Q8_0,
-    Type::Q4_0 => WeightClass::Packed(Q4_0),
-    Type::Q4_1 => WeightClass::Packed(Q4_1),
-    Type::Q5_0 => WeightClass::Packed(Q5_0),
-    Type::Q5_1 => WeightClass::Packed(Q5_1),
-    Type::Q4_K => WeightClass::Packed(Q4_K),
-    Type::Q5_K => WeightClass::Packed(Q5_K),
-    Type::Q6_K => WeightClass::Packed(Q6_K),
-  }
+    impl PackedWeight {
+      pub(super) const fn gemm_weight(self) -> GemmWeight {
+        match self {
+          $(Self::$variant => GemmWeight::$variant,)*
+        }
+      }
+    }
+
+    $(
+      const $variant: FormatSpec = {
+        let layout = Type::$gguf.layout();
+        FormatSpec {
+          ty: Type::$gguf,
+          gemm: PackedWeight::$variant,
+          elems: layout.elems,
+          file_bytes: layout.bytes,
+          data_bytes: $data_bytes,
+          scale_bytes: $scale_bytes,
+          pack: $pack,
+        }
+      };
+    )*
+
+    /// Checked device layouts for all packed block/super-block formats uploaded by `Gpu`.
+    #[cfg(test)]
+    pub(super) const PACKED_FORMATS: [FormatSpec; PACKED_COUNT] = [$($variant),*];
+
+    /// Classifies a GGUF tensor type for upload, attaching its [`FormatSpec`] for packed formats.
+    pub(super) const fn classify(ty: Type) -> WeightClass {
+      match ty {
+        Type::F32 => WeightClass::F32,
+        Type::F16 => WeightClass::F16,
+        Type::BF16 => WeightClass::BF16,
+        Type::Q8_0 => WeightClass::Q8_0,
+        $(Type::$gguf => WeightClass::Packed($variant),)*
+      }
+    }
+
+    /// Layout description for a packed weight format, `None` for the formats stored as they are.
+    #[cfg(test)]
+    pub(super) const fn packed_spec(ty: Type) -> Option<FormatSpec> {
+      match classify(ty) {
+        WeightClass::Packed(spec) => Some(spec),
+        WeightClass::F32 | WeightClass::F16 | WeightClass::BF16 | WeightClass::Q8_0 => None,
+      }
+    }
+  };
 }
 
-/// Layout description for a packed weight format, `None` for the formats stored as they are.
-#[cfg(test)]
-pub(super) const fn packed_spec(ty: Type) -> Option<FormatSpec> {
-  match classify(ty) {
-    WeightClass::Packed(spec) => Some(spec),
-    WeightClass::F32 | WeightClass::F16 | WeightClass::BF16 | WeightClass::Q8_0 => None,
-  }
+packed_formats! {
+  Q5_0 = 3, Q5_0, "gemm_q5", 24, 2, pack_q5_0;
+  Q4_0 = 4, Q4_0, "gemm_q4", 16, 2, pack_q4_0;
+  Q4_1 = 5, Q4_1, "gemm_q4_1", 16, 4, pack_q4_1;
+  Q5_1 = 6, Q5_1, "gemm_q5_1", 24, 4, pack_q5_1;
+  Q4_K = 7, Q4_K, "gemm_q4_k", 128, 64, pack_q4_k;
+  Q6_K = 8, Q6_K, "gemm_q6_k", 256, 20, pack_q6_k;
+  Q5_K = 9, Q5_K, "gemm_q5_k", 256, 20, pack_q5_k;
 }
 
 #[cfg(test)]
@@ -242,6 +245,7 @@ mod tests {
           spec.scale_bytes
         )
       );
+      assert_eq!(spec.gemm_weight().gguf_type(), spec.ty);
       assert!(spec.elems.is_multiple_of(32));
       assert!(spec.file_bytes > 0 && spec.data_bytes > 0 && spec.scale_bytes > 0);
       assert!(!seen[spec.gemm_weight() as usize], "duplicate GemmWeight {:?}", spec.gemm_weight());

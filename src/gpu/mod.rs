@@ -22,8 +22,8 @@ pub use wgpu::Buffer;
 use crate::error::{Error, Result, bail};
 use crate::gguf::{Tensor, Type};
 
-/// Pipeline order: F32, F16, Q8_0, Q5_0, Q4_0, Q4_1, Q5_1, Q4_K, Q6_K, Q5_K.
-const WEIGHT_TYPES: usize = 10;
+/// One pipeline slot per [`GemmWeight`], in `WTYPE` order (see `formats::GemmWeight::ALL`).
+const WEIGHT_TYPES: usize = GemmWeight::ALL.len();
 
 type Pipeline = wgpu::ComputePipeline;
 
@@ -1662,7 +1662,19 @@ enum CompiledFast {
 
 /// Compiles `gemm_tensor.metal` from source; `None` if it fails.
 fn compile_tensor(device: &wgpu::Device) -> Option<TensorGemm> {
-  let (cast, gemm) = compile_msl(device, include_str!("gemm_tensor.metal"), true)?;
+  // One instantiation per weight type, generated from the registry.
+  let source = GemmWeight::ALL.iter().copied().fold(
+    include_str!("gemm_tensor.metal").to_owned(),
+    |mut source, w| {
+      source.push_str(&format!(
+        "template [[host_name(\"{}\")]] kernel void gemm<{}>(constant Params &, device half *, device const float *, device float *, device const char *, device const half *, uint3, ushort);\n",
+        w.tensor_entry(),
+        w as u8,
+      ));
+      source
+    },
+  );
+  let (cast, gemm) = compile_msl(device, &source, true)?;
   Some(TensorGemm { cast: cast?, gemm })
 }
 

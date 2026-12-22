@@ -2,6 +2,7 @@
 
 use std::sync::OnceLock;
 
+pub(super) use super::formats::GemmWeight;
 use super::pipelines::GemvCache;
 use super::shader::{self, FastStage, Reduction, WtStaging};
 use super::{Buffer, Linear, Pipeline, WEIGHT_TYPES, module, pipeline};
@@ -23,6 +24,16 @@ impl PortableTile {
       Self::Rows64 => (128, 64),
       Self::Rows32 => (128, 32),
       Self::Cpu => (64, 64),
+    }
+  }
+
+  /// Tile geometry for `w`: Q4_K stages half as many columns, so its kernels compile at 64
+  /// columns.
+  pub(super) const fn dims_for(self, w: GemmWeight) -> (u16, u16) {
+    let (cols, rows) = self.dims();
+    match (w, self) {
+      (GemmWeight::Q4_K, Self::Rows64 | Self::Rows32) => (64, rows),
+      _ => (cols, rows),
     }
   }
 }
@@ -92,12 +103,7 @@ impl PortableGemm {
         Some((pipe, bind, [cols, m.div_ceil(rows), 1], 6))
       }
       Self::F32 { pipes, tile } => {
-        let (tile_cols, rows) = tile.dims();
-        // Q4_K's pipeline is compiled at 64 columns.
-        let cols = match (ty, tile) {
-          (GemmWeight::Q4_K, PortableTile::Rows64 | PortableTile::Rows32) => 64,
-          _ => tile_cols,
-        };
+        let (cols, rows) = tile.dims_for(ty);
         Some((
           pipes.get(ty),
           &buffers[..],
@@ -261,10 +267,9 @@ impl Portable {
         ByWeight::new(|w| pipeline(device, &gemm_module, "gemm64", &[("WTYPE", w.wtype())]))
       }
       PortableTile::Rows64 | PortableTile::Rows32 => {
-        let (tile_cols, rows) = tile.dims();
         ByWeight::new(|w| {
-          // Q4_K stages half as many columns. One f16 quad per k-step is `cols * 8` entries.
-          let cols = if w == GemmWeight::Q4_K { 64 } else { tile_cols };
+          let (cols, rows) = tile.dims_for(w);
+          // One f16 quad per k-step is `cols * 8` entries.
           let constants = [
             ("WTYPE", w.wtype()),
             ("ROWS", f64::from(rows)),
@@ -408,68 +413,6 @@ impl MatrixSize {
     match self {
       Self::M8 => AttentionTier::Matrix8,
       Self::M16 => AttentionTier::Matrix16,
-    }
-  }
-}
-
-/// Weight storage types compiled into `gemm_fast.wgsl`, matching `WTYPE` overrides.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-#[allow(non_camel_case_types)]
-pub(super) enum GemmWeight {
-  F32 = 0,
-  F16 = 1,
-  Q8_0 = 2,
-  Q5_0 = 3,
-  Q4_0 = 4,
-  Q4_1 = 5,
-  Q5_1 = 6,
-  Q4_K = 7,
-  Q6_K = 8,
-  Q5_K = 9,
-}
-
-impl GemmWeight {
-  pub(super) const ALL: [Self; WEIGHT_TYPES] = [
-    Self::F32,
-    Self::F16,
-    Self::Q8_0,
-    Self::Q5_0,
-    Self::Q4_0,
-    Self::Q4_1,
-    Self::Q5_1,
-    Self::Q4_K,
-    Self::Q6_K,
-    Self::Q5_K,
-  ];
-
-  pub(super) const fn wtype(self) -> f64 {
-    self as u8 as f64
-  }
-
-  /// Entry point name in `gemm_f16.wgsl`; `None` for types it doesn't read.
-  pub(super) const fn f16_entry(self) -> Option<&'static str> {
-    match self {
-      Self::F32 => Some("gemm_w_f32"),
-      Self::F16 => Some("gemm_w_f16"),
-      Self::Q8_0 => Some("gemm_q8"),
-      _ => None,
-    }
-  }
-
-  /// Entry point name in `gemm_tensor.metal`.
-  pub(super) const fn tensor_entry(self) -> &'static str {
-    match self {
-      Self::F32 => "gemm_f32",
-      Self::F16 => "gemm_f16",
-      Self::Q8_0 => "gemm_q8",
-      Self::Q5_0 => "gemm_q5",
-      Self::Q4_0 => "gemm_q4",
-      Self::Q4_1 => "gemm_q4_1",
-      Self::Q5_1 => "gemm_q5_1",
-      Self::Q4_K => "gemm_q4_k",
-      Self::Q6_K => "gemm_q6_k",
-      Self::Q5_K => "gemm_q5_k",
     }
   }
 }
