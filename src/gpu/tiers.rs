@@ -38,18 +38,53 @@ pub(super) enum PortableGemm {
   /// `gemm.wgsl` (`gemm` or `gemm64`), all 5 bindings.
   F32 { pipes: ByWeight<Pipeline>, tile: PortableTile },
   /// `gemm_f16.wgsl` (64-column tiles, 4 bindings for F32/F16 and 5 for `Q8_0`), specialized for
-  /// 64- and 32-row tiles. `None` for weight types it doesn't read (the other quantized types).
-  F16 { rows64: ByWeight<Option<Pipeline>>, rows32: ByWeight<Option<Pipeline>> },
+  /// 64- and 32-row tiles.
+  F16 { rows64: F16GemmTile, rows32: F16GemmTile },
+}
+
+/// `gemm_f16.wgsl` pipelines for one tile geometry: one per weight type it reads.
+pub(super) struct F16GemmTile {
+  f32: Pipeline,
+  f16: Pipeline,
+  q8: Pipeline,
+}
+
+impl F16GemmTile {
+  /// The pipeline for `w`; `None` for weight types `gemm_f16.wgsl` doesn't read.
+  ///
+  /// Returns a [`F16GemmPipe`] rather than `Option<&Pipeline>` so `get(w).as_ref()` keeps the
+  /// pipeline's lifetime instead of borrowing a temporary.
+  pub(super) fn get(&self, w: GemmWeight) -> F16GemmPipe<'_> {
+    F16GemmPipe(match w {
+      GemmWeight::F32 => Some(&self.f32),
+      GemmWeight::F16 => Some(&self.f16),
+      GemmWeight::Q8_0 => Some(&self.q8),
+      _ => None,
+    })
+  }
+}
+
+/// A weight-typed lookup into an [`F16GemmTile`].
+pub(super) struct F16GemmPipe<'a>(Option<&'a Pipeline>);
+
+impl<'a> F16GemmPipe<'a> {
+  // Same name as `AsRef::as_ref` on purpose: `rows32.get(w)` is a temporary, and returning
+  // `&'a Pipeline` keeps the borrow on the tile instead of on that temporary.
+  #[allow(clippy::should_implement_trait)]
+  pub(super) fn as_ref(&self) -> Option<&'a Pipeline> {
+    self.0
+  }
 }
 
 impl PortableGemm {
-  /// Picks the portable GEMM pipeline, active buffer bindings, and dispatch grid for `l` × `m`.
+  /// Picks the portable GEMM pipeline, active buffer bindings, dispatch grid and immediate length
+  /// (in `u32` words) for `l` × `m`.
   pub(super) fn dispatch<'a>(
     &'a self,
     l: &Linear,
     m: usize,
     buffers: &'a [&'a Buffer; 5],
-  ) -> Option<(&'a Pipeline, &'a [&'a Buffer], [usize; 3])> {
+  ) -> Option<(&'a Pipeline, &'a [&'a Buffer], [usize; 3], usize)> {
     let ty = l.weight.kind();
     match self {
       Self::F16 { rows64, rows32 } => {
@@ -57,15 +92,15 @@ impl PortableGemm {
         let (m4, m8) = (m.div_ceil(32), m.div_ceil(64));
         // Prefer 32-row tiles when 64-row tiles leave too few workgroups or pad more rows.
         let use_32 = m8 * cols < 64 || (m <= 224 && m4 * 32 < m8 * 64);
-        let (pipe, rows) = if use_32 { (rows32.get(ty), 32) } else { (rows64.get(ty), 64) };
-        let pipe = pipe.as_ref()?;
+        let (tile, rows) = if use_32 { (rows32, 32) } else { (rows64, 64) };
+        let pipe = tile.get(ty).as_ref()?;
         // `gemm_w_f32` and `gemm_w_f16` bind 4 slots; `gemm_q8` binds all 5 (including scales).
         let bind = match ty {
           GemmWeight::Q8_0 => &buffers[..],
-          GemmWeight::F32 | GemmWeight::F16 => &buffers[..4],
-          _ => unreachable!("only F32, F16 and Q8_0 compile in gemm_f16.wgsl"),
+          _ => &buffers[..4],
         };
-        Some((pipe, bind, [cols, m.div_ceil(rows), 1]))
+        // `gemm_f16.wgsl`'s `Params` is 6 words (no `offset` or `src_k`).
+        Some((pipe, bind, [cols, m.div_ceil(rows), 1], 6))
       }
       Self::F32 { pipes, tile } => {
         let (tile_cols, rows) = tile.dims();
@@ -78,6 +113,7 @@ impl PortableGemm {
           pipes.get(ty),
           &buffers[..],
           [l.n.div_ceil(usize::from(cols)), m.div_ceil(usize::from(rows)), 1],
+          8,
         ))
       }
     }
@@ -205,14 +241,18 @@ impl Portable {
   pub(super) fn compile_f16_gemm(device: &wgpu::Device) -> Option<PortableGemm> {
     try_compile(device, || {
       let m = module(device, include_str!("gemm_f16.wgsl"));
-      PortableGemm::F16 {
-        rows64: ByWeight::new(|w| {
-          w.f16_entry().map(|e| pipeline(device, &m, e, &[("ROWS", 64.0)]))
-        }),
-        rows32: ByWeight::new(|w| {
-          w.f16_entry().map(|e| pipeline(device, &m, e, &[("ROWS", 32.0)]))
-        }),
-      }
+      let tile = |rows: u16| {
+        let compile = |w: GemmWeight| {
+          let entry = w.f16_entry().expect("gemm_f16 tile weights have an entry");
+          pipeline(device, &m, entry, &[("ROWS", f64::from(rows))])
+        };
+        F16GemmTile {
+          f32: compile(GemmWeight::F32),
+          f16: compile(GemmWeight::F16),
+          q8: compile(GemmWeight::Q8_0),
+        }
+      };
+      PortableGemm::F16 { rows64: tile(64), rows32: tile(32) }
     })
   }
 

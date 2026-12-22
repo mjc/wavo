@@ -170,14 +170,9 @@ impl<'a> Pass<'a> {
     } else if !l.fits_f16 {
       let (pipe, bind, grid) = gpu.kernels.dispatch_wide(&gpu.device, l, m, &buffers);
       self.run(pipe, bind, &params, grid);
-    } else if let Some((pipe, bind, grid)) = gpu.kernels.gemm.dispatch(l, m, &buffers) {
-      // `gemm_f16.wgsl` has a 24-byte `Params` struct (no `offset` or `src_k`).
-      let p = if matches!(gpu.kernels.gemm, PortableGemm::F16 { .. }) {
-        &params[..6]
-      } else {
-        &params[..]
-      };
-      self.run(pipe, bind, p, grid);
+    } else if let Some((pipe, bind, grid, params_len)) = gpu.kernels.gemm.dispatch(l, m, &buffers) {
+      // `gemm_f16.wgsl` reads fewer immediates than `gemm.wgsl`; `dispatch` reports how many.
+      self.run(pipe, bind, &params[..params_len], grid);
     } else {
       let (pipe, bind, grid) = gpu.kernels.dispatch_wide(&gpu.device, l, m, &buffers);
       self.run(pipe, bind, &params, grid);
@@ -374,7 +369,16 @@ impl<'a> Pass<'a> {
     for r0 in (0..m).step_by(8) {
       let take = 8.min(m - r0);
       let k = dec.gemvs.get(&self.gpu.device, op(BatchCap::for_rows(take)), l.weight.kind());
-      let params = [take as u32, out_n as u32, l.k as u32, mode, alpha, l.dual as u32, r0 as u32];
+      let params = [
+        take as u32,
+        out_n as u32,
+        l.k as u32,
+        mode,
+        alpha,
+        l.dual as u32,
+        r0 as u32,
+        l.src_k as u32,
+      ];
       self.run(k, buffers, &params, [gx, gy, 1]);
     }
   }
