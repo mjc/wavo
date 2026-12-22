@@ -6320,6 +6320,86 @@ mod tests {
   }
 
   #[test]
+  fn gemma3_kv_pack_and_attend_match_f32() {
+    let half = |x: f32| f16::from_f32(x).to_f32();
+    // 3 rows at position 297 (n = 300: two key parts), 8 Q heads over 4 K/V heads of 256 (the
+    // largest head, where one pair per lane leaves 2 groups), then 4 over 2 of 64 (8 groups);
+    // over the whole history and in a window of 8.
+    let (rows, pos, cols) = (3usize, 297usize, 320usize);
+    let n = pos + rows;
+    for (heads, kv_heads, hd) in [(8usize, 4usize, 256usize), (4, 2, 64)] {
+      let (q_dim, kv_dim, group) = (heads * hd, kv_heads * hd, heads / kv_heads);
+      let (q, k, v) = (
+        random(rows * q_dim, 31 + hd as u32),
+        random(n * kv_dim, 32 + hd as u32),
+        random(n * kv_dim, 33 + hd as u32),
+      );
+      let k16: Vec<f32> = k.iter().map(|x| half(*x)).collect();
+      let v16: Vec<f32> = v.iter().map(|x| half(*x)).collect();
+      let scale = 1.0 / (hd as f32).sqrt();
+      for window in [0usize, 8] {
+        let mut want = vec![0.0; rows * q_dim];
+        for r in 0..rows {
+          let keys = pos + r + 1;
+          let start = if window == 0 { 0 } else { keys.saturating_sub(window) };
+          for h in 0..heads {
+            let kh = h / group;
+            let q_h = &q[r * q_dim + h * hd..][..hd];
+            let s: Vec<f32> = (start..keys)
+              .map(|j| (0..hd).map(|c| q_h[c] * k16[j * kv_dim + kh * hd + c]).sum::<f32>() * scale)
+              .collect();
+            let mx = s.iter().fold(f32::MIN, |m, x| m.max(*x));
+            let e: Vec<f32> = s.iter().map(|x| (x - mx).exp()).collect();
+            let sum: f32 = e.iter().sum();
+            for c in 0..hd {
+              want[r * q_dim + h * hd + c] = (start..keys)
+                .enumerate()
+                .map(|(i, j)| e[i] * v16[j * kv_dim + kh * hd + c])
+                .sum::<f32>()
+                / sum;
+            }
+          }
+        }
+        for gpu in gpus() {
+          let (qb, k0, v0, k1, v1) = (
+            up(gpu, &q),
+            up(gpu, &k[..pos * kv_dim]),
+            up(gpu, &v[..pos * kv_dim]),
+            up(gpu, &k[pos * kv_dim..]),
+            up(gpu, &v[pos * kv_dim..]),
+          );
+          let cache = gpu.buffer(cols * kv_heads * hd);
+          // All rows at once, then a row at a time (one row's scratch).
+          for &r_len in &[rows, 1] {
+            let len = r_len * attend_len(n, heads, hd);
+            let part = gpu.buffer(len);
+            let got = run(gpu, &vec![0.0; rows * q_dim], |p, o| {
+              p.g3_kv_pack(&k0, &v0, &cache, pos, 0, kv_heads, hd, cols);
+              p.g3_kv_pack(&k1, &v1, &cache, rows, pos, kv_heads, hd, cols);
+              p.g3_attend(
+                &qb,
+                &cache,
+                (&part, len),
+                o,
+                [n, cols],
+                [rows, q_dim],
+                [heads, hd, group],
+                window,
+              );
+            });
+            for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+              assert!(
+                (g - w).abs() < 1e-2,
+                "hd {hd}, window {window}, {r_len} rows per pass, [{i}]: {g} vs {w}"
+              );
+            }
+          }
+        }
+      }
+    }
+  }
+
+  #[test]
   fn attend_and_pack() {
     let half = |x: f32| f16::from_f32(x).to_f32();
     // Moonshine's heads of 36; the kernel splits the keys into parts of 256.
