@@ -226,12 +226,24 @@ fn q6k_4(x: u32) -> vec4<f32> {
   return codes * (d * sc);
 }
 
+// Packed 20-byte Q5_K scale record (matches gemm.wgsl's q5k_dm).
+fn q5k_dm(x: u32) -> vec2<f32> {
+  let block = x / 256u;
+  let sub = (x % 256u) / 32u;
+  let base = block * 5u;
+  let hd = unpack2x16float(scales[base]);
+  let shift = (sub % 4u) * 8u;
+  let scale = (scales[base + 1u + sub / 4u] >> shift) & 255u;
+  let min = (scales[base + 3u + sub / 4u] >> shift) & 255u;
+  return vec2(hd.x * f32(scale), hd.y * f32(min));
+}
+
 // Same Q5_K load as gemm.wgsl. This module is not concatenated with that one.
 fn q5k_4(x: u32) -> vec4<f32> {
   let block = x / 256u;
   let local = x % 256u;
   let codes = vec4<f32>(unpack4xI8(w[block * 64u + local / 4u]));
-  let s = q4k_dm(x);
+  let s = q5k_dm(x);
   return codes * s.x - s.y;
 }
 

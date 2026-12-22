@@ -3262,7 +3262,13 @@ impl<'a> Pass<'a> {
       let (pipe, bind, grid) = gpu.kernels.dispatch_wide(&gpu.device, l, m, &buffers);
       self.run(pipe, bind, &params, grid);
     } else if let Some((pipe, bind, grid)) = gpu.kernels.gemm.dispatch(l, m, &buffers) {
-      self.run(pipe, bind, &params, grid);
+      // `gemm_f16.wgsl` has a 24-byte `Params` struct (no `offset` or `src_k`).
+      let p = if matches!(gpu.kernels.gemm, PortableGemm::F16 { .. }) {
+        &params[..6]
+      } else {
+        &params[..]
+      };
+      self.run(pipe, bind, p, grid);
     } else {
       let (pipe, bind, grid) = gpu.kernels.dispatch_wide(&gpu.device, l, m, &buffers);
       self.run(pipe, bind, &params, grid);
@@ -3344,6 +3350,11 @@ impl<'a> Pass<'a> {
     epilogue: Epilogue,
   ) {
     assert_eq!(l.dual, 0, "gemv_batch does not yet write dual-bias outputs");
+    assert!(
+      matches!(l.weight.kind(), GemmWeight::F32 | GemmWeight::F16 | GemmWeight::Q8_0),
+      "gemv_batch only supports F32, F16 and Q8_0 (got {:?})",
+      l.weight.kind()
+    );
     let [mode, alpha] = epilogue.params();
     let buffers = [a, &l.bias, c, l.weight.buffer(), l.weight.scales().unwrap_or(&l.bias)];
     let specs = &self.gpu.decoder().gemv_b8;
@@ -3379,6 +3390,11 @@ impl<'a> Pass<'a> {
     swiglu: bool,
   ) {
     assert_eq!(l.dual, 0, "gemv_batch_rms does not support dual-bias outputs");
+    assert!(
+      matches!(l.weight.kind(), GemmWeight::F32 | GemmWeight::F16 | GemmWeight::Q8_0),
+      "gemv_batch_rms only supports F32, F16 and Q8_0 (got {:?})",
+      l.weight.kind()
+    );
     let buffers = [x, &n.w, c, l.weight.buffer(), l.weight.scales().unwrap_or(&l.bias)];
     let dec = self.gpu.decoder();
     let (specs, out_n, wgs) = if swiglu {
@@ -5278,7 +5294,7 @@ mod tests {
 
     let src = gemm_f32_wt_source();
     let code: String = src.lines().filter(|l| !l.trim_start().starts_with("//")).collect();
-    assert!(code.contains("var<workgroup> wt: array<vec4<f32>, 1024>;"));
+    assert!(code.contains("var<workgroup> wt: array<vec4<f32>, WT>;"));
     assert!(code.contains("wt[i] = v;"));
     assert!(code.contains("return wt[i];"));
     assert!(!code.contains("wt16"));
@@ -5975,7 +5991,9 @@ mod tests {
     let n = 100;
     let cols = 128;
     let bias = random(n, 21);
-    for (ty, bytes) in weights(n, k) {
+    for (ty, bytes) in
+      weights(n, k).into_iter().filter(|(ty, _)| matches!(ty, Type::F32 | Type::F16 | Type::Q8_0))
+    {
       let file = Gguf::with_tensors(&[("w", &[k, n], ty, &bytes)]);
       let t = file.tensor("w", &[k, n]).unwrap();
       let w = t.to_f32().unwrap();
@@ -6041,7 +6059,10 @@ mod tests {
   fn gemv_batch_rms_matches_reference() {
     let (k, pairs, eps) = (96usize, 64usize, 1e-6f32);
     let nw = random(k, 131);
-    for (ty, bu) in weights(pairs, k) {
+    for (ty, bu) in weights(pairs, k)
+      .into_iter()
+      .filter(|(ty, _)| matches!(ty, Type::F32 | Type::F16 | Type::Q8_0))
+    {
       let (_, bg) = weights(pairs, k).into_iter().find(|(t, _)| *t == ty).unwrap();
       let f_u = Gguf::with_tensors(&[("u", &[k, pairs], ty, &bu)]);
       let f_g = Gguf::with_tensors(&[("g", &[k, pairs], ty, &bg)]);
@@ -6111,7 +6132,11 @@ mod tests {
       let nw = random(k, 12 + k as u32);
       let rms = (x.iter().map(|v| v * v).sum::<f32>() / k as f32 + eps).sqrt();
       let xn: Vec<f32> = x.iter().zip(&nw).map(|(v, w)| v / rms * w).collect();
-      for ((ty, bu), (_, bg)) in weights(half, k).into_iter().zip(weights(half, k)) {
+      for ((ty, bu), (_, bg)) in weights(half, k)
+        .into_iter()
+        .zip(weights(half, k))
+        .filter(|((ty, _), _)| matches!(ty, Type::F32 | Type::F16 | Type::Q8_0))
+      {
         let f_u = Gguf::with_tensors(&[("u", &[k, half], ty, &bu)]);
         let f_g = Gguf::with_tensors(&[("g", &[k, half], ty, &bg)]);
         let wu = f_u.tensor("u", &[k, half]).unwrap().to_f32().unwrap();

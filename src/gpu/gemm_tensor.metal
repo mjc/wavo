@@ -118,7 +118,7 @@ static float4 q4k_4(device const uchar *bytes, device const half *scales, int x)
   return codes * dm[g] - dm[g + 1];
 }
 
-// Q5_K codes are bytes 0..31 in weight order, 256 per block. The scale record matches Q4_K.
+// Q5_K codes are bytes 0..31 in weight order, 256 per block, with a packed 20-byte scale record.
 static float4 q5k_4(device const uchar *bytes, device const half *scales, int x) {
   const int block = x >> 8;
   const int local = x & 255;

@@ -240,12 +240,24 @@ fn q6k_4(x: u32) -> vec4<f32> {
   return codes * (d * sc);
 }
 
+// Packed 20-byte Q5_K scale record: f16 d, f16 dmin, eight u8 scales, eight u8 minimums.
+fn q5k_dm(x: u32) -> vec2<f32> {
+  let block = x / 256u;
+  let sub = (x % 256u) / 32u;
+  let base = block * 5u;
+  let hd = unpack2x16float(scales[base]);
+  let shift = (sub % 4u) * 8u;
+  let scale = (scales[base + 1u + sub / 4u] >> shift) & 255u;
+  let min = (scales[base + 3u + sub / 4u] >> shift) & 255u;
+  return vec2(hd.x * f32(scale), hd.y * f32(min));
+}
+
 // Four Q5_K codes at x (a multiple of 4). Bytes 0..31 in weight order, 256 per block.
 fn q5k_4(x: u32) -> vec4<f32> {
   let block = x / 256u;
   let local = x % 256u;
   let codes = vec4<f32>(unpack4xI8(w[block * 64u + local / 4u]));
-  let s = q4k_dm(x);
+  let s = q5k_dm(x);
   return codes * s.x - s.y;
 }
 
@@ -462,8 +474,7 @@ fn gemm(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
           c30 += a3[j] * b0;
         }
         if (COLS == 128u) {
-          let p1 = wt16[(4u * kq + j) * stride + 16u + tx];
-          let b1 = vec4(unpack2x16float(p1.x), unpack2x16float(p1.y));
+          let b1 = load_wt((4u * kq + j) * stride + 16u + tx);
           c01 += a0[j] * b1;
           c11 += a1[j] * b1;
           if (ROWS == 64u) {
@@ -519,7 +530,7 @@ fn dot8(row: u32, j: u32, a0: vec4<f32>, a1: vec4<f32>) -> f32 {
       let local = x % 256u;
       let c0 = vec4<f32>(unpack4xI8(w[block * 64u + local / 4u]));
       let c1 = vec4<f32>(unpack4xI8(w[block * 64u + local / 4u + 1u]));
-      let s = q4k_dm(x);
+      let s = q5k_dm(x);
       return dot(c0, a0) * s.x - (a0.x + a0.y + a0.z + a0.w) * s.y
         + dot(c1, a1) * s.x - (a1.x + a1.y + a1.z + a1.w) * s.y;
     }
