@@ -497,6 +497,7 @@ fn batched_kernels_match_single_lane_gpu() {
         conv_k,
         in_stride,
         active_mask,
+        None,
       );
     })
     .unwrap();
@@ -549,8 +550,9 @@ fn batched_kernels_match_single_lane_gpu() {
         &b_ssm,
         &b_o,
         batch,
-        [cdim, kh, hd, vh, ba_stride],
+        [cdim, kh, hd, vh, ba_stride, 0],
         active_mask,
+        None,
       );
     })
     .unwrap();
@@ -656,6 +658,7 @@ fn batched_kernels_match_single_lane_gpu() {
         [heads, kv_heads, ahd, rope_dim, cols, astride],
         eps,
         active_mask,
+        None,
       );
       p.q35_attend_gated_b(
         &b_qkv_bat,
@@ -667,6 +670,7 @@ fn batched_kernels_match_single_lane_gpu() {
         [max_n, cols, astride],
         [heads, ahd, group],
         active_mask,
+        None,
       );
     })
     .unwrap();
@@ -710,18 +714,18 @@ fn batched_kernels_match_single_lane_gpu() {
 fn repeat_loop_detector_trims_and_ignores_normal_text() {
   // 4-token span repeated 4 times -> trim 3 trailing duplicates.
   let mut t: Vec<u32> = vec![1, 2, 3, 4, 1, 2, 3, 4, 1, 2, 3, 4, 1, 2, 3, 4];
-  assert_eq!(detect_repeat_loop(&t), Some(4));
+  assert_eq!(lanes::repeat_loop_trim(&t, 4, 12, 4), Some(4));
   // 8-token span repeated 4 times.
   let span: Vec<u32> = (10..18).collect();
   t = span.iter().copied().cycle().take(32).collect();
-  assert_eq!(detect_repeat_loop(&t), Some(8));
+  assert_eq!(lanes::repeat_loop_trim(&t, 4, 12, 4), Some(8));
   // 3 repeats is not enough.
   let three: Vec<u32> = vec![5, 6, 7, 8].into_iter().cycle().take(12).collect();
-  assert_eq!(detect_repeat_loop(&three), None);
+  assert_eq!(lanes::repeat_loop_trim(&three, 4, 12, 4), None);
   // Short / normal text should not be trimmed.
-  assert_eq!(detect_repeat_loop(&[1, 2, 3, 4, 5, 6, 7, 8, 9]), None);
+  assert_eq!(lanes::repeat_loop_trim(&[1, 2, 3, 4, 5, 6, 7, 8, 9], 4, 12, 4), None);
   let normal: Vec<u32> = (0u32..40).collect();
-  assert_eq!(detect_repeat_loop(&normal), None);
+  assert_eq!(lanes::repeat_loop_trim(&normal, 4, 12, 4), None);
 }
 
 #[test]

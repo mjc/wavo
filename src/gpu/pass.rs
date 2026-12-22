@@ -1936,38 +1936,10 @@ impl<'a> Pass<'a> {
     );
   }
 
-  /// Batched single-row causal depthwise conv1d + SiLU over `batch` lanes.
-  #[cfg(test)]
+  /// Batched single-row causal depthwise conv1d + SiLU over `batch` lanes, with optional 4-bit
+  /// packed `lane_map`.
   #[allow(clippy::too_many_arguments)]
   pub(crate) fn q35_conv_silu_b(
-    &mut self,
-    input: &Buffer,
-    weight: &Buffer,
-    state: &Buffer,
-    out: &Buffer,
-    batch: usize,
-    conv_dim: usize,
-    conv_k: usize,
-    in_stride: usize,
-    active_mask: u32,
-  ) {
-    self.q35_conv_silu_b_mapped(
-      input,
-      weight,
-      state,
-      out,
-      batch,
-      conv_dim,
-      conv_k,
-      in_stride,
-      active_mask,
-      None,
-    );
-  }
-
-  /// Like [`q35_conv_silu_b`](Self::q35_conv_silu_b) with optional 4-bit packed `lane_map`.
-  #[allow(clippy::too_many_arguments)]
-  pub(crate) fn q35_conv_silu_b_mapped(
     &mut self,
     input: &Buffer,
     weight: &Buffer,
@@ -1990,35 +1962,10 @@ impl<'a> Pass<'a> {
     );
   }
 
-  /// Batched single-row Gated DeltaNet recurrence over `batch` lanes.
-  #[cfg(test)]
+  /// Batched single-row Gated DeltaNet recurrence over `batch` lanes, reading `g`/`beta` at
+  /// `ba_off` with optional 4-bit packed `lane_map`.
   #[allow(clippy::too_many_arguments)]
   pub(crate) fn q35_gdn_recur_b(
-    &mut self,
-    qkv: &Buffer,
-    ba: &Buffer,
-    state: &Buffer,
-    out: &Buffer,
-    batch: usize,
-    [conv_dim, num_k_heads, head_dim, num_v_heads, ba_stride]: [usize; 5],
-    active_mask: u32,
-  ) {
-    self.q35_gdn_recur_b_mapped(
-      qkv,
-      ba,
-      state,
-      out,
-      batch,
-      [conv_dim, num_k_heads, head_dim, num_v_heads, ba_stride, 0],
-      active_mask,
-      None,
-    );
-  }
-
-  /// Like [`q35_gdn_recur_b`](Self::q35_gdn_recur_b) reading `g`/`beta` at `ba_off` with optional
-  /// 4-bit packed `lane_map`.
-  #[allow(clippy::too_many_arguments)]
-  pub(crate) fn q35_gdn_recur_b_mapped(
     &mut self,
     qkv: &Buffer,
     ba: &Buffer,
@@ -2049,38 +1996,10 @@ impl<'a> Pass<'a> {
     );
   }
 
-  /// Batched single-row full-attention Q/K RMSNorm + partial NeoX RoPE + F16 KV pack.
-  #[cfg(test)]
+  /// Batched single-row full-attention Q/K RMSNorm + partial NeoX RoPE + F16 KV pack, with
+  /// optional 4-bit packed `lane_map`.
   #[allow(clippy::too_many_arguments)]
   pub(crate) fn q35_attn_prep_b(
-    &mut self,
-    qkv: &Buffer,
-    head_norms: &Buffer,
-    rope: &Buffer,
-    cache: &Buffer,
-    pos_buf: &Buffer,
-    batch: usize,
-    [heads, kv_heads, hd, rope_dim, cols, stride]: [usize; 6],
-    eps: f32,
-    active_mask: u32,
-  ) {
-    self.q35_attn_prep_b_mapped(
-      qkv,
-      head_norms,
-      rope,
-      cache,
-      pos_buf,
-      batch,
-      [heads, kv_heads, hd, rope_dim, cols, stride],
-      eps,
-      active_mask,
-      None,
-    );
-  }
-
-  /// Like [`q35_attn_prep_b`](Self::q35_attn_prep_b) with optional 4-bit packed `lane_map`.
-  #[allow(clippy::too_many_arguments)]
-  pub(crate) fn q35_attn_prep_b_mapped(
     &mut self,
     qkv: &Buffer,
     head_norms: &Buffer,
@@ -2111,38 +2030,10 @@ impl<'a> Pass<'a> {
     );
   }
 
-  /// Batched causal GQA attention for `hd <= 256` with fused `* sigmoid(gate)` into `o`.
-  #[cfg(test)]
+  /// Batched causal GQA attention for `hd <= 256` with fused `* sigmoid(gate)` into `o`, with
+  /// optional 4-bit packed `lane_map`.
   #[allow(clippy::too_many_arguments)]
   pub(crate) fn q35_attend_gated_b(
-    &mut self,
-    q: &Buffer,
-    kv: &Buffer,
-    part: &Buffer,
-    o: &Buffer,
-    pos_buf: &Buffer,
-    batch: usize,
-    [max_n, cols, stride]: [usize; 3],
-    [heads, hd, group]: [usize; 3],
-    active_mask: u32,
-  ) {
-    self.q35_attend_gated_b_mapped(
-      q,
-      kv,
-      part,
-      o,
-      pos_buf,
-      batch,
-      [max_n, cols, stride],
-      [heads, hd, group],
-      active_mask,
-      None,
-    );
-  }
-
-  /// Like [`q35_attend_gated_b`](Self::q35_attend_gated_b) with optional 4-bit packed `lane_map`.
-  #[allow(clippy::too_many_arguments)]
-  pub(crate) fn q35_attend_gated_b_mapped(
     &mut self,
     q: &Buffer,
     kv: &Buffer,

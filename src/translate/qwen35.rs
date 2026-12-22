@@ -995,12 +995,6 @@ pub(crate) struct GpuBatchBuffers {
   kv: Vec<Buffer>,
 }
 
-// Kept solely for `qwen35_tests.rs`, which is outside this refactor's scope.
-#[cfg(test)]
-fn detect_repeat_loop(tokens: &[u32]) -> Option<usize> {
-  lanes::repeat_loop_trim(tokens, 4, 12, 4)
-}
-
 impl GpuModel {
   pub fn load(gpu: &Gpu, g: &Gguf, cfg: Config) -> Result<Self> {
     let (d, f) = (cfg.d, cfg.d_ff);
@@ -1152,8 +1146,7 @@ impl GpuModel {
 
   pub fn record_rows(&self, p: &mut Pass, b: &GpuBuffers, rows: usize, pos: usize) {
     let c = &self.cfg;
-    let items: Vec<usize> = (0..self.layers.len()).collect();
-    p.layers(&items, |p, &li| {
+    p.layers_range(self.layers.len(), |p, li| {
       let l = &self.layers[li];
       p.rms_norm(&b.x, &l.norm_attn, &b.y, None, rows, c.d, c.rms_eps);
       match &l.kind {
@@ -1461,7 +1454,7 @@ impl GpuModel {
             rows,
             c.rms_eps,
           );
-          p.q35_conv_silu_b_mapped(
+          p.q35_conv_silu_b(
             &b.qkvz,
             &r.conv_w,
             conv_state,
@@ -1481,7 +1474,7 @@ impl GpuModel {
             [c.conv_dim(), c.num_k_heads, c.head_k_dim, c.num_v_heads, self.qkvz_stride, ba_off],
             c.rms_eps,
           );
-          p.q35_gdn_recur_b_mapped(
+          p.q35_gdn_recur_b(
             &b.qkv_conv,
             &b.qkvz,
             ssm_state,
@@ -1513,7 +1506,7 @@ impl GpuModel {
             rows,
             c.rms_eps,
           );
-          p.q35_attn_prep_b_mapped(
+          p.q35_attn_prep_b(
             &b.qkvz,
             &a.heads,
             &b.rope,
@@ -1526,7 +1519,7 @@ impl GpuModel {
             lane_map,
           );
           let group = c.heads / c.kv_heads;
-          p.q35_attend_gated_b_mapped(
+          p.q35_attend_gated_b(
             &b.qkvz,
             cache,
             &b.part,
@@ -1608,8 +1601,7 @@ impl GpuModel {
     if total_rows > 0 {
       p.embed_rows(&self.embed, &b.zeros, (&b.x, 0), (id_buf, 0), total_rows, 0);
     }
-    let items: Vec<usize> = (0..self.layers.len()).collect();
-    p.layers(&items, |p, &li| {
+    p.layers_range(self.layers.len(), |p, li| {
       let l = &self.layers[li];
       if total_rows == 0 {
         if let GpuLayerKind::Recurrent(r) = &l.kind {
