@@ -1,12 +1,14 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
 //! Offline text-to-text translation on local GGUF models (`Hy-MT3-1.8B` / `Hy-MT2-1.8B`,
-//! `Qwen3`, and `Index-Translate-2B` / `qwen35` hybrid Gated DeltaNet + gated full attention).
+//! `Qwen3`, `Index-Translate-2B` / `qwen35` hybrid Gated DeltaNet + gated full attention, and
+//! `TranslateGemma-4B` / `gemma3` with alternating sliding-window and global attention).
 
 #![allow(dead_code)]
 
 pub(crate) mod adapter_cache;
 pub(crate) mod batch;
 pub(crate) mod dialogue;
+pub(crate) mod gemma3;
 #[cfg(test)]
 mod goldens;
 pub(crate) mod prefix;
@@ -300,7 +302,7 @@ impl Translator {
         options.context.as_deref(),
         &options.glossary,
       ),
-      Arch::HunyuanDense | Arch::Qwen3 => format_prompt_with(
+      Arch::HunyuanDense | Arch::Qwen3 | Arch::Gemma3 => format_prompt_with(
         text,
         options.source.as_deref().unwrap_or(""),
         target,
@@ -316,6 +318,7 @@ pub(crate) enum Arch {
   HunyuanDense,
   Qwen3,
   Qwen35,
+  Gemma3,
 }
 
 #[derive(Clone, Debug)]
@@ -342,11 +345,40 @@ pub(crate) struct Config {
   pub think_end: Option<u32>,
   pub special_from: u32,
   pub qwen35: Option<qwen35::Config>,
+  pub gemma3: Option<gemma3::Config>,
 }
 
 impl Config {
   pub fn load(g: &Gguf) -> Result<Self> {
     let arch_str = g.get::<&str>("general.architecture")?;
+    if arch_str == "gemma3" {
+      let m = gemma3::Config::load(g)?;
+      return Ok(Self {
+        arch: Arch::Gemma3,
+        layers: m.layers,
+        hidden: m.d,
+        ffn: m.d_ff,
+        heads: m.heads,
+        kv_heads: m.kv_heads,
+        head_dim: m.hd,
+        rope_dim: m.hd,
+        max_pos: m.max_pos,
+        vocab_size: m.vocab_size,
+        rms_eps: m.rms_eps,
+        rope_theta: m.rope_theta,
+        bos: Some(m.bos),
+        eos: m.eos,
+        user: m.start_of_turn,
+        assistant: m.end_of_turn,
+        eot: Some(m.end_of_turn),
+        end_of_sentence: None,
+        think_start: None,
+        think_end: None,
+        special_from: 0,
+        qwen35: None,
+        gemma3: Some(m),
+      });
+    }
     if arch_str == "qwen35" {
       let q = qwen35::Config::load(g)?;
       return Ok(Self {
@@ -372,6 +404,7 @@ impl Config {
         think_end: Some(q.think_end),
         special_from: q.special_from,
         qwen35: Some(q),
+        gemma3: None,
       });
     }
     let (arch, prefix, expected_pre) = match arch_str {
@@ -444,7 +477,7 @@ impl Config {
         tok.find("<|endoftext|>").map(|id| id as u32),
         None,
       ),
-      Arch::Qwen35 => unreachable!(),
+      Arch::Qwen35 | Arch::Gemma3 => unreachable!(),
     };
     if eos as usize >= vocab_size {
       bail!("{prefix} eos token out of vocab range ({vocab_size})");
@@ -452,7 +485,7 @@ impl Config {
     let special_from = match arch {
       Arch::HunyuanDense => 120_000,
       Arch::Qwen3 => 151_643,
-      Arch::Qwen35 => unreachable!(),
+      Arch::Qwen35 | Arch::Gemma3 => unreachable!(),
     };
     Ok(Self {
       arch,
@@ -477,6 +510,7 @@ impl Config {
       think_end: None,
       special_from,
       qwen35: None,
+      gemma3: None,
     })
   }
 
@@ -498,7 +532,9 @@ impl Config {
       Arch::HunyuanDense => {
         id == self.eos || self.eot == Some(id) || self.end_of_sentence == Some(id)
       }
-      Arch::Qwen3 | Arch::Qwen35 => id == self.eos || id == self.assistant || self.eot == Some(id),
+      Arch::Qwen3 | Arch::Qwen35 | Arch::Gemma3 => {
+        id == self.eos || id == self.assistant || self.eot == Some(id)
+      }
     }
   }
 }
@@ -768,6 +804,36 @@ pub(crate) struct HunyuanTokenizer {
   special_from: u32,
 }
 
+/// The prompt tokenizer of a loaded model: BPE for the dense families, SentencePiece unigram
+/// for Gemma 3.
+enum Tok {
+  Dense(HunyuanTokenizer),
+  Gemma3(gemma3::Tokenizer),
+}
+
+impl Tok {
+  fn load(g: &Gguf, arch: Arch, special_from: u32) -> Result<Self> {
+    match arch {
+      Arch::Gemma3 => Ok(Tok::Gemma3(gemma3::Tokenizer::load(g)?)),
+      _ => Ok(Tok::Dense(HunyuanTokenizer::load(g, arch, special_from)?)),
+    }
+  }
+
+  fn encode(&self, arch: Arch, text: &str) -> Vec<u32> {
+    match self {
+      Tok::Dense(t) => t.encode(arch, text),
+      Tok::Gemma3(t) => t.encode(text),
+    }
+  }
+
+  fn decode(&self, ids: &[u32]) -> String {
+    match self {
+      Tok::Dense(t) => t.decode(ids),
+      Tok::Gemma3(t) => t.decode(ids),
+    }
+  }
+}
+
 impl HunyuanTokenizer {
   pub fn load(g: &Gguf, arch: Arch, special_from: u32) -> Result<Self> {
     let tokens = g.array::<&str>("tokenizer.ggml.tokens")?;
@@ -776,6 +842,7 @@ impl HunyuanTokenizer {
     let merges = match arch {
       Arch::HunyuanDense => Merges::from_raw_partial(&tokens, &merges_raw)?,
       Arch::Qwen3 | Arch::Qwen35 => Merges::from_raw(&tokens, &merges_raw)?,
+      Arch::Gemma3 => unreachable!(),
     };
     Ok(Self { tok, merges, special_from })
   }
@@ -797,6 +864,7 @@ impl HunyuanTokenizer {
         }
         out
       }
+      Arch::Gemma3 => unreachable!(),
     }
   }
 
@@ -963,11 +1031,13 @@ pub(crate) fn format_inst_trans(
 enum OnGpu {
   Dense(Box<GpuLm>),
   Qwen35(Box<qwen35::GpuModel>),
+  Gemma3(Box<gemma3::GpuModel>),
 }
 
 enum OnCpu {
   Dense(CpuLm),
   Qwen35(qwen35::CpuModel),
+  Gemma3(Box<gemma3::CpuModel>),
 }
 
 /// Prefix KV reuse state, kept behind a mutex so `Translator` stays `Sync`: the buffers and the
@@ -982,7 +1052,7 @@ struct PrefixState {
 
 pub(crate) struct Engine {
   pub cfg: Config,
-  tok: HunyuanTokenizer,
+  tok: Tok,
   rope: Vec<f32>,
   prefix: Mutex<PrefixState>,
   backend: DeviceBackend<OnGpu, OnCpu>,
@@ -996,31 +1066,39 @@ impl Engine {
     let (tok_res, backend) = std::thread::scope(|s| {
       let arch = cfg.arch;
       let special_from = cfg.special_from;
-      let tok = s.spawn(move || HunyuanTokenizer::load(g, arch, special_from));
+      let tok = s.spawn(move || Tok::load(g, arch, special_from));
       let backend = DeviceBackend::new(
         target,
         |gpu| match &cfg.qwen35 {
           Some(qcfg) => Ok(OnGpu::Qwen35(Box::new(qwen35::GpuModel::load(gpu, g, qcfg.clone())?))),
-          None => Ok(OnGpu::Dense(Box::new(GpuLm::load_with(
-            gpu,
-            g,
-            cfg.lm_config(),
-            cfg.vocab_size,
-            "token_embd.weight",
-            "output_norm.weight",
-            lm_layer_name,
-          )?))),
+          None => match &cfg.gemma3 {
+            Some(mcfg) => {
+              Ok(OnGpu::Gemma3(Box::new(gemma3::GpuModel::load(gpu, g, mcfg.clone())?)))
+            }
+            None => Ok(OnGpu::Dense(Box::new(GpuLm::load_with(
+              gpu,
+              g,
+              cfg.lm_config(),
+              cfg.vocab_size,
+              "token_embd.weight",
+              "output_norm.weight",
+              lm_layer_name,
+            )?))),
+          },
         },
         || match &cfg.qwen35 {
           Some(qcfg) => Ok(OnCpu::Qwen35(qwen35::CpuModel::load(g, qcfg.clone())?)),
-          None => Ok(OnCpu::Dense(CpuLm::load_with(
-            g,
-            cfg.lm_config(),
-            cfg.vocab_size,
-            "token_embd.weight",
-            "output_norm.weight",
-            lm_layer_name,
-          )?)),
+          None => match &cfg.gemma3 {
+            Some(mcfg) => Ok(OnCpu::Gemma3(Box::new(gemma3::CpuModel::load(g, mcfg.clone())?))),
+            None => Ok(OnCpu::Dense(CpuLm::load_with(
+              g,
+              cfg.lm_config(),
+              cfg.vocab_size,
+              "token_embd.weight",
+              "output_norm.weight",
+              lm_layer_name,
+            )?)),
+          },
         },
       );
       (tok.join().unwrap(), backend)
@@ -1118,6 +1196,17 @@ impl Engine {
         ids.push(self.cfg.think_end.unwrap()); // </think>
         ids.extend(self.tok.encode(self.cfg.arch, "\n\n"));
       }
+      Arch::Gemma3 => match &self.tok {
+        Tok::Gemma3(t) => {
+          ids.extend(t.encode_chat(
+            prompt,
+            self.cfg.bos.unwrap(),
+            self.cfg.user,
+            self.cfg.assistant,
+          ));
+        }
+        _ => unreachable!(),
+      },
     }
     ids
   }
@@ -1137,8 +1226,9 @@ impl Engine {
     let limit = max_new.min(cols - ids.len());
     // `Qwen35` mixes Gated DeltaNet recurrence into its state: its cache is not an append-only
     // KV prefix, so a reused prefix would carry the wrong recurrent state. It always runs from
-    // token 0 with fresh state, and its state is never stored.
-    let key = if self.cfg.arch == Arch::Qwen35 { None } else { key };
+    // token 0 with fresh state, and its state is never stored. Gemma 3 runs without prefix reuse
+    // for now.
+    let key = if matches!(self.cfg.arch, Arch::Qwen35 | Arch::Gemma3) { None } else { key };
     let out_ids = match &self.backend {
       DeviceBackend::Gpu(g) => self.run_gpu(&g.0, &g.1, &ids, limit, key)?,
       DeviceBackend::Cpu(on) => self.run_cpu(on, &ids, limit, key),
@@ -1204,6 +1294,8 @@ impl Engine {
             return self.translate_dense_batched(&g.0, lm, prompts);
           }
         }
+        // Gemma 3 decodes one prompt at a time for now.
+        OnGpu::Gemma3(_) => {}
       }
     }
     prompts.iter().map(|(p, cap)| self.translate_prompt(p, *cap)).collect()
@@ -1531,6 +1623,7 @@ impl Engine {
     match on {
       // Gated DeltaNet keeps recurrent state, not an append-only KV cache: no prefix reuse.
       OnCpu::Qwen35(lm) => lm.generate(prompt, max_new, &self.rope),
+      OnCpu::Gemma3(lm) => lm.generate(prompt, max_new, &self.rope),
       OnCpu::Dense(lm) => {
         let prefill = prompt.len();
         let last_slot = prefill - 1;
@@ -1737,6 +1830,20 @@ impl Engine {
           },
         )
       }
+      // Sliding-window KV is a plain append-only cache, but it runs without prefix reuse for now.
+      OnGpu::Gemma3(lm) => {
+        let bufs = lm.buffers(gpu, prefill.max(1), cols, &self.rope);
+        decode(
+          &|pass| {
+            lm.record_embed(pass, &bufs, (&id_buf, 0), last_slot, 0);
+            lm.record_rows(pass, &bufs, last_slot, 0);
+          },
+          &|pass, slot| {
+            lm.record_step(pass, &bufs, (&id_buf, slot), slot);
+            pass.argmax(&bufs.logits, (&id_buf, slot + 1), vocab);
+          },
+        )
+      }
     }
   }
 }
@@ -1747,6 +1854,7 @@ fn template_id(arch: Arch) -> &'static str {
     Arch::HunyuanDense => "hunyuan-dense-chat",
     Arch::Qwen3 => "qwen3-chat",
     Arch::Qwen35 => "qwen35-inst-trans",
+    Arch::Gemma3 => "gemma3-chat",
   }
 }
 
@@ -1880,6 +1988,7 @@ mod tests {
       think_end: None,
       special_from: 0,
       qwen35: None,
+      gemma3: None,
     }
   }
 

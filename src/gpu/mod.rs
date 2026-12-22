@@ -411,6 +411,8 @@ struct Portable {
   cohere: OnceLock<Cohere>,
   /// Compiled on first use: only Qwen3.5 hybrid translation models need them.
   qwen35: OnceLock<Qwen35>,
+  /// Compiled on first use: only Gemma 3 translation models need them.
+  gemma3: OnceLock<Gemma3>,
   /// Compiled on first use: batched Qwen3/MOSS decoder kernels.
   qwen3_batch: OnceLock<Qwen3Batch>,
 }
@@ -455,6 +457,16 @@ struct Qwen35 {
   argmax_b_part: Pipeline,
   argmax_b_merge: Pipeline,
   inc_pos: Pipeline,
+}
+
+/// `gemma3.wgsl`.
+struct Gemma3 {
+  geglu: Pipeline,
+  add: Pipeline,
+  scale: Pipeline,
+  kv_pack: Pipeline,
+  attend: Pipeline,
+  combine: Pipeline,
 }
 
 /// `qwen3_batch.wgsl`.
@@ -594,6 +606,7 @@ impl Portable {
       zap: OnceLock::new(),
       cohere: OnceLock::new(),
       qwen35: OnceLock::new(),
+      gemma3: OnceLock::new(),
       qwen3_batch: OnceLock::new(),
     }
   }
@@ -2221,6 +2234,21 @@ impl Gpu {
         argmax_b_part: k("argmax_b_part"),
         argmax_b_merge: k("argmax_b_merge"),
         inc_pos: k("inc_pos"),
+      }
+    })
+  }
+
+  fn gemma3(&self) -> &Gemma3 {
+    self.kernels.gemma3.get_or_init(|| {
+      let m = module(&self.device, include_str!("gemma3.wgsl"));
+      let k = |entry: &str| pipeline(&self.device, &m, entry, &[]);
+      Gemma3 {
+        geglu: k("geglu"),
+        add: k("add"),
+        scale: k("scale"),
+        kv_pack: k("kv_pack"),
+        attend: k("attend"),
+        combine: k("combine"),
       }
     })
   }
@@ -5008,6 +5036,85 @@ impl<'a> Pass<'a> {
   pub(crate) fn q35_inc_pos(&mut self, pos_buf: &Buffer, batch: usize, active_mask: u32) {
     let params = [batch as u32, active_mask, 0, 0, 0, 0, 0, 0];
     self.run(&self.gpu.qwen35().inc_pos, &[pos_buf], &params, [1, 1, 1]);
+  }
+
+  /// GeGLU over `rows` rows of `ch`: `out = gelu(gate) · up`, in place when `out` is `up`.
+  pub(crate) fn g3_geglu(
+    &mut self,
+    up: &Buffer,
+    gate: &Buffer,
+    out: &Buffer,
+    rows: usize,
+    ch: usize,
+  ) {
+    let params = [ch as u32, 0, 0, 0, 0, 0, 0, 0];
+    self.run(&self.gpu.gemma3().geglu, &[up, gate, out], &params, [ch.div_ceil(256), rows, 1]);
+  }
+
+  /// `x[offset..offset + n] += y[offset..offset + n]`.
+  pub(crate) fn g3_add(&mut self, x: &Buffer, y: &Buffer, offset: usize, n: usize) {
+    let params = [n as u32, offset as u32, 0, 0, 0, 0, 0, 0];
+    self.run(&self.gpu.gemma3().add, &[x, y], &params, [n.div_ceil(256).min(65535), 1, 1]);
+  }
+
+  /// `x[offset..offset + n] *= s`.
+  pub(crate) fn g3_scale(&mut self, x: &Buffer, offset: usize, n: usize, s: f32) {
+    let params = [n as u32, s.to_bits(), offset as u32, 0, 0, 0, 0, 0];
+    self.run(&self.gpu.gemma3().scale, &[x], &params, [n.div_ceil(256).min(65535), 1, 1]);
+  }
+
+  /// Packs `rows` rows of K and V into the F16 cache at positions `pos..`, K then V by position.
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn g3_kv_pack(
+    &mut self,
+    k: &Buffer,
+    v: &Buffer,
+    cache: &Buffer,
+    rows: usize,
+    pos: usize,
+    kv_heads: usize,
+    hd: usize,
+    cols: usize,
+  ) {
+    let params = [kv_heads as u32, hd as u32, cols as u32, pos as u32, 0, 0, 0, 0];
+    self.run(&self.gpu.gemma3().kv_pack, &[k, v, cache], &params, [kv_heads, rows, 1]);
+  }
+
+  /// Causal GQA attention of `rows` query rows over the F16 cache, each row over at most the
+  /// last `window` keys (every key when 0), through `part` (`attend_len` floats).
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn g3_attend(
+    &mut self,
+    q: &Buffer,
+    kv: &Buffer,
+    (part, len): (&Buffer, usize),
+    o: &Buffer,
+    [n, cols]: [usize; 2],
+    [rows, stride]: [usize; 2],
+    [heads, hd, group]: [usize; 3],
+    window: usize,
+  ) {
+    let scale = (1.0 / (hd as f32).sqrt()).to_bits();
+    let per = (len / attend_len(n, heads, hd)).max(1);
+    for first in (0..rows).step_by(per) {
+      let r = per.min(rows - first);
+      let keys = n + first + r - rows;
+      let params = [
+        keys as u32,
+        hd as u32,
+        scale,
+        cols as u32,
+        group as u32,
+        first as u32,
+        stride as u32,
+        window as u32,
+      ];
+      let k = self.gpu.gemma3();
+      self.run(&k.attend, &[q, kv, part, o], &params, [keys.div_ceil(ATTEND_KEYS), heads, r]);
+      if keys > ATTEND_KEYS {
+        self.run(&k.combine, &[part, o], &params, [heads, r, 1]);
+      }
+    }
   }
 }
 
