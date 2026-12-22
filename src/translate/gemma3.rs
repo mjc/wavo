@@ -1005,7 +1005,9 @@ impl GpuModel {
       .collect();
     let runnable = |i: usize| !prompts[i].is_empty() && limits[i] > 0;
 
-    let order: Vec<usize> = schedule_order(prompts).into_iter().filter(|&i| runnable(i)).collect();
+    let keys: Vec<usize> = prompts.iter().map(|p| p.len()).collect();
+    let order: Vec<usize> =
+      plan_lpt(&keys, prompts.len()).into_iter().flatten().filter(|&i| runnable(i)).collect();
     if order.is_empty() {
       return Ok(out);
     }
@@ -1100,27 +1102,7 @@ impl GpuModel {
   }
 }
 
-/// Appends `token` to `out` unless it stops the lane (`is_stop`, or `out` already at `cap`);
-/// returns whether the lane continues.
-fn accept_token(
-  out: &mut Vec<u32>,
-  token: u32,
-  cap: usize,
-  is_stop: &impl Fn(u32) -> bool,
-) -> bool {
-  if is_stop(token) || out.len() >= cap {
-    return false;
-  }
-  out.push(token);
-  true
-}
-
-/// Indices of `prompts` longest first, ties by index: lanes of one group then run similar lengths.
-fn schedule_order(prompts: &[&[u32]]) -> Vec<usize> {
-  let mut order: Vec<usize> = (0..prompts.len()).collect();
-  order.sort_by(|&a, &b| prompts[b].len().cmp(&prompts[a].len()).then(a.cmp(&b)));
-  order
-}
+use super::lanes::{accept_token, plan_lpt};
 
 #[cfg(test)]
 mod tests {
@@ -1255,10 +1237,8 @@ mod tests {
 
   #[test]
   fn schedules_longest_prompts_first() {
-    let p = [vec![1u32], vec![1, 2, 3], vec![1, 2], vec![1, 2, 3]];
-    let refs: Vec<&[u32]> = p.iter().map(Vec::as_slice).collect();
-    assert_eq!(schedule_order(&refs), vec![1, 3, 2, 0]);
-    assert!(schedule_order(&[]).is_empty());
+    assert_eq!(plan_lpt(&[1, 3, 2, 3], 4), vec![vec![1, 3, 2, 0]]);
+    assert!(plan_lpt(&[], 4).is_empty());
   }
 
   #[test]

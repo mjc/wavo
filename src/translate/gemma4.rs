@@ -1701,26 +1701,7 @@ impl GpuModel {
 // Batched decode bookkeeping
 // ============================================================================
 
-/// Schedules items longest-first (ties by index) into groups of at most `lanes`: a group's lanes
-/// then finish close together, so few steps run with most lanes stopped. Returns item indices.
-fn plan_batches(keys: &[usize], lanes: usize) -> Vec<Vec<usize>> {
-  let mut order: Vec<usize> = (0..keys.len()).collect();
-  order.sort_by(|&a, &b| keys[b].cmp(&keys[a]).then(a.cmp(&b)));
-  order.chunks(lanes.max(1)).map(|g| g.to_vec()).collect()
-}
-
-/// The longest prefix every prompt shares, leaving each prompt at least its last token (the
-/// decode step's input).
-fn common_prefix_len(prompts: &[&[u32]]) -> usize {
-  let Some(&first) = prompts.first() else { return 0 };
-  let mut n = first.len();
-  let mut last = first.len().saturating_sub(1);
-  for p in &prompts[1..] {
-    n = n.min(p.iter().zip(first.iter().take(n)).take_while(|(a, b)| a == b).count());
-    last = last.min(p.len().saturating_sub(1));
-  }
-  n.min(last)
-}
+use super::lanes::{common_prefix_len, plan_lpt as plan_batches};
 
 /// One prompt's decode lane: where it is in its own KV cache, how much it may still emit and
 /// what it has emitted. A stopped lane keeps `pos` and `cur`, so re-running it writes the same

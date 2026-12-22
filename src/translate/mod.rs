@@ -12,6 +12,7 @@ pub(crate) mod gemma3;
 pub(crate) mod gemma4;
 #[cfg(test)]
 mod goldens;
+pub(crate) mod lanes;
 pub(crate) mod prefix;
 pub(crate) mod qwen35;
 pub(crate) mod sampler;
@@ -1536,6 +1537,22 @@ impl Engine {
     self.translate_batch_prompts_capped(&capped)
   }
 
+  fn encode_batch_prompts(
+    &self,
+    prompts: &[(&str, usize)],
+    cols: usize,
+  ) -> Result<Vec<(Vec<u32>, usize)>> {
+    let mut items = Vec::with_capacity(prompts.len());
+    for &(p, cap) in prompts {
+      let ids = self.encode_prompt(p);
+      if ids.len() + 1 >= cols {
+        bail!("translation prompt ({} tokens) exceeds context limit ({cols})", ids.len());
+      }
+      items.push((ids, cap));
+    }
+    Ok(items)
+  }
+
   /// Translates independent `(prompt, max_new)` pairs, batching on GPU when supported.
   pub(crate) fn translate_batch_prompts_capped(
     &self,
@@ -1551,22 +1568,13 @@ impl Engine {
       match &g.1 {
         OnGpu::Qwen35(lm) => {
           let cols = self.cfg.max_pos.min(MAX_CTX);
-          let items: Vec<(usize, Vec<u32>, usize)> = prompts
-            .iter()
-            .enumerate()
-            .map(|(i, (p, cap))| (i, self.encode_prompt(p), *cap))
-            .collect();
-          for (_, ids, _) in &items {
-            if ids.len() + 1 >= cols {
-              bail!("translation prompt ({} tokens) exceeds context limit ({cols})", ids.len());
-            }
-          }
+          let items = self.encode_batch_prompts(prompts, cols)?;
           let mut order: Vec<usize> = (0..items.len()).collect();
-          order.sort_by_key(|&i| items[i].1.len());
-          let refs: Vec<&[u32]> = order.iter().map(|&i| items[i].1.as_slice()).collect();
+          order.sort_by_key(|&i| items[i].0.len());
+          let refs: Vec<&[u32]> = order.iter().map(|&i| items[i].0.as_slice()).collect();
           let caps: Vec<usize> = order
             .iter()
-            .map(|&i| items[i].2.min(cols.saturating_sub(items[i].1.len() + 1)))
+            .map(|&i| items[i].1.min(cols.saturating_sub(items[i].0.len() + 1)))
             .collect();
           let outs =
             lm.generate_batch_stream(&g.0, &refs, &caps, 8, |id| self.cfg.is_stop(id), &self.rope)?;
@@ -1586,18 +1594,9 @@ impl Engine {
         }
         OnGpu::Gemma3(lm) => {
           let cols = self.cfg.max_pos.min(MAX_CTX);
-          let items: Vec<(usize, Vec<u32>, usize)> = prompts
-            .iter()
-            .enumerate()
-            .map(|(i, (p, cap))| (i, self.encode_prompt(p), *cap))
-            .collect();
-          for (_, ids, _) in &items {
-            if ids.len() + 1 >= cols {
-              bail!("translation prompt ({} tokens) exceeds context limit ({cols})", ids.len());
-            }
-          }
-          let refs: Vec<&[u32]> = items.iter().map(|(_, ids, _)| ids.as_slice()).collect();
-          let caps: Vec<usize> = items.iter().map(|(_, _, cap)| *cap).collect();
+          let items = self.encode_batch_prompts(prompts, cols)?;
+          let refs: Vec<&[u32]> = items.iter().map(|(ids, _)| ids.as_slice()).collect();
+          let caps: Vec<usize> = items.iter().map(|(_, cap)| *cap).collect();
           let lanes = dense_batch_lanes(&self.cfg, items.len());
           let outs = lm.generate_batch_stream(
             &g.0,
@@ -1611,19 +1610,10 @@ impl Engine {
         }
         OnGpu::Gemma4(lm) => {
           let cols = self.cfg.max_pos.min(MAX_CTX);
-          let items: Vec<(usize, Vec<u32>, usize)> = prompts
-            .iter()
-            .enumerate()
-            .map(|(i, (p, cap))| (i, self.encode_prompt(p), *cap))
-            .collect();
-          for (_, ids, _) in &items {
-            if ids.len() + 1 >= cols {
-              bail!("translation prompt ({} tokens) exceeds context limit ({cols})", ids.len());
-            }
-          }
+          let items = self.encode_batch_prompts(prompts, cols)?;
           let lanes = dense_batch_lanes(&self.cfg, items.len());
-          let refs: Vec<&[u32]> = items.iter().map(|(_, ids, _)| ids.as_slice()).collect();
-          let caps: Vec<usize> = items.iter().map(|(_, _, cap)| *cap).collect();
+          let refs: Vec<&[u32]> = items.iter().map(|(ids, _)| ids.as_slice()).collect();
+          let caps: Vec<usize> = items.iter().map(|(_, cap)| *cap).collect();
           let outs =
             lm.generate_batch_stream(&g.0, &refs, &caps, lanes, |id| self.cfg.is_stop(id))?;
           return Ok(
