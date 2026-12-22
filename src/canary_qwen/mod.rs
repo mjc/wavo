@@ -18,7 +18,7 @@ use crate::ane::{Backend, Target};
 use crate::conformer::{Attention, Config as EncConfig};
 use crate::error::{Error, Result, bail};
 use crate::gguf::Gguf;
-use crate::gpu::{Buffer, ConvNorm, Gpu};
+use crate::gpu::{Buffer, ConvNorm, Gpu, Groups, Recorded};
 use crate::qwen3::cpu as on_cpu;
 use crate::qwen3::lm::{self, Lm};
 use crate::transformer::rope_table;
@@ -59,7 +59,8 @@ struct OnCpu {
   lm: on_cpu::Lm,
 }
 
-/// The decoder's activations and cache for the longest call so far.
+/// The decoder's activations, cache and the bind groups recorded over them, for the longest call
+/// so far, and whether the cache already holds the prefix's K and V.
 struct Arena {
   rows: usize,
   cols: usize,
@@ -68,6 +69,14 @@ struct Arena {
   /// The prompt's token ids, then a pass's steps', as the bits of floats.
   ids: Buffer,
   read: Buffer,
+  /// `prefix`'s K and V, the prompt's first rows with the first steps, and a pass of steps alone.
+  prefix_groups: Groups,
+  first_groups: Groups,
+  step_groups: Groups,
+  /// Whether the cache holds the prefix's K and V, which never change: a new `Arena` holds none.
+  prefix_cached: bool,
+  /// `prefix` then `suffix` as float bits, written to `ids` on each call.
+  bits: Vec<f32>,
 }
 
 /// The shapes and constants of a Canary-Qwen GGUF.
@@ -303,40 +312,67 @@ impl CanaryQwen {
           lm: on.lm.buffers(gpu, fit_rows, fit_cols, &table),
           ids: gpu.buffer(fit_len),
           read: gpu.readback(fit_len),
+          prefix_groups: Vec::new(),
+          first_groups: Vec::new(),
+          step_groups: Vec::new(),
+          prefix_cached: false,
+          bits: Vec::new(),
         })
       }
     };
-    let bits: Vec<f32> =
-      self.prefix.iter().chain(&self.suffix).map(|&id| f32::from_bits(id)).collect();
-    gpu.write(&a.ids, &bits);
-    let Arena { lm, ids, read, .. } = a;
-    let (lm, ids) = (&*lm, &*ids);
+    a.bits.clear();
+    a.bits.extend(self.prefix.iter().chain(&self.suffix).map(|&id| f32::from_bits(id)));
+    gpu.write(&a.ids, &a.bits);
+    let Arena { lm, ids, read, prefix_groups, first_groups, step_groups, prefix_cached, .. } = a;
+    let (lm, ids, read) = (&*lm, &*ids, &*read);
     let vocab = on.lm.vocab;
-    // The prefix's K and V go to the cache first.
-    gpu.run(&mut Vec::new(), ids, read, 1, |p| {
-      on.lm.record_embed(p, lm, (ids, 0), self.prefix.len(), 0);
-      on.lm.record_rows(p, lm, self.prefix.len(), 0);
-    })?;
+    // The prefix's K and V go to the cache once: they never change, and no step writes below P.
+    if !*prefix_cached {
+      gpu.run(prefix_groups, ids, read, 1, |pass| {
+        on.lm.record_embed(pass, lm, (ids, 0), p, 0);
+        on.lm.record_rows(pass, lm, p, 0);
+      })?;
+      *prefix_cached = true;
+    }
     gpu.write(&lm.x, &audio);
     let last_pos = prompt_len - 1;
     let last_id = p + s - 1;
-    self.greedy(self.suffix[s - 1], last_pos, budget, |token, pos, room| {
-      let first = pos == last_pos;
-      let (n, at) = (AHEAD.min(room), if first { last_id } else { 0 });
-      if !first {
-        gpu.write(ids, &[f32::from_bits(token)]);
-      }
-      let got = gpu.run(&mut Vec::new(), ids, read, at + n + 1, |pass| {
-        if first {
-          on.lm.record_embed(pass, lm, (ids, p), s - 1, frames);
-          on.lm.record_rows(pass, lm, tail, p);
-        }
+    // A pass of `n` steps from `at`, each reading its token from `ids` and leaving the next in the
+    // slot after it, so the chain stays on the GPU and a pass can be recorded while the GPU runs
+    // the one before.
+    let record = |groups: &mut Groups, at: usize, pos: usize, n: usize| {
+      gpu.record(groups, ids, read, at + n + 1, |pass| {
         for i in 0..n {
           on.lm.record_step(pass, lm, (ids, at + i), pos + i);
           pass.argmax(&lm.logits, (ids, at + i + 1), vocab);
         }
+      })
+    };
+    let mut next: Option<(usize, Recorded)> = None;
+    self.greedy(self.suffix[s - 1], last_pos, budget, |token, pos, room| {
+      let n = AHEAD.min(room);
+      if pos == last_pos {
+        let got = gpu.run(first_groups, ids, read, last_id + n + 1, |pass| {
+          on.lm.record_embed(pass, lm, (ids, p), s - 1, frames);
+          on.lm.record_rows(pass, lm, tail, p);
+          for i in 0..n {
+            on.lm.record_step(pass, lm, (ids, last_id + i), pos + i);
+            pass.argmax(&lm.logits, (ids, last_id + i + 1), vocab);
+          }
+        })?;
+        return Ok(got[last_id + 1..].iter().map(|x| x.to_bits()).collect());
+      }
+      let r = match next.take() {
+        Some((at, r)) if at == pos => r,
+        _ => record(step_groups, 0, pos, n),
+      };
+      gpu.write(ids, &[f32::from_bits(token)]);
+      let got = gpu.finish(r, read, || {
+        if room > n {
+          next = Some((pos + n, record(step_groups, 0, pos + n, AHEAD.min(room - n))));
+        }
       })?;
-      Ok(got[at + 1..].iter().map(|x| x.to_bits()).collect())
+      Ok(got[1..].iter().map(|x| x.to_bits()).collect())
     })
   }
 }
