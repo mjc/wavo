@@ -1,16 +1,19 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
-//! Canary's 8-layer pre-LN Transformer decoder on the GPU, one token per pass: the token
+//! Canary's 8-layer pre-LN Transformer decoder on the GPU, a batch of tokens per pass: the token
 //! embedding plus its sinusoidal position, a LayerNorm, then per layer causal self-attention over
 //! a K/V cache, cross-attention over the encoder output (its K/V cached once) and a ReLU FFN, a
 //! final LayerNorm and the output head. It follows the shape of [`crate::transformer`]'s decoder
 //! with Canary's tensor names and no rotary, grouped-query or gated variants.
 
-use super::{Config, argmax};
+use super::Config;
 use crate::conformer;
 use crate::error::Result;
 use crate::gguf::Gguf;
 use crate::gpu::{Buffer, Channels, Epilogue, Gpu, Groups, Linear, Pass, attend_len};
 use crate::transformer::norm;
+
+/// Steps recorded per pass: each step's token stays on the GPU, so a pass reads back once.
+const AHEAD: usize = 4;
 
 pub struct Decoder {
   cfg: Config,
@@ -57,7 +60,7 @@ struct Steps {
 /// A decoding's buffers and the bind groups recorded over them: one list per kind of pass.
 pub struct State {
   steps: Steps,
-  /// The token, as u32 bits.
+  /// Token ids as u32 bits, a slot per position, and the next token after each step.
   ids: Buffer,
   read: Buffer,
   cross_groups: Groups,
@@ -74,6 +77,20 @@ fn stacked(gpu: &Gpu, g: &Gguf, prefix: &str, names: &[(&str, usize)], d: usize)
     .collect::<Result<Vec<_>>>()?
     .concat();
   gpu.linear(&w, &b)
+}
+
+/// Appends the tokens a batch produced, `got` from slot `first` on, up to the first EOS or the
+/// end of the context; returns whether decoding stops there.
+fn push_batch(out: &mut Vec<usize>, got: &[f32], first: usize, context: usize, eos: usize) -> bool {
+  for (k, &v) in got.iter().enumerate() {
+    let slot = first + k;
+    let token = v.to_bits() as usize;
+    if slot >= context || token == eos {
+      return true;
+    }
+    out.push(token);
+  }
+  false
 }
 
 impl Decoder {
@@ -116,6 +133,7 @@ impl Decoder {
     prompt: &[usize],
     eos: usize,
   ) -> Result<Vec<usize>> {
+    let c = &self.cfg;
     let mut state = self.state(gpu, frames);
     {
       // The cross-attention K/V of every layer, once per encoder output.
@@ -124,22 +142,63 @@ impl Decoder {
         .run(cross_groups, &steps.logits, read, 1, |p| self.record_cross(p, steps, enc, frames))?;
     }
 
-    let mut pos = 0;
-    let mut logits = Vec::new();
-    for &token in prompt {
-      logits = self.step(gpu, &mut state, token, pos, frames)?;
-      pos += 1;
+    // The prompt fills the first slots of `ids`: a step reads its slot and leaves the next token
+    // in the slot after it, so a slot is a position and the token chain stays on the GPU.
+    let last = match prompt.len().checked_sub(1) {
+      Some(last) if last < c.context => last,
+      _ => return Ok(Vec::new()),
+    };
+    let State { steps, ids, read, groups, .. } = &mut state;
+    let (steps, ids, read) = (&*steps, &*ids, &*read);
+    let groups = &mut *groups;
+    let bits: Vec<f32> = prompt.iter().map(|&t| f32::from_bits(t as u32)).collect();
+    gpu.write(ids, &bits);
+
+    // The prompt's steps and the first batch in one pass: only the last prompt step needs its
+    // token, since the ones before it are known.
+    let n0 = AHEAD.min(c.context - last);
+    let got = gpu.run(&mut Vec::new(), ids, read, last + n0 + 1, |pass| {
+      for i in 0..last {
+        self.record_step(pass, steps, (ids, i), i, frames);
+      }
+      self.record_steps(pass, steps, ids, last, n0, frames);
+    })?;
+    let mut out = Vec::with_capacity(c.context - prompt.len());
+    if push_batch(&mut out, &got[last + 1..], last + 1, c.context, eos) {
+      return Ok(out);
     }
 
-    let mut out = Vec::new();
-    while pos < self.cfg.context {
-      let next = argmax(&logits);
-      if next == eos {
-        break;
+    // Each pass runs a batch of steps, and the CPU records the next batch while the GPU runs it.
+    let record = |groups: &mut Groups, pos: usize, n: usize| {
+      gpu.record(groups, ids, read, pos + n + 1, |pass| {
+        self.record_steps(pass, steps, ids, pos, n, frames)
+      })
+    };
+    let mut pos = last + n0;
+    if pos < c.context {
+      let mut n = AHEAD.min(c.context - pos);
+      let mut rec = record(groups, pos, n);
+      loop {
+        let next_pos = pos + n;
+        let next_n = AHEAD.min(c.context - next_pos);
+        let mut next = None;
+        let got = gpu.finish(rec, read, || {
+          if next_n > 0 {
+            next = Some(record(&mut *groups, next_pos, next_n));
+          }
+        })?;
+        if push_batch(&mut out, &got[pos + 1..], pos + 1, c.context, eos) {
+          return Ok(out);
+        }
+        pos = next_pos;
+        match next {
+          Some(r) if pos < c.context => {
+            rec = r;
+            n = next_n;
+          }
+          _ => break,
+        }
       }
-      out.push(next);
-      logits = self.step(gpu, &mut state, next, pos, frames)?;
-      pos += 1;
     }
     Ok(out)
   }
@@ -161,8 +220,8 @@ impl Decoder {
         own: cache(c.context * 2 * d),
         cross: cache(frames * 2 * d),
       },
-      ids: gpu.buffer(1),
-      read: gpu.readback(c.vocab),
+      ids: gpu.buffer(c.context + 1),
+      read: gpu.readback(c.context + 1),
       cross_groups: Vec::new(),
       groups: Vec::new(),
     }
@@ -177,21 +236,21 @@ impl Decoder {
     }
   }
 
-  /// Records the decoder on one token at position `pos`, attending to `frames` encoder frames,
-  /// and runs it; returns the logits.
-  fn step(
+  /// Records `n` steps from position `pos`: step `k` reads its token from `ids[pos + k]` and
+  /// leaves the next one in `ids[pos + k + 1]`.
+  fn record_steps(
     &self,
-    gpu: &Gpu,
-    state: &mut State,
-    token: usize,
+    p: &mut Pass,
+    b: &Steps,
+    ids: &Buffer,
     pos: usize,
+    n: usize,
     frames: usize,
-  ) -> Result<Vec<f32>> {
-    let State { steps, groups, ids, read, .. } = state;
-    gpu.write(ids, &[f32::from_bits(token as u32)]);
-    gpu.run(groups, &steps.logits, read, self.cfg.vocab, |p| {
-      self.record_step(p, steps, (ids, 0), pos, frames)
-    })
+  ) {
+    for k in 0..n {
+      self.record_step(p, b, (ids, pos + k), pos + k, frames);
+      p.argmax(&b.logits, (ids, pos + k + 1), self.cfg.vocab);
+    }
   }
 
   fn record_step(
@@ -226,5 +285,35 @@ impl Decoder {
 
     p.layer_norm_row(&b.y, &self.norm, &b.x, d);
     p.gemv(&b.x, &self.head, &b.logits, Epilogue::Bias, 0);
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn tokens(ids: &[usize]) -> Vec<f32> {
+    ids.iter().map(|&id| f32::from_bits(id as u32)).collect()
+  }
+
+  #[test]
+  fn batch_keeps_all_tokens() {
+    let mut out = Vec::new();
+    assert!(!push_batch(&mut out, &tokens(&[5, 6]), 10, 100, 3));
+    assert_eq!(out, [5, 6]);
+  }
+
+  #[test]
+  fn batch_stops_at_eos_without_emitting_it() {
+    let mut out = Vec::new();
+    assert!(push_batch(&mut out, &tokens(&[5, 3, 9]), 10, 100, 3));
+    assert_eq!(out, [5], "the EOS and the tokens after it are dropped");
+  }
+
+  #[test]
+  fn batch_stops_at_the_context() {
+    let mut out = Vec::new();
+    assert!(push_batch(&mut out, &tokens(&[5, 6, 7]), 98, 100, 3));
+    assert_eq!(out, [5, 6], "only slots below the context are emitted");
   }
 }
