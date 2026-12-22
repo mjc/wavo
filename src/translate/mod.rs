@@ -1,18 +1,21 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
 //! Offline text-to-text translation on local GGUF models (`Hy-MT3-1.8B` / `Hy-MT2-1.8B`,
-//! `Qwen3`, and `Index-Translate-2B` / `qwen35` hybrid Gated DeltaNet + gated full attention).
+//! `Qwen3`, `Index-Translate-2B` / `qwen35` hybrid Gated DeltaNet + gated full attention, and
+//! `TranslateGemma-4B` / `gemma3` with alternating sliding-window and global attention).
 
 #![allow(dead_code)]
 
 pub(crate) mod adapter_cache;
 pub(crate) mod batch;
 pub(crate) mod dialogue;
+pub(crate) mod gemma3;
 pub(crate) mod gemma4;
 #[cfg(test)]
 mod goldens;
 pub(crate) mod prefix;
 pub(crate) mod qwen35;
 pub(crate) mod sampler;
+pub(crate) mod tekken;
 
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
@@ -301,7 +304,7 @@ impl Translator {
         options.context.as_deref(),
         &options.glossary,
       ),
-      Arch::HunyuanDense | Arch::Qwen3 => format_prompt_with(
+      Arch::HunyuanDense | Arch::Qwen3 | Arch::Gemma3 => format_prompt_with(
         text,
         options.source.as_deref().unwrap_or(""),
         target,
@@ -309,6 +312,13 @@ impl Translator {
         &options.glossary,
       ),
       Arch::Gemma4 => gemma4::format_prompt(
+        text,
+        options.source.as_deref(),
+        target,
+        options.context.as_deref(),
+        &options.glossary,
+      ),
+      Arch::Llama => format_riva(
         text,
         options.source.as_deref(),
         target,
@@ -324,7 +334,11 @@ pub(crate) enum Arch {
   HunyuanDense,
   Qwen3,
   Qwen35,
+  Gemma3,
   Gemma4,
+  /// A plain dense Llama-family decoder with a Tekken tokenizer and no q/k head norm
+  /// (Riva-Translate).
+  Llama,
 }
 
 #[derive(Clone, Debug)]
@@ -349,14 +363,49 @@ pub(crate) struct Config {
   pub end_of_sentence: Option<u32>,
   pub think_start: Option<u32>,
   pub think_end: Option<u32>,
+  /// Control tokens at or above this id are left out of the decoded text.
   pub special_from: u32,
+  /// Control tokens below this id are left out of the decoded text (Tekken keeps its 1000
+  /// control tokens at the bottom of the vocabulary).
+  pub special_below: u32,
   pub qwen35: Option<qwen35::Config>,
+  pub gemma3: Option<gemma3::Config>,
   pub gemma4: Option<gemma4::Config>,
 }
 
 impl Config {
   pub fn load(g: &Gguf) -> Result<Self> {
     let arch_str = g.get::<&str>("general.architecture")?;
+    if arch_str == "gemma3" {
+      let m = gemma3::Config::load(g)?;
+      return Ok(Self {
+        arch: Arch::Gemma3,
+        layers: m.layers,
+        hidden: m.d,
+        ffn: m.d_ff,
+        heads: m.heads,
+        kv_heads: m.kv_heads,
+        head_dim: m.hd,
+        rope_dim: m.hd,
+        max_pos: m.max_pos,
+        vocab_size: m.vocab_size,
+        rms_eps: m.rms_eps,
+        rope_theta: m.rope_theta,
+        bos: Some(m.bos),
+        eos: m.eos,
+        user: m.start_of_turn,
+        assistant: m.end_of_turn,
+        eot: Some(m.end_of_turn),
+        end_of_sentence: None,
+        think_start: None,
+        think_end: None,
+        special_from: 0,
+        special_below: 0,
+        qwen35: None,
+        gemma3: Some(m),
+        gemma4: None,
+      });
+    }
     if arch_str == "qwen35" {
       let q = qwen35::Config::load(g)?;
       return Ok(Self {
@@ -381,7 +430,9 @@ impl Config {
         think_start: Some(q.think_start),
         think_end: Some(q.think_end),
         special_from: q.special_from,
+        special_below: 0,
         qwen35: Some(q),
+        gemma3: None,
         gemma4: None,
       });
     }
@@ -409,17 +460,20 @@ impl Config {
         think_start: None,
         think_end: None,
         special_from: 0,
+        special_below: 0,
         qwen35: None,
+        gemma3: None,
         gemma4: Some(m),
       });
     }
-    let (arch, prefix, expected_pre) = match arch_str {
-      "hunyuan-dense" => (Arch::HunyuanDense, "hunyuan-dense", "hunyuan-dense"),
-      "qwen3" => (Arch::Qwen3, "qwen3", "qwen2"),
+    let (arch, prefix, expected_pre): (Arch, &str, &[&str]) = match arch_str {
+      "hunyuan-dense" => (Arch::HunyuanDense, "hunyuan-dense", &["hunyuan-dense", "hunyuan"]),
+      "qwen3" => (Arch::Qwen3, "qwen3", &["qwen2"]),
+      "llama" => (Arch::Llama, "llama", &["tekken"]),
       other => bail!("unsupported translator architecture: {other:?}"),
     };
     g.check("tokenizer.ggml.model", &["gpt2"])?;
-    g.check("tokenizer.ggml.pre", &[expected_pre])?;
+    g.check("tokenizer.ggml.pre", expected_pre)?;
     let key = |s: &str| format!("{prefix}.{s}");
     let u = |k: &str| Ok::<usize, crate::Error>(g.get::<u32>(&key(k))? as usize);
     let layers = u("block_count")?;
@@ -446,6 +500,12 @@ impl Config {
     if !rms_eps.is_finite() || rms_eps <= 0.0 || !rope_theta.is_finite() || rope_theta <= 0.0 {
       bail!("invalid {prefix} rms_eps ({rms_eps}) or rope_theta ({rope_theta})");
     }
+    if arch == Arch::Llama
+      && let Ok(rot) = g.get::<u32>(&key("rope.dimension_count"))
+      && rot as usize != head_dim
+    {
+      bail!("unsupported {prefix} rope.dimension_count: {rot} (head_dim {head_dim})");
+    }
     if let Ok(scaling) = g.get::<&str>(&key("rope.scaling.type"))
       && scaling != "none"
     {
@@ -454,7 +514,7 @@ impl Config {
     let max_pos = u("context_length")?;
     let tokens = g.array::<&str>("tokenizer.ggml.tokens")?;
     let vocab_size = tokens.len();
-    let eos = g.get::<u32>("tokenizer.ggml.eos_token_id")?;
+    let mut eos = g.get::<u32>("tokenizer.ggml.eos_token_id")?;
     let tok = Tokenizer::from_tokens(&tokens)?;
     let find = |piece: &str| {
       tok
@@ -462,28 +522,53 @@ impl Config {
         .map(|id| id as u32)
         .ok_or_else(|| crate::Error::Model(format!("{prefix} vocabulary lacks {piece:?}")))
     };
+    let (mut think_start, mut think_end) = (None, None);
     let (bos, user, assistant, eot, end_of_sentence) = match arch {
       Arch::HunyuanDense => {
         let bos = g.get::<u32>("tokenizer.ggml.bos_token_id")?;
         if bos as usize >= vocab_size {
           bail!("{prefix} bos token out of vocab range ({vocab_size})");
         }
+        if let Some(hy_user) = tok.find("<｜hy_User｜>").map(|id| id as u32) {
+          (
+            Some(bos),
+            hy_user,
+            find("<｜hy_Assistant｜>")?,
+            tok.find("<｜hy_EOT｜>").map(|id| id as u32),
+            tok.find("<｜hy_end▁of▁sentence｜>").map(|id| id as u32),
+          )
+        } else {
+          // Hy-MT2-7B / Hy-MT3-7B template: `<|startoftext|>{prompt}<|extra_0|>`, stop `<|eos|>`.
+          let start = tok.find("<|startoftext|>").map_or(bos, |id| id as u32);
+          let extra0 = find("<|extra_0|>")?;
+          if let Some(hy_eos) = tok.find("<|eos|>").map(|id| id as u32) {
+            eos = hy_eos;
+          }
+          (Some(start), start, extra0, tok.find("<|endoftext|>").map(|id| id as u32), None)
+        }
+      }
+      Arch::Qwen3 => {
+        if g.get::<&str>("tokenizer.chat_template").is_ok_and(|t| t.contains("enable_thinking")) {
+          think_start = tok.find("<think>").map(|id| id as u32);
+          think_end = tok.find("</think>").map(|id| id as u32);
+        }
         (
-          Some(bos),
-          find("<｜hy_User｜>")?,
-          find("<｜hy_Assistant｜>")?,
-          tok.find("<｜hy_EOT｜>").map(|id| id as u32),
-          tok.find("<｜hy_end▁of▁sentence｜>").map(|id| id as u32),
+          None,
+          find("<|im_start|>")?,
+          find("<|im_end|>")?,
+          tok.find("<|endoftext|>").map(|id| id as u32),
+          None,
         )
       }
-      Arch::Qwen3 => (
-        None,
-        find("<|im_start|>")?,
-        find("<|im_end|>")?,
-        tok.find("<|endoftext|>").map(|id| id as u32),
-        None,
-      ),
-      Arch::Qwen35 | Arch::Gemma4 => unreachable!(),
+      Arch::Llama => {
+        let bos = g.get::<u32>("tokenizer.ggml.bos_token_id")?;
+        if bos as usize >= vocab_size {
+          bail!("{prefix} bos token out of vocab range ({vocab_size})");
+        }
+        // The chat template wraps turns in the bos/eos control tags; no other token is a turn.
+        (Some(bos), bos, bos, None, None)
+      }
+      Arch::Qwen35 | Arch::Gemma3 | Arch::Gemma4 => unreachable!(),
     };
     if eos as usize >= vocab_size {
       bail!("{prefix} eos token out of vocab range ({vocab_size})");
@@ -491,7 +576,28 @@ impl Config {
     let special_from = match arch {
       Arch::HunyuanDense => 120_000,
       Arch::Qwen3 => 151_643,
-      Arch::Qwen35 | Arch::Gemma4 => unreachable!(),
+      // Tekken's control tokens are at the bottom of the vocabulary, so none is at the top.
+      Arch::Llama => vocab_size as u32,
+      Arch::Qwen35 | Arch::Gemma3 | Arch::Gemma4 => unreachable!(),
+    };
+    // Tekken keeps its control tokens as a low contiguous range: everything below the last
+    // non-normal token is a control token, and decode leaves those out.
+    let special_below = match arch {
+      Arch::Llama => {
+        let types = g.array::<i32>("tokenizer.ggml.token_type")?;
+        if types.len() != vocab_size {
+          bail!(
+            "{prefix} tokenizer.ggml.token_type has {} entries, vocabulary {vocab_size}",
+            types.len()
+          );
+        }
+        let below = types.iter().rposition(|&t| t != 1).map_or(0, |i| i as u32 + 1);
+        if types[..below as usize].contains(&1) {
+          bail!("{prefix} special tokens are not a low contiguous range of the vocabulary");
+        }
+        below
+      }
+      _ => 0,
     };
     Ok(Self {
       arch,
@@ -512,10 +618,12 @@ impl Config {
       assistant,
       eot,
       end_of_sentence,
-      think_start: None,
-      think_end: None,
+      think_start,
+      think_end,
       special_from,
+      special_below,
       qwen35: None,
+      gemma3: None,
       gemma4: None,
     })
   }
@@ -530,6 +638,7 @@ impl Config {
       d_ff: self.ffn,
       eps: self.rms_eps,
       rope_first: self.arch == Arch::HunyuanDense,
+      qk_norm: self.arch != Arch::Llama,
     }
   }
 
@@ -538,8 +647,11 @@ impl Config {
       Arch::HunyuanDense => {
         id == self.eos || self.eot == Some(id) || self.end_of_sentence == Some(id)
       }
-      Arch::Qwen3 | Arch::Qwen35 => id == self.eos || id == self.assistant || self.eot == Some(id),
+      Arch::Qwen3 | Arch::Qwen35 | Arch::Gemma3 => {
+        id == self.eos || id == self.assistant || self.eot == Some(id)
+      }
       Arch::Gemma4 => id == self.eos || id == self.assistant,
+      Arch::Llama => id == self.eos,
     }
   }
 }
@@ -803,79 +915,134 @@ fn split_word_punct_ws<'a>(text: &'a str, out: &mut Vec<&'a str>) {
   }
 }
 
-pub(crate) struct HunyuanTokenizer(TokenizerKind);
+pub(crate) struct HunyuanTokenizer {
+  tok: Tokenizer,
+  merges: Merges,
+  special_from: u32,
+  special_below: u32,
+  /// Control-token text the chat template emits, longest first, with its id (Tekken).
+  special_marks: Vec<(&'static str, u32)>,
+}
 
-#[allow(clippy::large_enum_variant)]
-enum TokenizerKind {
-  /// Byte-level BPE with the family's pre-tokenizer.
-  Bpe { tok: Tokenizer, merges: Merges, special_from: u32 },
-  /// SentencePiece pieces and merges (Gemma 4).
-  Gemma(gemma4::Tokenizer),
+/// The prompt tokenizer of a loaded model: BPE for the dense families, SentencePiece unigram
+/// for Gemma 3, and SentencePiece-alphabet BPE for Gemma 4.
+enum Tok {
+  Dense(HunyuanTokenizer),
+  Gemma3(gemma3::Tokenizer),
+  Gemma4(Box<gemma4::Tokenizer>),
+}
+
+impl Tok {
+  fn load(
+    g: &Gguf,
+    arch: Arch,
+    special_from: u32,
+    special_below: u32,
+    bos: Option<u32>,
+    eos: u32,
+  ) -> Result<Self> {
+    match arch {
+      Arch::Gemma3 => Ok(Tok::Gemma3(gemma3::Tokenizer::load(g)?)),
+      Arch::Gemma4 => Ok(Tok::Gemma4(Box::new(gemma4::Tokenizer::load(g)?))),
+      _ => Ok(Tok::Dense(HunyuanTokenizer::load(g, arch, special_from, special_below, bos, eos)?)),
+    }
+  }
+
+  fn encode(&self, arch: Arch, text: &str) -> Vec<u32> {
+    match self {
+      Tok::Dense(t) => t.encode(arch, text),
+      Tok::Gemma3(t) => t.encode(text),
+      Tok::Gemma4(t) => t.encode(text),
+    }
+  }
+
+  fn decode(&self, ids: &[u32]) -> String {
+    match self {
+      Tok::Dense(t) => t.decode(ids),
+      Tok::Gemma3(t) => t.decode(ids),
+      Tok::Gemma4(t) => t.decode(ids),
+    }
+  }
 }
 
 impl HunyuanTokenizer {
-  pub fn load(g: &Gguf, arch: Arch, special_from: u32) -> Result<Self> {
-    if arch == Arch::Gemma4 {
-      return Ok(Self(TokenizerKind::Gemma(gemma4::Tokenizer::load(g)?)));
-    }
+  pub fn load(
+    g: &Gguf,
+    arch: Arch,
+    special_from: u32,
+    special_below: u32,
+    bos: Option<u32>,
+    eos: u32,
+  ) -> Result<Self> {
     let tokens = g.array::<&str>("tokenizer.ggml.tokens")?;
     let merges_raw = g.array::<&str>("tokenizer.ggml.merges")?;
     let tok = Tokenizer::from_tokens(&tokens)?;
     let merges = match arch {
       Arch::HunyuanDense => Merges::from_raw_partial(&tokens, &merges_raw)?,
-      Arch::Qwen3 | Arch::Qwen35 => Merges::from_raw(&tokens, &merges_raw)?,
-      Arch::Gemma4 => unreachable!(),
+      Arch::Qwen3 | Arch::Qwen35 | Arch::Llama => Merges::from_raw(&tokens, &merges_raw)?,
+      Arch::Gemma3 | Arch::Gemma4 => unreachable!(),
     };
-    Ok(Self(TokenizerKind::Bpe { tok, merges, special_from }))
+    // The turn tags the chat template writes are the control tokens bos and eos.
+    let mut special_marks: Vec<(&'static str, u32)> = match arch {
+      Arch::Llama => vec![("<s>", bos.unwrap_or(eos)), ("</s>", eos)],
+      _ => Vec::new(),
+    };
+    special_marks.sort_by_key(|(m, _)| std::cmp::Reverse(m.len()));
+    Ok(Self { tok, merges, special_from, special_below, special_marks })
   }
 
   pub fn encode(&self, arch: Arch, text: &str) -> Vec<u32> {
-    let merges = match &self.0 {
-      TokenizerKind::Gemma(t) => return t.encode(text),
-      TokenizerKind::Bpe { merges, .. } => merges,
-    };
     match arch {
       Arch::HunyuanDense => {
         let mut out = Vec::new();
         for piece in hunyuan_pieces(text) {
-          merges.encode_piece(piece, &mut out);
+          self.merges.encode_piece(piece, &mut out);
         }
         out
       }
-      Arch::Qwen3 => merges.encode(text),
+      Arch::Qwen3 => self.merges.encode(text),
       Arch::Qwen35 => {
         let mut out = Vec::new();
         for piece in qwen35::qwen35_pieces(text) {
-          merges.encode_piece(piece, &mut out);
+          self.merges.encode_piece(piece, &mut out);
         }
         out
       }
-      Arch::Gemma4 => unreachable!(),
+      Arch::Gemma3 | Arch::Gemma4 => unreachable!(),
+      Arch::Llama => {
+        let mut out = Vec::new();
+        let mut rest = text;
+        while let Some((at, mark, id)) = self
+          .special_marks
+          .iter()
+          .filter_map(|&(m, id)| rest.find(m).map(|at| (at, m, id)))
+          .min_by_key(|&(at, _, _)| at)
+        {
+          self.encode_tekken(&rest[..at], &mut out);
+          out.push(id);
+          rest = &rest[at + mark.len()..];
+        }
+        self.encode_tekken(rest, &mut out);
+        out
+      }
     }
   }
 
-  /// The Gemma 4 chat template, when this tokenizer is Gemma's.
-  pub fn encode_gemma_chat(&self, cfg: &gemma4::Config, prompt: &str) -> Option<Vec<u32>> {
-    match &self.0 {
-      TokenizerKind::Gemma(t) => Some(t.encode_chat(cfg, prompt)),
-      TokenizerKind::Bpe { .. } => None,
+  fn encode_tekken(&self, text: &str, out: &mut Vec<u32>) {
+    for piece in tekken::pieces(text) {
+      self.merges.encode_piece(piece, out);
     }
   }
 
   pub fn decode(&self, ids: &[u32]) -> String {
-    match &self.0 {
-      TokenizerKind::Gemma(t) => t.decode(ids),
-      TokenizerKind::Bpe { tok, special_from, .. } => {
-        let mut bytes = Vec::new();
-        for &id in ids {
-          if id >= *special_from {
-            continue;
-          }
-          bytes.extend_from_slice(tok.bytes(id as usize));
-        }
-        String::from_utf8_lossy(&bytes).into_owned()
+    let mut bytes = Vec::new();
+    for &id in ids {
+      if id >= self.special_from || id < self.special_below {
+        continue;
       }
+      bytes.extend_from_slice(self.tok.bytes(id as usize));
     }
+    String::from_utf8_lossy(&bytes).into_owned()
   }
 }
 
@@ -1027,15 +1194,108 @@ pub(crate) fn format_inst_trans(
   out
 }
 
+/// The English name Riva-Translate's chat template gives a language code (its `language_pairs`
+/// table): the regional variants the model lists keep their own names.
+fn riva_lang_name(code: &str) -> &str {
+  match code {
+    "en" => "English",
+    "cs" => "Czech",
+    "da" => "Danish",
+    "de" => "German",
+    "el" => "Greek",
+    "es" | "es-es" => "European Spanish",
+    "es-us" => "Latin American Spanish",
+    "fi" => "Finnish",
+    "fr" => "French",
+    "hu" => "Hungarian",
+    "it" => "Italian",
+    "lt" => "Lithuanian",
+    "lv" => "Latvian",
+    "nl" => "Dutch",
+    "no" => "Norwegian",
+    "pl" => "Polish",
+    "pt" | "pt-pt" => "European Portuguese",
+    "pt-br" => "Brazilian Portuguese",
+    "ro" => "Romanian",
+    "ru" => "Russian",
+    "sk" => "Slovak",
+    "sv" => "Swedish",
+    "zh" | "zh-cn" => "Simplified Chinese",
+    "zh-tw" => "Traditional Chinese",
+    "ja" => "Japanese",
+    "hi" => "Hindi",
+    "ko" => "Korean",
+    "et" => "Estonian",
+    "sl" => "Slovenian",
+    "bg" => "Bulgarian",
+    "uk" => "Ukrainian",
+    "hr" => "Croatian",
+    "ar" => "Arabic",
+    "vi" => "Vietnamese",
+    "tr" => "Turkish",
+    "id" => "Indonesian",
+    "th" => "Thai",
+    other => other,
+  }
+}
+
+/// Riva-Translate's official chat prompt: a `System` turn naming the language pair (the model's
+/// `language_pairs` template, e.g. `ru-en` is Russian to English), a `User` turn with the text,
+/// and the `Assistant` turn to generate. Each turn is wrapped in `<s>`/`</s>` control tags.
+pub(crate) fn format_riva(
+  text: &str,
+  source: Option<&str>,
+  target: &str,
+  context: Option<&str>,
+  glossary: &[(String, String)],
+) -> String {
+  let mut system = match source.map(str::trim).filter(|s| !s.is_empty()) {
+    Some(source) if !target.is_empty() => Some(format!(
+      "You are an expert at translating text from {} to {}.",
+      riva_lang_name(source),
+      riva_lang_name(target)
+    )),
+    _ => None,
+  };
+  if !glossary.is_empty() {
+    let terms = glossary
+      .iter()
+      .map(|(k, v)| format!("{} -> {}", k.trim(), v.trim()))
+      .collect::<Vec<_>>()
+      .join("; ");
+    system
+      .get_or_insert_with(String::new)
+      .push_str(&format!("\nTerminology (use these translations): {terms}."));
+  }
+  let mut user = String::new();
+  if let Some(ctx) = context.map(str::trim).filter(|c| !c.is_empty()) {
+    user.push_str(ctx);
+    user.push_str("\n\n");
+  }
+  user.push_str(text.trim());
+  let mut out = String::new();
+  if let Some(system) = system.filter(|s| !s.is_empty()) {
+    out.push_str("<s>System\n");
+    out.push_str(&system);
+    out.push_str("</s>\n");
+  }
+  out.push_str("<s>User\n");
+  out.push_str(&user);
+  out.push_str("</s>\n<s>Assistant\n");
+  out
+}
+
 enum OnGpu {
   Dense(Box<GpuLm>),
   Qwen35(Box<qwen35::GpuModel>),
+  Gemma3(Box<gemma3::GpuModel>),
   Gemma4(Box<gemma4::GpuModel>),
 }
 
 enum OnCpu {
   Dense(CpuLm),
   Qwen35(qwen35::CpuModel),
+  Gemma3(Box<gemma3::CpuModel>),
   Gemma4(gemma4::CpuModel),
 }
 
@@ -1045,13 +1305,15 @@ struct PrefixState {
   session: prefix::SessionPrefix,
   /// The GPU buffers of the last `Dense` run, whose KV cache holds `session`'s prefix.
   gpu_dense: Option<GpuBuffers>,
+  /// The GPU buffers of the last `Gemma3` run, reused when its rows and columns still fit.
+  gpu_gemma3: Option<gemma3::GpuBuffers>,
   /// The CPU cache of the last `Dense` run, holding `session`'s prefix.
   cpu_dense: Option<crate::qwen3::cpu::Cache>,
 }
 
 pub(crate) struct Engine {
   pub cfg: Config,
-  tok: HunyuanTokenizer,
+  tok: Tok,
   rope: Vec<f32>,
   prefix: Mutex<PrefixState>,
   backend: DeviceBackend<OnGpu, OnCpu>,
@@ -1064,30 +1326,38 @@ impl Engine {
     let rope = rope_table(cfg.rope_theta, cfg.rope_dim, max_ctx);
     let (tok_res, backend) = std::thread::scope(|s| {
       let arch = cfg.arch;
-      let special_from = cfg.special_from;
-      let tok = s.spawn(move || HunyuanTokenizer::load(g, arch, special_from));
+      let (special_from, special_below) = (cfg.special_from, cfg.special_below);
+      let (bos, eos) = (cfg.bos, cfg.eos);
+      let tok = s.spawn(move || Tok::load(g, arch, special_from, special_below, bos, eos));
       let backend = DeviceBackend::new(
         target,
-        |gpu| match (&cfg.qwen35, &cfg.gemma4) {
-          (_, Some(mcfg)) => {
+        |gpu| match (&cfg.qwen35, &cfg.gemma3, &cfg.gemma4) {
+          (_, _, Some(mcfg)) => {
             Ok(OnGpu::Gemma4(Box::new(gemma4::GpuModel::load(gpu, g, mcfg.clone())?)))
           }
-          (Some(qcfg), _) => {
+          (_, Some(mcfg), _) => {
+            Ok(OnGpu::Gemma3(Box::new(gemma3::GpuModel::load(gpu, g, mcfg.clone())?)))
+          }
+          (Some(qcfg), _, _) => {
             Ok(OnGpu::Qwen35(Box::new(qwen35::GpuModel::load(gpu, g, qcfg.clone())?)))
           }
-          _ => Ok(OnGpu::Dense(Box::new(GpuLm::load_with(
+          _ => Ok(OnGpu::Dense(Box::new(GpuLm::load_with_head(
             gpu,
             g,
             cfg.lm_config(),
             cfg.vocab_size,
             "token_embd.weight",
+            Some("output.weight"),
             "output_norm.weight",
             lm_layer_name,
           )?))),
         },
-        || match (&cfg.qwen35, &cfg.gemma4) {
-          (_, Some(mcfg)) => Ok(OnCpu::Gemma4(gemma4::CpuModel::load(g, mcfg.clone())?)),
-          (Some(qcfg), _) => Ok(OnCpu::Qwen35(qwen35::CpuModel::load(g, qcfg.clone())?)),
+        || match (&cfg.qwen35, &cfg.gemma3, &cfg.gemma4) {
+          (_, _, Some(mcfg)) => Ok(OnCpu::Gemma4(gemma4::CpuModel::load(g, mcfg.clone())?)),
+          (_, Some(mcfg), _) => {
+            Ok(OnCpu::Gemma3(Box::new(gemma3::CpuModel::load(g, mcfg.clone())?)))
+          }
+          (Some(qcfg), _, _) => Ok(OnCpu::Qwen35(qwen35::CpuModel::load(g, qcfg.clone())?)),
           _ => Ok(OnCpu::Dense(CpuLm::load_with(
             g,
             cfg.lm_config(),
@@ -1111,6 +1381,7 @@ impl Engine {
     let prefix = Mutex::new(PrefixState {
       session: prefix::SessionPrefix::new(budget),
       gpu_dense: None,
+      gpu_gemma3: None,
       cpu_dense: None,
     });
     Ok(Self { cfg, tok: tok_res?, rope, prefix, backend: backend? })
@@ -1129,6 +1400,7 @@ impl Engine {
     let mut state = self.prefix_state();
     state.session.clear();
     state.gpu_dense = None;
+    state.gpu_gemma3 = None;
     state.cpu_dense = None;
   }
 
@@ -1166,8 +1438,11 @@ impl Engine {
     let mut ids = Vec::with_capacity(prompt.len() + 16);
     match self.cfg.arch {
       Arch::HunyuanDense => {
-        ids.push(self.cfg.bos.unwrap());
-        ids.push(self.cfg.user);
+        let bos = self.cfg.bos.unwrap();
+        ids.push(bos);
+        if self.cfg.user != bos {
+          ids.push(self.cfg.user);
+        }
         ids.extend(self.tok.encode(self.cfg.arch, prompt));
         ids.push(self.cfg.assistant);
       }
@@ -1179,6 +1454,12 @@ impl Engine {
         ids.extend(self.tok.encode(self.cfg.arch, "\n"));
         ids.push(self.cfg.user); // <|im_start|>
         ids.extend(self.tok.encode(self.cfg.arch, "assistant\n"));
+        if let (Some(ts), Some(te)) = (self.cfg.think_start, self.cfg.think_end) {
+          ids.push(ts);
+          ids.extend(self.tok.encode(self.cfg.arch, "\n\n"));
+          ids.push(te);
+          ids.extend(self.tok.encode(self.cfg.arch, "\n\n"));
+        }
       }
       Arch::Qwen35 => {
         ids.push(self.cfg.user); // <|im_start|>
@@ -1193,10 +1474,26 @@ impl Engine {
         ids.push(self.cfg.think_end.unwrap()); // </think>
         ids.extend(self.tok.encode(self.cfg.arch, "\n\n"));
       }
-      Arch::Gemma4 => {
-        let cfg = self.cfg.gemma4.as_ref().expect("gemma4 config");
-        ids = self.tok.encode_gemma_chat(cfg, prompt).unwrap_or_default();
-      }
+      Arch::Gemma3 => match &self.tok {
+        Tok::Gemma3(t) => {
+          ids.extend(t.encode_chat(
+            prompt,
+            self.cfg.bos.unwrap(),
+            self.cfg.user,
+            self.cfg.assistant,
+          ));
+        }
+        _ => unreachable!(),
+      },
+      Arch::Gemma4 => match &self.tok {
+        Tok::Gemma4(t) => {
+          let cfg = self.cfg.gemma4.as_ref().expect("gemma4 config");
+          ids = t.encode_chat(cfg, prompt);
+        }
+        _ => unreachable!(),
+      },
+      // The prompt already is the whole chat template, its turn tags included.
+      Arch::Llama => ids.extend(self.tok.encode(self.cfg.arch, prompt)),
     }
     ids
   }
@@ -1216,8 +1513,10 @@ impl Engine {
     let limit = max_new.min(cols - ids.len());
     // `Qwen35` mixes Gated DeltaNet recurrence into its state: its cache is not an append-only
     // KV prefix, so a reused prefix would carry the wrong recurrent state. It always runs from
-    // token 0 with fresh state, and its state is never stored.
-    let key = if matches!(self.cfg.arch, Arch::Qwen35 | Arch::Gemma4) { None } else { key };
+    // token 0 with fresh state, and its state is never stored. Gemma 3/4 run without prefix reuse
+    // for now.
+    let key =
+      if matches!(self.cfg.arch, Arch::Qwen35 | Arch::Gemma3 | Arch::Gemma4) { None } else { key };
     let out_ids = match &self.backend {
       DeviceBackend::Gpu(g) => self.run_gpu(&g.0, &g.1, &ids, limit, key)?,
       DeviceBackend::Cpu(on) => self.run_cpu(on, &ids, limit, key),
@@ -1278,13 +1577,15 @@ impl Engine {
           return Ok(out);
         }
         OnGpu::Dense(lm) => {
+          // The batched step handles a model with or without learned Q/K head norms (the kernel
+          // skips them and rotates interleaved pairs); the Q8_0 KV pack needs hd %32 == 0.
           if prompts.len() >= 2 && self.cfg.head_dim.is_multiple_of(32) && self.cfg.head_dim <= 128
           {
             return self.translate_dense_batched(&g.0, lm, prompts);
           }
         }
-        // Sequential decode: the batched paths are the dense and qwen35 decoders'.
-        OnGpu::Gemma4(_) => {}
+        // Gemma 3 and Gemma 4 decode one prompt at a time for now.
+        OnGpu::Gemma3(_) | OnGpu::Gemma4(_) => {}
       }
     }
     prompts.iter().map(|(p, cap)| self.translate_prompt(p, *cap)).collect()
@@ -1612,6 +1913,7 @@ impl Engine {
     match on {
       // Gated DeltaNet keeps recurrent state, not an append-only KV cache: no prefix reuse.
       OnCpu::Qwen35(lm) => lm.generate(prompt, max_new, &self.rope),
+      OnCpu::Gemma3(lm) => lm.generate(prompt, max_new, &self.rope),
       OnCpu::Gemma4(lm) => lm.generate(prompt, max_new),
       OnCpu::Dense(lm) => {
         let prefill = prompt.len();
@@ -1819,6 +2121,29 @@ impl Engine {
           },
         )
       }
+      // Sliding-window KV is a plain append-only cache, but it runs without prefix reuse for now;
+      // its buffers (34 layers of KV and the RoPE tables) are still reused across calls.
+      OnGpu::Gemma3(lm) => {
+        let cached = self.prefix_state().gpu_gemma3.take();
+        let bufs = match cached {
+          Some(b) if b.rows >= prefill.max(1) && b.cols >= cols => b,
+          _ => lm.buffers(gpu, prefill.max(1), cols, &self.rope),
+        };
+        let out = decode(
+          &|pass| {
+            lm.record_embed(pass, &bufs, (&id_buf, 0), last_slot, 0);
+            lm.record_rows(pass, &bufs, last_slot, 0);
+          },
+          &|pass, slot| {
+            lm.record_step(pass, &bufs, (&id_buf, slot), slot);
+            pass.argmax(&bufs.logits, (&id_buf, slot + 1), vocab);
+          },
+        );
+        // A failed run may leave partial rows in the cache, but stale positions are never read:
+        // keep the buffers either way.
+        self.prefix_state().gpu_gemma3 = Some(bufs);
+        out
+      }
       OnGpu::Gemma4(lm) => {
         let mut guard = lm.cache(gpu, prefill.max(1), cols);
         let gemma4::GpuCache { buffers, pre_groups, step_groups, ple } = guard.as_mut().unwrap();
@@ -1857,7 +2182,9 @@ fn template_id(arch: Arch) -> &'static str {
     Arch::HunyuanDense => "hunyuan-dense-chat",
     Arch::Qwen3 => "qwen3-chat",
     Arch::Qwen35 => "qwen35-inst-trans",
+    Arch::Gemma3 => "gemma3-chat",
     Arch::Gemma4 => "gemma4-subtitle-chat",
+    Arch::Llama => "riva-chat",
   }
 }
 
@@ -1967,6 +2294,80 @@ mod tests {
     assert!(!plain.contains("【Constraints】"));
   }
 
+  #[test]
+  fn riva_prompt_uses_the_official_turn_tags() {
+    let ru_en = format_riva("Привет.", Some("ru"), "en", None, &[]);
+    assert_eq!(
+      ru_en,
+      "<s>System\nYou are an expert at translating text from Russian to English.</s>\n\
+       <s>User\nПривет.</s>\n<s>Assistant\n"
+    );
+    let en_es = format_riva("Hello.", Some("en"), "es", None, &[]);
+    assert!(en_es.contains("from English to European Spanish."));
+    // No source: no System turn, and the user text is trimmed as the template does.
+    assert_eq!(
+      format_riva("  Hello  ", None, "en", None, &[]),
+      "<s>User\nHello</s>\n<s>Assistant\n"
+    );
+    let with_extras =
+      format_riva("x", Some("ru"), "en", Some("previous line"), &[("дом".into(), "house".into())]);
+    assert!(with_extras.contains("Terminology (use these translations): дом -> house."));
+    assert!(with_extras.contains("<s>User\nprevious line\n\nx</s>"));
+  }
+
+  fn riva_meta() -> Vec<(&'static str, crate::gguf::TestValue)> {
+    use crate::gguf::TestValue::{ArrI32, ArrStr, F32, Str, U32};
+    vec![
+      ("general.architecture", Str("llama")),
+      ("tokenizer.ggml.model", Str("gpt2")),
+      ("tokenizer.ggml.pre", Str("tekken")),
+      ("llama.block_count", U32(2)),
+      ("llama.embedding_length", U32(64)),
+      ("llama.feed_forward_length", U32(128)),
+      ("llama.attention.head_count", U32(4)),
+      ("llama.attention.head_count_kv", U32(2)),
+      ("llama.attention.key_length", U32(16)),
+      ("llama.attention.value_length", U32(16)),
+      ("llama.attention.layer_norm_rms_epsilon", F32(1e-5)),
+      ("llama.rope.freq_base", F32(1_000_000.0)),
+      ("llama.context_length", U32(2048)),
+      ("tokenizer.ggml.tokens", ArrStr(vec!["<s>", "</s>", "a", "b", "c", "d"])),
+      ("tokenizer.ggml.bos_token_id", U32(0)),
+      ("tokenizer.ggml.eos_token_id", U32(1)),
+      ("tokenizer.ggml.token_type", ArrI32(vec![3, 3, 1, 1, 1, 1])),
+    ]
+  }
+
+  fn load_riva(over: &[(&'static str, crate::gguf::TestValue)]) -> Result<Config> {
+    let mut meta = riva_meta();
+    for (key, value) in over {
+      match meta.iter_mut().find(|(k, _)| k == key) {
+        Some(entry) => entry.1 = value.clone(),
+        None => meta.push((key, value.clone())),
+      }
+    }
+    Config::load(&Gguf::with_meta(&meta))
+  }
+
+  #[test]
+  fn llama_config_loads_and_rejects_bad_metadata() {
+    use crate::gguf::TestValue::{ArrI32, Str, U32};
+    let cfg = load_riva(&[]).unwrap();
+    assert_eq!(cfg.arch, Arch::Llama);
+    let shape = (cfg.layers, cfg.hidden, cfg.ffn, cfg.heads, cfg.kv_heads, cfg.head_dim);
+    assert_eq!(shape, (2, 64, 128, 4, 2, 16));
+    assert_eq!((cfg.bos, cfg.eos), (Some(0), 1));
+    assert_eq!(cfg.special_below, 2);
+    assert_eq!(cfg.rope_dim, 16);
+
+    assert!(load_riva(&[("tokenizer.ggml.pre", Str("qwen2"))]).is_err());
+    assert!(load_riva(&[("llama.attention.head_count", U32(3))]).is_err());
+    assert!(load_riva(&[("llama.attention.key_length", U32(256))]).is_err());
+    assert!(load_riva(&[("llama.block_count", U32(0))]).is_err());
+    // A normal token inside the control-token range is not a low contiguous special range.
+    assert!(load_riva(&[("tokenizer.ggml.token_type", ArrI32(vec![3, 1, 3, 1, 1, 1]))]).is_err());
+  }
+
   fn test_config(arch: Arch, layers: usize, kv_heads: usize) -> Config {
     Config {
       arch,
@@ -1990,7 +2391,9 @@ mod tests {
       think_start: None,
       think_end: None,
       special_from: 0,
+      special_below: 0,
       qwen35: None,
+      gemma3: None,
       gemma4: None,
     }
   }

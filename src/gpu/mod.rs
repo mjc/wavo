@@ -397,6 +397,7 @@ struct Portable {
   argmax_part: Pipeline,
   argmax_merge: Pipeline,
   mark: Pipeline,
+  copy_cols: Pipeline,
   /// Retained when `gemm.wgsl` was compiled eagerly; `None` on `PortableGemm::F16` so encoder-only
   /// models skip compiling `gemm.wgsl`.
   gemm_module: Option<wgpu::ShaderModule>,
@@ -411,6 +412,8 @@ struct Portable {
   cohere: OnceLock<Cohere>,
   /// Compiled on first use: only Qwen3.5 hybrid translation models need them.
   qwen35: OnceLock<Qwen35>,
+  /// Compiled on first use: only Gemma 3 translation models need them.
+  gemma3: OnceLock<Gemma3>,
   /// Compiled on first use: batched Qwen3/MOSS decoder kernels.
   qwen3_batch: OnceLock<Qwen3Batch>,
   /// Compiled on first use: only Gemma 4 translation models need them.
@@ -467,6 +470,16 @@ struct Qwen35 {
   argmax_b_part: Pipeline,
   argmax_b_merge: Pipeline,
   inc_pos: Pipeline,
+}
+
+/// `gemma3.wgsl`.
+struct Gemma3 {
+  geglu: Pipeline,
+  rms_add: Pipeline,
+  scale: Pipeline,
+  kv_pack: Pipeline,
+  attend: Pipeline,
+  combine: Pipeline,
 }
 
 /// `qwen3_batch.wgsl`.
@@ -600,12 +613,14 @@ impl Portable {
       argmax_part: pipeline(device, &ops, "argmax_part", &[]),
       argmax_merge: pipeline(device, &ops, "argmax_merge", &[]),
       mark: pipeline(device, &ops, "mark", &[]),
+      copy_cols: pipeline(device, &ops, "copy_cols", &[]),
       gemm_module,
       gemm_wide: OnceLock::new(),
       decoder: OnceLock::new(),
       zap: OnceLock::new(),
       cohere: OnceLock::new(),
       qwen35: OnceLock::new(),
+      gemma3: OnceLock::new(),
       qwen3_batch: OnceLock::new(),
       gemma4: OnceLock::new(),
     }
@@ -1193,6 +1208,29 @@ impl Linear {
   }
 }
 
+/// One or more consecutive same-type [`Linear`] projections stacked into a single output width.
+/// Single-type models store one `Linear` (zero extra dispatch or scratch); mixed-type `Q4_K_M`
+/// models keep each tensor in its original GGUF quantization without re-quantizing or inflating.
+pub(crate) struct StackedLinear {
+  /// `(part, dst_col_offset, dst_cols)` for each contiguous same-type run.
+  parts: Vec<(Linear, usize, usize)>,
+  total: usize,
+  /// Largest `part.width()` when `parts.len() > 1`, else `0`.
+  scratch_width: usize,
+}
+
+impl StackedLinear {
+  /// Output width of the stacked projection (equals `parts[0].0.width()` when unsplit).
+  pub(crate) fn width(&self) -> usize {
+    if self.parts.len() == 1 { self.parts[0].0.width() } else { self.total }
+  }
+
+  /// Required scratch width per row when split (`0` when unsplit).
+  pub(crate) fn scratch_width(&self) -> usize {
+    self.scratch_width
+  }
+}
+
 /// Per-channel weights and biases: a LayerNorm's gain and bias, a per-channel affine `x·w + b`, or
 /// a depthwise conv's taps and bias.
 pub struct Channels {
@@ -1703,6 +1741,37 @@ impl Gpu {
     self.upload_linear(weights, bias, false)
   }
 
+  /// Uploads biasless `[k, rows_i]` weights, grouping consecutive tensors of the same GGUF type
+  /// so mixed-type `Q4_K_M` projections stay packed in their original types.
+  pub(crate) fn linear_grouped(&self, weights: &[Tensor]) -> Result<StackedLinear> {
+    if weights.is_empty() {
+      bail!("linear_grouped needs at least one tensor");
+    }
+    let k = weights[0].len() / weights[0].dims.last().unwrap();
+    let mut parts = Vec::new();
+    let mut col = 0usize;
+    let mut i = 0usize;
+    while i < weights.len() {
+      let ty = weights[i].ty;
+      let mut j = i + 1;
+      while j < weights.len() && weights[j].ty == ty {
+        j += 1;
+      }
+      let run = &weights[i..j];
+      let run_rows: usize = run.iter().map(|t| *t.dims.last().unwrap()).sum();
+      if run.iter().any(|t| t.len() / t.dims.last().unwrap() != k) {
+        bail!("stacked weights differ in shape");
+      }
+      let lin = self.upload_linear(run, &[], false)?;
+      parts.push((lin, col, run_rows));
+      col += run_rows;
+      i = j;
+    }
+    let scratch_width =
+      if parts.len() == 1 { 0 } else { parts.iter().map(|(l, _, _)| l.width()).max().unwrap_or(0) };
+    Ok(StackedLinear { parts, total: col, scratch_width })
+  }
+
   /// Uploads two biasless `[k, rows]` weights row-interleaved as `[a_0, b_0, a_1, b_1, ...]` so a
   /// fused SwiGLU matvec reads each paired `up`/`gate` row contiguously.
   pub fn linear_interleaved(&self, a: &Tensor, b: &Tensor) -> Result<Linear> {
@@ -1720,6 +1789,7 @@ impl Gpu {
     let cols = if rows.is_multiple_of(32) { rows } else { n };
     let mut fits_f16 = true;
     let weight = match a.ty {
+      Type::BF16 => bail!("interleaved weights: BF16 is not supported"),
       Type::F32 | Type::F16 => {
         let width = if a.ty == Type::F32 { 4 } else { 2 };
         let row_bytes = k * width;
@@ -1771,7 +1841,87 @@ impl Gpu {
         }
         LinearWeight::Q8_0 { data: self.filled(dv), scales: self.filled(sv) }
       }
-      ty => bail!("interleaved weights: {ty:?} is not supported"),
+      ty @ (Type::Q4_0
+      | Type::Q4_1
+      | Type::Q5_0
+      | Type::Q5_1
+      | Type::Q4_K
+      | Type::Q5_K
+      | Type::Q6_K) => {
+        let (elems, in_b, d_b, s_b, kind) = match ty {
+          Type::Q4_0 => (32, 18, 16, 2, GemmWeight::Q4_0),
+          Type::Q4_1 => (32, 20, 16, 4, GemmWeight::Q4_1),
+          Type::Q5_0 => (32, 22, 24, 2, GemmWeight::Q5_0),
+          Type::Q5_1 => (32, 24, 24, 4, GemmWeight::Q5_1),
+          Type::Q4_K => (256, 144, 128, 64, GemmWeight::Q4_K),
+          Type::Q5_K => (256, 176, 256, 20, GemmWeight::Q5_K),
+          Type::Q6_K => (256, 210, 256, 20, GemmWeight::Q6_K),
+          _ => unreachable!(),
+        };
+        if !k.is_multiple_of(elems) {
+          bail!("linear layer {k}→{rows}: {ty:?} needs a multiple of {elems} weights");
+        }
+        let bpr = k / elems;
+        let row_bytes = bpr * in_b;
+        let chunk = row_bytes * (262_144 / row_bytes).max(1);
+        let (mut dv, mut sv) = (
+          self.fill(n * bpr * d_b, rows * bpr * d_b)?,
+          self.fill(n * bpr * s_b, rows * bpr * s_b)?,
+        );
+        for (side, w) in [(0, a), (1, b)] {
+          w.read(chunk, |off, piece| {
+            let base_row = off / row_bytes;
+            for (j, row_data) in piece.chunks_exact(row_bytes).enumerate() {
+              let dst_block = (2 * (base_row + j) + side) * bpr;
+              let mut d_dst = dv.slice(dst_block * d_b..(dst_block + bpr) * d_b);
+              let mut s_dst = sv.slice(dst_block * s_b..(dst_block + bpr) * s_b);
+              for (bi, blk) in row_data.chunks_exact(in_b).enumerate() {
+                let mut d_out = d_dst.slice(bi * d_b..(bi + 1) * d_b);
+                let mut s_out = s_dst.slice(bi * s_b..(bi + 1) * s_b);
+                match ty {
+                  Type::Q4_0 => {
+                    let q: &[u8; 18] = blk.try_into().unwrap();
+                    d_out.copy_from_slice(&q4_0_packed(q));
+                    s_out.copy_from_slice(&q[..2]);
+                  }
+                  Type::Q4_1 => {
+                    let q: &[u8; 20] = blk.try_into().unwrap();
+                    d_out.copy_from_slice(&q4_1_packed(q));
+                    s_out.copy_from_slice(&q[..4]);
+                  }
+                  Type::Q5_0 => {
+                    let q: &[u8; 22] = blk.try_into().unwrap();
+                    d_out.copy_from_slice(&q5_packed(q));
+                    s_out.copy_from_slice(&q[..2]);
+                  }
+                  Type::Q5_1 => {
+                    let q: &[u8; 24] = blk.try_into().unwrap();
+                    d_out.copy_from_slice(&q5_1_packed(q));
+                    s_out.copy_from_slice(&q[..4]);
+                  }
+                  Type::Q4_K => {
+                    let q: &[u8; 144] = blk.try_into().unwrap();
+                    d_out.copy_from_slice(&q4k_packed(q));
+                    s_out.copy_from_slice(&q4k_dm_bytes(q));
+                  }
+                  Type::Q5_K => {
+                    let q: &[u8; 176] = blk.try_into().unwrap();
+                    d_out.copy_from_slice(&q5k_codes(q));
+                    s_out.copy_from_slice(&q5k_scales(q));
+                  }
+                  Type::Q6_K => {
+                    let q: &[u8; 210] = blk.try_into().unwrap();
+                    d_out.copy_from_slice(&q6k_packed(q));
+                    s_out.copy_from_slice(&q6k_scales(q));
+                  }
+                  _ => unreachable!(),
+                }
+              }
+            }
+          })?;
+        }
+        LinearWeight::Quant { kind, data: self.filled(dv), scales: self.filled(sv) }
+      }
     };
     Ok(Linear {
       n,
@@ -2268,6 +2418,21 @@ impl Gpu {
         rms_add_scale: k("g4_rms_add_scale"),
         pack: k("g4_pack"),
         attend: k("g4_attend_rows"),
+      }
+    })
+  }
+
+  fn gemma3(&self) -> &Gemma3 {
+    self.kernels.gemma3.get_or_init(|| {
+      let m = module(&self.device, include_str!("gemma3.wgsl"));
+      let k = |entry: &str| pipeline(&self.device, &m, entry, &[]);
+      Gemma3 {
+        geglu: k("geglu"),
+        rms_add: k("rms_add"),
+        scale: k("scale"),
+        kv_pack: k("kv_pack"),
+        attend: k("attend"),
+        combine: k("combine"),
       }
     })
   }
@@ -3386,6 +3551,111 @@ impl<'a> Pass<'a> {
     }
   }
 
+  /// Copies `cols` floats per row from `src` (stride `src_stride`) into `dst` (stride
+  /// `dst_stride`, column offset `dst_off`) for `rows` rows.
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn copy_cols(
+    &mut self,
+    src: &Buffer,
+    src_stride: usize,
+    dst: &Buffer,
+    dst_stride: usize,
+    dst_off: usize,
+    cols: usize,
+    rows: usize,
+  ) {
+    if cols == 0 || rows == 0 {
+      return;
+    }
+    let params =
+      [rows as u32, 0, cols as u32, 0, src_stride as u32, dst_stride as u32, dst_off as u32];
+    self.run(&self.gpu.kernels.copy_cols, &[src, dst], &params, [cols.div_ceil(256), rows, 1]);
+  }
+
+  /// `Pass::gemm` for a [`StackedLinear`], copying parts through `scratch` only when mixed types
+  /// split the projection.
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn gemm_stacked(
+    &mut self,
+    a: &Buffer,
+    l: &StackedLinear,
+    dst: &Buffer,
+    dst_stride: usize,
+    scratch: &Buffer,
+    m: usize,
+    epilogue: Epilogue,
+  ) {
+    if l.parts.len() == 1 {
+      self.gemm(a, &l.parts[0].0, dst, m, epilogue);
+      return;
+    }
+    for (part, col_off, cols) in &l.parts {
+      self.gemm(a, part, scratch, m, epilogue);
+      self.copy_cols(scratch, part.width(), dst, dst_stride, *col_off, *cols, m);
+    }
+  }
+
+  /// `Pass::gemv_rms` for a [`StackedLinear`] (writes straight to `dst[col_off..]`, zero scratch).
+  pub(crate) fn gemv_rms_stacked(
+    &mut self,
+    x: &Buffer,
+    n: &Channels,
+    l: &StackedLinear,
+    dst: &Buffer,
+    eps: f32,
+  ) {
+    for (part, col_off, _) in &l.parts {
+      self.gemv_rms(x, n, part, dst, eps, false, *col_off);
+    }
+  }
+
+  /// `Pass::gemv_batch` for a [`StackedLinear`], copying parts through `scratch` only when split.
+  #[cfg(test)]
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn gemv_batch_stacked(
+    &mut self,
+    a: &Buffer,
+    l: &StackedLinear,
+    dst: &Buffer,
+    dst_stride: usize,
+    scratch: &Buffer,
+    m: usize,
+    epilogue: Epilogue,
+  ) {
+    if l.parts.len() == 1 {
+      self.gemv_batch(a, &l.parts[0].0, dst, m, epilogue);
+      return;
+    }
+    for (part, col_off, cols) in &l.parts {
+      self.gemv_batch(a, part, scratch, m, epilogue);
+      self.copy_cols(scratch, part.width(), dst, dst_stride, *col_off, *cols, m);
+    }
+  }
+
+  /// `Pass::gemv_batch_rms` for a [`StackedLinear`], copying parts through `scratch` only when
+  /// split.
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn gemv_batch_rms_stacked(
+    &mut self,
+    x: &Buffer,
+    n: &Channels,
+    l: &StackedLinear,
+    dst: &Buffer,
+    dst_stride: usize,
+    scratch: &Buffer,
+    m: usize,
+    eps: f32,
+  ) {
+    if l.parts.len() == 1 {
+      self.gemv_batch_rms(x, n, &l.parts[0].0, dst, m, eps, false);
+      return;
+    }
+    for (part, col_off, cols) in &l.parts {
+      self.gemv_batch_rms(x, n, part, scratch, m, eps, false);
+      self.copy_cols(scratch, part.width(), dst, dst_stride, *col_off, *cols, m);
+    }
+  }
+
   /// `c[r][..]` = `epilogue(a[r]·Wᵀ + b)` for `m` rows, reading each weight row once per up to 8
   /// rows without the GEMM's 64-row tile padding or f16 activation rounding.
   pub(crate) fn gemv_batch(
@@ -3397,11 +3667,7 @@ impl<'a> Pass<'a> {
     epilogue: Epilogue,
   ) {
     assert_eq!(l.dual, 0, "gemv_batch does not yet write dual-bias outputs");
-    assert!(
-      matches!(l.weight.kind(), GemmWeight::F32 | GemmWeight::F16 | GemmWeight::Q8_0),
-      "gemv_batch only supports F32, F16 and Q8_0 (got {:?})",
-      l.weight.kind()
-    );
+    assert_eq!(l.src_k, 0, "gemv_batch does not support padded src_k");
     let [mode, alpha] = epilogue.params();
     let buffers = [a, &l.bias, c, l.weight.buffer(), l.weight.scales().unwrap_or(&l.bias)];
     let specs = &self.gpu.decoder().gemv_b8;
@@ -3437,11 +3703,7 @@ impl<'a> Pass<'a> {
     swiglu: bool,
   ) {
     assert_eq!(l.dual, 0, "gemv_batch_rms does not support dual-bias outputs");
-    assert!(
-      matches!(l.weight.kind(), GemmWeight::F32 | GemmWeight::F16 | GemmWeight::Q8_0),
-      "gemv_batch_rms only supports F32, F16 and Q8_0 (got {:?})",
-      l.weight.kind()
-    );
+    assert_eq!(l.src_k, 0, "gemv_batch_rms does not support padded src_k");
     let buffers = [x, &n.w, c, l.weight.buffer(), l.weight.scales().unwrap_or(&l.bias)];
     let dec = self.gpu.decoder();
     let (specs, out_n, wgs) = if swiglu {
@@ -3711,7 +3973,9 @@ impl<'a> Pass<'a> {
   }
 
   /// Batched Q/K RMSNorm + NeoX RoPE (in place on `qkv`) and F16 KV pack into contiguous
-  /// `[batch][cols][kv]` cache `kv`, using per-lane `pos_buf[lane]` and `active_mask`.
+  /// `[batch][cols][kv]` cache `kv`, using per-lane `pos_buf[lane]` and `active_mask`. With
+  /// `no_norm` (a model without learned Q/K head norms) the norms are skipped and the rope is
+  /// interleaved: pairs `(2i, 2i + 1)` rotate instead of NeoX `(i, i + hd/2)`.
   #[allow(clippy::too_many_arguments)]
   pub(crate) fn q3b_qkv_norm_pack(
     &mut self,
@@ -3725,9 +3989,12 @@ impl<'a> Pass<'a> {
     eps: f32,
     [cols, stride]: [usize; 2],
     rope_first: bool,
+    no_norm: bool,
     lane_map: u32,
   ) {
-    let rope_param = (rope_dim as u32 & 0x7fffffff) | if rope_first { 1 << 31 } else { 0 };
+    let rope_param = (rope_dim as u32 & 0x3fffffff)
+      | (if rope_first { 1 << 31 } else { 0 })
+      | (if no_norm { 1 << 30 } else { 0 });
     let params = [
       heads as u32,
       kv_heads as u32,
@@ -3830,7 +4097,8 @@ impl<'a> Pass<'a> {
   }
 
   /// Batched Q/K RMSNorm + NeoX RoPE (in place on `qkv`) and per-32-element Q8_0 KV pack into
-  /// contiguous `kv` + F16 block `scales`.
+  /// contiguous `kv` + F16 block `scales`. `no_norm` as in
+  /// [`q3b_qkv_norm_pack`](Self::q3b_qkv_norm_pack).
   #[allow(clippy::too_many_arguments)]
   pub(crate) fn q3b_qkv_norm_pack_q8(
     &mut self,
@@ -3845,13 +4113,16 @@ impl<'a> Pass<'a> {
     eps: f32,
     [cols, stride]: [usize; 2],
     rope_first: bool,
+    no_norm: bool,
     lane_map: u32,
   ) {
     assert!(
       hd.is_multiple_of(32) && hd <= 128,
       "q3b_qkv_norm_pack_q8 requires hd in {{32, 64, 96, 128}}"
     );
-    let rope_param = (rope_dim as u32 & 0x7fffffff) | if rope_first { 1 << 31 } else { 0 };
+    let rope_param = (rope_dim as u32 & 0x3fffffff)
+      | (if rope_first { 1 << 31 } else { 0 })
+      | (if no_norm { 1 << 30 } else { 0 });
     let params = [
       heads as u32,
       kv_heads as u32,
@@ -4397,6 +4668,21 @@ impl<'a> Pass<'a> {
     );
   }
 
+  /// Rotary embedding in place over `heads` heads of `hd` from float `first` of each of `rows`
+  /// rows `stride` floats apart, at the positions `pos..`, for a model whose heads have no learned
+  /// norm. The pairs (i, i + hd / 2) rotate by the table's per-position hd / 2 cosines, then as
+  /// many sines.
+  pub fn rope_heads(
+    &mut self,
+    x: &Buffer,
+    rows: usize,
+    [stride, first, heads, hd]: [usize; 4],
+    (table, pos): (&Buffer, usize),
+  ) {
+    let params = [stride, first, hd, 0, 0, pos, 3, u32::MAX as usize].map(|v| v as u32);
+    self.run(&self.gpu.cohere().head_norm, &[x, table, table], &params, [heads, rows, 1]);
+  }
+
   /// [`qk_norm_order`](Self::qk_norm_order) of one row `row` of a batch's `x`, whose rows are
   /// `stride` floats apart, at the position `rope.1`.
   #[cfg(test)]
@@ -4504,6 +4790,26 @@ impl<'a> Pass<'a> {
     self.run(
       &self.gpu.cohere().qkv_norm_pack,
       &[qkv, w, table, cache],
+      &params,
+      [heads + 2 * kv_heads, 1, 1],
+    );
+  }
+
+  /// [`qkv_norm_pack_order`](Self::qkv_norm_pack_order) for a model whose heads have no learned
+  /// norm: rotates q in place and k into the cache, and packs k and v into the F16 cache, at
+  /// `pos`.
+  pub fn qkv_rope_pack_order(
+    &mut self,
+    qkv: &Buffer,
+    table: &Buffer,
+    cache: &Buffer,
+    [heads, kv_heads, hd]: [usize; 3],
+    [cols, pos]: [usize; 2],
+  ) {
+    let params = [heads, kv_heads, hd, 0, cols, pos, 0, 1].map(|v| v as u32);
+    self.run(
+      &self.gpu.cohere().qkv_norm_pack,
+      &[qkv, table, table, cache],
       &params,
       [heads + 2 * kv_heads, 1, 1],
     );
@@ -5138,6 +5444,95 @@ impl<'a> Pass<'a> {
   pub(crate) fn q35_inc_pos(&mut self, pos_buf: &Buffer, batch: usize, active_mask: u32) {
     let params = [batch as u32, active_mask, 0, 0, 0, 0, 0, 0];
     self.run(&self.gpu.qwen35().inc_pos, &[pos_buf], &params, [1, 1, 1]);
+  }
+
+  /// GeGLU over `rows` rows of `ch`: `out = gelu(gate) · up`, in place when `out` is `up`.
+  pub(crate) fn g3_geglu(
+    &mut self,
+    up: &Buffer,
+    gate: &Buffer,
+    out: &Buffer,
+    rows: usize,
+    ch: usize,
+  ) {
+    let params = [ch as u32, 0, 0, 0, 0, 0, 0, 0];
+    self.run(&self.gpu.gemma3().geglu, &[up, gate, out], &params, [ch.div_ceil(256), rows, 1]);
+  }
+
+  /// `x[offset..] += RMSNorm(t, w, eps)` over `rows` rows of `cols`, in place on `x`.
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn g3_rms_add(
+    &mut self,
+    x: &Buffer,
+    t: &Buffer,
+    w: &Channels,
+    rows: usize,
+    cols: usize,
+    offset: usize,
+    eps: f32,
+  ) {
+    let params = [cols as u32, offset as u32, eps.to_bits(), 0, 0, 0, 0, 0];
+    self.run(&self.gpu.gemma3().rms_add, &[x, t, &w.w], &params, [rows, 1, 1]);
+  }
+
+  /// `x[offset..offset + n] *= s`.
+  pub(crate) fn g3_scale(&mut self, x: &Buffer, offset: usize, n: usize, s: f32) {
+    let params = [n as u32, s.to_bits(), offset as u32, 0, 0, 0, 0, 0];
+    self.run(&self.gpu.gemma3().scale, &[x], &params, [n.div_ceil(256).min(65535), 1, 1]);
+  }
+
+  /// Packs `rows` rows of K and V into the F16 cache at positions `pos..`, K then V by position.
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn g3_kv_pack(
+    &mut self,
+    k: &Buffer,
+    v: &Buffer,
+    cache: &Buffer,
+    rows: usize,
+    pos: usize,
+    kv_heads: usize,
+    hd: usize,
+    cols: usize,
+  ) {
+    let params = [kv_heads as u32, hd as u32, cols as u32, pos as u32, 0, 0, 0, 0];
+    self.run(&self.gpu.gemma3().kv_pack, &[k, v, cache], &params, [kv_heads, rows, 1]);
+  }
+
+  /// Causal GQA attention of `rows` query rows over the F16 cache, each row over at most the
+  /// last `window` keys (every key when 0), through `part` (`attend_len` floats).
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn g3_attend(
+    &mut self,
+    q: &Buffer,
+    kv: &Buffer,
+    (part, len): (&Buffer, usize),
+    o: &Buffer,
+    [n, cols]: [usize; 2],
+    [rows, stride]: [usize; 2],
+    [heads, hd, group]: [usize; 3],
+    window: usize,
+  ) {
+    let scale = (1.0 / (hd as f32).sqrt()).to_bits();
+    let per = (len / attend_len(n, heads, hd)).max(1);
+    for first in (0..rows).step_by(per) {
+      let r = per.min(rows - first);
+      let keys = n + first + r - rows;
+      let params = [
+        keys as u32,
+        hd as u32,
+        scale,
+        cols as u32,
+        group as u32,
+        first as u32,
+        stride as u32,
+        window as u32,
+      ];
+      let k = self.gpu.gemma3();
+      self.run(&k.attend, &[q, kv, part, o], &params, [keys.div_ceil(ATTEND_KEYS), heads, r]);
+      if keys > ATTEND_KEYS {
+        self.run(&k.combine, &[part, o], &params, [heads, r, 1]);
+      }
+    }
   }
 }
 
@@ -6117,13 +6512,11 @@ mod tests {
 
   #[test]
   fn gemv_batch_matches_gemv() {
-    let k = 96;
+    let k = 256;
     let n = 100;
     let cols = 128;
     let bias = random(n, 21);
-    for (ty, bytes) in
-      weights(n, k).into_iter().filter(|(ty, _)| matches!(ty, Type::F32 | Type::F16 | Type::Q8_0))
-    {
+    for (ty, bytes) in weights(n, k) {
       let file = Gguf::with_tensors(&[("w", &[k, n], ty, &bytes)]);
       let t = file.tensor("w", &[k, n]).unwrap();
       let w = t.to_f32().unwrap();
@@ -6187,12 +6580,9 @@ mod tests {
 
   #[test]
   fn gemv_batch_rms_matches_reference() {
-    let (k, pairs, eps) = (96usize, 64usize, 1e-6f32);
+    let (k, pairs, eps) = (256usize, 64usize, 1e-6f32);
     let nw = random(k, 131);
-    for (ty, bu) in weights(pairs, k)
-      .into_iter()
-      .filter(|(ty, _)| matches!(ty, Type::F32 | Type::F16 | Type::Q8_0))
-    {
+    for (ty, bu) in weights(pairs, k) {
       let (_, bg) = weights(pairs, k).into_iter().find(|(t, _)| *t == ty).unwrap();
       let f_u = Gguf::with_tensors(&[("u", &[k, pairs], ty, &bu)]);
       let f_g = Gguf::with_tensors(&[("g", &[k, pairs], ty, &bg)]);
@@ -6310,6 +6700,105 @@ mod tests {
       let got =
         run(gpu, &vec![0.0; rows * ch], |p, out| p.swiglu_rows_layout(&hb, out, rows, ch, true));
       assert_close(&got, &want);
+    }
+  }
+
+  #[test]
+  fn gemma3_rms_add_matches_norm_then_add() {
+    let eps = 1e-6f32;
+    for cols in [256, 300, 1024] {
+      let x = random(cols, 21 + cols as u32);
+      let t = random(cols, 22 + cols as u32);
+      let w = random(cols, 23 + cols as u32);
+      let mean = t.iter().map(|v| v * v).sum::<f32>() / cols as f32;
+      let r = 1.0 / (mean + eps).sqrt();
+      let want: Vec<f32> = x.iter().zip(&t).zip(&w).map(|((x, t), w)| x + t * r * w).collect();
+      for gpu in gpus() {
+        let tb = up(gpu, &t);
+        let ch = gpu.channels(&w, &vec![0.0; cols]).unwrap();
+        let got = run(gpu, &x, |p, out| p.g3_rms_add(out, &tb, &ch, 1, cols, 0, eps));
+        assert_close(&got, &want);
+      }
+    }
+  }
+
+  #[test]
+  fn gemma3_kv_pack_and_attend_match_f32() {
+    let half = |x: f32| f16::from_f32(x).to_f32();
+    // 3 rows at position 297 (n = 300: two key parts), 8 Q heads over 4 K/V heads of 256 (the
+    // largest head, where one pair per lane leaves 2 groups), then 4 over 2 of 64 (8 groups);
+    // over the whole history and in a window of 8.
+    let (rows, pos, cols) = (3usize, 297usize, 320usize);
+    let n = pos + rows;
+    for (heads, kv_heads, hd) in [(8usize, 4usize, 256usize), (4, 2, 64)] {
+      let (q_dim, kv_dim, group) = (heads * hd, kv_heads * hd, heads / kv_heads);
+      let (q, k, v) = (
+        random(rows * q_dim, 31 + hd as u32),
+        random(n * kv_dim, 32 + hd as u32),
+        random(n * kv_dim, 33 + hd as u32),
+      );
+      let k16: Vec<f32> = k.iter().map(|x| half(*x)).collect();
+      let v16: Vec<f32> = v.iter().map(|x| half(*x)).collect();
+      let scale = 1.0 / (hd as f32).sqrt();
+      for window in [0usize, 8] {
+        let mut want = vec![0.0; rows * q_dim];
+        for r in 0..rows {
+          let keys = pos + r + 1;
+          let start = if window == 0 { 0 } else { keys.saturating_sub(window) };
+          for h in 0..heads {
+            let kh = h / group;
+            let q_h = &q[r * q_dim + h * hd..][..hd];
+            let s: Vec<f32> = (start..keys)
+              .map(|j| (0..hd).map(|c| q_h[c] * k16[j * kv_dim + kh * hd + c]).sum::<f32>() * scale)
+              .collect();
+            let mx = s.iter().fold(f32::MIN, |m, x| m.max(*x));
+            let e: Vec<f32> = s.iter().map(|x| (x - mx).exp()).collect();
+            let sum: f32 = e.iter().sum();
+            for c in 0..hd {
+              want[r * q_dim + h * hd + c] = (start..keys)
+                .enumerate()
+                .map(|(i, j)| e[i] * v16[j * kv_dim + kh * hd + c])
+                .sum::<f32>()
+                / sum;
+            }
+          }
+        }
+        for gpu in gpus() {
+          let (qb, k0, v0, k1, v1) = (
+            up(gpu, &q),
+            up(gpu, &k[..pos * kv_dim]),
+            up(gpu, &v[..pos * kv_dim]),
+            up(gpu, &k[pos * kv_dim..]),
+            up(gpu, &v[pos * kv_dim..]),
+          );
+          let cache = gpu.buffer(cols * kv_heads * hd);
+          // All rows at once, then a row at a time (one row's scratch).
+          for &r_len in &[rows, 1] {
+            let len = r_len * attend_len(n, heads, hd);
+            let part = gpu.buffer(len);
+            let got = run(gpu, &vec![0.0; rows * q_dim], |p, o| {
+              p.g3_kv_pack(&k0, &v0, &cache, pos, 0, kv_heads, hd, cols);
+              p.g3_kv_pack(&k1, &v1, &cache, rows, pos, kv_heads, hd, cols);
+              p.g3_attend(
+                &qb,
+                &cache,
+                (&part, len),
+                o,
+                [n, cols],
+                [rows, q_dim],
+                [heads, hd, group],
+                window,
+              );
+            });
+            for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+              assert!(
+                (g - w).abs() < 1e-2,
+                "hd {hd}, window {window}, {r_len} rows per pass, [{i}]: {g} vs {w}"
+              );
+            }
+          }
+        }
+      }
     }
   }
 
