@@ -8,7 +8,7 @@
 
 use crate::error::{Result, bail};
 use crate::gguf::Gguf;
-use crate::gpu::{Buffer, Channels, Epilogue, Gpu, Linear, Pass, attend_len};
+use crate::gpu::{Buffer, Channels, Epilogue, Gpu, Linear, Pass, StackedLinear, attend_len};
 use crate::transformer::parallel;
 
 /// Floats of the prompt's attention scratch at most, unless a step needs more.
@@ -69,15 +69,16 @@ pub struct Lm {
   pub vocab: usize,
   layers: Vec<Layer>,
   norm: Channels,
-  /// The token embedding, also the output layer.
+  /// The token embedding, also the output layer unless `lm_head` is set.
   embed: Linear,
+  lm_head: Option<Linear>,
 }
 
 /// `qkv` is `[q | k | v]`, `up` `[up | gate]`; `heads` holds q's head norm, then k's, when the
 /// model has one.
 struct Layer {
   norm_attn: Channels,
-  qkv: Linear,
+  qkv: StackedLinear,
   heads: Option<Buffer>,
   out: Linear,
   norm_ffn: Channels,
@@ -98,6 +99,7 @@ pub struct Buffers {
   /// `[rows][d]`, scratch the layers fill from `x`.
   pub y: Buffer,
   qkv: Buffer,
+  qkv_scratch: Buffer,
   att: Buffer,
   /// The FFN's `[up | gate]` rows, then (`f`) their SwiGLU.
   h: Buffer,
@@ -155,6 +157,21 @@ impl Lm {
     norm_name: &str,
     layer_name: impl Fn(usize, &str) -> String + Sync,
   ) -> Result<Self> {
+    Self::load_with_head(gpu, g, cfg, vocab, embed_name, None, norm_name, layer_name)
+  }
+
+  /// [`load_with`](Self::load_with) with an optional untied output head tensor name.
+  #[allow(clippy::too_many_arguments)]
+  pub fn load_with_head(
+    gpu: &Gpu,
+    g: &Gguf,
+    cfg: Config,
+    vocab: usize,
+    embed_name: &str,
+    head_name: Option<&str>,
+    norm_name: &str,
+    layer_name: impl Fn(usize, &str) -> String + Sync,
+  ) -> Result<Self> {
     cfg.check()?;
     let (d, f) = (cfg.d, cfg.d_ff);
     let channels = |name: &str| gpu.channels(&g.tensor(name, &[d])?.to_f32()?, &vec![0.0; d]);
@@ -171,7 +188,7 @@ impl Lm {
       };
       Ok(Layer {
         norm_attn: channels(&layer_name(i, "norm_attn"))?,
-        qkv: gpu.linear(&qkv, &[])?,
+        qkv: gpu.linear_grouped(&qkv)?,
         heads,
         out: gpu.linear(&[w("attn.o", &[cfg.q(), d])?], &[])?,
         norm_ffn: channels(&layer_name(i, "norm_ffn"))?,
@@ -179,12 +196,23 @@ impl Lm {
         down: gpu.linear(&[w("ffn.down", &[f, d])?], &[])?,
       })
     };
-    let (layers, embed) = std::thread::scope(|s| {
+    let (layers, embed, lm_head) = std::thread::scope(|s| {
       let layers = s.spawn(|| parallel(cfg.layers, layer));
       let embed = gpu.linear(&[g.tensor(embed_name, &[d, vocab])?], &[]);
-      Ok::<_, crate::Error>((layers.join().unwrap()?, embed?))
+      let lm_head = match head_name {
+        Some(name) if g.dims(name).is_ok() => {
+          Some(gpu.linear(&[g.tensor(name, &[d, vocab])?], &[]))
+        }
+        _ => None,
+      };
+      let lm_head = lm_head.transpose()?;
+      Ok::<_, crate::Error>((layers.join().unwrap()?, embed?, lm_head))
     })?;
-    Ok(Self { layers, norm: channels(norm_name)?, embed, vocab, cfg })
+    Ok(Self { layers, norm: channels(norm_name)?, embed, lm_head, vocab, cfg })
+  }
+
+  fn head(&self) -> &Linear {
+    self.lm_head.as_ref().unwrap_or(&self.embed)
   }
 
   /// Buffers for prompts of up to `rows` rows at a time and `cols` positions, with `table` the
@@ -253,6 +281,7 @@ impl Lm {
       let cache = (0..c.layers).map(|_| gpu.buffer(lanes * cols * c.kv())).collect();
       (cache, None, None)
     };
+    let scratch_w = self.layers.iter().map(|l| l.qkv.scratch_width()).max().unwrap_or(0);
     Buffers {
       rows,
       cols,
@@ -260,12 +289,13 @@ impl Lm {
       x: gpu.buffer(r * c.d),
       y: gpu.buffer(r * c.d),
       qkv: gpu.buffer(r * c.qkv()),
+      qkv_scratch: gpu.buffer((r * scratch_w).max(1)),
       att: gpu.buffer(r * c.q()),
       h: gpu.buffer(r * 2 * c.d_ff),
       f: gpu.buffer(r * c.d_ff),
       part: gpu.buffer(part_len),
       part_len,
-      logits: gpu.buffer(lanes * self.embed.width()),
+      logits: gpu.buffer(lanes * self.head().width()),
       zeros: gpu.buffer(c.d),
       cache,
       q8_scales,
@@ -277,7 +307,7 @@ impl Lm {
 
   /// A row of [`Buffers::logits`]: the LM head's output width (the vocabulary, padded).
   pub fn logits_width(&self) -> usize {
-    self.embed.width()
+    self.head().width()
   }
 
   /// Rows `ids[i..i + n]` of the embedding into rows `row..` of `b.x`.
@@ -320,7 +350,7 @@ impl Lm {
     };
     p.layers(&q8_layers, |p, &(l, cache, scales)| {
       p.rms_norm(&b.x, &l.norm_attn, &b.y, None, rows, d, c.eps);
-      p.gemm(&b.y, &l.qkv, &b.qkv, rows, Epilogue::Bias);
+      p.gemm_stacked(&b.y, &l.qkv, &b.qkv, stride, &b.qkv_scratch, rows, Epilogue::Bias);
       match (&l.heads, rope) {
         (Some(heads), rope) => p.qk_norm_order(
           &b.qkv,
@@ -395,7 +425,7 @@ impl Lm {
     let d = c.d;
     p.embed(&self.embed, &b.zeros, &b.x, token, 0);
     for (l, cache) in self.layers.iter().zip(&b.cache) {
-      p.gemv_rms(&b.x, &l.norm_attn, &l.qkv, &b.qkv, c.eps, false, 0);
+      p.gemv_rms_stacked(&b.x, &l.norm_attn, &l.qkv, &b.qkv, c.eps);
       match &l.heads {
         Some(heads) => p.qkv_norm_pack_order(
           &b.qkv,
@@ -418,7 +448,7 @@ impl Lm {
       p.gemv(&b.h, &l.down, &b.x, Epilogue::Residual(1.0), 0);
     }
     p.rms_norm(&b.x, &self.norm, &b.y, None, 1, d, c.eps);
-    p.gemv(&b.y, &self.embed, &b.logits, Epilogue::Bias, 0);
+    p.gemv(&b.y, self.head(), &b.logits, Epilogue::Bias, 0);
   }
 
   /// Records one step of `lanes` independent sequences together: the token `tokens.0[tokens.1
@@ -453,7 +483,7 @@ impl Lm {
     }
     for (i, l) in self.layers.iter().enumerate() {
       p.rms_norm(&b.x, &l.norm_attn, &b.y, None, lanes, d, c.eps);
-      p.gemv_batch(&b.y, &l.qkv, &b.qkv, lanes, Epilogue::Bias);
+      p.gemv_batch_stacked(&b.y, &l.qkv, &b.qkv, stride, &b.qkv_scratch, lanes, Epilogue::Bias);
       for (lane, &pos) in positions.iter().enumerate().take(lanes) {
         let kv_off = lane * b.cols * kv;
         let cache = &b.cache[i];
@@ -494,7 +524,7 @@ impl Lm {
       p.gemv_batch(&b.f, &l.down, &b.x, lanes, Epilogue::Residual(1.0));
     }
     p.rms_norm(&b.x, &self.norm, &b.y, None, lanes, d, c.eps);
-    p.gemv_batch(&b.y, &self.embed, &b.logits, lanes, Epilogue::Bias);
+    p.gemv_batch(&b.y, self.head(), &b.logits, lanes, Epilogue::Bias);
   }
 
   /// Fast batched single-step decode using `qwen3_batch.wgsl` (`qkv_norm_pack_b`, GQA-paired
@@ -527,7 +557,16 @@ impl Lm {
     let stride = c.qkv();
     p.embed_rows(&self.embed, &b.zeros, (&b.x, 0), (tok_buf, tok_off), n_active, 0);
     for (i, (l, cache)) in self.layers.iter().zip(&b.cache).enumerate() {
-      p.gemv_batch_rms(&b.x, &l.norm_attn, &l.qkv, &b.qkv, n_active, c.eps, false);
+      p.gemv_batch_rms_stacked(
+        &b.x,
+        &l.norm_attn,
+        &l.qkv,
+        &b.qkv,
+        stride,
+        &b.qkv_scratch,
+        n_active,
+        c.eps,
+      );
       // Without learned head norms the kernel rotates only; its weight binding is ignored, so
       // reuse the rotary table (as the single-sequence `qkv_rope_pack_order` does).
       let no_norm = !c.qk_norm;
@@ -591,7 +630,7 @@ impl Lm {
       p.gemv_batch_rms(&b.x, &l.norm_ffn, &l.up, &b.f, n_active, c.eps, true);
       p.gemv_batch(&b.f, &l.down, &b.x, n_active, Epilogue::Residual(1.0));
     }
-    p.gemv_batch_rms(&b.x, &self.norm, &self.embed, &b.logits, n_active, c.eps, false);
+    p.gemv_batch_rms(&b.x, &self.norm, self.head(), &b.logits, n_active, c.eps, false);
   }
 }
 
