@@ -1167,7 +1167,8 @@ impl Tensor<'_> {
     self.read(self.size.max(1), |_, piece| b.extend_from_slice(piece))?;
     let layout = self.ty.layout();
     let decode = self.ty.decode();
-    let mut out = vec![0.0; self.len()];
+    let blocks = b.len() / layout.bytes;
+    let mut out = vec![0.0; blocks * layout.elems];
     for (block, values) in b.chunks_exact(layout.bytes).zip(out.chunks_exact_mut(layout.elems)) {
       decode(block, values);
     }
