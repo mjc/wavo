@@ -2252,7 +2252,14 @@ impl Gpu {
 
   fn gemma4(&self) -> &Gemma4 {
     self.kernels.gemma4.get_or_init(|| {
-      let m = module(&self.device, include_str!("gemma4.wgsl"));
+      let sg = self.device.features().contains(wgpu::Features::SUBGROUP);
+      let src = if sg {
+        let rep = "\nfn g4_max(v: f32, lid: u32) -> f32 {\n  let width = subgroupAdd(1u);\n  let r = subgroupMax(v);\n  if (width >= 64u) { return r; }\n  let count = 64u / width;\n  if (lid % width == 0u) { g4_red[lid / width] = r; }\n  workgroupBarrier();\n  var t = g4_red[0];\n  for (var i = 1u; i < count; i++) { t = max(t, g4_red[i]); }\n  workgroupBarrier();\n  return t;\n}\n\nfn g4_sum(v: f32, lid: u32) -> f32 {\n  let width = subgroupAdd(1u);\n  let r = subgroupAdd(v);\n  if (width >= 64u) { return r; }\n  let count = 64u / width;\n  if (lid % width == 0u) { g4_red[lid / width] = r; }\n  workgroupBarrier();\n  var t = 0.0;\n  for (var i = 0u; i < count; i++) { t += g4_red[i]; }\n  workgroupBarrier();\n  return t;\n}";
+        swap_fns(include_str!("gemma4.wgsl"), rep)
+      } else {
+        include_str!("gemma4.wgsl").into()
+      };
+      let m = module(&self.device, &src);
       let k = |entry: &str| pipeline(&self.device, &m, entry, &[]);
       Gemma4 {
         gelu_mul: k("g4_gelu_mul"),
@@ -4310,6 +4317,7 @@ impl<'a> Pass<'a> {
     window: usize,
     rows: usize,
   ) {
+    assert!(hd <= 512, "g4_attend_rows supports head_dim <= 512, got {hd}");
     let p =
       [hd as u32, heads as u32, kv_heads as u32, cols as u32, pos as u32, window as u32, 0, 0];
     self.run(&self.gpu.gemma4().attend, &[q, k, v, o], &p, [heads, rows, 1]);
@@ -6420,6 +6428,58 @@ mod tests {
           });
           assert_close(&got, &want);
         }
+      }
+    }
+  }
+
+  #[test]
+  fn gemma4_attend_rows_matches_f32() {
+    let half = |x: f32| f16::from_f32(x).to_f32();
+    // (heads, kv_heads, hd, cols, pos, window, rows): multi-row prefill, a sliding window, decode,
+    // and counts past one 256-key tile of the online softmax.
+    let cases = [
+      (2, 1, 256, 64, 20, 0, 3),
+      (2, 1, 256, 64, 20, 8, 3),
+      (2, 1, 512, 64, 20, 0, 1),
+      (2, 1, 512, 320, 300, 0, 3),
+      (4, 2, 256, 320, 300, 280, 2),
+    ];
+    for (case, &(heads, kvh, hd, cols, pos, window, rows)) in cases.iter().enumerate() {
+      let pairs = hd / 2;
+      let group = heads / kvh;
+      let q = random(rows * heads * hd, 60 + case as u32);
+      let (kk, vv) =
+        (random(cols * kvh * hd, 70 + case as u32), random(cols * kvh * hd, 80 + case as u32));
+      let mut want = vec![0.0; rows * heads * hd];
+      for r in 0..rows {
+        let at = pos + r;
+        let start = if window > 0 && at + 1 > window { at + 1 - window } else { 0 };
+        let count = at + 1 - start;
+        for h in 0..heads {
+          let kh = h / group;
+          let k = |j: usize, c: usize| half(kk[((start + j) * kvh + kh) * hd + c]);
+          let v = |j: usize, c: usize| half(vv[((start + j) * kvh + kh) * hd + c]);
+          let row = (r * heads + h) * hd;
+          let s: Vec<f32> =
+            (0..count).map(|j| (0..hd).map(|c| q[row + c] * k(j, c)).sum::<f32>()).collect();
+          let mx = s.iter().fold(f32::MIN, |m, x| m.max(*x));
+          let e: Vec<f32> = s.iter().map(|x| (x - mx).exp()).collect();
+          let sum: f32 = e.iter().sum();
+          for c in 0..hd {
+            want[row + c] = (0..count).map(|j| e[j] * v(j, c)).sum::<f32>() / sum;
+          }
+        }
+      }
+      for gpu in gpus() {
+        let (qb, kkv, vvb) = (up(gpu, &q), up(gpu, &kk), up(gpu, &vv));
+        let (k, v) = (gpu.buffer(cols * kvh * pairs), gpu.buffer(cols * kvh * pairs));
+        let got = run(gpu, &vec![0.0; rows * heads * hd], |p, o| {
+          p.g4_pack(&kkv, &k, hd, cols * kvh, 0);
+          p.g4_pack(&vvb, &v, hd, cols * kvh, 0);
+          p.g4_attend(&qb, &k, &v, o, [heads, kvh, hd], cols, pos, window, rows);
+        });
+        let err = got.iter().zip(&want).fold(0f32, |m, (g, w)| m.max((g - w).abs()));
+        assert!(err < 1e-2, "case {case}: max error {err}");
       }
     }
   }
