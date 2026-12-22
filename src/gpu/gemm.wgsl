@@ -122,8 +122,8 @@ fn w_words(n: u32, k: u32) -> vec4<u32> {
   switch WTYPE {
     case 0u: { return vec4(w[x], w[x + 1u], w[x + 2u], w[x + 3u]); }
     case 1u: { return vec4(w[x / 2u], w[x / 2u + 1u], 0u, 0u); }
-    case 3u, 4u, 5u, 6u, 7u, 8u, 9u: { return bitcast<vec4<u32>>(packed_at(n, k, p.src_k)); }
-    default: { return vec4(w[x / 4u], scales[x / 64u], (x / 32u) & 1u, 0u); }
+    case 2u: { return vec4(w[x / 4u], scales[x / 64u], (x / 32u) & 1u, 0u); }
+    default: { return bitcast<vec4<u32>>(packed_at(n, k, p.src_k)); }
   }
 }
 
@@ -281,8 +281,10 @@ fn dot8(row: u32, j: u32, a0: vec4<f32>, a1: vec4<f32>) -> f32 {
       let w0 = vec4(unpack2x16float(w[h]), unpack2x16float(w[h + 1u]));
       return dot(w0, a0) + dot(vec4(unpack2x16float(w[h + 2u]), unpack2x16float(w[h + 3u])), a1);
     }
-    case 3u, 4u, 5u, 6u, 7u, 8u: {
-      return dot(packed_at(row, 8u * j, p.src_k), a0) + dot(packed_at(row, 8u * j + 4u, p.src_k), a1);
+    case 2u: {
+      let q = x / 4u;
+      let d = dot(vec4<f32>(unpack4xI8(w[q])), a0) + dot(vec4<f32>(unpack4xI8(w[q + 1u])), a1);
+      return d * scale(x / 32u);
     }
     case 9u: {
       // x is a multiple of 8, so two words hold the eight codes and one group of 32 holds the scale.
@@ -295,9 +297,7 @@ fn dot8(row: u32, j: u32, a0: vec4<f32>, a1: vec4<f32>) -> f32 {
         + dot(c1, a1) * s.x - (a1.x + a1.y + a1.z + a1.w) * s.y;
     }
     default: {
-      let q = x / 4u;
-      let d = dot(vec4<f32>(unpack4xI8(w[q])), a0) + dot(vec4<f32>(unpack4xI8(w[q + 1u])), a1);
-      return d * scale(x / 32u);
+      return dot(packed_at(row, 8u * j, p.src_k), a0) + dot(packed_at(row, 8u * j + 4u, p.src_k), a1);
     }
   }
 }
