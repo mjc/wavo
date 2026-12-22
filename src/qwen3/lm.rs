@@ -25,6 +25,9 @@ pub struct Config {
   pub eps: f32,
   /// Apply NeoX RoPE before multiplying by learned Q/K RMSNorm weights (Hunyuan Dense V1).
   pub rope_first: bool,
+  /// Whether each q/k head has a learned RMS norm (`attn_q_norm`/`attn_k_norm`). Llama-family
+  /// models such as Riva-Translate have none: their heads only rotate.
+  pub qk_norm: bool,
 }
 
 impl Config {
@@ -70,11 +73,12 @@ pub struct Lm {
   embed: Linear,
 }
 
-/// `qkv` is `[q | k | v]`, `up` `[up | gate]`; `heads` holds q's head norm, then k's.
+/// `qkv` is `[q | k | v]`, `up` `[up | gate]`; `heads` holds q's head norm, then k's, when the
+/// model has one.
 struct Layer {
   norm_attn: Channels,
   qkv: Linear,
-  heads: Buffer,
+  heads: Option<Buffer>,
   out: Linear,
   norm_ffn: Channels,
   up: Linear,
@@ -158,11 +162,17 @@ impl Lm {
       let w = |n: &str, dims: &[usize]| g.tensor(&layer_name(i, n), dims);
       let qkv =
         [w("attn.q", &[d, cfg.q()])?, w("attn.k", &[d, cfg.kv()])?, w("attn.v", &[d, cfg.kv()])?];
-      let norms = [w("attn.q_norm", &[cfg.hd])?.to_f32()?, w("attn.k_norm", &[cfg.hd])?.to_f32()?];
+      let heads = if cfg.qk_norm {
+        let norms =
+          [w("attn.q_norm", &[cfg.hd])?.to_f32()?, w("attn.k_norm", &[cfg.hd])?.to_f32()?];
+        Some(gpu.upload(&norms.concat())?)
+      } else {
+        None
+      };
       Ok(Layer {
         norm_attn: channels(&layer_name(i, "norm_attn"))?,
         qkv: gpu.linear(&qkv, &[])?,
-        heads: gpu.upload(&norms.concat())?,
+        heads,
         out: gpu.linear(&[w("attn.o", &[cfg.q(), d])?], &[])?,
         norm_ffn: channels(&layer_name(i, "norm_ffn"))?,
         up: gpu.linear_interleaved(&w("ffn.up", &[d, f])?, &w("ffn.gate", &[d, f])?)?,
@@ -311,15 +321,23 @@ impl Lm {
     p.layers(&q8_layers, |p, &(l, cache, scales)| {
       p.rms_norm(&b.x, &l.norm_attn, &b.y, None, rows, d, c.eps);
       p.gemm(&b.y, &l.qkv, &b.qkv, rows, Epilogue::Bias);
-      p.qk_norm_order(
-        &b.qkv,
-        &l.heads,
-        rows,
-        [stride, c.heads, c.kv_heads, c.hd],
-        c.eps,
-        rope,
-        c.rope_first,
-      );
+      match (&l.heads, rope) {
+        (Some(heads), rope) => p.qk_norm_order(
+          &b.qkv,
+          heads,
+          rows,
+          [stride, c.heads, c.kv_heads, c.hd],
+          c.eps,
+          rope,
+          c.rope_first,
+        ),
+        // No learned head norm: rotate q and k in place, each over its own heads.
+        (None, Some((table, pos))) => {
+          p.rope_heads(&b.qkv, rows, [stride, 0, c.heads, c.hd], (table, pos));
+          p.rope_heads(&b.qkv, rows, [stride, c.q(), c.kv_heads, c.hd], (table, pos));
+        }
+        (None, None) => {}
+      }
       let group = c.heads / c.kv_heads;
       if let (Some(scales), Some(prefill_kv)) = (scales, b.prefill_kv.as_ref()) {
         p.pack_at(&b.qkv, [q, stride], prefill_kv, 0, rows, kv, [rows, 0]);
@@ -378,16 +396,21 @@ impl Lm {
     p.embed(&self.embed, &b.zeros, &b.x, token, 0);
     for (l, cache) in self.layers.iter().zip(&b.cache) {
       p.gemv_rms(&b.x, &l.norm_attn, &l.qkv, &b.qkv, c.eps, false, 0);
-      p.qkv_norm_pack_order(
-        &b.qkv,
-        &l.heads,
-        &b.rope,
-        cache,
-        [c.heads, c.kv_heads, c.hd],
-        c.eps,
-        [b.cols, pos],
-        c.rope_first,
-      );
+      match &l.heads {
+        Some(heads) => p.qkv_norm_pack_order(
+          &b.qkv,
+          heads,
+          &b.rope,
+          cache,
+          [c.heads, c.kv_heads, c.hd],
+          c.eps,
+          [b.cols, pos],
+          c.rope_first,
+        ),
+        None => {
+          p.qkv_rope_pack_order(&b.qkv, &b.rope, cache, [c.heads, c.kv_heads, c.hd], [b.cols, pos])
+        }
+      }
       let group = c.heads / c.kv_heads;
       p.attend(&b.qkv, cache, &b.part, &b.att, pos + 1, b.cols, c.heads, c.hd, group);
       p.gemv(&b.att, &l.out, &b.x, Epilogue::Residual(1.0), 0);
@@ -434,9 +457,10 @@ impl Lm {
       for (lane, &pos) in positions.iter().enumerate().take(lanes) {
         let kv_off = lane * b.cols * kv;
         let cache = &b.cache[i];
+        let heads = l.heads.as_ref().expect("record_batch_step needs Q/K head norms");
         p.qk_norm_lane(
           &b.qkv,
-          &l.heads,
+          heads,
           lane,
           [stride, c.heads, c.kv_heads, c.hd],
           c.eps,
@@ -498,10 +522,11 @@ impl Lm {
     p.embed_rows(&self.embed, &b.zeros, (&b.x, 0), (tok_buf, tok_off), n_active, 0);
     for (i, (l, cache)) in self.layers.iter().zip(&b.cache).enumerate() {
       p.gemv_batch_rms(&b.x, &l.norm_attn, &l.qkv, &b.qkv, n_active, c.eps, false);
+      let heads = l.heads.as_ref().expect("record_batch_step_fast needs Q/K head norms");
       if let Some(scales) = b.q8_scales.as_ref().map(|s| &s[i]) {
         p.q3b_qkv_norm_pack_q8(
           &b.qkv,
-          &l.heads,
+          heads,
           &b.rope,
           cache,
           scales,
@@ -528,7 +553,7 @@ impl Lm {
       } else {
         p.q3b_qkv_norm_pack(
           &b.qkv,
-          &l.heads,
+          heads,
           &b.rope,
           cache,
           pos_buf,
@@ -585,8 +610,17 @@ mod tests {
   /// A tiny Qwen3 LM (d 64, 2 heads of 32, one K/V head, 2 layers) with random weights and the
   /// given vocabulary (40 is not a multiple of 32, so its logits row is wider than it).
   fn tiny_with(gpu: &Gpu, rope_first: bool, vocab: usize) -> Lm {
-    let cfg =
-      Config { d: 64, heads: 2, kv_heads: 1, hd: 32, layers: 2, d_ff: 64, eps: 1e-6, rope_first };
+    let cfg = Config {
+      d: 64,
+      heads: 2,
+      kv_heads: 1,
+      hd: 32,
+      layers: 2,
+      d_ff: 64,
+      eps: 1e-6,
+      rope_first,
+      qk_norm: true,
+    };
     let mut ts = Vec::new();
     add(&mut ts, "dec.token_embd.weight", &[64, vocab], 1);
     add(&mut ts, "dec.output_norm.weight", &[64], 2);
@@ -900,8 +934,17 @@ mod tests {
     let Ok(gpu) = Gpu::new(false, None) else { return };
     for (hd, cols, prompt_len) in [(32usize, 64usize, 5usize), (128, 320, 270)] {
       let d = 2 * hd;
-      let cfg =
-        Config { d, heads: 2, kv_heads: 1, hd, layers: 2, d_ff: d, eps: 1e-6, rope_first: false };
+      let cfg = Config {
+        d,
+        heads: 2,
+        kv_heads: 1,
+        hd,
+        layers: 2,
+        d_ff: d,
+        eps: 1e-6,
+        rope_first: false,
+        qk_norm: true,
+      };
       let vocab = 40usize;
       let mut ts = Vec::new();
       add(&mut ts, "dec.token_embd.weight", &[d, vocab], 101);
