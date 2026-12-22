@@ -122,28 +122,19 @@ fn w_words(n: u32, k: u32) -> vec4<u32> {
   switch WTYPE {
     case 0u: { return vec4(w[x], w[x + 1u], w[x + 2u], w[x + 3u]); }
     case 1u: { return vec4(w[x / 2u], w[x / 2u + 1u], 0u, 0u); }
-    case 3u: { return bitcast<vec4<u32>>(q5_at(n, k)); }
-    case 4u: { return bitcast<vec4<u32>>(q4_at(n, k)); }
-    case 5u: { return bitcast<vec4<u32>>(q41_at(n, k)); }
-    case 6u: { return bitcast<vec4<u32>>(q51_at(n, k)); }
-    case 7u: { return bitcast<vec4<u32>>(q4k_4(x)); }
-    case 8u: { return bitcast<vec4<u32>>(q6k_4(x)); }
-    case 9u: { return bitcast<vec4<u32>>(q5k_4(x)); }
+    case 3u, 4u, 5u, 6u, 7u, 8u, 9u: { return bitcast<vec4<u32>>(packed_at(n, k, p.src_k)); }
     default: { return vec4(w[x / 4u], scales[x / 64u], (x / 32u) & 1u, 0u); }
   }
 }
 
-// The 4 weights of `w_words`, rounded.
+// The 4 weights of `w_words`, rounded. A packed type arrives already dequantized as f32 bits.
 fn w_floats(v: vec4<u32>) -> vec4<f32> {
-  var x: vec4<f32>;
-  switch WTYPE {
-    case 0u: { x = bitcast<vec4<f32>>(v); }
-    case 1u: { x = vec4(unpack2x16float(v.x), unpack2x16float(v.y)); }
-    case 3u, 4u, 5u, 6u, 7u, 8u, 9u: { x = bitcast<vec4<f32>>(v); }
-    default: {
-      let s = unpack2x16float(v.y);
-      x = vec4<f32>(unpack4xI8(v.x)) * select(s.x, s.y, v.z == 1u);
-    }
+  var x = bitcast<vec4<f32>>(v);
+  if WTYPE == 1u {
+    x = vec4(unpack2x16float(v.x), unpack2x16float(v.y));
+  } else if WTYPE == 2u {
+    let s = unpack2x16float(v.y);
+    x = vec4<f32>(unpack4xI8(v.x)) * select(s.x, s.y, v.z == 1u);
   }
   return vec4(to_half(x.x), to_half(x.y), to_half(x.z), to_half(x.w));
 }
@@ -290,12 +281,9 @@ fn dot8(row: u32, j: u32, a0: vec4<f32>, a1: vec4<f32>) -> f32 {
       let w0 = vec4(unpack2x16float(w[h]), unpack2x16float(w[h + 1u]));
       return dot(w0, a0) + dot(vec4(unpack2x16float(w[h + 2u]), unpack2x16float(w[h + 3u])), a1);
     }
-    case 3u: { return dot(q5_at(row, 8u * j), a0) + dot(q5_at(row, 8u * j + 4u), a1); }
-    case 4u: { return dot(q4_at(row, 8u * j), a0) + dot(q4_at(row, 8u * j + 4u), a1); }
-    case 5u: { return dot(q41_at(row, 8u * j), a0) + dot(q41_at(row, 8u * j + 4u), a1); }
-    case 6u: { return dot(q51_at(row, 8u * j), a0) + dot(q51_at(row, 8u * j + 4u), a1); }
-    case 7u: { return dot(q4k_4(x), a0) + dot(q4k_4(x + 4u), a1); }
-    case 8u: { return dot(q6k_4(x), a0) + dot(q6k_4(x + 4u), a1); }
+    case 3u, 4u, 5u, 6u, 7u, 8u: {
+      return dot(packed_at(row, 8u * j, p.src_k), a0) + dot(packed_at(row, 8u * j + 4u, p.src_k), a1);
+    }
     case 9u: {
       // x is a multiple of 8, so two words hold the eight codes and one group of 32 holds the scale.
       let block = x / 256u;
@@ -482,14 +470,8 @@ fn embed(@builtin(global_invocation_id) id: vec3<u32>) {
     switch WTYPE {
       case 0u: { v = bitcast<f32>(w[x]); }
       case 1u: { v = unpack2x16float(w[x / 2u])[x % 2u]; }
-      case 3u: { v = q5_one(x); }
-      case 4u: { v = q4_one(x); }
-      case 5u: { v = q41_one(x); }
-      case 6u: { v = q51_one(x); }
-      case 7u: { v = lane(q4k_4(x & ~3u), x); }
-      case 8u: { v = lane(q6k_4(x & ~3u), x); }
-      case 9u: { v = lane(q5k_4(x & ~3u), x); }
-      default: { v = f32(unpack4xI8(w[x / 4u])[x % 4u]) * scale(x / 32u); }
+      case 2u: { v = f32(unpack4xI8(w[x / 4u])[x % 4u]) * scale(x / 32u); }
+      default: { v = lane(packed_at(0u, x & ~3u, 0u), x); }
     }
   }
   c[p.n + id.y * p.k + i] = v + a[p.offset + i] + bias[i];
