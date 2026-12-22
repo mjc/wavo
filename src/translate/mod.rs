@@ -1434,64 +1434,56 @@ impl Engine {
   }
 
   fn encode_prompt(&self, prompt: &str) -> Vec<u32> {
+    let cfg = &self.cfg;
+    let enc = |text: &str| self.tok.encode(cfg.arch, text);
     let mut ids = Vec::with_capacity(prompt.len() + 16);
-    match self.cfg.arch {
-      Arch::HunyuanDense => {
-        let bos = self.cfg.bos.unwrap();
+    match (&cfg.arch, &self.tok, &cfg.family) {
+      (Arch::HunyuanDense, _, _) => {
+        let bos = cfg.bos.unwrap();
         ids.push(bos);
-        if self.cfg.user != bos {
-          ids.push(self.cfg.user);
+        if cfg.user != bos {
+          ids.push(cfg.user);
         }
-        ids.extend(self.tok.encode(self.cfg.arch, prompt));
-        ids.push(self.cfg.assistant);
+        ids.extend(enc(prompt));
+        ids.push(cfg.assistant);
       }
-      Arch::Qwen3 => {
-        ids.push(self.cfg.user); // <|im_start|>
-        ids.extend(self.tok.encode(self.cfg.arch, "user\n"));
-        ids.extend(self.tok.encode(self.cfg.arch, prompt));
-        ids.push(self.cfg.assistant); // <|im_end|>
-        ids.extend(self.tok.encode(self.cfg.arch, "\n"));
-        ids.push(self.cfg.user); // <|im_start|>
-        ids.extend(self.tok.encode(self.cfg.arch, "assistant\n"));
-        if let (Some(ts), Some(te)) = (self.cfg.think_start, self.cfg.think_end) {
+      (Arch::Qwen3, _, _) => {
+        ids.push(cfg.user); // <|im_start|>
+        ids.extend(enc("user\n"));
+        ids.extend(enc(prompt));
+        ids.push(cfg.assistant); // <|im_end|>
+        ids.extend(enc("\n"));
+        ids.push(cfg.user); // <|im_start|>
+        ids.extend(enc("assistant\n"));
+        if let (Some(ts), Some(te)) = (cfg.think_start, cfg.think_end) {
           ids.push(ts);
-          ids.extend(self.tok.encode(self.cfg.arch, "\n\n"));
+          ids.extend(enc("\n\n"));
           ids.push(te);
-          ids.extend(self.tok.encode(self.cfg.arch, "\n\n"));
+          ids.extend(enc("\n\n"));
         }
       }
-      Arch::Qwen35 => {
-        ids.push(self.cfg.user); // <|im_start|>
-        ids.extend(self.tok.encode(self.cfg.arch, "user\n"));
-        ids.extend(self.tok.encode(self.cfg.arch, prompt));
-        ids.push(self.cfg.assistant); // <|im_end|>
-        ids.extend(self.tok.encode(self.cfg.arch, "\n"));
-        ids.push(self.cfg.user); // <|im_start|>
-        ids.extend(self.tok.encode(self.cfg.arch, "assistant\n"));
-        ids.push(self.cfg.think_start.unwrap()); // <think>
-        ids.extend(self.tok.encode(self.cfg.arch, "\n\n"));
-        ids.push(self.cfg.think_end.unwrap()); // </think>
-        ids.extend(self.tok.encode(self.cfg.arch, "\n\n"));
+      (Arch::Qwen35, _, _) => {
+        ids.push(cfg.user); // <|im_start|>
+        ids.extend(enc("user\n"));
+        ids.extend(enc(prompt));
+        ids.push(cfg.assistant); // <|im_end|>
+        ids.extend(enc("\n"));
+        ids.push(cfg.user); // <|im_start|>
+        ids.extend(enc("assistant\n"));
+        ids.push(cfg.think_start.unwrap()); // <think>
+        ids.extend(enc("\n\n"));
+        ids.push(cfg.think_end.unwrap()); // </think>
+        ids.extend(enc("\n\n"));
       }
-      Arch::Gemma3 => match &self.tok {
-        Tok::Gemma3(t) => {
-          ids.extend(t.encode_chat(
-            prompt,
-            self.cfg.bos.unwrap(),
-            self.cfg.user,
-            self.cfg.assistant,
-          ));
-        }
-        _ => unreachable!(),
-      },
-      Arch::Gemma4 => match (&self.tok, &self.cfg.family) {
-        (Tok::Gemma4(t), FamilyConfig::Gemma4(cfg)) => {
-          ids = t.encode_chat(cfg, prompt);
-        }
-        _ => unreachable!(),
-      },
+      // The Gemma chat templates live in their tokenizers, and Gemma 4's reads the model config.
+      (Arch::Gemma3, Tok::Gemma3(t), _) => {
+        ids.extend(t.encode_chat(prompt, cfg.bos.unwrap(), cfg.user, cfg.assistant));
+      }
+      (Arch::Gemma4, Tok::Gemma4(t), FamilyConfig::Gemma4(m)) => ids = t.encode_chat(m, prompt),
       // The prompt already is the whole chat template, its turn tags included.
-      Arch::Llama => ids.extend(self.tok.encode(self.cfg.arch, prompt)),
+      (Arch::Llama, _, _) => ids.extend(enc(prompt)),
+      // `Tok` and `FamilyConfig` are chosen from `arch` in `Config::load`.
+      _ => unreachable!(),
     }
     ids
   }
