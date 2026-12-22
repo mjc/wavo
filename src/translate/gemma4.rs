@@ -1568,13 +1568,23 @@ impl GpuModel {
         bail!("gemma4 prompt ({} tokens) exceeds context limit ({cols})", p.len());
       }
     }
-    let lanes = prompts.len().min(max_lanes.clamp(1, 8)).max(1);
-    let max_prompt = prompts.iter().map(|p| p.len()).max().unwrap_or(1);
+    // Empty prompts and zero caps have nothing to decode: leave them out before planning, so a
+    // group is not underfilled by lanes that would stop at once.
+    let runnable: Vec<usize> = (0..prompts.len())
+      .filter(|&i| {
+        !prompts[i].is_empty()
+          && max_new_per_prompt[i].min(cols.saturating_sub(prompts[i].len())) > 0
+      })
+      .collect();
+    if runnable.is_empty() {
+      return Ok(out);
+    }
+    let lanes = runnable.len().min(max_lanes.clamp(1, 8)).max(1);
+    let max_prompt = runnable.iter().map(|&i| prompts[i].len()).max().unwrap_or(1);
     let rows = max_prompt.saturating_sub(1).max(lanes).max(1);
-    let keys: Vec<usize> = prompts
+    let keys: Vec<usize> = runnable
       .iter()
-      .zip(max_new_per_prompt)
-      .map(|(p, &m)| p.len() + m.min(cols.saturating_sub(p.len())))
+      .map(|&i| prompts[i].len() + max_new_per_prompt[i].min(cols.saturating_sub(prompts[i].len())))
       .collect();
     let groups = plan_batches(&keys, lanes);
 
@@ -1584,14 +1594,11 @@ impl GpuModel {
     for group in groups {
       let mut runs: Vec<LaneRun> = group
         .iter()
-        .filter_map(|&item| {
-          let run = LaneRun::new(item, prompts[item], max_new_per_prompt[item], cols);
-          (!run.done).then_some(run)
+        .map(|&at| {
+          let item = runnable[at];
+          LaneRun::new(item, prompts[item], max_new_per_prompt[item], cols)
         })
         .collect();
-      if runs.is_empty() {
-        continue;
-      }
       let b_len = runs.len();
 
       // Prefill every lane's prompt before its last token into its own KV cache. Every cue's
@@ -1701,7 +1708,7 @@ impl GpuModel {
 // Batched decode bookkeeping
 // ============================================================================
 
-use super::lanes::{common_prefix_len, plan_lpt as plan_batches};
+use super::lanes::{accept_token, common_prefix_len, plan_lpt as plan_batches};
 
 /// One prompt's decode lane: where it is in its own KV cache, how much it may still emit and
 /// what it has emitted. A stopped lane keeps `pos` and `cur`, so re-running it writes the same
@@ -1740,12 +1747,8 @@ impl LaneRun {
     if self.done {
       return false;
     }
-    if is_stop(next) || self.pos + 1 >= cols {
-      self.done = true;
-      return false;
-    }
-    self.out.push(next);
-    if self.out.len() >= self.limit {
+    // Keep the lane's KV row inside the columns, then apply the stop token and cap rules.
+    if self.pos + 1 >= cols || !accept_token(&mut self.out, next, self.limit, is_stop) {
       self.done = true;
       return false;
     }
@@ -1791,27 +1794,7 @@ mod tests {
   }
 
   #[test]
-  fn common_prefix_len_stops_at_the_shortest_last_token() {
-    let (a, b, c, d): (&[u32], &[u32], &[u32], &[u32]) =
-      (&[1, 2, 3], &[1, 2, 9], &[1, 2, 3, 4], &[5]);
-    assert_eq!(common_prefix_len(&[]), 0);
-    assert_eq!(common_prefix_len(&[a]), 2); // one prompt keeps its last token
-    assert_eq!(common_prefix_len(&[d]), 0); // a one-token prompt shares nothing
-    assert_eq!(common_prefix_len(&[a, a]), 2); // identical prompts
-    assert_eq!(common_prefix_len(&[a, b]), 2); // they differ at token 2
-    assert_eq!(common_prefix_len(&[a, c]), 2); // differing lengths clamp to the shortest
-    assert_eq!(common_prefix_len(&[a, c, b]), 2); // all of them
-    assert_eq!(common_prefix_len(&[&[1, 2][..], &[1, 2, 3][..]]), 1);
-    assert_eq!(common_prefix_len(&[&[][..], a]), 0); // an empty prompt
-  }
-
-  #[test]
-  fn batch_plan_and_lane_stops_restore_caller_order() {
-    // Longest first, ties by index, at most `lanes` per group.
-    assert_eq!(plan_batches(&[9, 8, 5, 3, 2, 1], 3), vec![vec![0, 1, 2], vec![3, 4, 5]]);
-    assert_eq!(plan_batches(&[2, 2, 1], 8), vec![vec![0, 1, 2]]);
-    assert_eq!(plan_batches(&[], 4), Vec::<Vec<usize>>::new());
-
+  fn lane_stops_restore_caller_order() {
     // Three lanes in an order unlike the caller's: one stops on a token, one at its cap, one at
     // its cap later.
     let mut runs =

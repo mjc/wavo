@@ -12,10 +12,10 @@ pub(crate) fn plan_lpt(keys: &[usize], lanes: usize) -> Vec<Vec<usize>> {
 /// Returns the longest prefix shared by all `prompts`, leaving every prompt at least its final
 /// token (the first decode step's input).
 pub(crate) fn common_prefix_len(prompts: &[&[u32]]) -> usize {
-  let Some(&first) = prompts.first() else { return 0 };
+  let Some((first, rest)) = prompts.split_first() else { return 0 };
   let mut n = first.len();
   let mut last = first.len().saturating_sub(1);
-  for p in &prompts[1..] {
+  for p in rest {
     n = n.min(p.iter().zip(first.iter().take(n)).take_while(|(a, b)| a == b).count());
     last = last.min(p.len().saturating_sub(1));
   }
@@ -28,7 +28,7 @@ pub(crate) fn accept_token(
   out: &mut Vec<u32>,
   token: u32,
   cap: usize,
-  is_stop: &impl Fn(u32) -> bool,
+  mut is_stop: impl FnMut(u32) -> bool,
 ) -> bool {
   if out.len() >= cap || is_stop(token) {
     return false;

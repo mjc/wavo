@@ -103,9 +103,10 @@ impl TranslateOptions {
 
 /// An offline text-to-text translation model loaded on the GPU or CPU.
 ///
-/// Supports `Index-Translate-2B` (`qwen35`), `Hy-MT3-1.8B` (`hunyuan-dense`), and
-/// `Qwen3-4B-Instruct-2507` (`qwen3`) GGUF models with F32, F16, or Q8_0 weights. Load once with
-/// [`Translator::load`] or [`Translator::load_with`], then call [`Translator::translate`] or
+/// Supports `Index-Translate-2B` (`qwen35`), `Hy-MT3-1.8B` (`hunyuan-dense`),
+/// `Qwen3-4B-Instruct-2507` (`qwen3`), `TranslateGemma-4B` (`gemma3`), Gemma 4 (`gemma4`) and
+/// `Riva-Translate` (`llama`) GGUF models with F32, F16, Q8_0, Q4/Q5 or K-quant weights. Load once
+/// with [`Translator::load`] or [`Translator::load_with`], then call [`Translator::translate`] or
 /// [`Translator::translate_with`]. `Translator` is `Send` and `Sync`.
 pub struct Translator(Engine);
 
@@ -1307,7 +1308,7 @@ impl Engine {
 
   fn encode_prompt(&self, prompt: &str) -> Vec<u32> {
     let cfg = &self.cfg;
-    let enc = |text: &str| self.tok.encode(cfg.arch, text);
+    let enc = |text: &str| self.tok.encode(text);
     let mut ids = Vec::with_capacity(prompt.len() + 16);
     match (&cfg.arch, &self.tok, &cfg.family) {
       (Arch::HunyuanDense, _, _) => {
@@ -1334,7 +1335,7 @@ impl Engine {
           ids.extend(enc("\n\n"));
         }
       }
-      (Arch::Qwen35, _, _) => {
+      (Arch::Qwen35, _, FamilyConfig::Qwen35(q)) => {
         ids.push(cfg.user); // <|im_start|>
         ids.extend(enc("user\n"));
         ids.extend(enc(prompt));
@@ -1342,14 +1343,14 @@ impl Engine {
         ids.extend(enc("\n"));
         ids.push(cfg.user); // <|im_start|>
         ids.extend(enc("assistant\n"));
-        ids.push(cfg.think_start.unwrap()); // <think>
+        ids.push(q.think_start); // <think>
         ids.extend(enc("\n\n"));
-        ids.push(cfg.think_end.unwrap()); // </think>
+        ids.push(q.think_end); // </think>
         ids.extend(enc("\n\n"));
       }
       // The Gemma chat templates live in their tokenizers, and Gemma 4's reads the model config.
-      (Arch::Gemma3, Tok::Gemma3(t), _) => {
-        ids.extend(t.encode_chat(prompt, cfg.bos.unwrap(), cfg.user, cfg.assistant));
+      (Arch::Gemma3, Tok::Gemma3(t), FamilyConfig::Gemma3(m)) => {
+        ids.extend(t.encode_chat(prompt, m.bos, m.start_of_turn, m.end_of_turn));
       }
       (Arch::Gemma4, Tok::Gemma4(t), FamilyConfig::Gemma4(m)) => ids = t.encode_chat(m, prompt),
       // The prompt already is the whole chat template, its turn tags included.
@@ -1430,20 +1431,13 @@ impl Engine {
         OnGpu::Qwen35(lm) => {
           let cols = self.cfg.max_pos.min(MAX_CTX);
           let items = self.encode_batch_prompts(prompts, cols)?;
-          let mut order: Vec<usize> = (0..items.len()).collect();
-          order.sort_by_key(|&i| items[i].0.len());
-          let refs: Vec<&[u32]> = order.iter().map(|&i| items[i].0.as_slice()).collect();
-          let caps: Vec<usize> = order
-            .iter()
-            .map(|&i| items[i].1.min(cols.saturating_sub(items[i].0.len() + 1)))
-            .collect();
+          // `generate_batch_stream` schedules longest-first itself and returns caller order.
+          let refs: Vec<&[u32]> = items.iter().map(|(ids, _)| ids.as_slice()).collect();
+          let caps: Vec<usize> =
+            items.iter().map(|(ids, cap)| (*cap).min(cols.saturating_sub(ids.len() + 1))).collect();
           let outs =
             lm.generate_batch_stream(&g.0, &refs, &caps, 8, |id| self.cfg.is_stop(id), &self.rope)?;
-          let mut out = vec![String::new(); items.len()];
-          for (ord, ids) in order.into_iter().zip(outs) {
-            out[ord] = self.tok.decode(&ids).trim().to_string();
-          }
-          return Ok(out);
+          return Ok(outs.iter().map(|ids| self.tok.decode(ids).trim().to_string()).collect());
         }
         OnGpu::Dense(lm) => {
           // The batched step handles a model with or without learned Q/K head norms (the kernel
@@ -1493,21 +1487,14 @@ impl Engine {
     prompts: &[(&str, usize)],
   ) -> Result<Vec<String>> {
     let cols = self.cfg.max_pos.min(MAX_CTX);
-    let items: Vec<(usize, Vec<u32>, usize)> =
-      prompts.iter().enumerate().map(|(i, (p, cap))| (i, self.encode_prompt(p), *cap)).collect();
-    for (_, ids, _) in &items {
-      if ids.len() + 1 >= cols {
-        bail!("translation prompt ({} tokens) exceeds context limit ({cols})", ids.len());
-      }
-    }
-    let mut order: Vec<usize> = (0..items.len()).collect();
-    order.sort_by(|&a, &b| items[b].1.len().cmp(&items[a].1.len()).then(a.cmp(&b)));
-
+    let items = self.encode_batch_prompts(prompts, cols)?;
     let lanes = dense_batch_lanes(&self.cfg, items.len());
-    let max_prompt_all = items.iter().map(|(_, ids, _)| ids.len()).max().unwrap_or(1);
+    let keys: Vec<usize> = items.iter().map(|(ids, _)| ids.len()).collect();
+    let order: Vec<usize> = lanes::plan_lpt(&keys, lanes).into_iter().flatten().collect();
+    let max_prompt_all = items.iter().map(|(ids, _)| ids.len()).max().unwrap_or(1);
     let max_need = items
       .iter()
-      .map(|(_, ids, cap)| ids.len() + (*cap).min(cols.saturating_sub(ids.len() + 1)))
+      .map(|(ids, cap)| ids.len() + (*cap).min(cols.saturating_sub(ids.len() + 1)))
       .max()
       .unwrap_or(1);
     let buf_cols = max_need.min(cols);
@@ -1548,8 +1535,8 @@ impl Engine {
       }
       let oi = order[next_order];
       next_order += 1;
-      let ids = &items[oi].1;
-      let cap = items[oi].2;
+      let ids = &items[oi].0;
+      let cap = items[oi].1;
       let limit = cap.min(buf_cols.saturating_sub(ids.len()));
       if ids.is_empty() || limit == 0 {
         continue;
@@ -1753,8 +1740,8 @@ impl Engine {
         while next_order < order.len() {
           let oi = order[next_order];
           next_order += 1;
-          let ids = &items[oi].1;
-          let cap = items[oi].2;
+          let ids = &items[oi].0;
+          let cap = items[oi].1;
           let limit = cap.min(buf_cols.saturating_sub(ids.len()));
           if ids.is_empty() || limit == 0 {
             continue;

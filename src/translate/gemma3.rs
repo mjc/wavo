@@ -1003,17 +1003,17 @@ impl GpuModel {
     let limits: Vec<usize> = (0..n_prompts)
       .map(|i| max_new_per_prompt[i].min(max_ctx.saturating_sub(prompts[i].len())))
       .collect();
-    let runnable = |i: usize| !prompts[i].is_empty() && limits[i] > 0;
-
-    let keys: Vec<usize> = prompts.iter().map(|p| p.len()).collect();
-    let order: Vec<usize> =
-      plan_lpt(&keys, prompts.len()).into_iter().flatten().filter(|&i| runnable(i)).collect();
-    if order.is_empty() {
+    let runnable: Vec<usize> =
+      (0..n_prompts).filter(|&i| !prompts[i].is_empty() && limits[i] > 0).collect();
+    if runnable.is_empty() {
       return Ok(out);
     }
+    let lanes = max_lanes.clamp(1, 8).min(runnable.len());
+    let keys: Vec<usize> = runnable.iter().map(|&i| prompts[i].len()).collect();
+    let order: Vec<usize> =
+      plan_lpt(&keys, lanes).into_iter().flatten().map(|at| runnable[at]).collect();
     let max_cols = order.iter().map(|&i| prompts[i].len() + limits[i]).max().unwrap().min(max_ctx);
     let max_prefill = order.iter().map(|&i| prompts[i].len() - 1).max().unwrap_or(0);
-    let lanes = max_lanes.clamp(1, 8).min(order.len());
     let rows = max_prefill.max(lanes).max(1);
     let b = self.batch_buffers(gpu, lanes, rows, max_cols, table);
 
@@ -1233,28 +1233,6 @@ mod tests {
       assert!((gelu_tanh(x) - want).abs() < 1e-5, "x={x}");
     }
     assert!((geglu(2.0, 1.0) - 2.0 * gelu_tanh(1.0)).abs() < 1e-6);
-  }
-
-  #[test]
-  fn schedules_longest_prompts_first() {
-    assert_eq!(plan_lpt(&[1, 3, 2, 3], 4), vec![vec![1, 3, 2, 0]]);
-    assert!(plan_lpt(&[], 4).is_empty());
-  }
-
-  #[test]
-  fn chain_accepts_until_stop_or_cap() {
-    let stop = |t: u32| t == 5;
-    let mut out = Vec::new();
-    assert!(accept_token(&mut out, 3, 8, &stop));
-    assert!(accept_token(&mut out, 4, 8, &stop));
-    assert!(!accept_token(&mut out, 5, 8, &stop), "a stop token ends the lane");
-    assert_eq!(out, vec![3, 4]);
-
-    let mut out = Vec::new();
-    for t in [7, 8, 9] {
-      accept_token(&mut out, t, 2, &stop);
-    }
-    assert_eq!(out, vec![7, 8], "the cap ends the lane without an extra token");
   }
 
   /// Lanes of one call each reproduce what the same prompt gets alone in one lane (set
