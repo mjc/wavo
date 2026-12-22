@@ -1,6 +1,10 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
 
-use super::*;
+use std::sync::OnceLock;
+
+use super::pipelines::GemvCache;
+use super::shader::{self, FastStage, Reduction, WtStaging};
+use super::{Buffer, Linear, Pipeline, WEIGHT_TYPES, module, pipeline};
 
 /// Valid `gemm.wgsl` / `gemm_cpu.wgsl` tile geometries (`cols × rows`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,28 +55,13 @@ pub(super) struct F16GemmTile {
 
 impl F16GemmTile {
   /// The pipeline for `w`; `None` for weight types `gemm_f16.wgsl` doesn't read.
-  ///
-  /// Returns a [`F16GemmPipe`] rather than `Option<&Pipeline>` so `get(w).as_ref()` keeps the
-  /// pipeline's lifetime instead of borrowing a temporary.
-  pub(super) fn get(&self, w: GemmWeight) -> F16GemmPipe<'_> {
-    F16GemmPipe(match w {
+  pub(super) const fn get(&self, w: GemmWeight) -> Option<&Pipeline> {
+    match w {
       GemmWeight::F32 => Some(&self.f32),
       GemmWeight::F16 => Some(&self.f16),
       GemmWeight::Q8_0 => Some(&self.q8),
       _ => None,
-    })
-  }
-}
-
-/// A weight-typed lookup into an [`F16GemmTile`].
-pub(super) struct F16GemmPipe<'a>(Option<&'a Pipeline>);
-
-impl<'a> F16GemmPipe<'a> {
-  // Same name as `AsRef::as_ref` on purpose: `rows32.get(w)` is a temporary, and returning
-  // `&'a Pipeline` keeps the borrow on the tile instead of on that temporary.
-  #[allow(clippy::should_implement_trait)]
-  pub(super) fn as_ref(&self) -> Option<&'a Pipeline> {
-    self.0
+    }
   }
 }
 
@@ -93,7 +82,7 @@ impl PortableGemm {
         // Prefer 32-row tiles when 64-row tiles leave too few workgroups or pad more rows.
         let use_32 = m8 * cols < 64 || (m <= 224 && m4 * 32 < m8 * 64);
         let (tile, rows) = if use_32 { (rows32, 32) } else { (rows64, 64) };
-        let pipe = tile.get(ty).as_ref()?;
+        let pipe = tile.get(ty)?;
         // `gemm_w_f32` and `gemm_w_f16` bind 4 slots; `gemm_q8` binds all 5 (including scales).
         let bind = match ty {
           GemmWeight::Q8_0 => &buffers[..],
@@ -191,7 +180,6 @@ pub(super) struct Cohere {
 pub(super) struct Gemma4 {
   pub(super) gelu_mul: Pipeline,
   pub(super) ple: Pipeline,
-  pub(super) softcap: Pipeline,
   pub(super) rms_add_scale: Pipeline,
   pub(super) pack: Pipeline,
   pub(super) attend: Pipeline,
@@ -775,11 +763,23 @@ pub(super) struct Fast {
   /// (`Matrix8`, `head_dim` 8..=128 in steps of 8) or `relative_f16.wgsl` (`Matrix16`/`Subgroup`,
   /// `head_dim` ≤ 128 in steps of 4).
   pub(super) relative: Option<(AttentionTier, Pipeline)>,
+  /// Metal passthrough GEMM (tensor or simdgroup) replacing the 8×8 cooperative one.
+  pub(super) metal_gemm: Option<MetalGemm>,
+}
+
+impl Fast {
+  pub(super) const fn has_tensor(&self) -> bool {
+    matches!(self.metal_gemm, Some(MetalGemm::Tensor(_)))
+  }
+}
+
+/// Metal passthrough GEMM replacing the 8×8 cooperative one on Apple GPUs.
+pub(super) enum MetalGemm {
   /// The GEMM on the Metal 4 tensor API, in place of the 8×8 one at any size.
-  pub(super) tensor: Option<TensorGemm>,
+  Tensor(TensorGemm),
   /// `gemm_simd.metal` per weight type, in place of the 8×8 one on Apple GPUs without the tensor
   /// API.
-  pub(super) simd: Option<ByWeight<Pipeline>>,
+  Simd(ByWeight<Pipeline>),
 }
 
 /// `gemm_tensor.metal`: `cast` and per weight type the GEMM.

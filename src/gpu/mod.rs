@@ -4,7 +4,7 @@
 //! when the device supports it and a probe dispatch of that pipeline succeeds.
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 
 mod device;
 mod formats;
@@ -12,9 +12,10 @@ mod pipelines;
 mod shader;
 
 pub use device::debug_kernels;
-use device::*;
-use pipelines::{BatchCap, GemvCache, GemvOp};
-use shader::{FastStage, Reduction, WtStaging};
+use device::{AdapterFacts, Forced, KernelPlan, Metal8Gemm, choose_kernels, detect_vram_bytes};
+use formats::{PackedWeight, WeightClass};
+use pipelines::GemvCache;
+use shader::{Reduction, WtStaging};
 use wgpu::BindGroup;
 pub use wgpu::Buffer;
 
@@ -300,7 +301,11 @@ fn armed_weights() -> Option<Arc<Mutex<Vec<WeightBytes>>>> {
 }
 
 mod tiers;
-use tiers::*;
+use tiers::{
+  AttentionTier, ByWeight, Cohere, Decoder, Fast, FastPipelines, FastTier, GemmWeight, Gemma3,
+  Gemma4, MatrixSize, MetalGemm, Portable, PortableGemm, PortableTile, ProbeSpec, Qwen3Batch,
+  Qwen35, TensorGemm, Zap, compile_fast, compile_pipeline, try_compile,
+};
 
 /// Uploaded weights of a [`Linear`] layer, pairing packed data with its required block scales.
 enum LinearWeight {
@@ -310,9 +315,9 @@ enum LinearWeight {
     data: Buffer,
     scales: Buffer,
   },
-  /// A packed quantized type: its GEMM pipeline, weight data and block scales.
+  /// A packed quantized type: its packed format, weight data and block scales.
   Quant {
-    kind: GemmWeight,
+    kind: PackedWeight,
     data: Buffer,
     scales: Buffer,
   },
@@ -324,7 +329,7 @@ impl LinearWeight {
       Self::F32(_) => GemmWeight::F32,
       Self::F16(_) => GemmWeight::F16,
       Self::Q8_0 { .. } => GemmWeight::Q8_0,
-      Self::Quant { kind, .. } => *kind,
+      Self::Quant { kind, .. } => kind.gemm_weight(),
     }
   }
 
@@ -378,26 +383,37 @@ impl Linear {
   }
 }
 
+/// One contiguous same-type slice of a split [`StackedLinear`] projection.
+pub(crate) struct LinearSlice {
+  linear: Linear,
+  col_off: usize,
+  cols: usize,
+}
+
 /// One or more consecutive same-type [`Linear`] projections stacked into a single output width.
-/// Single-type models store one `Linear` (zero extra dispatch or scratch); mixed-type `Q4_K_M`
-/// models keep each tensor in its original GGUF quantization without re-quantizing or inflating.
-pub(crate) struct StackedLinear {
-  /// `(part, dst_col_offset, dst_cols)` for each contiguous same-type run.
-  parts: Vec<(Linear, usize, usize)>,
-  total: usize,
-  /// Largest `part.width()` when `parts.len() > 1`, else `0`.
-  scratch_width: usize,
+/// Single-type models store [`Self::Single`] (zero extra dispatch or scratch); mixed-type
+/// `Q4_K_M` models store [`Self::Split`], keeping each tensor in its original GGUF quantization
+/// without re-quantizing or inflating.
+pub(crate) enum StackedLinear {
+  Single(Linear),
+  Split { parts: Vec<LinearSlice>, total: usize, scratch_width: usize },
 }
 
 impl StackedLinear {
-  /// Output width of the stacked projection (equals `parts[0].0.width()` when unsplit).
+  /// Output width of the stacked projection.
   pub(crate) fn width(&self) -> usize {
-    if self.parts.len() == 1 { self.parts[0].0.width() } else { self.total }
+    match self {
+      Self::Single(l) => l.width(),
+      Self::Split { total, .. } => *total,
+    }
   }
 
-  /// Required scratch width per row when split (`0` when unsplit).
+  /// Required scratch width per row when split (`0` when single).
   pub(crate) fn scratch_width(&self) -> usize {
-    self.scratch_width
+    match self {
+      Self::Single(_) => 0,
+      Self::Split { scratch_width, .. } => *scratch_width,
+    }
   }
 }
 
@@ -460,10 +476,7 @@ impl Gpu {
     let adapter = adapter_at(index)?;
     let adapter_info = adapter.get_info();
     let facts = AdapterFacts::from_adapter(&adapter, &adapter_info);
-    if let Some(forced) = forced {
-      forced.check(&facts, &adapter_info.name)?;
-    }
-    let plan = KernelPlan::choose(fast, forced, &facts);
+    let plan = KernelPlan::resolve(fast, forced, &facts, &adapter_info.name)?;
     let gpu = Self::from_plan(adapter, adapter_info, &facts, plan)?;
     if let Some(forced) = forced.filter(|f| !f.kept(&gpu.fast)) {
       return Err(Error::Gpu(format!("WAVO_KERNELS: {forced:?} failed a probe")));
@@ -482,11 +495,6 @@ impl Gpu {
     let mut features = plan.required_features();
     if mappable {
       features |= wgpu::Features::MAPPABLE_PRIMARY_BUFFERS;
-    }
-    let simd = matches!(plan, KernelPlan::Matrix8 { tensor: false })
-      && facts.features.contains(wgpu::Features::PASSTHROUGH_SHADERS);
-    if simd {
-      features |= wgpu::Features::PASSTHROUGH_SHADERS;
     }
     let supported = adapter.limits();
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
@@ -525,20 +533,20 @@ impl Gpu {
           relative: compile_pipeline(&device, include_str!("relative_f16.wgsl"), "relative"),
           flash: compile_pipeline(&device, include_str!("flash_sg.wgsl"), "flash"),
         },
-        KernelPlan::Matrix8 { tensor } => CompiledFast::Coop {
+        KernelPlan::Matrix8(gemm) => CompiledFast::Coop {
           tier: FastTier::Matrix8,
           fast: compile_fast(&device, FastTier::Matrix8).map(Box::new),
-          tensor: tensor.then(|| compile_tensor(&device)).flatten(),
-          simd: simd
-            .then(|| compile_msl(&device, include_str!("gemm_simd.metal"), false))
-            .flatten()
-            .map(|(_, gemm)| gemm),
+          metal_gemm: match gemm {
+            Metal8Gemm::Coop => None,
+            Metal8Gemm::Tensor => compile_tensor(&device).map(MetalGemm::Tensor),
+            Metal8Gemm::Simd => compile_msl(&device, include_str!("gemm_simd.metal"), false)
+              .map(|(_, gemm)| MetalGemm::Simd(gemm)),
+          },
         },
         KernelPlan::Matrix16(m16) => CompiledFast::Coop {
           tier: FastTier::Matrix16(m16),
           fast: compile_fast(&device, FastTier::Matrix16(m16)).map(Box::new),
-          tensor: None,
-          simd: None,
+          metal_gemm: None,
         },
       });
       (Portable::new(&device, plan.portable_gemm_mode()), compiled.join().unwrap())
@@ -582,24 +590,20 @@ impl Gpu {
     match compiled {
       CompiledFast::None => gpu.probe_non_coop_fast(None, None),
       CompiledFast::Subgroup { relative, flash } => gpu.probe_non_coop_fast(relative, flash),
-      CompiledFast::Coop { tier, fast, tensor, simd } => {
+      CompiledFast::Coop { tier, fast, metal_gemm } => {
         if let Some(fast) = fast {
           gpu.fast = gpu.probe(tier, *fast);
         }
-        gpu.fast.tensor = tensor;
-        if gpu.fast.tensor.is_some() && !gpu.probe_msl() {
-          gpu.fast.tensor = None;
-        }
-        gpu.fast.simd = simd;
-        if gpu.fast.simd.is_some() && !gpu.probe_msl() {
-          gpu.fast.simd = None;
+        gpu.fast.metal_gemm = metal_gemm;
+        if gpu.fast.metal_gemm.is_some() && !gpu.probe_msl() {
+          gpu.fast.metal_gemm = None;
         }
       }
     }
 
     // The tensor GEMM runs even when the 8×8 one failed its probe.
     gpu.info.kernels = match gpu.fast.gemm.as_ref().map(|g| g.size) {
-      _ if gpu.fast.tensor.is_some() => Kernels::Tensor,
+      _ if gpu.fast.has_tensor() => Kernels::Tensor,
       Some(MatrixSize::M8) => Kernels::Matrix8,
       Some(MatrixSize::M16) => Kernels::Matrix16,
       None => Kernels::Portable,
@@ -633,8 +637,7 @@ impl Gpu {
         buffers.swap_remove(spec.output)
       })
       .collect();
-    let Pass { mut encoder, pass, .. } = p;
-    drop(pass);
+    let mut encoder = p.into_encoder();
     for (i, out) in outs.iter().enumerate() {
       encoder.copy_buffer_to_buffer(out, 0, &read, 8 * i as u64, 8);
     }
@@ -665,7 +668,7 @@ impl Gpu {
     flash: Option<Pipeline>,
   ) -> (bool, Option<Pipeline>, Option<Pipeline>) {
     let f16_pipe = match &self.kernels.gemm {
-      PortableGemm::F16 { rows32, .. } => rows32.get(GemmWeight::F16).as_ref(),
+      PortableGemm::F16 { rows32, .. } => rows32.get(GemmWeight::F16),
       PortableGemm::F32 { .. } => None,
     };
     let read = self.readback(6);
@@ -699,8 +702,7 @@ impl Gpu {
     } else {
       None
     };
-    let Pass { mut encoder, pass, .. } = p;
-    drop(pass);
+    let mut encoder = p.into_encoder();
     encoder.copy_buffer_to_buffer(&rel_out, 0, &read, 0, 8);
     encoder.copy_buffer_to_buffer(&fl_out, 0, &read, 8, 8);
     if let Some(c) = &f16_out {
@@ -819,8 +821,7 @@ impl Gpu {
       conv_glu: conv_glu.filter(|_| ok(cg, 4.0)),
       attention: attention.filter(|_| ok(attn, 4.0)).map(|k| (attn_tier, k)),
       relative: relative.filter(|_| rel_ok).map(|k| (attn_tier, k)),
-      tensor: None,
-      simd: None,
+      metal_gemm: None,
     }
   }
 
@@ -933,14 +934,16 @@ impl Gpu {
       if run.iter().any(|t| t.len() / t.dims.last().unwrap() != k) {
         bail!("stacked weights differ in shape");
       }
-      let lin = self.upload_linear(run, &[], false)?;
-      parts.push((lin, col, run_rows));
+      let linear = self.upload_linear(run, &[], false)?;
+      parts.push(LinearSlice { linear, col_off: col, cols: run_rows });
       col += run_rows;
       i = j;
     }
-    let scratch_width =
-      if parts.len() == 1 { 0 } else { parts.iter().map(|(l, _, _)| l.width()).max().unwrap_or(0) };
-    Ok(StackedLinear { parts, total: col, scratch_width })
+    if parts.len() == 1 {
+      return Ok(StackedLinear::Single(parts.pop().unwrap().linear));
+    }
+    let scratch_width = parts.iter().map(|p| p.linear.width()).max().unwrap_or(0);
+    Ok(StackedLinear::Split { parts, total: col, scratch_width })
   }
 
   /// Uploads two biasless `[k, rows]` weights row-interleaved as `[a_0, b_0, a_1, b_1, ...]` so a
@@ -959,9 +962,9 @@ impl Gpu {
     let n = rows.next_multiple_of(64);
     let cols = if rows.is_multiple_of(32) { rows } else { n };
     let mut fits_f16 = true;
-    let weight = match a.ty {
-      Type::BF16 => bail!("interleaved weights: BF16 is not supported"),
-      Type::F32 | Type::F16 => {
+    let weight = match formats::classify(a.ty) {
+      WeightClass::BF16 => bail!("interleaved weights: BF16 is not supported"),
+      WeightClass::F32 | WeightClass::F16 => {
         let width = if a.ty == Type::F32 { 4 } else { 2 };
         let row_bytes = k * width;
         let chunk = row_bytes * (262_144 / row_bytes).max(1);
@@ -986,7 +989,7 @@ impl Gpu {
         let buf = self.filled(f);
         if a.ty == Type::F32 { LinearWeight::F32(buf) } else { LinearWeight::F16(buf) }
       }
-      Type::Q8_0 => {
+      WeightClass::Q8_0 => {
         let bpr = k / 32;
         let row_bytes = bpr * 34;
         let chunk = row_bytes * (262_144 / row_bytes).max(1);
@@ -1012,18 +1015,11 @@ impl Gpu {
         }
         LinearWeight::Q8_0 { data: self.filled(dv), scales: self.filled(sv) }
       }
-      ty @ (Type::Q4_0
-      | Type::Q4_1
-      | Type::Q5_0
-      | Type::Q5_1
-      | Type::Q4_K
-      | Type::Q5_K
-      | Type::Q6_K) => {
-        let spec = formats::packed_spec(ty).expect("packed format spec");
+      WeightClass::Packed(spec) => {
         let (elems, in_b, d_b, s_b, kind) =
           (spec.elems, spec.file_bytes, spec.data_bytes, spec.scale_bytes, spec.gemm);
         if !k.is_multiple_of(elems) {
-          bail!("linear layer {k}→{rows}: {ty:?} needs a multiple of {elems} weights");
+          bail!("linear layer {k}→{rows}: {:?} needs a multiple of {elems} weights", spec.ty);
         }
         let bpr = k / elems;
         let row_bytes = bpr * in_b;
@@ -1091,8 +1087,8 @@ impl Gpu {
     let cols = if rows.is_multiple_of(32) { rows } else { n };
     let kp = k.next_multiple_of(32);
     // Q4 and Q5 conv rows stay in file order. `src_k` is that width; the GEMM's `k` stays `kp`.
-    let packed =
-      w0.ty == Type::Q4_0 || w0.ty == Type::Q4_1 || w0.ty == Type::Q5_0 || w0.ty == Type::Q5_1;
+    let class = formats::classify(w0.ty);
+    let packed = matches!(class, WeightClass::Packed(spec) if spec.elems == 32);
     let src_k = if kp != k && packed { k } else { 0 };
     if src_k != 0 && !(rows * k).is_multiple_of(32) {
       bail!("quantized conv {k}×{rows} is not a whole number of blocks");
@@ -1102,7 +1098,7 @@ impl Gpu {
     // The file is streamed in pieces of 8192 Q8_0 blocks straight into the mapped buffers.
     const PIECE: usize = 34 << 13;
     let mut fits_f16 = true;
-    let weight = match w0.ty {
+    let weight = match class {
       _ if kp != k && src_k == 0 => {
         let mut padded = vec![0f32; rows * kp];
         let w = weights.iter().map(|w| w.to_f32()).collect::<Result<Vec<_>>>()?;
@@ -1114,7 +1110,7 @@ impl Gpu {
         f.slice(0..rows * kp * 4).copy_from_slice(bytemuck::cast_slice(&padded));
         LinearWeight::F32(self.filled(f))
       }
-      Type::F32 | Type::F16 => {
+      WeightClass::F32 | WeightClass::F16 => {
         let width = if w0.ty == Type::F32 { 4 } else { 2 };
         let mut f = self.fill(n * k * width, rows * k * width)?;
         let mut at = 0;
@@ -1135,7 +1131,7 @@ impl Gpu {
         let buf = self.filled(f);
         if w0.ty == Type::F32 { LinearWeight::F32(buf) } else { LinearWeight::F16(buf) }
       }
-      Type::Q8_0 => {
+      WeightClass::Q8_0 => {
         let (mut dv, mut sv) = (self.fill(n * k, rows * k)?, self.fill(n * k / 16, rows * k / 16)?);
         let mut block = 0;
         for w in weights {
@@ -1158,14 +1154,7 @@ impl Gpu {
         }
         LinearWeight::Q8_0 { data: self.filled(dv), scales: self.filled(sv) }
       }
-      ty @ (Type::Q4_0
-      | Type::Q4_1
-      | Type::Q5_0
-      | Type::Q5_1
-      | Type::Q4_K
-      | Type::Q5_K
-      | Type::Q6_K) => {
-        let spec = formats::packed_spec(ty).expect("packed format spec");
+      WeightClass::Packed(spec) => {
         let (elems, in_b, d_b, s_b) =
           (spec.elems, spec.file_bytes, spec.data_bytes, spec.scale_bytes);
         if elems == 256 && weights.iter().any(|w| !w.len().is_multiple_of(elems)) {
@@ -1196,7 +1185,7 @@ impl Gpu {
         }
         LinearWeight::Quant { kind: spec.gemm, data: self.filled(dv), scales: self.filled(sv) }
       }
-      Type::BF16 => {
+      WeightClass::BF16 => {
         // Stored as the high 16 bits of f32: widen to F32 once at load.
         let mut f = self.fill(n * k * 4, rows * k * 4)?;
         let mut at = 0;
@@ -1293,15 +1282,18 @@ impl Gpu {
     self.kernels.decoder.get().map_or(0, |d| d.gemvs.compiled_count())
   }
 
+  fn reduction(&self, min_wave: u32) -> Reduction {
+    if self.device.features().contains(wgpu::Features::SUBGROUP) && self.subgroups[0] >= min_wave {
+      Reduction::Subgroup
+    } else {
+      Reduction::Portable
+    }
+  }
+
   fn zap(&self) -> &Zap {
     self.kernels.zap.get_or_init(|| {
       let device = &self.device;
-      let red = if device.features().contains(wgpu::Features::SUBGROUP) {
-        Reduction::Subgroup
-      } else {
-        Reduction::Portable
-      };
-      let m = module(device, &shader::zap_source(red));
+      let m = module(device, &shader::zap_source(self.reduction(0)));
       let k = |entry: &str| pipeline(device, &m, entry, &[]);
       Zap {
         im2col2d: k("im2col2d"),
@@ -1321,12 +1313,7 @@ impl Gpu {
 
   fn cohere(&self) -> &Cohere {
     self.kernels.cohere.get_or_init(|| {
-      let red = if self.device.features().contains(wgpu::Features::SUBGROUP) {
-        Reduction::Subgroup
-      } else {
-        Reduction::Portable
-      };
-      let m = module(&self.device, &shader::cohere_source(red));
+      let m = module(&self.device, &shader::cohere_source(self.reduction(0)));
       let k = |entry: &str| pipeline(&self.device, &m, entry, &[]);
       Cohere {
         head_norm: k("head_norm"),
@@ -1338,9 +1325,7 @@ impl Gpu {
 
   fn qwen35(&self) -> &Qwen35 {
     self.kernels.qwen35.get_or_init(|| {
-      let sg = self.device.features().contains(wgpu::Features::SUBGROUP) && self.subgroups[0] >= 32;
-      let red = if sg { Reduction::Subgroup } else { Reduction::Portable };
-      let m = module(&self.device, &shader::qwen35_source(red));
+      let m = module(&self.device, &shader::qwen35_source(self.reduction(32)));
       let k = |entry: &str| pipeline(&self.device, &m, entry, &[]);
       Qwen35 {
         conv_silu: k("conv_silu"),
@@ -1365,17 +1350,11 @@ impl Gpu {
 
   fn gemma4(&self) -> &Gemma4 {
     self.kernels.gemma4.get_or_init(|| {
-      let red = if self.device.features().contains(wgpu::Features::SUBGROUP) {
-        Reduction::Subgroup
-      } else {
-        Reduction::Portable
-      };
-      let m = module(&self.device, &shader::gemma4_source(red));
+      let m = module(&self.device, &shader::gemma4_source(self.reduction(0)));
       let k = |entry: &str| pipeline(&self.device, &m, entry, &[]);
       Gemma4 {
         gelu_mul: k("g4_gelu_mul"),
         ple: k("g4_ple"),
-        softcap: k("g4_softcap"),
         rms_add_scale: k("g4_rms_add_scale"),
         pack: k("g4_pack"),
         attend: k("g4_attend_rows"),
@@ -1400,12 +1379,7 @@ impl Gpu {
 
   fn qwen3_batch(&self) -> &Qwen3Batch {
     self.kernels.qwen3_batch.get_or_init(|| {
-      let red = if self.device.features().contains(wgpu::Features::SUBGROUP) {
-        Reduction::Subgroup
-      } else {
-        Reduction::Portable
-      };
-      let m = module(&self.device, &shader::qwen3_batch_source(red));
+      let m = module(&self.device, &shader::qwen3_batch_source(self.reduction(0)));
       let k = |entry: &str| pipeline(&self.device, &m, entry, &[]);
       Qwen3Batch {
         qkv_norm_pack_b: k("qkv_norm_pack_b"),
@@ -1487,7 +1461,7 @@ impl Gpu {
     record: impl FnOnce(&mut Pass),
   ) -> Result<Vec<f32>> {
     let busy = self.busy();
-    let r = self.record_call(groups, out, read, len, record);
+    let (r, _) = self.record_call(groups, out, read, len, record);
     self.complete(busy, r, read, || ())
   }
 
@@ -1501,10 +1475,9 @@ impl Gpu {
     len: usize,
     record: impl FnOnce(&mut Pass),
   ) -> Recorded {
-    self.record_call(groups, out, read, len, |p| {
-      record(p);
-      assert!(p.queued.is_none(), "Gpu::record of a call with Pass::layers");
-    })
+    let (r, queued) = self.record_call(groups, out, read, len, record);
+    assert!(!queued, "Gpu::record of a call with Pass::layers");
+    r
   }
 
   /// Submits a call from `record`, runs `meanwhile` while the GPU works, then waits for it and
@@ -1524,18 +1497,16 @@ impl Gpu {
     read: &Buffer,
     len: usize,
     record: impl FnOnce(&mut Pass),
-  ) -> Recorded {
+  ) -> (Recorded, bool) {
     let call = self.calls.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
     let mut p = Pass::new(self, groups, call);
     record(&mut p);
-    p.mark(out);
-    let Pass { mut encoder, pass, marked, .. } = p;
-    drop(pass);
+    let (mut encoder, marked, queued) = p.finish_call(out);
     assert!(marked as u64 <= MARKS, "submission exceeded {MARKS} completion marks");
     let (size, marks) = ((len * 4) as u64, marked as u64 * 4);
     encoder.copy_buffer_to_buffer(out, 0, read, 0, size);
     encoder.copy_buffer_to_buffer(&self.marks, 0, &self.marks_read, 0, marks);
-    Recorded { commands: encoder.finish(), call, size, marks }
+    (Recorded { commands: encoder.finish(), call, size, marks }, queued)
   }
 
   fn complete(
@@ -1685,16 +1656,8 @@ fn instance(backends: wgpu::Backends) -> wgpu::Instance {
 /// Fast-path pipelines compiled for a [`KernelPlan`], before their probes.
 enum CompiledFast {
   None,
-  Subgroup {
-    relative: Option<Pipeline>,
-    flash: Option<Pipeline>,
-  },
-  Coop {
-    tier: FastTier,
-    fast: Option<Box<FastPipelines>>,
-    tensor: Option<TensorGemm>,
-    simd: Option<ByWeight<Pipeline>>,
-  },
+  Subgroup { relative: Option<Pipeline>, flash: Option<Pipeline> },
+  Coop { tier: FastTier, fast: Option<Box<FastPipelines>>, metal_gemm: Option<MetalGemm> },
 }
 
 /// Compiles `gemm_tensor.metal` from source; `None` if it fails.
@@ -1710,22 +1673,12 @@ fn compile_msl(
   cast: bool,
 ) -> Option<(Option<Pipeline>, ByWeight<Pipeline>)> {
   try_compile(device, || {
-    let gemm_names = [
-      "gemm_f32",
-      "gemm_f16",
-      "gemm_q8",
-      "gemm_q5",
-      "gemm_q4",
-      "gemm_q4_1",
-      "gemm_q5_1",
-      "gemm_q4_k",
-      "gemm_q6_k",
-      "gemm_q5_k",
-    ];
-    let names = if cast { [&["cast"][..], &gemm_names[..]].concat() } else { gemm_names.to_vec() };
-    let entry_points: Vec<_> = names
-      .iter()
-      .map(|&n| wgpu::PassthroughShaderEntryPoint {
+    let gemm_names = GemmWeight::ALL.map(GemmWeight::tensor_entry);
+    let entry_points: Vec<_> = cast
+      .then_some("cast")
+      .into_iter()
+      .chain(gemm_names)
+      .map(|n| wgpu::PassthroughShaderEntryPoint {
         name: n.into(),
         workgroup_size: (if n == "cast" { 256 } else { 128 }, 1, 1),
       })
@@ -1802,6 +1755,7 @@ fn pipeline(
 }
 
 mod pass;
+pub(crate) use pass::KvCacheRef;
 pub use pass::Pass;
 
 #[cfg(test)]

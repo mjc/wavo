@@ -1,6 +1,8 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
 
-use super::*;
+use super::Kernels;
+use super::tiers::{Fast, FastTier, Matrix16, PortableGemmMode, PortableTile, RowTiling};
+use crate::error::{Error, Result};
 
 /// Features the cooperative-matrix tiers need: subgroups, their barriers, F16, and the matrices.
 pub(super) const COOP: wgpu::Features = wgpu::Features::SUBGROUP
@@ -163,6 +165,17 @@ impl AdapterFacts {
   }
 }
 
+/// Which GEMM runs on an 8×8 cooperative-matrix adapter (Apple GPUs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Metal8Gemm {
+  /// Cooperative 8×8 WGSL GEMM (`gemm_fast.wgsl`).
+  Coop,
+  /// `gemm_simd.metal` via `PASSTHROUGH_SHADERS`.
+  Simd,
+  /// `gemm_tensor.metal` (Metal 4 neural accelerators) via `PASSTHROUGH_SHADERS`.
+  Tensor,
+}
+
 /// Mutually exclusive kernel execution plan chosen for an adapter before device creation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum KernelPlan {
@@ -170,37 +183,65 @@ pub(super) enum KernelPlan {
   Portable(PortableTile),
   /// Non-cooperative GPU: optional `gemm_f16.wgsl` and/or subgroup f16 attention.
   NonCoop { f16_gemm: bool, subgroup_attention: bool },
-  /// 8×8 cooperative matrices (Apple), optionally with the Metal 4 tensor GEMM.
-  Matrix8 { tensor: bool },
+  /// 8×8 cooperative matrices (Apple), with the selected GEMM implementation.
+  Matrix8(Metal8Gemm),
   /// 16×16 cooperative matrices (NVIDIA / RADV Wave64), with 128×32 portable fallback GEMM.
   Matrix16(Matrix16),
 }
 
 impl KernelPlan {
-  pub(super) fn choose(fast: bool, forced: Option<Forced>, facts: &AdapterFacts) -> Self {
+  /// Validates `forced` (if any) and resolves the execution plan in one pass over
+  /// [`choose_kernels`]. 128-wide tiles crashed WARP on an ARM64 VM, which no error can report,
+  /// so a CPU adapter takes only the 64-wide one.
+  pub(super) fn resolve(
+    fast: bool,
+    forced: Option<Forced>,
+    facts: &AdapterFacts,
+    name: &str,
+  ) -> Result<Self> {
     if let Some(Forced::Portable(tile)) = forced {
-      return Self::Portable(tile);
-    }
-    if facts.device_type == wgpu::DeviceType::Cpu {
-      return Self::Portable(PortableTile::Cpu);
+      if matches!(tile, PortableTile::Rows64 | PortableTile::Rows32)
+        && facts.device_type == wgpu::DeviceType::Cpu
+      {
+        return Err(Error::Gpu(format!(
+          "WAVO_KERNELS: {:?} can't run on {name}",
+          Forced::Portable(tile)
+        )));
+      }
+      return Ok(Self::Portable(tile));
     }
     if !fast {
-      return Self::Portable(PortableTile::Rows64);
+      return match forced {
+        Some(forced) => Err(Error::Gpu(format!("WAVO_KERNELS: {forced:?} can't run on {name}"))),
+        None if facts.device_type == wgpu::DeviceType::Cpu => Ok(Self::Portable(PortableTile::Cpu)),
+        None => Ok(Self::Portable(PortableTile::Rows64)),
+      };
     }
-    match choose_kernels(facts) {
-      KernelChoice::Tensor => Self::Matrix8 { tensor: forced != Some(Forced::Matrix8) },
-      KernelChoice::Matrix8(_) => Self::Matrix8 { tensor: false },
-      KernelChoice::Matrix16(m16) => Self::Matrix16(m16),
-      KernelChoice::Portable(_) => Self::NonCoop {
+    let choice = choose_kernels(facts);
+    let metal8 = || {
+      if facts.features.contains(wgpu::Features::PASSTHROUGH_SHADERS) {
+        Metal8Gemm::Simd
+      } else {
+        Metal8Gemm::Coop
+      }
+    };
+    match (forced, choice) {
+      (None | Some(Forced::Tensor), KernelChoice::Tensor) => Ok(Self::Matrix8(Metal8Gemm::Tensor)),
+      (Some(Forced::Matrix8), KernelChoice::Tensor | KernelChoice::Matrix8(_))
+      | (None, KernelChoice::Matrix8(_)) => Ok(Self::Matrix8(metal8())),
+      (None, KernelChoice::Matrix16(m16)) => Ok(Self::Matrix16(m16)),
+      (None, KernelChoice::Portable(PortableReason::Cpu)) => Ok(Self::Portable(PortableTile::Cpu)),
+      (None, KernelChoice::Portable(_)) => Ok(Self::NonCoop {
         f16_gemm: facts.features.contains(wgpu::Features::SHADER_F16),
         subgroup_attention: facts.supports_subgroup_attention(),
-      },
+      }),
+      (Some(forced), _) => Err(Error::Gpu(format!("WAVO_KERNELS: {forced:?} can't run on {name}"))),
     }
   }
 
   pub(super) const fn fast_tier(self) -> Option<FastTier> {
     match self {
-      Self::Matrix8 { .. } => Some(FastTier::Matrix8),
+      Self::Matrix8(_) => Some(FastTier::Matrix8),
       Self::Matrix16(m16) => Some(FastTier::Matrix16(m16)),
       Self::Portable(_) | Self::NonCoop { .. } => None,
     }
@@ -210,7 +251,7 @@ impl KernelPlan {
     match self {
       Self::Portable(tile) => PortableGemmMode::F32(tile),
       Self::NonCoop { f16_gemm: true, .. } => PortableGemmMode::F16,
-      Self::NonCoop { f16_gemm: false, .. } | Self::Matrix8 { .. } => {
+      Self::NonCoop { f16_gemm: false, .. } | Self::Matrix8(_) => {
         PortableGemmMode::F32(PortableTile::Rows64)
       }
       Self::Matrix16(_) => PortableGemmMode::F32(PortableTile::Rows32),
@@ -229,14 +270,11 @@ impl KernelPlan {
           features |= wgpu::Features::SUBGROUP;
         }
       }
-      Self::Matrix8 { tensor } => {
+      Self::Matrix8(Metal8Gemm::Coop) | Self::Matrix16(_) => {
         features |= COOP;
-        if tensor {
-          features |= wgpu::Features::PASSTHROUGH_SHADERS;
-        }
       }
-      Self::Matrix16(_) => {
-        features |= COOP;
+      Self::Matrix8(Metal8Gemm::Simd | Metal8Gemm::Tensor) => {
+        features |= COOP | wgpu::Features::PASSTHROUGH_SHADERS;
       }
     }
     features
@@ -304,20 +342,21 @@ pub(super) enum TensorSkip {
 }
 
 impl KernelChoice {
+  #[cfg(test)]
+  pub(super) const fn fast_tier(self) -> Option<FastTier> {
+    match self {
+      Self::Tensor | Self::Matrix8(_) => Some(FastTier::Matrix8),
+      Self::Matrix16(m16) => Some(FastTier::Matrix16(m16)),
+      Self::Portable(_) => None,
+    }
+  }
+
   pub(super) const fn kernels(self) -> Kernels {
     match self {
       Self::Tensor => Kernels::Tensor,
       Self::Matrix8(_) => Kernels::Matrix8,
       Self::Matrix16(_) => Kernels::Matrix16,
       Self::Portable(_) => Kernels::Portable,
-    }
-  }
-
-  pub(super) const fn fast_tier(self) -> Option<FastTier> {
-    match self {
-      Self::Tensor | Self::Matrix8(_) => Some(FastTier::Matrix8),
-      Self::Matrix16(m16) => Some(FastTier::Matrix16(m16)),
-      Self::Portable(_) => None,
     }
   }
 
@@ -443,25 +482,6 @@ impl Forced {
     }))
   }
 
-  /// Fails unless the adapter's features allow the tier. 128-wide tiles crashed WARP on an ARM64
-  /// VM, which no error can report, so a CPU adapter takes only the 64-wide one.
-  pub(super) fn check(self, facts: &AdapterFacts, name: &str) -> Result<()> {
-    let allowed = match self {
-      Self::Portable(PortableTile::Rows64 | PortableTile::Rows32) => {
-        facts.device_type != wgpu::DeviceType::Cpu
-      }
-      Self::Portable(PortableTile::Cpu) => true,
-      Self::Matrix8 => choose_kernels(facts).fast_tier() == Some(FastTier::Matrix8),
-      Self::Tensor => choose_kernels(facts).kernels() == Kernels::Tensor,
-    };
-
-    if allowed {
-      Ok(())
-    } else {
-      Err(Error::Gpu(format!("WAVO_KERNELS: {self:?} can't run on {name}")))
-    }
-  }
-
   /// Whether the probes left all of the tier in `fast`.
   pub(super) fn kept(self, fast: &Fast) -> bool {
     match self {
@@ -472,7 +492,7 @@ impl Forced {
           && fast.conv_glu.is_some()
           && fast.attention.is_some()
           && fast.relative.is_some()
-          && fast.tensor.is_some() == (self == Self::Tensor)
+          && fast.has_tensor() == (self == Self::Tensor)
       }
     }
   }

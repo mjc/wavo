@@ -4,6 +4,10 @@ use std::sync::OnceLock;
 
 use half::f16;
 
+use super::device::{
+  COOP, Driver, KernelChoice, PortableReason, Silicon, TensorSkip, Vendor, tensor_chip,
+};
+use super::tiers::{Matrix16, PortableGemmMode, RowTiling};
 use super::*;
 use crate::gguf::{
   Gguf, q5k_block, quantize_q4_0, quantize_q4_1, quantize_q4_k, quantize_q5_0, quantize_q5_1,
@@ -21,9 +25,11 @@ fn gpus() -> &'static [Gpu; 2] {
     .unwrap();
     let fast = Gpu::new(true, None).unwrap();
     let f = &fast.fast;
-    let facts = AdapterFacts::from(&adapter().unwrap());
-    match KernelPlan::choose(true, forced, &facts) {
-      KernelPlan::Matrix8 { tensor } => {
+    let ad = adapter().unwrap();
+    let ad_info = ad.get_info();
+    let facts = AdapterFacts::from_adapter(&ad, &ad_info);
+    match KernelPlan::resolve(true, forced, &facts, &ad_info.name).unwrap() {
+      KernelPlan::Matrix8(gemm) => {
         assert!(
           f.gemm.is_some()
             && f.layer_norm.is_some()
@@ -32,7 +38,7 @@ fn gpus() -> &'static [Gpu; 2] {
             && f.relative.is_some(),
           "a fast kernel failed its probe"
         );
-        assert_eq!(f.tensor.is_some(), tensor, "the tensor GEMM failed its probe");
+        assert_eq!(f.has_tensor(), gemm == Metal8Gemm::Tensor, "the tensor GEMM failed its probe");
       }
       KernelPlan::Matrix16(_) => {
         assert!(
@@ -43,7 +49,7 @@ fn gpus() -> &'static [Gpu; 2] {
             && f.relative.is_some(),
           "a fast kernel failed its probe"
         );
-        assert!(f.tensor.is_none());
+        assert!(f.metal_gemm.is_none());
       }
       KernelPlan::NonCoop { f16_gemm, subgroup_attention } => {
         assert_eq!(matches!(fast.kernels.gemm, PortableGemm::F16 { .. }), f16_gemm);
@@ -386,7 +392,7 @@ fn check_gemm_exponent(gpu: &Gpu) {
   let file = Gguf::with_tensors(&[("w", &[k, n], Type::F32, bytemuck::cast_slice(&w_f32))]);
   let l_f32_ovf = gpu.linear(&[file.tensor("w", &[k, n]).unwrap()], &[]).unwrap();
   assert!(!l_f32_ovf.fits_f16);
-  if gpu.fast_gemm(&l_f32_ovf, 1).is_none() && gpu.fast.tensor.is_none() {
+  if gpu.fast_gemm(&l_f32_ovf, 1).is_none() && !gpu.fast.has_tensor() {
     let mut a = vec![0.0f32; k];
     a[0] = 1.0;
     let ab = up(gpu, &a);
@@ -413,7 +419,7 @@ fn check_gemm_exponent(gpu: &Gpu) {
   let file = Gguf::with_tensors(&[("w", &[k, n], Type::Q8_0, &w_q8)]);
   let l_q8_ovf = gpu.linear(&[file.tensor("w", &[k, n]).unwrap()], &[]).unwrap();
   assert!(!l_q8_ovf.fits_f16);
-  if gpu.fast_gemm(&l_q8_ovf, 1).is_none() && gpu.fast.tensor.is_none() {
+  if gpu.fast_gemm(&l_q8_ovf, 1).is_none() && !gpu.fast.has_tensor() {
     let mut a = vec![0.0f32; k];
     a[0] = 1.0;
     let ab = up(gpu, &a);
@@ -453,7 +459,7 @@ fn check_gemm_exponent(gpu: &Gpu) {
       let file = Gguf::with_tensors(&[("w", &[kk, n], ty, bytes)]);
       let l = gpu.linear(&[file.tensor("w", &[kk, n]).unwrap()], &[]).unwrap();
       assert!(l.fits_f16);
-      if gpu.fast_gemm(&l, 1).is_none() && gpu.fast.tensor.is_none() {
+      if gpu.fast_gemm(&l, 1).is_none() && !gpu.fast.has_tensor() {
         let got = run(gpu, &vec![0.0; n], |p, out| p.gemm(&ab, &l, out, 1, Epilogue::Bias));
         assert_eq!(got[0], 65536.0, "{ty:?} k={kk} {:?}", gpu.info());
         assert_eq!(got[1], 2.0, "{ty:?} k={kk} inf*0 recovery {:?}", gpu.info());
@@ -522,8 +528,7 @@ fn gemm_preserves_exponent() {
   let facts = AdapterFacts::from_adapter(&ad, &info);
   let mut plans: Vec<KernelPlan> = [PortableTile::Rows64, PortableTile::Rows32, PortableTile::Cpu]
     .into_iter()
-    .filter(|t| Forced::Portable(*t).check(&facts, &info.name).is_ok())
-    .map(KernelPlan::Portable)
+    .filter_map(|t| KernelPlan::resolve(true, Some(Forced::Portable(t)), &facts, &info.name).ok())
     .collect();
   if facts.features.contains(wgpu::Features::SHADER_F16) {
     plans.push(KernelPlan::NonCoop { f16_gemm: true, subgroup_attention: false });
@@ -1974,7 +1979,7 @@ fn kernel_plan_selection() {
     [32, 64],
     &[],
   );
-  let plan = KernelPlan::choose(true, None, &navi10);
+  let plan = KernelPlan::resolve(true, None, &navi10, "RX 5700 XT").unwrap();
   assert_eq!(plan, KernelPlan::NonCoop { f16_gemm: true, subgroup_attention: true });
   assert_eq!(plan.portable_gemm_mode(), PortableGemmMode::F16);
   assert_eq!(
@@ -1984,12 +1989,12 @@ fn kernel_plan_selection() {
   assert!(plan.fast_tier().is_none());
 
   // `fast == false` and `WAVO_KERNELS=portable*` stay strictly on F32 portable without extras.
-  let no_fast = KernelPlan::choose(false, None, &navi10);
+  let no_fast = KernelPlan::resolve(false, None, &navi10, "RX 5700 XT").unwrap();
   assert_eq!(no_fast, KernelPlan::Portable(PortableTile::Rows64));
   assert_eq!(no_fast.required_features(), Features::IMMEDIATES);
   for tile in [PortableTile::Rows64, PortableTile::Rows32, PortableTile::Cpu] {
-    assert!(Forced::Portable(tile).check(&navi10, "RX 5700 XT").is_ok());
-    let forced = KernelPlan::choose(true, Some(Forced::Portable(tile)), &navi10);
+    let forced =
+      KernelPlan::resolve(true, Some(Forced::Portable(tile)), &navi10, "RX 5700 XT").unwrap();
     assert_eq!(forced, KernelPlan::Portable(tile));
     assert_eq!(forced.portable_gemm_mode(), PortableGemmMode::F32(tile));
     assert_eq!(forced.required_features(), Features::IMMEDIATES);
@@ -2007,7 +2012,7 @@ fn kernel_plan_selection() {
     &[],
   );
   assert_eq!(
-    KernelPlan::choose(true, None, &narrow_sg),
+    KernelPlan::resolve(true, None, &narrow_sg, "Intel").unwrap(),
     KernelPlan::NonCoop { f16_gemm: true, subgroup_attention: false }
   );
 
@@ -2022,7 +2027,7 @@ fn kernel_plan_selection() {
     [32, 64],
     &[],
   );
-  let sg_plan = KernelPlan::choose(true, None, &sg_only);
+  let sg_plan = KernelPlan::resolve(true, None, &sg_only, "RX").unwrap();
   assert_eq!(sg_plan, KernelPlan::NonCoop { f16_gemm: false, subgroup_attention: true });
   assert_eq!(sg_plan.portable_gemm_mode(), PortableGemmMode::F32(PortableTile::Rows64));
   assert_eq!(sg_plan.required_features(), Features::IMMEDIATES | Features::SUBGROUP);
@@ -2039,7 +2044,7 @@ fn kernel_plan_selection() {
     &[],
   );
   assert_eq!(
-    KernelPlan::choose(true, None, &dx12),
+    KernelPlan::resolve(true, None, &dx12, "DX12").unwrap(),
     KernelPlan::NonCoop { f16_gemm: true, subgroup_attention: false }
   );
 
@@ -2054,12 +2059,21 @@ fn kernel_plan_selection() {
     [8, 8],
     &[],
   );
-  let cpu_plan = KernelPlan::choose(true, None, &cpu);
+  let cpu_plan = KernelPlan::resolve(true, None, &cpu, "llvmpipe").unwrap();
   assert_eq!(cpu_plan, KernelPlan::Portable(PortableTile::Cpu));
   assert_eq!(cpu_plan.required_features(), Features::IMMEDIATES);
-  assert!(Forced::Portable(PortableTile::Rows64).check(&cpu, "llvmpipe").is_err());
-  assert!(Forced::Portable(PortableTile::Rows32).check(&cpu, "llvmpipe").is_err());
-  assert!(Forced::Portable(PortableTile::Cpu).check(&cpu, "llvmpipe").is_ok());
+  assert!(
+    KernelPlan::resolve(true, Some(Forced::Portable(PortableTile::Rows64)), &cpu, "llvmpipe")
+      .is_err()
+  );
+  assert!(
+    KernelPlan::resolve(true, Some(Forced::Portable(PortableTile::Rows32)), &cpu, "llvmpipe")
+      .is_err()
+  );
+  assert_eq!(
+    KernelPlan::resolve(true, Some(Forced::Portable(PortableTile::Cpu)), &cpu, "llvmpipe").unwrap(),
+    KernelPlan::Portable(PortableTile::Cpu)
+  );
 
   // Cooperative 16×16: NVIDIA Wave32 and RADV Phoenix Wave64 use Matrix16 + 128×32 fallback;
   // unsupported 16×16 drivers (e.g. AMD proprietary on Windows) stay on NonCoop f16+subgroup.
@@ -2074,7 +2088,7 @@ fn kernel_plan_selection() {
     [32, 32],
     &m16,
   );
-  let nv_plan = KernelPlan::choose(true, None, &nvidia);
+  let nv_plan = KernelPlan::resolve(true, None, &nvidia, "RTX").unwrap();
   assert_eq!(nv_plan, KernelPlan::Matrix16(Matrix16::Wave32));
   assert_eq!(nv_plan.portable_gemm_mode(), PortableGemmMode::F32(PortableTile::Rows32));
   assert_eq!(nv_plan.required_features(), Features::IMMEDIATES | COOP);
@@ -2090,7 +2104,7 @@ fn kernel_plan_selection() {
     [32, 64],
     &m16,
   );
-  let phoenix_plan = KernelPlan::choose(true, None, &radv_phoenix);
+  let phoenix_plan = KernelPlan::resolve(true, None, &radv_phoenix, "780M").unwrap();
   assert_eq!(phoenix_plan, KernelPlan::Matrix16(Matrix16::Wave64(RowTiling::Paired)));
   assert_eq!(phoenix_plan.portable_gemm_mode(), PortableGemmMode::F32(PortableTile::Rows32));
   assert_eq!(
@@ -2109,11 +2123,12 @@ fn kernel_plan_selection() {
     &m16,
   );
   assert_eq!(
-    KernelPlan::choose(true, None, &amd_prop),
+    KernelPlan::resolve(true, None, &amd_prop, "AMD").unwrap(),
     KernelPlan::NonCoop { f16_gemm: true, subgroup_attention: true }
   );
 
-  // Apple M5 upgrades to tensor unless Forced::Matrix8 downgrades it.
+  // Apple M5 upgrades to tensor unless Forced::Matrix8 downgrades it (to Simd when passthrough
+  // is present, or Coop otherwise).
   let m8 = [coop_matrix(8, Scalar::F32), coop_matrix(8, Scalar::F16)];
   let m5 = facts(
     Backend::Metal,
@@ -2125,16 +2140,32 @@ fn kernel_plan_selection() {
     [4, 64],
     &m8,
   );
-  let m5_plan = KernelPlan::choose(true, None, &m5);
-  assert_eq!(m5_plan, KernelPlan::Matrix8 { tensor: true });
+  let m5_plan = KernelPlan::resolve(true, None, &m5, "Apple M5").unwrap();
+  assert_eq!(m5_plan, KernelPlan::Matrix8(Metal8Gemm::Tensor));
   assert_eq!(m5_plan.portable_gemm_mode(), PortableGemmMode::F32(PortableTile::Rows64));
   assert_eq!(
     m5_plan.required_features(),
     Features::IMMEDIATES | COOP | Features::PASSTHROUGH_SHADERS
   );
-  let m5_no_tensor = KernelPlan::choose(true, Some(Forced::Matrix8), &m5);
-  assert_eq!(m5_no_tensor, KernelPlan::Matrix8 { tensor: false });
-  assert_eq!(m5_no_tensor.required_features(), Features::IMMEDIATES | COOP);
+  let m5_no_tensor = KernelPlan::resolve(true, Some(Forced::Matrix8), &m5, "Apple M5").unwrap();
+  assert_eq!(m5_no_tensor, KernelPlan::Matrix8(Metal8Gemm::Simd));
+  assert_eq!(
+    m5_no_tensor.required_features(),
+    Features::IMMEDIATES | COOP | Features::PASSTHROUGH_SHADERS
+  );
+  let m4_coop = facts(
+    Backend::Metal,
+    Driver::Metal,
+    Vendor::Other(0),
+    Silicon::Generic,
+    DeviceType::IntegratedGpu,
+    COOP,
+    [4, 64],
+    &m8,
+  );
+  let m4_plan = KernelPlan::resolve(true, None, &m4_coop, "Apple M4").unwrap();
+  assert_eq!(m4_plan, KernelPlan::Matrix8(Metal8Gemm::Coop));
+  assert_eq!(m4_plan.required_features(), Features::IMMEDIATES | COOP);
 }
 
 #[test]

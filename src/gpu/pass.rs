@@ -1,18 +1,92 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
-use super::*;
+use std::mem::MaybeUninit;
+
+use wgpu::BindGroup;
+
+use super::pipelines::{BatchCap, GemvOp};
+use super::tiers::{MatrixSize, MetalGemm};
+use super::{
+  ATTEND_KEYS, Buffer, Channels, ConvNorm, DeviceKind, Epilogue, G4_MAX_HEAD, Gpu, Groups, Kernels,
+  Linear, Pipeline, Q35_ARGMAX_PARTS, StackedLinear, attend_len, half,
+};
+
+/// Borrowed KV cache storage for batched Qwen3/MOSS attention kernels.
+#[derive(Clone, Copy)]
+pub(crate) enum KvCacheRef<'a> {
+  /// Contiguous F16 KV cache.
+  F16(&'a Buffer),
+  /// Per-32-element Q8_0 KV codes paired with F16 block scales.
+  Q8 { data: &'a Buffer, scales: &'a Buffer },
+}
+
+/// Head normalization and rotary ordering mode shared by head-norm / QKV-pack kernels.
+#[derive(Clone, Copy)]
+enum HeadNormMode {
+  NormOnly { eps: f32 },
+  NormThenRope { eps: f32 },
+  RopeThenNorm { eps: f32 },
+  RopeOnly,
+}
+
+impl HeadNormMode {
+  const fn eps_bits(self) -> u32 {
+    match self {
+      Self::NormOnly { eps } | Self::NormThenRope { eps } | Self::RopeThenNorm { eps } => {
+        eps.to_bits()
+      }
+      Self::RopeOnly => 0,
+    }
+  }
+
+  /// `cohere.wgsl::head_norm` rotate opcode (`0`: norm, `1`: norm+rope, `2`: rope+norm,
+  /// `3`: rope only).
+  const fn cohere_opcode(self) -> u32 {
+    match self {
+      Self::NormOnly { .. } => 0,
+      Self::NormThenRope { .. } => 1,
+      Self::RopeThenNorm { .. } => 2,
+      Self::RopeOnly => 3,
+    }
+  }
+
+  /// `qwen3_batch.wgsl::qkv_norm_pack_b*` mode flags (bit 31: `rope_first`, bit 30: `no_norm`).
+  const fn q3b_flags(self) -> u32 {
+    match self {
+      Self::NormOnly { .. } | Self::NormThenRope { .. } => 0,
+      Self::RopeThenNorm { .. } => 1 << 31,
+      Self::RopeOnly => 1 << 30,
+    }
+  }
+
+  const fn from_rope_order(eps: f32, rope_first: bool, has_rope: bool) -> Self {
+    match (has_rope, rope_first) {
+      (false, _) => Self::NormOnly { eps },
+      (true, false) => Self::NormThenRope { eps },
+      (true, true) => Self::RopeThenNorm { eps },
+    }
+  }
+
+  const fn from_q3b(eps: f32, rope_first: bool, no_norm: bool) -> Self {
+    match (no_norm, rope_first) {
+      (true, _) => Self::RopeOnly,
+      (false, true) => Self::RopeThenNorm { eps },
+      (false, false) => Self::NormThenRope { eps },
+    }
+  }
+}
 
 /// Records kernel dispatches into a compute pass.
 pub struct Pass<'a> {
   gpu: &'a Gpu,
-  pub(super) encoder: wgpu::CommandEncoder,
-  pub(super) pass: Option<wgpu::ComputePass<'static>>,
+  encoder: wgpu::CommandEncoder,
+  pass: Option<wgpu::ComputePass<'static>>,
   groups: &'a mut Groups,
   next: usize,
   /// The call's number and the submissions marked so far (see `Gpu::marks`).
   call: u32,
-  pub(super) marked: u32,
+  marked: u32,
   /// The last submission `flush` made.
-  pub(super) queued: Option<wgpu::SubmissionIndex>,
+  queued: Option<wgpu::SubmissionIndex>,
 }
 
 impl<'a> Pass<'a> {
@@ -21,14 +95,39 @@ impl<'a> Pass<'a> {
     Self { gpu, encoder, pass: Some(pass), groups, next: 0, call, marked: 0, queued: None }
   }
 
+  /// Ends the active compute pass and returns the underlying encoder for readback copies.
+  pub(super) fn into_encoder(self) -> wgpu::CommandEncoder {
+    drop(self.pass);
+    self.encoder
+  }
+
+  /// Marks `out` complete, ends the active compute pass, and returns the encoder alongside the
+  /// mark count and whether `flush` submitted intermediate work.
+  pub(super) fn finish_call(mut self, out: &Buffer) -> (wgpu::CommandEncoder, u32, bool) {
+    self.mark(out);
+    let marked = self.marked;
+    let queued = self.queued.is_some();
+    drop(self.pass);
+    (self.encoder, marked, queued)
+  }
+
   /// Records an encoder's layers, `layer(pass, item)` for each item, each returning the buffer it
   /// wrote last; discrete GPUs flush every 8 layers (Apple M8 stays one submission), and other
   /// adapters flush every layer to stay well under driver timeouts.
   pub fn layers<'b, T>(&mut self, items: &[T], mut layer: impl FnMut(&mut Self, &T) -> &'b Buffer) {
+    self.layers_range(items.len(), |p, i| layer(p, &items[i]));
+  }
+
+  /// [`layers`](Self::layers) over indices `0..count`, avoiding temporary index slices.
+  pub(crate) fn layers_range<'b>(
+    &mut self,
+    count: usize,
+    mut layer: impl FnMut(&mut Self, usize) -> &'b Buffer,
+  ) {
     let every = if self.gpu.info.kind == DeviceKind::DiscreteGpu { 8 } else { 1 };
-    let last = items.len().saturating_sub(1);
-    for (i, item) in items.iter().enumerate() {
-      let out = layer(self, item);
+    let last = count.saturating_sub(1);
+    for i in 0..count {
+      let out = layer(self, i);
       if (i + 1) % every == 0 || i == last {
         self.flush(out);
       }
@@ -38,10 +137,14 @@ impl<'a> Pass<'a> {
   /// Submits the work recorded so far, marked done once `after` is written, and waits for the
   /// submission before it. A driver may cancel a long request (i915 20 s after it was queued,
   /// while a slow GPU runs a minute of Parakeet for longer), so each request is short and at
-  /// most two are queued. Errors show in `Gpu::run`'s last poll. With Apple's fast kernels (F = 8)
-  /// a call stays one submission: splitting costs ~1% there, and a 20 s call ran fine.
+  /// most two are queued. Errors show in `Gpu::run`'s last poll. With Apple's fast kernels (F = 8
+  /// or Metal passthrough GEMM) a call stays one submission: splitting costs ~1% there, and a 20 s
+  /// call ran fine.
   fn flush(&mut self, after: &Buffer) {
-    if self.gpu.fast.gemm.as_ref().is_some_and(|g| g.size == MatrixSize::M8) {
+    if self.gpu.info.kernels == Kernels::Tensor
+      || self.gpu.fast.metal_gemm.is_some()
+      || self.gpu.fast.gemm.as_ref().is_some_and(|g| g.size == MatrixSize::M8)
+    {
       return;
     }
     self.mark(after);
@@ -61,7 +164,13 @@ impl<'a> Pass<'a> {
   pub(super) fn mark(&mut self, after: &Buffer) {
     let gpu = self.gpu;
     let group = self.bind_group(&gpu.kernels.mark, &[after, &gpu.marks]);
-    self.dispatch(&gpu.kernels.mark, &group, &[self.marked, self.call], [1, 1, 1]);
+    Self::dispatch(
+      self.pass.as_mut().unwrap(),
+      &gpu.kernels.mark,
+      &group,
+      &[self.marked, self.call],
+      [1, 1, 1],
+    );
     self.marked += 1;
   }
 
@@ -114,30 +223,40 @@ impl<'a> Pass<'a> {
         None => self.groups.push(group),
       }
     }
-    let group = self.groups[self.next].2.clone();
-    self.dispatch(kernel, &group, params, size);
+    Self::dispatch(self.pass.as_mut().unwrap(), kernel, &self.groups[self.next].2, params, size);
     self.next += 1;
   }
 
   fn bind_group(&self, kernel: &Pipeline, buffers: &[&Buffer]) -> BindGroup {
-    let entries: Vec<_> = buffers
-      .iter()
-      .enumerate()
-      .map(|(i, b)| wgpu::BindGroupEntry { binding: i as u32, resource: b.as_entire_binding() })
-      .collect();
     let layout = kernel.get_bind_group_layout(0);
-    let desc = wgpu::BindGroupDescriptor { label: None, layout: &layout, entries: &entries };
-    self.gpu.device.create_bind_group(&desc)
+    fn entry<'a>(i: usize, b: &'a Buffer) -> wgpu::BindGroupEntry<'a> {
+      wgpu::BindGroupEntry { binding: i as u32, resource: b.as_entire_binding() }
+    }
+    if buffers.len() <= 8 {
+      let mut stack = [const { MaybeUninit::uninit() }; 8];
+      for (slot, (i, b)) in stack.iter_mut().zip(buffers.iter().enumerate()) {
+        slot.write(entry(i, b));
+      }
+      // SAFETY: `buffers.len() <= 8` and the loop initialized `stack[..buffers.len()]`.
+      let entries = unsafe {
+        std::slice::from_raw_parts(stack.as_ptr().cast::<wgpu::BindGroupEntry<'_>>(), buffers.len())
+      };
+      let desc = wgpu::BindGroupDescriptor { label: None, layout: &layout, entries };
+      self.gpu.device.create_bind_group(&desc)
+    } else {
+      let entries: Vec<_> = buffers.iter().enumerate().map(|(i, b)| entry(i, b)).collect();
+      let desc = wgpu::BindGroupDescriptor { label: None, layout: &layout, entries: &entries };
+      self.gpu.device.create_bind_group(&desc)
+    }
   }
 
   fn dispatch(
-    &mut self,
+    pass: &mut wgpu::ComputePass<'_>,
     kernel: &Pipeline,
     group: &BindGroup,
     params: &[u32],
     [x, y, z]: [usize; 3],
   ) {
-    let pass = self.pass.as_mut().unwrap();
     pass.set_pipeline(kernel);
     pass.set_bind_group(0, group, &[]);
     pass.set_immediates(0, bytemuck::cast_slice(params));
@@ -153,18 +272,22 @@ impl<'a> Pass<'a> {
     // Quantized types read scales; F32 and F16 bind the bias in their place.
     let weight = l.weight.buffer();
     let scales = l.weight.scales().unwrap_or(&l.bias);
-    if let Some(t) = &gpu.fast.tensor {
-      // The tensor GEMM reads a as f16 from device memory (k is a multiple of 32 by `linear`).
-      let (h, n4) = (gpu.halves(m * l.k), m * l.k / 4);
-      self.run(&t.cast, &[a, &h], &[n4 as u32], [n4.div_ceil(256).min(65535), 1, 1]);
-      let size = [l.n / 64, m.div_ceil(128), 1];
-      let k = t.gemm.get(l.weight.kind());
-      return self.run(k, &[&h, &l.bias, c, weight, scales], &params, size);
+    match &gpu.fast.metal_gemm {
+      Some(MetalGemm::Tensor(t)) => {
+        // The tensor GEMM reads a as f16 from device memory (k is a multiple of 32 by `linear`).
+        let (h, n4) = (gpu.halves(m * l.k), m * l.k / 4);
+        self.run(&t.cast, &[a, &h], &[n4 as u32], [n4.div_ceil(256).min(65535), 1, 1]);
+        let size = [l.n / 64, m.div_ceil(128), 1];
+        let k = t.gemm.get(l.weight.kind());
+        return self.run(k, &[&h, &l.bias, c, weight, scales], &params, size);
+      }
+      Some(MetalGemm::Simd(k)) => {
+        let buffers = [a, &l.bias, c, weight, scales];
+        return self.run(k.get(l.weight.kind()), &buffers, &params, [m.div_ceil(32), l.n / 64, 1]);
+      }
+      None => {}
     }
     let buffers = [a, &l.bias, c, weight, scales];
-    if let Some(k) = &gpu.fast.simd {
-      return self.run(k.get(l.weight.kind()), &buffers, &params, [m.div_ceil(32), l.n / 64, 1]);
-    }
     if let Some((k, grid)) = gpu.fast_gemm(l, m) {
       self.run(k, &buffers, &params, grid);
     } else if !l.fits_f16 {
@@ -277,13 +400,14 @@ impl<'a> Pass<'a> {
     m: usize,
     epilogue: Epilogue,
   ) {
-    if l.parts.len() == 1 {
-      self.gemm(a, &l.parts[0].0, dst, m, epilogue);
-      return;
-    }
-    for (part, col_off, cols) in &l.parts {
-      self.gemm(a, part, scratch, m, epilogue);
-      self.copy_cols(scratch, part.width(), dst, dst_stride, *col_off, *cols, m);
+    match l {
+      StackedLinear::Single(linear) => self.gemm(a, linear, dst, m, epilogue),
+      StackedLinear::Split { parts, .. } => {
+        for part in parts {
+          self.gemm(a, &part.linear, scratch, m, epilogue);
+          self.copy_cols(scratch, part.linear.width(), dst, dst_stride, part.col_off, part.cols, m);
+        }
+      }
     }
   }
 
@@ -296,8 +420,13 @@ impl<'a> Pass<'a> {
     dst: &Buffer,
     eps: f32,
   ) {
-    for (part, col_off, _) in &l.parts {
-      self.gemv_rms(x, n, part, dst, eps, false, *col_off);
+    match l {
+      StackedLinear::Single(linear) => self.gemv_rms(x, n, linear, dst, eps, false, 0),
+      StackedLinear::Split { parts, .. } => {
+        for part in parts {
+          self.gemv_rms(x, n, &part.linear, dst, eps, false, part.col_off);
+        }
+      }
     }
   }
 
@@ -314,13 +443,14 @@ impl<'a> Pass<'a> {
     m: usize,
     epilogue: Epilogue,
   ) {
-    if l.parts.len() == 1 {
-      self.gemv_batch(a, &l.parts[0].0, dst, m, epilogue);
-      return;
-    }
-    for (part, col_off, cols) in &l.parts {
-      self.gemv_batch(a, part, scratch, m, epilogue);
-      self.copy_cols(scratch, part.width(), dst, dst_stride, *col_off, *cols, m);
+    match l {
+      StackedLinear::Single(linear) => self.gemv_batch(a, linear, dst, m, epilogue),
+      StackedLinear::Split { parts, .. } => {
+        for part in parts {
+          self.gemv_batch(a, &part.linear, scratch, m, epilogue);
+          self.copy_cols(scratch, part.linear.width(), dst, dst_stride, part.col_off, part.cols, m);
+        }
+      }
     }
   }
 
@@ -338,13 +468,14 @@ impl<'a> Pass<'a> {
     m: usize,
     eps: f32,
   ) {
-    if l.parts.len() == 1 {
-      self.gemv_batch_rms(x, n, &l.parts[0].0, dst, m, eps, false);
-      return;
-    }
-    for (part, col_off, cols) in &l.parts {
-      self.gemv_batch_rms(x, n, part, scratch, m, eps, false);
-      self.copy_cols(scratch, part.width(), dst, dst_stride, *col_off, *cols, m);
+    match l {
+      StackedLinear::Single(linear) => self.gemv_batch_rms(x, n, linear, dst, m, eps, false),
+      StackedLinear::Split { parts, .. } => {
+        for part in parts {
+          self.gemv_batch_rms(x, n, &part.linear, scratch, m, eps, false);
+          self.copy_cols(scratch, part.linear.width(), dst, dst_stride, part.col_off, part.cols, m);
+        }
+      }
     }
   }
 
@@ -678,17 +809,17 @@ impl<'a> Pass<'a> {
     self.run(&self.gpu.decoder().pack, &[x, y], &params, size);
   }
 
-  /// Batched Q/K RMSNorm + NeoX RoPE (in place on `qkv`) and F16 KV pack into contiguous
-  /// `[batch][cols][kv]` cache `kv`, using per-lane `pos_buf[lane]` and `active_mask`. With
-  /// `no_norm` (a model without learned Q/K head norms) the norms are skipped and the rope is
-  /// interleaved: pairs `(2i, 2i + 1)` rotate instead of NeoX `(i, i + hd/2)`.
+  /// Batched Q/K RMSNorm + NeoX RoPE (in place on `qkv`) and KV pack into `kv` (F16 or Q8_0),
+  /// using per-lane `pos_buf[lane]` and compact `lane_map`. With `no_norm` (a model without learned
+  /// Q/K head norms) the norms are skipped and the rope is interleaved: pairs `(2i, 2i + 1)` rotate
+  /// instead of NeoX `(i, i + hd/2)`.
   #[allow(clippy::too_many_arguments)]
   pub(crate) fn q3b_qkv_norm_pack(
     &mut self,
     qkv: &Buffer,
     w: &Buffer,
     rope: &Buffer,
-    kv: &Buffer,
+    kv: KvCacheRef<'_>,
     pos_buf: &Buffer,
     batch: usize,
     [heads, kv_heads, hd, rope_dim]: [usize; 4],
@@ -698,34 +829,42 @@ impl<'a> Pass<'a> {
     no_norm: bool,
     lane_map: u32,
   ) {
-    let rope_param = (rope_dim as u32 & 0x3fffffff)
-      | (if rope_first { 1 << 31 } else { 0 })
-      | (if no_norm { 1 << 30 } else { 0 });
+    let mode = HeadNormMode::from_q3b(eps, rope_first, no_norm);
+    let rope_param = (rope_dim as u32 & 0x3fffffff) | mode.q3b_flags();
     let params = [
       heads as u32,
       kv_heads as u32,
       hd as u32,
-      eps.to_bits(),
+      mode.eps_bits(),
       cols as u32,
       stride as u32,
       lane_map,
       rope_param,
     ];
-    self.run(
-      &self.gpu.qwen3_batch().qkv_norm_pack_b,
-      &[qkv, w, rope, kv, pos_buf],
-      &params,
-      [heads + 2 * kv_heads, batch, 1],
-    );
+    let k = self.gpu.qwen3_batch();
+    let grid = [heads + 2 * kv_heads, batch, 1];
+    match kv {
+      KvCacheRef::F16(data) => {
+        self.run(&k.qkv_norm_pack_b, &[qkv, w, rope, data, pos_buf], &params, grid);
+      }
+      KvCacheRef::Q8 { data, scales } => {
+        assert!(
+          hd.is_multiple_of(32) && hd <= 128,
+          "q3b_qkv_norm_pack with Q8_0 requires hd in {{32, 64, 96, 128}}"
+        );
+        self.run(&k.qkv_norm_pack_b_q8, &[qkv, w, rope, data, pos_buf, scales], &params, grid);
+      }
+    }
   }
 
-  /// GQA-paired batched attention over contiguous `[lanes][cols][kv]` F16 cache `kv` using
-  /// per-lane `pos_buf[phys]` and packed 4-bit `lane_map` (`phys = (lane_map >> 4*compact) & 0xf`).
+  /// GQA-paired batched attention over contiguous `[lanes][cols][kv]` cache `kv` (F16 or Q8_0)
+  /// using per-lane `pos_buf[phys]` and packed 4-bit `lane_map`
+  /// (`phys = (lane_map >> 4*compact) & 0xf`).
   #[allow(clippy::too_many_arguments)]
   pub(crate) fn q3b_attend(
     &mut self,
     q: &Buffer,
-    kv: &Buffer,
+    kv: KvCacheRef<'_>,
     part: &Buffer,
     o: &Buffer,
     pos_buf: &Buffer,
@@ -734,6 +873,12 @@ impl<'a> Pass<'a> {
     [cols, heads, kv_heads, hd, stride]: [usize; 5],
     lane_map: u32,
   ) {
+    if matches!(kv, KvCacheRef::Q8 { .. }) {
+      assert!(
+        hd.is_multiple_of(32) && hd <= 128,
+        "q3b_attend with Q8_0 requires hd in {{32, 64, 96, 128}}"
+      );
+    }
     let group = heads / kv_heads;
     let scale = (1.0 / (hd as f32).sqrt()).to_bits();
     // When `batch * kv_heads` already fills a 40-CU GPU, run `ceil(max_n / 256)` online-softmax
@@ -756,12 +901,15 @@ impl<'a> Pass<'a> {
       (heads as u32) | ((tpw as u32) << 16),
     ];
     let k = self.gpu.qwen3_batch();
-    self.run(
-      &k.attend_b,
-      &[q, kv, part, o, pos_buf],
-      &params,
-      [max_n.div_ceil(part_keys), kv_heads, batch],
-    );
+    let grid = [max_n.div_ceil(part_keys), kv_heads, batch];
+    match kv {
+      KvCacheRef::F16(data) => {
+        self.run(&k.attend_b, &[q, data, part, o, pos_buf], &params, grid);
+      }
+      KvCacheRef::Q8 { data, scales } => {
+        self.run(&k.attend_b_q8, &[q, data, part, o, pos_buf, scales], &params, grid);
+      }
+    }
     if max_n > part_keys {
       assert!(max_n <= part_keys * 256, "qwen3 combine_b supports at most 256 parts");
       self.run(&k.combine_b, &[part, o], &params, [heads, batch, 1]);
@@ -800,98 +948,6 @@ impl<'a> Pass<'a> {
       &params,
       [rows, 2 * kv_heads * sc_pairs, 1],
     );
-  }
-
-  /// Batched Q/K RMSNorm + NeoX RoPE (in place on `qkv`) and per-32-element Q8_0 KV pack into
-  /// contiguous `kv` + F16 block `scales`. `no_norm` as in
-  /// [`q3b_qkv_norm_pack`](Self::q3b_qkv_norm_pack).
-  #[allow(clippy::too_many_arguments)]
-  pub(crate) fn q3b_qkv_norm_pack_q8(
-    &mut self,
-    qkv: &Buffer,
-    w: &Buffer,
-    rope: &Buffer,
-    kv: &Buffer,
-    scales: &Buffer,
-    pos_buf: &Buffer,
-    batch: usize,
-    [heads, kv_heads, hd, rope_dim]: [usize; 4],
-    eps: f32,
-    [cols, stride]: [usize; 2],
-    rope_first: bool,
-    no_norm: bool,
-    lane_map: u32,
-  ) {
-    assert!(
-      hd.is_multiple_of(32) && hd <= 128,
-      "q3b_qkv_norm_pack_q8 requires hd in {{32, 64, 96, 128}}"
-    );
-    let rope_param = (rope_dim as u32 & 0x3fffffff)
-      | (if rope_first { 1 << 31 } else { 0 })
-      | (if no_norm { 1 << 30 } else { 0 });
-    let params = [
-      heads as u32,
-      kv_heads as u32,
-      hd as u32,
-      eps.to_bits(),
-      cols as u32,
-      stride as u32,
-      lane_map,
-      rope_param,
-    ];
-    self.run(
-      &self.gpu.qwen3_batch().qkv_norm_pack_b_q8,
-      &[qkv, w, rope, kv, pos_buf, scales],
-      &params,
-      [heads + 2 * kv_heads, batch, 1],
-    );
-  }
-
-  /// GQA-paired batched attention over per-32-element Q8_0 KV cache (`kv` + F16 block `scales`).
-  #[allow(clippy::too_many_arguments)]
-  pub(crate) fn q3b_attend_q8(
-    &mut self,
-    q: &Buffer,
-    kv: &Buffer,
-    scales: &Buffer,
-    part: &Buffer,
-    o: &Buffer,
-    pos_buf: &Buffer,
-    batch: usize,
-    max_n: usize,
-    [cols, heads, kv_heads, hd, stride]: [usize; 5],
-    lane_map: u32,
-  ) {
-    assert!(hd.is_multiple_of(32) && hd <= 128, "q3b_attend_q8 requires hd in {{32, 64, 96, 128}}");
-    let group = heads / kv_heads;
-    let scale = (1.0 / (hd as f32).sqrt()).to_bits();
-    let tpw: usize = if max_n > ATTEND_KEYS && batch * kv_heads >= 40 {
-      if max_n <= 8 * ATTEND_KEYS { max_n.div_ceil(ATTEND_KEYS) } else { 4 }
-    } else {
-      1
-    };
-    let part_keys = tpw * ATTEND_KEYS;
-    let params = [
-      max_n as u32,
-      hd as u32,
-      scale,
-      cols as u32,
-      group as u32,
-      stride as u32,
-      lane_map,
-      (heads as u32) | ((tpw as u32) << 16),
-    ];
-    let k = self.gpu.qwen3_batch();
-    self.run(
-      &k.attend_b_q8,
-      &[q, kv, part, o, pos_buf, scales],
-      &params,
-      [max_n.div_ceil(part_keys), kv_heads, batch],
-    );
-    if max_n > part_keys {
-      assert!(max_n <= part_keys * 256, "qwen3 combine_b supports at most 256 parts");
-      self.run(&k.combine_b, &[part, o], &params, [heads, batch, 1]);
-    }
   }
 
   /// Columns for a conv1d with `[kernel, stride, pad]` over `x` `[t][ch]`, rows of `ch · kernel`
@@ -1245,13 +1301,6 @@ impl<'a> Pass<'a> {
     self.run(&self.gpu.gemma4().ple, &[ctx, tok, o], &p, size);
   }
 
-  /// `o = cap · tanh((a + zero) / cap)` over `n` floats: the final logit softcap.
-  #[allow(dead_code)]
-  pub(crate) fn g4_softcap(&mut self, a: &Buffer, zero: &Buffer, o: &Buffer, n: usize, cap: f32) {
-    let p = [n as u32, cap.to_bits(), 0, 0, 0, 0, 0, 0];
-    self.run(&self.gpu.gemma4().softcap, &[a, zero, o], &p, [n.div_ceil(256), 1, 1]);
-  }
-
   /// `dst = (x + scale · rms_norm(out, n))` over `rows` rows of `cols` floats, the residual add
   /// after a post-norm with an optional output scale.
   #[allow(clippy::too_many_arguments)]
@@ -1362,15 +1411,14 @@ impl<'a> Pass<'a> {
     rope: Option<(&Buffer, usize)>,
     rope_first: bool,
   ) {
-    self.head_norms_order(
+    self.head_norms_mode(
       x,
       (w, 0),
       rows,
       [stride, 0, heads + kv_heads, hd],
       heads,
-      eps,
+      HeadNormMode::from_rope_order(eps, rope_first, rope.is_some()),
       rope,
-      rope_first,
     );
   }
 
@@ -1382,11 +1430,18 @@ impl<'a> Pass<'a> {
     &mut self,
     x: &Buffer,
     rows: usize,
-    [stride, first, heads, hd]: [usize; 4],
+    dims: [usize; 4],
     (table, pos): (&Buffer, usize),
   ) {
-    let params = [stride, first, hd, 0, 0, pos, 3, u32::MAX as usize].map(|v| v as u32);
-    self.run(&self.gpu.cohere().head_norm, &[x, table, table], &params, [heads, rows, 1]);
+    self.head_norms_mode(
+      x,
+      (table, 0),
+      rows,
+      dims,
+      usize::MAX,
+      HeadNormMode::RopeOnly,
+      Some((table, pos)),
+    );
   }
 
   /// [`qk_norm_order`](Self::qk_norm_order) of one row `row` of a batch's `x`, whose rows are
@@ -1403,15 +1458,14 @@ impl<'a> Pass<'a> {
     rope: (&Buffer, usize),
     rope_first: bool,
   ) {
-    self.head_norms_order(
+    self.head_norms_mode(
       x,
       (w, 0),
       1,
       [stride, row * stride, heads + kv_heads, hd],
       heads,
-      eps,
+      HeadNormMode::from_rope_order(eps, rope_first, true),
       Some(rope),
-      rope_first,
     );
   }
 
@@ -1427,38 +1481,39 @@ impl<'a> Pass<'a> {
     eps: f32,
     rope: Option<(&Buffer, usize)>,
   ) {
-    self.head_norms_order(x, (w, offset), rows, dims, split, eps, rope, false);
+    self.head_norms_mode(
+      x,
+      (w, offset),
+      rows,
+      dims,
+      split,
+      HeadNormMode::from_rope_order(eps, false, rope.is_some()),
+      rope,
+    );
   }
 
   #[allow(clippy::too_many_arguments)]
-  fn head_norms_order(
+  fn head_norms_mode(
     &mut self,
     x: &Buffer,
     (w, offset): (&Buffer, usize),
     rows: usize,
     [stride, first, heads, hd]: [usize; 4],
     split: usize,
-    eps: f32,
+    mode: HeadNormMode,
     rope: Option<(&Buffer, usize)>,
-    rope_first: bool,
   ) {
     let (table, pos) = rope.unwrap_or((w, 0));
-    let rotate = match (rope.is_some(), rope_first) {
-      (false, _) => 0,
-      (true, false) => 1,
-      (true, true) => 2,
-    };
     let params = [
-      stride,
-      first,
-      hd,
-      eps.to_bits() as usize,
-      offset,
-      pos,
-      rotate,
-      split.min(u32::MAX as usize),
-    ]
-    .map(|v| v as u32);
+      stride as u32,
+      first as u32,
+      hd as u32,
+      mode.eps_bits(),
+      offset as u32,
+      pos as u32,
+      mode.cohere_opcode(),
+      split.min(u32::MAX as usize) as u32,
+    ];
     self.run(&self.gpu.cohere().head_norm, &[x, w, table], &params, [heads, rows, 1]);
   }
 
