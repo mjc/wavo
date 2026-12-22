@@ -71,37 +71,11 @@ fn to_half(x: f32) -> f32 {
   return select(normal, round(x * 0x1p24) * 0x1p-24, abs(x) < 0x1p-14);
 }
 
-// The u32 that holds four Q5 codes starting at weight x (a multiple of 4). Codes are packed
-// little-endian, five bits each, 24 bytes per 32. gemm_fast.wgsl has the same load.
-
-// Four Q4 codes at weight x (a multiple of 4). Nibbles are in weight order, 16 bytes per 32.
-
-// f16 scale and f16 minimum of one Q4_1 or Q5_1 block.
-
-// Stride of a stored Q4 or Q5 row. Padded conv columns are not stored.
-
-// Four Q4 weights at `col` of a stored row. A row that already fills `k` is one aligned load.
-
-// Four Q4_K codes at weight x (a multiple of 4). Nibbles are in weight order, eight per word.
-
-// `d · scale` and `dmin · min` for the group of 32 that contains x. Upload stored the product.
-
-// Four Q6_K weights at x (a multiple of 4). Codes are i8 in weight order, already −32. Sixteen
-// weights share one i8 scale, so the four codes share it. The scale record is f16 d, then the
-// scales, then two pad bytes.
-
-// Packed 20-byte Q5_K scale record: f16 d, f16 dmin, eight u8 scales, eight u8 minimums.
-
-// Four Q5_K codes at x (a multiple of 4). Bytes 0..31 in weight order, 256 per block.
-
 // The [ROWS][32] tile of a as [row][k quad], rows padded to 9 quads against bank conflicts; the
 // [32][COLS] tile of W as [k][column quad]. W is stored as the to_half values, two f16 pairs per
 // column quad, and the inner loop unpacks them back to those f32 values (the exponent-preserving
 // fallback replaces them with `array<vec4<f32>, WT>`).
 var<workgroup> at: array<vec4<f32>, 576>;
-
-// GELU with erf as ggml-metal computes it: `erf_approx` (Abramowitz–Stegun 7.1.26) in
-// ggml/src/ggml-metal/kernels/common.h, `0.5·x·(1 + erf(x/√2))` in unary.metal.
 
 fn store_one(i: u32, v: f32) {
   switch p.mode {
@@ -342,10 +316,9 @@ fn dot8(row: u32, j: u32, a0: vec4<f32>, a1: vec4<f32>) -> f32 {
 
 var<workgroup> red: array<f32, 256>;
 
-// The sum of s over each group of 32 threads (lid / 32), for its lane 0. subgroup.wgsl has the
-// fast version.
+// The sum of s over each group of 32 threads (lid / 32), for its lane 0.
 
-// The sum of s over a 64-thread workgroup, for lane 0. subgroup.wgsl has the fast version.
+// The sum of s over a 64-thread workgroup, for lane 0.
 
 // c[offset + n] = epilogue(a·W[n] + bias[n]) for one row of a: 8 groups of 32 threads, 1 row of W
 // per group, each thread over 8 weights at a time (8 contiguous words per 4 threads and row).

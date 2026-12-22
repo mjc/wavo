@@ -2,8 +2,7 @@
 // Gemma 4 helpers: elementwise combine (GELU · up, residual add, PLE mix, logit softcap), a fused
 // RMSNorm + residual + scale, F16 KV packing and a portable causal attention over the packed
 // cache, with an optional sliding window. No subgroup operations, so every adapter (and FXC
-// through naga) compiles it; `Gpu::gemma4` swaps the reductions for subgroup ones where the
-// adapter has them.
+// through naga) compiles it; the reductions are subgroup ones where the adapter has them.
 
 // One immediate struct for all kernels: naga sizes a module's immediates from its first one.
 struct Params {

@@ -7,14 +7,14 @@
 
 /// Reduction strategy selected from adapter subgroup capabilities.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Reduction {
+pub(super) enum Reduction {
   Portable,
   Subgroup,
 }
 
 /// Workgroup `W` tile staging precision for `gemm.wgsl`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum WtStaging {
+pub(super) enum WtStaging {
   /// Two binary16 pairs per `vec4` (saves LDS, matches ggml-metal rounding).
   F16,
   /// Full `vec4<f32>` staging for weights outside binary16's finite range.
@@ -26,7 +26,7 @@ pub(crate) enum WtStaging {
 /// Naga forbids one entry point from statically referencing both `@binding(3)` views (`w` and
 /// `wf16`), so each module selects one tiny shim calling `stage_w_tile` or `stage_wf16_tile`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum FastStage {
+pub(super) enum FastStage {
   Packed,
   F16,
 }
@@ -107,7 +107,8 @@ fn emit_reduce(name: &str, wg: u32, buf: &str, op: ReduceOp, red: Reduction) -> 
           let _ = writeln!(out, "  let r = select(subgroupAdd(v), subgroupMax(v), is_max);");
         }
       }
-      let _ = writeln!(out, "  if (width >= {wg}u) {{ return r; }}");
+      let _ =
+        writeln!(out, "  if (width >= {wg}u) {{\n    workgroupBarrier();\n    return r;\n  }}");
       let _ = writeln!(out, "  let count = {wg}u / width;");
       if wg > 64 {
         let _ = writeln!(
@@ -166,31 +167,55 @@ fn emit_reduce(name: &str, wg: u32, buf: &str, op: ReduceOp, red: Reduction) -> 
   out
 }
 
-fn emit_group_sum(mode: PortableGroupSum, red: Reduction) -> String {
-  match red {
-    Reduction::Subgroup => "fn group_sum(s: f32, lid: u32) -> f32 {
-  if (subgroupAdd(1u) == 32u) { return subgroupAdd(s); }
-  var t = s + subgroupShuffleXor(s, 16u);
-  t += subgroupShuffleXor(t, 8u);
-  t += subgroupShuffleXor(t, 4u);
-  t += subgroupShuffleXor(t, 2u);
-  return t + subgroupShuffleXor(t, 1u);
-}\n"
-      .to_string(),
-    Reduction::Portable => match mode {
-      PortableGroupSum::PerGroup => "fn group_sum(s: f32, lid: u32) -> f32 {
-  let lane = lid % 32u;
+/// The 32-lane `red[]` reduction of `group_sum`, for portable adapters and narrow subgroups.
+fn group_sum_portable(mode: PortableGroupSum) -> &'static str {
+  match mode {
+    PortableGroupSum::PerGroup => {
+      "  let lane = lid % 32u;
   red[lid] = s;
   workgroupBarrier();
   for (var h = 16u; h > 0u; h >>= 1u) {
     if (lane < h) { red[lid] += red[lid + h]; }
     workgroupBarrier();
   }
-  return red[lid - lane];
-}\n"
-        .to_string(),
-      PortableGroupSum::WholeGroup => emit_reduce("group_sum", 32, "red", ReduceOp::Sum, red),
-    },
+  let r = red[lid - lane];
+  workgroupBarrier();
+  return r;"
+    }
+    PortableGroupSum::WholeGroup => {
+      "  red[lid] = s;
+  workgroupBarrier();
+  for (var h = 16u; h > 0u; h >>= 1u) {
+    if (lid < h) { red[lid] += red[lid + h]; }
+    workgroupBarrier();
+  }
+  let r = red[0];
+  workgroupBarrier();
+  return r;"
+    }
+  }
+}
+
+fn emit_group_sum(mode: PortableGroupSum, red: Reduction) -> String {
+  match red {
+    Reduction::Subgroup => format!(
+      "fn group_sum(s: f32, lid: u32) -> f32 {{
+  let width = subgroupAdd(1u);
+  if (width == 32u) {{ return subgroupAdd(s); }}
+  if (width >= 64u) {{
+    var t = s + subgroupShuffleXor(s, 16u);
+    t += subgroupShuffleXor(t, 8u);
+    t += subgroupShuffleXor(t, 4u);
+    t += subgroupShuffleXor(t, 2u);
+    return t + subgroupShuffleXor(t, 1u);
+  }}
+{}
+}}\n",
+      group_sum_portable(mode)
+    ),
+    Reduction::Portable => {
+      format!("fn group_sum(s: f32, lid: u32) -> f32 {{\n{}\n}}\n", group_sum_portable(mode))
+    }
   }
 }
 
@@ -254,7 +279,10 @@ fn emit_reduce256_pair(red: Reduction) -> String {
   let width = subgroupAdd(1u);
   let r0 = select(subgroupAdd(v0), subgroupMax(v0), is_max);
   let r1 = select(subgroupAdd(v1), subgroupMax(v1), is_max);
-  if (width >= 256u) { return vec2(r0, r1); }
+  if (width >= 256u) {
+    workgroupBarrier();
+    return vec2(r0, r1);
+  }
   let count = 256u / width;
   let sl = lid % width;
   if (sl == 0u) { red[lid / width] = r0; red2[lid / width] = r1; }
@@ -298,7 +326,7 @@ fn assemble(prelude: &[&str], parts: &[&str]) -> String {
   out
 }
 
-pub(crate) fn gemm_source(staging: WtStaging, reduction: Reduction, cpu_tile: bool) -> String {
+pub(super) fn gemm_source(staging: WtStaging, reduction: Reduction, cpu_tile: bool) -> String {
   let st = match staging {
     WtStaging::F16 => STAGING_F16,
     WtStaging::F32 => STAGING_F32,
@@ -592,7 +620,7 @@ fn {name}(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index)
   out
 }
 
-pub(crate) fn gemm_fast_source(prelude: &str, stage: FastStage) -> String {
+pub(super) fn gemm_fast_source(prelude: &str, stage: FastStage) -> String {
   let entry = match stage {
     FastStage::Packed => FAST_STAGE_PACKED,
     FastStage::F16 => FAST_STAGE_F16,
@@ -600,42 +628,42 @@ pub(crate) fn gemm_fast_source(prelude: &str, stage: FastStage) -> String {
   assemble(&[prelude], &[GEMM_FAST_BODY, WEIGHTS, ACTIVATIONS, entry])
 }
 
-pub(crate) fn decode_source(reduction: Reduction) -> String {
+pub(super) fn decode_source(reduction: Reduction) -> String {
   let r256 = emit_reduce("reduce", 256, "red", ReduceOp::Dynamic, reduction);
   let r128 = emit_reduce("reduce128", 128, "red", ReduceOp::Dynamic, reduction);
   assemble(&[], &[DECODE_BODY, &r256, &r128])
 }
 
-pub(crate) fn ops_source(reduction: Reduction) -> String {
+pub(super) fn ops_source(reduction: Reduction) -> String {
   let r256 = emit_reduce("reduce", 256, "red", ReduceOp::Dynamic, reduction);
   assemble(&[], &[OPS_BODY, &r256])
 }
 
-pub(crate) fn zap_source(reduction: Reduction) -> String {
+pub(super) fn zap_source(reduction: Reduction) -> String {
   let t256 = emit_reduce("total", 256, "red", ReduceOp::Sum, reduction);
   let t64 = emit_reduce("total64", 64, "red", ReduceOp::Sum, reduction);
   assemble(&[], &[ZAP_BODY, &t256, &t64])
 }
 
-pub(crate) fn cohere_source(reduction: Reduction) -> String {
+pub(super) fn cohere_source(reduction: Reduction) -> String {
   let t64 = emit_reduce("total", 64, "red", ReduceOp::Sum, reduction);
   assemble(&[], &[COHERE_BODY, &t64])
 }
 
-pub(crate) fn qwen35_source(reduction: Reduction) -> String {
+pub(super) fn qwen35_source(reduction: Reduction) -> String {
   let gs = emit_group_sum(PortableGroupSum::WholeGroup, reduction);
   let t64 = emit_reduce("total", 64, "red", ReduceOp::Sum, reduction);
   let r256 = emit_reduce("reduce256", 256, "att_red", ReduceOp::Dynamic, reduction);
   assemble(&[], &[QWEN35_BODY, &gs, &t64, &r256])
 }
 
-pub(crate) fn gemma4_source(reduction: Reduction) -> String {
+pub(super) fn gemma4_source(reduction: Reduction) -> String {
   let m = emit_reduce("g4_max", 64, "g4_red", ReduceOp::Max, reduction);
   let s = emit_reduce("g4_sum", 64, "g4_red", ReduceOp::Sum, reduction);
   assemble(&[], &[GEMMA4_BODY, &m, &s])
 }
 
-pub(crate) fn qwen3_batch_source(reduction: Reduction) -> String {
+pub(super) fn qwen3_batch_source(reduction: Reduction) -> String {
   let s64 = emit_reduce("sum64", 64, "red", ReduceOp::Sum, reduction);
   let m32 = emit_max32(reduction);
   let r256 = emit_reduce("reduce256", 256, "red", ReduceOp::Dynamic, reduction);
@@ -725,6 +753,32 @@ mod tests {
     let b: BTreeSet<&str> = top_level_fns(GEMM_FAST_BODY).into_iter().collect();
     let overlap: Vec<&str> = a.intersection(&b).copied().collect();
     assert_eq!(overlap, vec!["gemm"], "unexpected duplicated helpers: {overlap:?}");
+  }
+
+  #[test]
+  fn reductions_barrier_before_reusing_workgroup_memory() {
+    for mode in [PortableGroupSum::PerGroup, PortableGroupSum::WholeGroup] {
+      let src = emit_group_sum(mode, Reduction::Portable);
+      assert!(
+        src.contains("workgroupBarrier();\n  return r;"),
+        "portable {mode:?} group_sum: {src}"
+      );
+    }
+    let narrow = emit_group_sum(PortableGroupSum::PerGroup, Reduction::Subgroup);
+    assert!(narrow.contains("if (width == 32u) { return subgroupAdd(s); }"), "{narrow}");
+    assert!(narrow.contains("if (width >= 64u) {"), "{narrow}");
+    assert!(narrow.contains("red[lid] = s;"), "no portable fallback below 32 lanes: {narrow}");
+    assert!(narrow.contains("workgroupBarrier();\n  return r;"), "{narrow}");
+    let r256 = emit_reduce("reduce", 256, "red", ReduceOp::Dynamic, Reduction::Subgroup);
+    assert!(
+      r256.contains("if (width >= 256u) {\n    workgroupBarrier();\n    return r;"),
+      "{r256}"
+    );
+    let pair = emit_reduce256_pair(Reduction::Subgroup);
+    assert!(
+      pair.contains("if (width >= 256u) {\n    workgroupBarrier();\n    return vec2(r0, r1);"),
+      "{pair}"
+    );
   }
 
   #[test]

@@ -58,8 +58,6 @@ var<workgroup> tile: array<f16, AT + (KS / F) * 8u * F * TF>;
 // F rows of two horizontal quadrants at a time, flushed in pairs to keep LDS <= 32 KiB when F = 16.
 var<workgroup> ct: array<f32, 8u * F * F>;
 
-// GELU as gemm.wgsl's.
-
 fn put_a4(r: u32, kk: u32, v: vec4<f32>) {
   let o = (kk / F * ROWS + r) * TF + kk % F;
   tile[o] = f16(v.x);
@@ -67,18 +65,6 @@ fn put_a4(r: u32, kk: u32, v: vec4<f32>) {
   tile[o + 2u] = f16(v.z);
   tile[o + 3u] = f16(v.w);
 }
-
-// Same load as gemm.wgsl's q5_word and q5_4. This module is not concatenated with that one.
-
-// Same Q4 load as gemm.wgsl. This module is not concatenated with that one.
-
-// Same Q4_K load as gemm.wgsl. This module is not concatenated with that one.
-
-// Same Q6_K load as gemm.wgsl. This module is not concatenated with that one.
-
-// Packed 20-byte Q5_K scale record (matches gemm.wgsl's q5k_dm).
-
-// Same Q5_K load as gemm.wgsl. This module is not concatenated with that one.
 
 // Stages a[m0 + i / (KS / 4)][k0 + i % (KS / 4) · 4 ..+4].
 fn stage_a(m0: u32, k0: u32, i: u32) {
