@@ -189,7 +189,7 @@ impl Translator {
     }
     let opts = ValidatedOptions::try_from(options)?;
     let prompt = self.format_prompt_for(text, &opts);
-    self.0.translate_prompt(&prompt, opts.max_new)
+    self.0.translate_formatted(&prompt, opts.max_new)
   }
 
   /// Translates `texts` into `target` (an ISO 639-1 code such as `"en"`, `"ru"`, or `"es"`)
@@ -260,7 +260,7 @@ impl Translator {
     if prompts.is_empty() {
       return Ok(out);
     }
-    let pairs: Vec<(&str, usize)> = prompts.iter().map(String::as_str).zip(caps).collect();
+    let pairs: Vec<(&FormattedPrompt, usize)> = prompts.iter().zip(caps).collect();
     let translated = self.0.translate_batch_prompts_capped(&pairs)?;
     for (slot, text) in slots.into_iter().zip(translated) {
       out[slot] = text;
@@ -268,10 +268,13 @@ impl Translator {
     Ok(out)
   }
 
-  fn format_prompt_for(&self, text: &str, opts: &ValidatedOptions<'_>) -> String {
-    match self.0.family.arch() {
+  fn format_prompt_for(&self, text: &str, opts: &ValidatedOptions<'_>) -> FormattedPrompt {
+    let prompt = match self.0.family.arch() {
       Arch::Qwen35 => {
         format_inst_trans(text, opts.source, opts.target, opts.context, opts.glossary)
+      }
+      Arch::Gemma4 => {
+        return gemma4::format_prompt(text, opts.source, opts.target, opts.context, opts.glossary);
       }
       Arch::HunyuanDense | Arch::Qwen3 | Arch::Gemma3 => format_prompt_with(
         text,
@@ -280,11 +283,9 @@ impl Translator {
         opts.context,
         opts.glossary,
       ),
-      Arch::Gemma4 => {
-        gemma4::format_prompt(text, opts.source, opts.target, opts.context, opts.glossary)
-      }
       Arch::Llama => format_riva(text, opts.source, opts.target, opts.context, opts.glossary),
-    }
+    };
+    FormattedPrompt::Single(prompt)
   }
 }
 
@@ -324,6 +325,30 @@ pub(crate) enum Arch {
   /// A plain dense Llama-family decoder with a Tekken tokenizer and no q/k head norm
   /// (Riva-Translate).
   Llama,
+}
+
+/// A formatted translation prompt: plain text, or a chat model's system and user messages kept
+/// apart, so no in-band delimiter can split them.
+pub(crate) enum FormattedPrompt {
+  Single(String),
+  SystemUser { system: String, user: String },
+}
+
+impl FormattedPrompt {
+  /// The plain prompt, for templates that take one string.
+  fn single(&self) -> &str {
+    match self {
+      Self::Single(text) => text,
+      Self::SystemUser { .. } => unreachable!("a chat prompt is Gemma 4's"),
+    }
+  }
+
+  fn len(&self) -> usize {
+    match self {
+      Self::Single(text) => text.len(),
+      Self::SystemUser { system, user } => system.len() + user.len(),
+    }
+  }
 }
 
 /// Special token IDs for each dense decoder family.
@@ -691,7 +716,7 @@ impl FamilyTok {
     }
   }
 
-  fn encode_prompt(&self, prompt: &str) -> Vec<u32> {
+  fn encode_prompt(&self, prompt: &FormattedPrompt) -> Vec<u32> {
     let mut ids = Vec::with_capacity(prompt.len() + 16);
     match self {
       Self::Dense(
@@ -702,7 +727,7 @@ impl FamilyTok {
         if *user != *bos {
           ids.push(*user);
         }
-        ids.extend(t.encode(prompt));
+        ids.extend(t.encode(prompt.single()));
         ids.push(*assistant);
       }
       Self::Dense(
@@ -711,7 +736,7 @@ impl FamilyTok {
       ) => {
         ids.push(*im_start);
         ids.extend(t.encode("user\n"));
-        ids.extend(t.encode(prompt));
+        ids.extend(t.encode(prompt.single()));
         ids.push(*im_end);
         ids.extend(t.encode("\n"));
         ids.push(*im_start);
@@ -726,7 +751,7 @@ impl FamilyTok {
       Self::Qwen35(q, t) => {
         ids.push(q.im_start);
         ids.extend(t.encode("user\n"));
-        ids.extend(t.encode(prompt));
+        ids.extend(t.encode(prompt.single()));
         ids.push(q.im_end);
         ids.extend(t.encode("\n"));
         ids.push(q.im_start);
@@ -738,12 +763,12 @@ impl FamilyTok {
       }
       // The Gemma chat templates live in their tokenizers, and Gemma 4's reads the model config.
       Self::Gemma3(m, t) => {
-        ids.extend(t.encode_chat(prompt, m.bos, m.start_of_turn, m.end_of_turn));
+        ids.extend(t.encode_chat(prompt.single(), m.bos, m.start_of_turn, m.end_of_turn));
       }
       Self::Gemma4(m, t) => ids = t.encode_chat(m, prompt),
       // The prompt already is the whole chat template, its turn tags included.
       Self::Dense(DenseConfig { tokens: DenseTokens::Llama { .. }, .. }, t) => {
-        ids.extend(t.encode(prompt));
+        ids.extend(t.encode(prompt.single()));
       }
     }
     ids
@@ -1367,10 +1392,14 @@ impl Engine {
   }
 
   pub fn translate_prompt(&self, prompt: &str, max_new: usize) -> Result<String> {
+    self.translate_formatted(&FormattedPrompt::Single(prompt.to_owned()), max_new)
+  }
+
+  fn translate_formatted(&self, prompt: &FormattedPrompt, max_new: usize) -> Result<String> {
     self.translate_prompt_with_prefix(None, prompt, max_new)
   }
 
-  fn encode_prompt(&self, prompt: &str) -> Vec<u32> {
+  fn encode_prompt(&self, prompt: &FormattedPrompt) -> Vec<u32> {
     self.family.encode_prompt(prompt)
   }
 
@@ -1378,7 +1407,7 @@ impl Engine {
   pub(crate) fn translate_prompt_with_prefix(
     &self,
     key: Option<&prefix::PrefixKey>,
-    prompt: &str,
+    prompt: &FormattedPrompt,
     max_new: usize,
   ) -> Result<String> {
     let ids = self.encode_prompt(prompt);
@@ -1407,22 +1436,24 @@ impl Engine {
     prompts: &[&str],
     max_new: usize,
   ) -> Result<Vec<String>> {
-    let capped: Vec<(&str, usize)> = prompts.iter().map(|&p| (p, max_new)).collect();
+    let owned: Vec<FormattedPrompt> =
+      prompts.iter().map(|&p| FormattedPrompt::Single(p.to_owned())).collect();
+    let capped: Vec<(&FormattedPrompt, usize)> = owned.iter().map(|p| (p, max_new)).collect();
     self.translate_batch_prompts_capped(&capped)
   }
 
   fn encode_batch_prompts(
     &self,
-    prompts: &[(&str, usize)],
+    prompts: &[(&FormattedPrompt, usize)],
     cols: usize,
   ) -> Result<Vec<(Vec<u32>, usize)>> {
     let mut items = Vec::with_capacity(prompts.len());
-    for &(p, cap) in prompts {
+    for (p, cap) in prompts {
       let ids = self.encode_prompt(p);
       if ids.len() + 1 >= cols {
         bail!("translation prompt ({} tokens) exceeds context limit ({cols})", ids.len());
       }
-      items.push((ids, cap));
+      items.push((ids, *cap));
     }
     Ok(items)
   }
@@ -1430,13 +1461,13 @@ impl Engine {
   /// Translates independent `(prompt, max_new)` pairs, batching on GPU when supported.
   pub(crate) fn translate_batch_prompts_capped(
     &self,
-    prompts: &[(&str, usize)],
+    prompts: &[(&FormattedPrompt, usize)],
   ) -> Result<Vec<String>> {
     if prompts.is_empty() {
       return Ok(Vec::new());
     }
     if prompts.len() == 1 {
-      return Ok(vec![self.translate_prompt(prompts[0].0, prompts[0].1)?]);
+      return Ok(vec![self.translate_formatted(prompts[0].0, prompts[0].1)?]);
     }
     if let DeviceBackend::Gpu(g) = &self.backend {
       match &g.1 {
@@ -1497,14 +1528,14 @@ impl Engine {
         }
       }
     }
-    prompts.iter().map(|(p, cap)| self.translate_prompt(p, *cap)).collect()
+    prompts.iter().map(|(p, cap)| self.translate_formatted(p, *cap)).collect()
   }
 
   fn translate_dense_batched(
     &self,
     gpu: &Gpu,
     lm: &GpuLm,
-    prompts: &[(&str, usize)],
+    prompts: &[(&FormattedPrompt, usize)],
   ) -> Result<Vec<String>> {
     let cols = self.geom.max_pos.min(MAX_CTX);
     let items = self.encode_batch_prompts(prompts, cols)?;

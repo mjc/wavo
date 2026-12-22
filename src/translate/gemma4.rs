@@ -7,6 +7,7 @@
 
 use half::f16;
 
+use super::FormattedPrompt;
 use crate::cpu::gemm::{Linear as CpuLinear, gemm as cpu_gemm, gemv as cpu_gemv, gemv_argmax};
 use crate::cpu::ops::{head_norm as cpu_head_norm, rms_norm as cpu_rms_norm};
 use crate::error::{Result, bail};
@@ -16,10 +17,6 @@ use crate::transformer::parallel;
 
 /// The GGUF architecture name this module reads.
 pub(crate) const ARCH: &str = "gemma4";
-
-/// Separates the system and user messages in a prompt handed to [`encode_chat`].
-pub(crate) const PROMPT_SPLIT: char = '\u{0}';
-
 /// The widest head, set by the GPU attention kernel (`Pass::g4_attend`); Gemma 4 uses 256 and 512.
 const MAX_HEAD: usize = crate::gpu::G4_MAX_HEAD;
 
@@ -285,33 +282,6 @@ impl Config {
 // Prompt
 // ============================================================================
 
-fn language_name(code: &str) -> &str {
-  match code {
-    "en" => "English",
-    "ru" => "Russian",
-    "zh" => "Chinese",
-    "ja" => "Japanese",
-    "ko" => "Korean",
-    "de" => "German",
-    "fr" => "French",
-    "es" => "Spanish",
-    "pt" => "Portuguese",
-    "it" => "Italian",
-    "nl" => "Dutch",
-    "he" => "Hebrew",
-    "ar" => "Arabic",
-    "uk" => "Ukrainian",
-    "pl" => "Polish",
-    "tr" => "Turkish",
-    "vi" => "Vietnamese",
-    "th" => "Thai",
-    "id" => "Indonesian",
-    "hi" => "Hindi",
-    "fa" => "Persian",
-    other => other,
-  }
-}
-
 /// The system message: the task, optional rules (glossary) and the fixed subtitle constraints.
 pub(crate) fn system_prompt(
   source: Option<&str>,
@@ -321,9 +291,13 @@ pub(crate) fn system_prompt(
   let src = source.map(str::trim).filter(|s| !s.is_empty());
   let task = match src {
     Some(src) => {
-      format!("TASK: Translate {} subtitles into {}.", language_name(src), language_name(target))
+      format!(
+        "TASK: Translate {} subtitles into {}.",
+        super::lang_name_en(src),
+        super::lang_name_en(target)
+      )
     }
-    None => format!("TASK: Translate subtitles into {}.", language_name(target)),
+    None => format!("TASK: Translate subtitles into {}.", super::lang_name_en(target)),
   };
   let mut out = task;
   let terms = glossary
@@ -351,15 +325,18 @@ pub(crate) fn user_prompt(text: &str, context: Option<&str>) -> String {
   }
 }
 
-/// `system` and `user` joined by [`PROMPT_SPLIT`], as the engine's prompt string carries them.
+/// The system and user messages of a Gemma 4 chat turn.
 pub(crate) fn format_prompt(
   text: &str,
   source: Option<&str>,
   target: &str,
   context: Option<&str>,
   glossary: &[(String, String)],
-) -> String {
-  format!("{}{PROMPT_SPLIT}{}", system_prompt(source, target, glossary), user_prompt(text, context))
+) -> FormattedPrompt {
+  FormattedPrompt::SystemUser {
+    system: system_prompt(source, target, glossary),
+    user: user_prompt(text, context),
+  }
 }
 
 // ============================================================================
@@ -481,10 +458,13 @@ impl Tokenizer {
   }
 
   /// The chat template: `<bos><|turn>system\n…<turn|>\n<|turn>user\n…<turn|>\n<|turn>model\n`,
-  /// with `prompt` split into system and user by [`PROMPT_SPLIT`].
-  pub fn encode_chat(&self, cfg: &Config, prompt: &str) -> Vec<u32> {
-    let (system, user) = prompt.split_once(PROMPT_SPLIT).unwrap_or(("", prompt));
-    let mut ids = Vec::with_capacity(prompt.len() + 16);
+  /// with `prompt`'s system and user messages kept apart.
+  pub fn encode_chat(&self, cfg: &Config, prompt: &FormattedPrompt) -> Vec<u32> {
+    let (system, user) = match prompt {
+      FormattedPrompt::Single(text) => ("", text.as_str()),
+      FormattedPrompt::SystemUser { system, user } => (system.as_str(), user.as_str()),
+    };
+    let mut ids = Vec::with_capacity(system.len() + user.len() + 16);
     ids.push(cfg.bos);
     ids.push(cfg.turn_start);
     ids.extend(self.encode(&format!("system\n{}", system.trim())));
@@ -1358,8 +1338,7 @@ impl GpuModel {
     p.embed_rows(&self.embed, &s.zeros, (&s.x, 0), (ids, i), rows, 0);
     p.scale2(&s.x, &s.scratch, rows * c.d, (c.d as f32).sqrt(), 0.0);
     self.record_ple(p, s, rows);
-    let items: Vec<usize> = (0..c.layers).collect();
-    p.layers(&items, |p, &li| {
+    p.layers_range(self.layers.len(), |p, li| {
       self.record_layer(p, s, kv, li, rows, pos);
       &s.x
     });
@@ -1920,7 +1899,9 @@ mod tests {
       "[PREVIOUS_SOURCE]\nPrevious line\n\n[CURRENT_SOURCE]\nHi"
     );
     let p = format_prompt("Hi", Some("en"), "ru", None, &[("cat".into(), "кот".into())]);
-    let (sys, user) = p.split_once(PROMPT_SPLIT).unwrap();
+    let super::FormattedPrompt::SystemUser { system: sys, user } = p else {
+      panic!("a chat turn has a system and a user message");
+    };
     assert!(sys.contains("Terminology: cat=кот."));
     assert_eq!(user, "[CURRENT_SOURCE]\nHi");
   }
