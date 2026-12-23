@@ -876,8 +876,10 @@ pub struct Stream {
   half: usize,
   /// The whole-audio sample of `buf[0]`.
   buf_start: usize,
-  /// The whole-audio sample where the base piece being cut starts.
+  /// The whole-audio sample where the next uncut base piece starts.
   base_start: usize,
+  /// Ready plans already cut from `buf` while waiting for a batch wave to fill.
+  ready: Vec<WindowPlan>,
   buf: Vec<f32>,
   stitcher: Stitcher,
   language: Option<String>,
@@ -911,6 +913,7 @@ impl Stream {
       half,
       buf_start: 0,
       base_start: 0,
+      ready: Vec::new(),
       buf,
       stitcher: Stitcher::new(moss.cfg.audio.mel_bins, lang.clone()),
       language: lang,
@@ -961,12 +964,16 @@ impl Stream {
 
     // Hold the first cut until the audio exceeds the effective outer window, matching
     // `plan_windows` (so a 57 s upload with `window_ms=60000` runs in one pass).
-    if self.windows == 0 && self.buf.len() <= self.window_samples() {
+    if self.windows == 0 && self.ready.is_empty() && self.buf.len() <= self.window_samples() {
       return Ok(());
     }
 
-    let plans = self.ready_plans();
-    let Some(last) = plans.last() else { return Ok(()) };
+    let more = self.ready_plans();
+    if let Some(last) = more.last() {
+      self.base_start = last.cut_right_ms.unwrap_or_default() as usize * 16;
+      self.ready.extend(more);
+    }
+    let Some(last) = self.ready.last() else { return Ok(()) };
     // Accumulate multiple ready windows up to the 2x default-window buffer cap (15.36 MB) so
     // MOSS keeps using multi-lane GPU batching instead of flushing one window per call.
     let batch_cap = (2 * super::WINDOW_MS as usize * 16).max(self.window_samples());
@@ -976,15 +983,14 @@ impl Stream {
       }
       false => 1,
     };
-    if plans.len() < target_lanes && self.buf.len() < batch_cap {
+    if self.ready.len() < target_lanes && self.buf.len() < batch_cap {
       return Ok(());
     }
     let drain = last.samples.end - 2 * self.half;
-    let base = last.cut_right_ms.unwrap_or_default() as usize * 16;
+    let plans = std::mem::take(&mut self.ready);
     self.run(moss, &plans)?;
     self.buf.drain(..drain);
     self.buf_start += drain;
-    self.base_start = base;
     Ok(())
   }
 
@@ -997,13 +1003,20 @@ impl Stream {
       self.half,
       self.window_samples(),
       self.base_start,
-      self.windows == 0,
+      self.windows == 0 && self.ready.is_empty(),
     )
   }
 
   /// The windows left when the audio ends, planned as [`plan_windows`] would from here on.
   fn remaining_plans(&self) -> Vec<WindowPlan> {
-    cut_rest(&self.buf, self.lead(), self.base_max, self.half, self.base_start, self.windows == 0)
+    cut_rest(
+      &self.buf,
+      self.lead(),
+      self.base_max,
+      self.half,
+      self.base_start,
+      self.windows == 0 && self.ready.is_empty(),
+    )
   }
 
   fn run(&mut self, moss: &Moss, plans: &[WindowPlan]) -> Result<()> {
@@ -1031,17 +1044,19 @@ impl Stream {
 
   /// Transcribes what is left and returns the transcript and the first token of each piece.
   pub fn finish(mut self, moss: &Moss) -> Result<(Transcript, Vec<usize>)> {
-    if self.windows == 0 && self.buf.len() <= self.window_samples() {
+    if self.windows == 0 && self.ready.is_empty() && self.buf.len() <= self.window_samples() {
       let t = moss.transcribe(&self.buf, self.language.as_deref(), &self.hotwords)?;
       self.starts.push(0);
       return Ok((t, self.starts));
     }
-    let plans = self.remaining_plans();
-    if self.windows == 0 && plans.len() <= 1 {
+    let rest = self.remaining_plans();
+    if self.windows == 0 && self.ready.is_empty() && rest.len() <= 1 {
       let t = moss.transcribe(&self.buf, self.language.as_deref(), &self.hotwords)?;
       self.starts.push(0);
       return Ok((t, self.starts));
     }
+    self.ready.extend(rest);
+    let plans = std::mem::take(&mut self.ready);
     self.run(moss, &plans)?;
     Ok((self.stitcher.finish(), self.starts))
   }

@@ -642,15 +642,23 @@ impl Stream {
   ///
   /// As [`Model::transcribe_long`].
   pub fn push(&mut self, model: &Model, samples: &[f32]) -> Result<()> {
-    self.total += samples.len();
     match (&mut self.inner, &model.family) {
-      (StreamInner::Moss(s), Family::Moss(m)) => s.push(m, samples),
+      (StreamInner::Moss(s), Family::Moss(m)) => {
+        s.push(m, samples)?;
+        self.total += samples.len();
+        Ok(())
+      }
       (StreamInner::Moss(_), _) => {
         Err(Error::Model("stream used with a different model family".into()))
       }
-      (StreamInner::Pieces(p), _) => p.push(model, samples),
+      (StreamInner::Pieces(p), _) => {
+        p.push(model, samples)?;
+        self.total += samples.len();
+        Ok(())
+      }
       (StreamInner::Buffered { pcm, .. }, _) => {
         pcm.extend_from_slice(samples);
+        self.total += samples.len();
         Ok(())
       }
     }
@@ -659,19 +667,28 @@ impl Stream {
   /// As [`Self::push`], taking ownership of `samples` so the first staging buffer moves into the
   /// stream without allocating a second copy.
   pub fn push_owned(&mut self, model: &Model, samples: Vec<f32>) -> Result<()> {
-    self.total += samples.len();
+    let added = samples.len();
     match (&mut self.inner, &model.family) {
-      (StreamInner::Moss(s), Family::Moss(m)) => s.push_owned(m, samples),
+      (StreamInner::Moss(s), Family::Moss(m)) => {
+        s.push_owned(m, samples)?;
+        self.total += added;
+        Ok(())
+      }
       (StreamInner::Moss(_), _) => {
         Err(Error::Model("stream used with a different model family".into()))
       }
-      (StreamInner::Pieces(p), _) => p.push_owned(model, samples),
+      (StreamInner::Pieces(p), _) => {
+        p.push_owned(model, samples)?;
+        self.total += added;
+        Ok(())
+      }
       (StreamInner::Buffered { pcm, .. }, _) => {
         if pcm.is_empty() {
           *pcm = samples;
         } else {
           pcm.extend_from_slice(&samples);
         }
+        self.total += added;
         Ok(())
       }
     }

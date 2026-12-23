@@ -797,6 +797,11 @@ impl ProbeQueue {
     drop(self.wake.wait_while(state, |s| s.waiting_direct > 0));
   }
 
+  /// Returns `true` when at least one drained probe still holds a direct handoff ticket.
+  fn has_waiting_direct(&self) -> bool {
+    self.lock().waiting_direct > 0
+  }
+
   fn job_fits(
     job: &ProbeJob,
     max_enc_chunks: usize,
@@ -1986,6 +1991,20 @@ impl Moss {
     Ok(out)
   }
 
+  /// Acquires `on.arena` without bypassing a drained incompatible probe's direct handoff ticket,
+  /// rechecking `waiting_direct` after locking and releasing `on.arena` if a ticket arrived while
+  /// waiting.
+  fn lock_arena_fair<'a>(&self, on: &'a OnGpu) -> MutexGuard<'a, Option<Arena>> {
+    loop {
+      self.probes.wait_turn();
+      let guard = on.arena.lock().unwrap_or_else(PoisonError::into_inner);
+      if !self.probes.has_waiting_direct() {
+        return guard;
+      }
+      drop(guard);
+    }
+  }
+
   /// Decodes `group` continuously across up to [`MAX_LANES`] GPU slots (`self.lanes_for(cap)`):
   /// each lane keeps its own KV cache and stopping guard, and whenever a lane finishes while more
   /// windows remain in `group`, the next queued window is prefilled into that exact free slot so
@@ -2039,8 +2058,7 @@ impl Moss {
       let max_audio =
         rem.iter().map(|&wi| items[wi].chunk_toks.iter().sum::<usize>()).max().unwrap();
 
-      self.probes.wait_turn();
-      let mut guard = on.arena.lock().unwrap_or_else(PoisonError::into_inner);
+      let mut guard = self.lock_arena_fair(on);
       let a = match guard.take() {
         Some(a)
           if a.enc.as_ref().is_none_or(|e| e.enc_chunks >= total_chunks)
@@ -2113,6 +2131,7 @@ impl Moss {
       let mut rem_chunks = max_enc_chunks;
       let mut drain_for_probe =
         self.probes.has_incompatible(max_enc_chunks, max_audio_cap, max_rows_cap, cap);
+      let mut tail_probes = 0usize;
       for l in 0..lanes {
         let orig_tail: usize = if has_enc {
           order[next_order..next_order + (lanes - 1 - l)]
@@ -2541,7 +2560,14 @@ impl Moss {
             if slot.is_some() {
               continue;
             }
-            let allow_probe = consecutive_probes == 0 || next_order >= order.len();
+            if !drain_for_probe
+              && self.probes.has_incompatible(max_enc_chunks, max_audio_cap, max_rows_cap, cap)
+            {
+              drain_for_probe = true;
+            }
+            let allow_probe = !drain_for_probe
+              && ((next_order < order.len() && consecutive_probes == 0)
+                || (next_order >= order.len() && tail_probes < lanes));
             if allow_probe
               && let Some(job) =
                 self.probes.pop_fitting(max_enc_chunks, max_audio_cap, max_rows_cap, cap)
@@ -2553,14 +2579,13 @@ impl Moss {
                 }
               } else {
                 to_refill.push((lane, wi));
-                consecutive_probes += 1;
+                if next_order >= order.len() {
+                  tail_probes += 1;
+                } else {
+                  consecutive_probes += 1;
+                }
               }
               continue;
-            }
-            if !drain_for_probe
-              && self.probes.has_incompatible(max_enc_chunks, max_audio_cap, max_rows_cap, cap)
-            {
-              drain_for_probe = true;
             }
             if drain_for_probe {
               continue;
@@ -2773,8 +2798,7 @@ impl Moss {
             max_duration_ms: item.max_duration_ms,
           };
           let mel = self.compute_window_mel(prep.pcm);
-          self.probes.wait_turn();
-          let guard = on.arena.lock().unwrap_or_else(PoisonError::into_inner);
+          let guard = self.lock_arena_fair(on);
           let decoded = self.decode_prepared_on_gpu(gpu, on, guard, prep, mel)?;
           out.push(self.finish_window(
             decoded.clip_ms,

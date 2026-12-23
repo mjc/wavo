@@ -1410,7 +1410,7 @@ fn wanted(name: &str) -> Option<&'static ModelInfo> {
 /// started with: an explicit model of the same name, or a default/alias whose routing is decided
 /// by the language the stream also checks.
 fn same_model(used: &ModelInfo, name: &str) -> bool {
-  wanted(name).is_none_or(|m| m.name == used.name)
+  wanted(name).is_none_or(|m| m == used)
 }
 
 /// Compares the effective options parsed from all form fields (pre- and post-`file`) against
@@ -1447,7 +1447,7 @@ fn check_streamed_effective(
     return Err(change("clean"));
   }
   if let Some(routed) = routed {
-    if routed.name != model.name {
+    if routed != model {
       return Err(change("model"));
     }
   } else if !model_name.is_empty() && !same_model(model, model_name) {
