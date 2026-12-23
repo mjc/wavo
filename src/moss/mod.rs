@@ -1159,6 +1159,30 @@ impl Moss {
     Ok(self.transcript_from_window(raw, segments, (pcm.len() / 16) as u32, language))
   }
 
+  /// Transcribes several single-window 16 kHz mono clips together in one GPU wave when the
+  /// backend batches, preserving input order and returning one transcript per clip.
+  pub(crate) fn transcribe_batch(
+    &self,
+    clips: &[&[f32]],
+    language: Option<&str>,
+    hotwords: &[String],
+  ) -> Result<Vec<Transcript>> {
+    if clips.is_empty() {
+      return Ok(Vec::new());
+    }
+    let outputs = self.infer_windows(clips, language, hotwords)?;
+    debug_assert_eq!(outputs.len(), clips.len());
+    Ok(
+      clips
+        .iter()
+        .zip(outputs)
+        .map(|(pcm, (raw, segments, _))| {
+          self.transcript_from_window(raw, segments, (pcm.len() / 16) as u32, language)
+        })
+        .collect(),
+    )
+  }
+
   /// Transcribes a short language-detection probe window, piggybacking on an open lane of an
   /// active [`on_gpu_group`](Self::on_gpu_group) wave instead of waiting behind the whole wave.
   /// Computes mel frames once on the caller thread so no PCM copy is queued and the GPU-feeding
