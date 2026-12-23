@@ -1464,10 +1464,15 @@ impl Model {
   }
 
   /// Transcribes several single-window 16 kHz mono clips with shared `options` in one GPU batch
-  /// where supported (currently MOSS on GPU without ANE), else sequentially. Returns one
-  /// transcript per input clip in the same order. For `wavo serve`; not part of the API.
+  /// where supported (currently MOSS on GPU without ANE), else sequentially. Returns one result
+  /// per input clip in the same order so silent clips and per-clip errors stay isolated.
+  /// For `wavo serve`; not part of the API.
   #[doc(hidden)]
-  pub fn _transcribe_batch(&self, clips: &[&[f32]], options: &Options) -> Result<Vec<Transcript>> {
+  pub fn _transcribe_batch(
+    &self,
+    clips: &[&[f32]],
+    options: &Options,
+  ) -> Result<Vec<Result<Transcript>>> {
     if clips.is_empty() {
       return Ok(Vec::new());
     }
@@ -1478,9 +1483,9 @@ impl Model {
             .map(|i| self.languages[i].as_str()),
           None => None,
         };
-        let mut out = m.transcribe_batch(clips, lang, &options.hotwords)?;
+        let mut out = m.transcribe_batch(clips, lang, &options.hotwords);
         if let [only] = &self.languages[..] {
-          for t in &mut out {
+          for t in out.iter_mut().flatten() {
             if t.language.is_none() {
               t.language = Some(only.clone());
             }
@@ -1488,7 +1493,7 @@ impl Model {
         }
         Ok(out)
       }
-      _ => clips.iter().map(|pcm| self.transcribe_with(pcm, options)).collect(),
+      _ => Ok(clips.iter().map(|pcm| self.transcribe_with(pcm, options)).collect()),
     }
   }
 

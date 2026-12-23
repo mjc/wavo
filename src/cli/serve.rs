@@ -366,9 +366,9 @@ fn run_single_clip_ref(clip: &ClipJob) -> Res<Reply> {
   .unwrap_or_else(|_| Err(fail(500, "wavo panicked")))
 }
 
-/// Runs a batch of compatible clips in one `_transcribe_batch` call, retrying individually on a
-/// 400-class error (e.g. a speech clip hitting `AudioTooLong` while a silent clip succeeds) and
-/// guarding each reply formatter against panics.
+/// Runs a batch of compatible clips in one `_transcribe_batch` call. Silent clips and per-clip
+/// preparation errors stay isolated in the returned `Vec<Result<Transcript>>`; each reply
+/// formatter is guarded against panics independently.
 fn run_batch_clips(batch: &[ClipJob]) -> Vec<Res<Reply>> {
   let Some(first) = batch.first() else { return Vec::new() };
   let clips: Vec<&[f32]> = batch.iter().map(|c| c.pcm.as_slice()).collect();
@@ -378,7 +378,8 @@ fn run_batch_clips(batch: &[ClipJob]) -> Vec<Res<Reply>> {
     Ok(Ok(list)) if list.len() == batch.len() => batch
       .iter()
       .zip(list)
-      .map(|(job, t)| {
+      .map(|(job, res)| {
+        let t = res.map_err(transcribe_error)?;
         catch_unwind(AssertUnwindSafe(|| {
           reply_transcript(
             &job.model,
