@@ -498,9 +498,11 @@ impl Forced {
   }
 }
 
-/// Reads total dedicated VRAM for `info` from Linux DRM sysfs when a card's PCI vendor and
-/// device IDs match (for example AMD GPUs exposing `mem_info_vram_total`). Returns `None` on
-/// other platforms or drivers so callers fall back to a conservative budget.
+/// Reads the GPU's usable memory for `info`: total dedicated VRAM from Linux DRM sysfs when a
+/// card's PCI vendor and device IDs match (for example AMD GPUs exposing `mem_info_vram_total`),
+/// or a conservative share of physical memory on a unified-memory Mac or a Windows integrated
+/// GPU. Returns `None` for a discrete Mac or Windows GPU, and on other platforms or drivers, so
+/// callers fall back to a conservative budget.
 pub(super) fn detect_vram_bytes(info: &wgpu::AdapterInfo) -> Option<u64> {
   #[cfg(target_os = "linux")]
   {
@@ -530,9 +532,118 @@ pub(super) fn detect_vram_bytes(info: &wgpu::AdapterInfo) -> Option<u64> {
     }
     None
   }
-  #[cfg(not(target_os = "linux"))]
+  #[cfg(target_os = "macos")]
+  {
+    // Apple Silicon and Intel iGPUs share the machine's memory with the CPU, so the GPU's
+    // working set is a share of it. A discrete Mac's VRAM is only known to Metal, which this
+    // crate does not bind, so it keeps the conservative budget.
+    if info.device_type != wgpu::DeviceType::IntegratedGpu {
+      return None;
+    }
+    Some(unified_working_set(physical_memory()?))
+  }
+  #[cfg(windows)]
+  {
+    // An iGPU's memory is system memory too, and DXGI shares at most half of it with the GPU
+    // by default. A discrete card's VRAM is only known to DXGI, which this crate does not bind,
+    // so it keeps the conservative budget.
+    if info.device_type != wgpu::DeviceType::IntegratedGpu {
+      return None;
+    }
+    Some(shared_working_set(physical_memory()?))
+  }
+  #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
   {
     let _ = info;
     None
+  }
+}
+
+/// `num/den` of `total`, rounded down. `den` must be positive and `num` must not exceed `den`, so
+/// the result fits `u64`.
+#[cfg(any(target_os = "macos", windows, test))]
+fn share(total: u64, num: u64, den: u64) -> u64 {
+  debug_assert!(den > 0 && num <= den);
+  ((total as u128 * num as u128) / den as u128) as u64
+}
+
+/// The GPU's working set on a unified-memory Mac: three quarters of physical memory, leaving the
+/// rest to the OS and CPU that share it (so macOS does not swap).
+#[cfg(any(target_os = "macos", test))]
+fn unified_working_set(physical: u64) -> u64 {
+  share(physical, 3, 4)
+}
+
+/// The GPU's working set on a Windows integrated GPU: half of physical memory, DXGI's default
+/// shared-memory ceiling unless the driver asks for more.
+#[cfg(any(windows, test))]
+fn shared_working_set(physical: u64) -> u64 {
+  share(physical, 1, 2)
+}
+
+/// The machine's physical memory in bytes.
+#[cfg(target_os = "macos")]
+fn physical_memory() -> Option<u64> {
+  use objc2_foundation::NSProcessInfo;
+
+  let bytes = NSProcessInfo::processInfo().physicalMemory();
+  (bytes > 0).then_some(bytes)
+}
+
+/// The machine's physical memory in bytes.
+#[cfg(windows)]
+fn physical_memory() -> Option<u64> {
+  /// Win32's `MEMORYSTATUSEX`.
+  #[repr(C)]
+  #[derive(Default)]
+  struct MemoryStatusEx {
+    length: u32,
+    memory_load: u32,
+    total_physical: u64,
+    available_physical: u64,
+    total_page_file: u64,
+    available_page_file: u64,
+    total_virtual: u64,
+    available_virtual: u64,
+    available_extended_virtual: u64,
+  }
+
+  const _: () = assert!(std::mem::size_of::<MemoryStatusEx>() == 64);
+
+  #[link(name = "kernel32")]
+  unsafe extern "system" {
+    fn GlobalMemoryStatusEx(status: *mut MemoryStatusEx) -> i32;
+  }
+
+  let mut status =
+    MemoryStatusEx { length: std::mem::size_of::<MemoryStatusEx>() as u32, ..Default::default() };
+  // SAFETY: `status` is a valid `MEMORYSTATUSEX` whose `length` is its size, as the API expects.
+  let ok = unsafe { GlobalMemoryStatusEx(&mut status) } != 0;
+  (ok && status.total_physical > 0).then_some(status.total_physical)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn share_rounds_down_and_keeps_large_values() {
+    assert_eq!(share(16 << 30, 3, 4), 12 << 30);
+    assert_eq!(share(8 << 30, 1, 2), 4 << 30);
+    assert_eq!(share(7, 3, 4), 5);
+    assert_eq!(share(0, 3, 4), 0);
+    assert_eq!(share(u64::MAX, 3, 4), u64::MAX - u64::MAX.div_ceil(4));
+  }
+
+  #[test]
+  fn unified_working_set_leaves_a_quarter_for_the_system() {
+    assert_eq!(unified_working_set(16 << 30), 12 << 30);
+    assert_eq!(unified_working_set(8 << 30), 6 << 30);
+  }
+
+  #[test]
+  fn shared_working_set_is_half() {
+    assert_eq!(shared_working_set(16 << 30), 8 << 30);
+    assert_eq!(shared_working_set(8 << 30), 4 << 30);
   }
 }
