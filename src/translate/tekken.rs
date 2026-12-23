@@ -126,6 +126,12 @@ fn is_lowercase_letter(c: char) -> bool {
   is_cased(c) && c.to_lowercase().eq(std::iter::once(c))
 }
 
+/// `[\p{Lu}\p{Lt}]` among letters: `char::is_uppercase` catches `Lu` letters without a lowercase
+/// mapping (such as `ℂ`), and the case-mapping check catches titlecase (`ǅ`).
+fn is_upper_or_title_letter(c: char) -> bool {
+  c.is_uppercase() || (is_cased(c) && c.to_lowercase().ne(std::iter::once(c)))
+}
+
 /// `[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]`: letters that are not lowercase, and marks.
 fn is_upper(c: char) -> bool {
   is_mark(c) || (is_letter(c) && !is_lowercase_letter(c))
@@ -133,7 +139,7 @@ fn is_upper(c: char) -> bool {
 
 /// `[\p{Ll}\p{Lm}\p{Lo}\p{M}]`: letters that are not uppercase, and marks.
 fn is_lower(c: char) -> bool {
-  is_mark(c) || (is_letter(c) && (is_lowercase_letter(c) || !is_cased(c)))
+  is_mark(c) || (is_letter(c) && !is_upper_or_title_letter(c))
 }
 
 /// `[^\r\n\p{L}\p{N}]`: the optional character before a word.
@@ -296,6 +302,9 @@ mod tests {
     assert!(is_upper('ʰ') && is_lower('ʰ'));
     // Lt is upper only, and titlecase is not lowercase.
     assert!(is_upper('ǅ') && !is_lower('ǅ'));
+    // Lu without a lowercase mapping (ℂ) is upper only.
+    assert!(is_upper('ℂ') && !is_lower('ℂ'));
+    assert_eq!(pieces("fooℂbar"), ["foo", "ℂbar"]);
     assert!(is_upper('A') && !is_lower('A'));
     assert!(!is_upper('a') && is_lower('a'));
     // Lo and marks are in both.

@@ -1051,6 +1051,9 @@ struct BatchCache {
   /// Dense F16-packed K/V caches for owned layers, `[lane][cols]` positions each: lane `l`'s
   /// cache starts at row `l * cols`, so one dispatch packs or attends every lane.
   lanes_kv: Vec<KvCache<Buffer>>,
+  /// Staging buffer for copying a shared prefix from one lane's K/V slice into another's without
+  /// aliasing source and destination in `copy_buffer_to_buffer` (rejected by `wgpu`).
+  copy_tmp: Buffer,
   /// Every lane's logits, `[lane][embed.width()]`.
   logits: Buffer,
   /// The lanes' current token ids (as u32 bits), their positions, the argmax results and their
@@ -1509,12 +1512,22 @@ impl GpuModel {
   }
 
   fn alloc_batch(&self, gpu: &Gpu, lanes: usize, rows: usize, cols: usize) -> BatchCache {
+    let max_kv_width = self
+      .layers
+      .iter()
+      .filter_map(|l| match l.kv {
+        LayerKv::Own { .. } => Some(self.cfg.kv_heads * l.hd / 2),
+        LayerKv::Shared { .. } => None,
+      })
+      .max()
+      .unwrap_or(1);
     BatchCache {
       lanes,
       rows,
       cols,
       scratch: self.alloc_scratch(gpu, rows, cols),
       lanes_kv: self.alloc_kv(gpu, cols * lanes),
+      copy_tmp: gpu.buffer(rows * max_kv_width),
       logits: gpu.buffer(lanes * self.embed.width()),
       ids: gpu.buffer(rows),
       pos: gpu.buffer(lanes),
@@ -1700,16 +1713,31 @@ impl GpuModel {
         self.record_rows_kv(pass, &bc.scratch, &bc.lanes_kv, (&bc.ids, 0), prefix, 0, base);
       })?;
       if filled.len() > 1 {
-        // One row range per layer and lane: the source lane's cache into each other lane's.
+        // Stage through `bc.copy_tmp` so source and destination are always distinct buffers.
         gpu.run(pre_groups, &bc.scratch.x, &bc.read, 1, |pass| {
-          for &dst in filled.iter().filter(|&&l| l != src) {
-            for layer in &self.layers {
-              let LayerKv::Own { slot, .. } = &layer.kv else { continue };
-              let width = self.cfg.kv_heads * layer.hd / 2;
-              let rows = &[(src * bc.cols, dst * bc.cols, prefix)];
-              pass.copy_rows(&bc.lanes_kv[*slot].k, &bc.lanes_kv[*slot].k, rows, width);
-              pass.copy_rows(&bc.lanes_kv[*slot].v, &bc.lanes_kv[*slot].v, rows, width);
-            }
+          for layer in &self.layers {
+            let LayerKv::Own { slot, .. } = &layer.kv else { continue };
+            let width = self.cfg.kv_heads * layer.hd / 2;
+            copy_kv_prefix(
+              pass,
+              &bc.lanes_kv[*slot].k,
+              &bc.copy_tmp,
+              src,
+              &filled,
+              bc.cols,
+              prefix,
+              width,
+            );
+            copy_kv_prefix(
+              pass,
+              &bc.lanes_kv[*slot].v,
+              &bc.copy_tmp,
+              src,
+              &filled,
+              bc.cols,
+              prefix,
+              width,
+            );
           }
         })?;
       }
@@ -1784,6 +1812,29 @@ impl LaneRun {
     self.cur = next;
     self.pos += 1;
     true
+  }
+}
+
+/// Copies `prefix` K or V rows from lane `src` of `kv` to every other lane in `filled` via the
+/// distinct staging buffer `tmp` (`wgpu` rejects `copy_buffer_to_buffer` on identical buffers even
+/// when ranges are disjoint).
+#[allow(clippy::too_many_arguments)]
+fn copy_kv_prefix(
+  pass: &mut Pass,
+  kv: &Buffer,
+  tmp: &Buffer,
+  src: usize,
+  filled: &[usize],
+  cols: usize,
+  prefix: usize,
+  width: usize,
+) {
+  if prefix == 0 || filled.iter().all(|&l| l == src) {
+    return;
+  }
+  pass.copy_rows(kv, tmp, &[(src * cols, 0, prefix)], width);
+  for &dst in filled.iter().filter(|&&l| l != src) {
+    pass.copy_rows(tmp, kv, &[(0, dst * cols, prefix)], width);
   }
 }
 
@@ -1937,6 +1988,33 @@ mod tests {
     slots[0] = None;
     assert!(fill(&mut slots, &mut queue).is_empty());
     assert!(slots[0].is_none());
+  }
+
+  #[test]
+  fn copy_kv_prefix_copies_between_lanes_without_self_aliasing_gpu() {
+    let Ok(gpu) = Gpu::new(true, None) else { return };
+    let (lanes, cols, prefix, width) = (3usize, 6usize, 4usize, 8usize);
+    let mut data = vec![0.0f32; lanes * cols * width];
+    for r in 0..prefix {
+      for c in 0..width {
+        data[r * width + c] = (r * 100 + c + 1) as f32;
+      }
+    }
+    let kv = gpu.buffer(lanes * cols * width);
+    gpu.write(&kv, &data);
+    let tmp = gpu.buffer(prefix * width);
+    let read = gpu.readback(lanes * cols * width);
+    let mut groups = Groups::new();
+    let got = gpu
+      .run(&mut groups, &kv, &read, lanes * cols * width, |pass| {
+        copy_kv_prefix(pass, &kv, &tmp, 0, &[0, 2], cols, prefix, width);
+      })
+      .unwrap();
+    let src_slice = &data[..prefix * width];
+    // Lane 0 keeps its prefix, lane 1 stays zero, lane 2 gets lane 0's prefix.
+    assert_eq!(&got[..prefix * width], src_slice);
+    assert_eq!(&got[cols * width..(cols + prefix) * width], &vec![0.0f32; prefix * width][..]);
+    assert_eq!(&got[2 * cols * width..(2 * cols + prefix) * width], src_slice);
   }
 
   #[test]

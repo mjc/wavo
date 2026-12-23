@@ -1397,7 +1397,9 @@ impl Engine {
   }
 
   fn translate_formatted(&self, prompt: &FormattedPrompt, max_new: usize) -> Result<String> {
-    self.translate_formatted_for(None, "", prompt, max_new)
+    // Direction is unknown here (e.g., `translate_prompt` and batch fallbacks), so never reuse
+    // session KV across potentially different language pairs.
+    self.translate_prompt_with_prefix(None, prompt, max_new)
   }
 
   /// [`Self::translate_formatted`] with the language pair in the prefix key, so a change of
