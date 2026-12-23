@@ -2838,8 +2838,9 @@ fn kv_budget_for_vram(vram_bytes: Option<u64>) -> usize {
   (avail as usize).clamp(MIN_KV_BUDGET, max)
 }
 
-/// Lane ceiling from OS-reported dedicated VRAM: 8 up to 8 GiB (unchanged on 8 GiB cards), then
-/// one more lane per 2 GiB up to [`MAX_LANES`] at 24 GiB. Unknown or non-discrete memory keeps 8.
+/// Lane ceiling from OS-reported usable GPU memory (dedicated VRAM on Linux, or the unified/shared
+/// memory estimate on macOS/Windows): 8 up to 8 GiB, then one more lane per 2 GiB up to
+/// [`MAX_LANES`] at 24 GiB. Unknown memory keeps 8.
 fn max_lanes_for_vram(vram_bytes: Option<u64>) -> usize {
   let Some(total) = vram_bytes else {
     return 8;

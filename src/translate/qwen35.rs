@@ -1063,6 +1063,29 @@ fn batch_lanes(vram: Option<u64>, max_lanes: usize) -> usize {
   max_lanes.clamp(1, MAX_LANES).min(vram_cap)
 }
 
+/// Shrinks `lanes` so every packed-prefill buffer (`r * max_row_elems`, `r` rounded up to 64) and
+/// every per-lane buffer (`lanes * max_lane_elems`) fits within `max_binding_bytes`.
+fn cap_lanes_for_binding(
+  lens_desc: &[usize],
+  mut lanes: usize,
+  max_row_elems: usize,
+  max_lane_elems: usize,
+  max_binding_bytes: u64,
+) -> usize {
+  let max_elems = (max_binding_bytes / 4) as usize;
+  while lanes > 1 {
+    let need_rows_sum: usize = lens_desc.iter().take(lanes).sum();
+    let r = need_rows_sum.max(lanes).next_multiple_of(64);
+    let rows_ok = r.checked_mul(max_row_elems).is_some_and(|n| n <= max_elems);
+    let lanes_ok = lanes.checked_mul(max_lane_elems).is_some_and(|n| n <= max_elems);
+    if rows_ok && lanes_ok {
+      break;
+    }
+    lanes -= 1;
+  }
+  lanes
+}
+
 /// Speculative decode steps recorded past a readback: the work of one submission grows with the
 /// lane count, so fewer steps are recorded as lanes grow (four at 8, two at 12-16, one from 17).
 /// A non-discrete or DX12 adapter, where Windows' ~2 s display watchdog can reset a long
@@ -1926,14 +1949,32 @@ impl GpuModel {
       return Ok(vec![Vec::new(); n_prompts]);
     }
 
-    let lanes = n_prompts.min(batch_lanes(gpu.vram_bytes(), max_lanes)).max(1);
-
     let keys: Vec<usize> = prompts.iter().map(|p| p.len()).collect();
-    let order: Vec<usize> = lanes::plan_lpt(&keys, lanes).into_iter().flatten().collect();
+    let order: Vec<usize> = lanes::plan_lpt(&keys, n_prompts).into_iter().flatten().collect();
 
     // Sum of the `lanes` longest prompt lengths so any refill batch fits in id_buf / batched rows.
     let mut lens = keys;
     lens.sort_unstable_by(|a, b| b.cmp(a));
+    let c = &self.cfg;
+    let qkv_stride = self.qkvz_stride.max(self.attn_qkv_stride);
+    let att_dim = c.val_dim().max(c.attn_q_dim());
+    let head = self.lm_head.as_ref().unwrap_or(&self.embed);
+    let max_row_elems =
+      (2 * c.d_ff).max(qkv_stride).max(self.qkv_scratch_width).max(att_dim).max(c.d);
+    let one_part = attend_len(cols, c.heads, c.hd);
+    let max_lane_elems = (cols * c.kv_heads * c.hd)
+      .max(c.conv_dim() * (c.conv_k - 1))
+      .max(c.num_v_heads * c.head_k_dim * c.head_k_dim)
+      .max(head.width())
+      .max(one_part);
+    let lanes = n_prompts.min(batch_lanes(gpu.vram_bytes(), max_lanes)).max(1);
+    let lanes = cap_lanes_for_binding(
+      &lens,
+      lanes,
+      max_row_elems,
+      max_lane_elems,
+      gpu.max_storage_binding_bytes(),
+    );
     let need_rows_sum: usize = lens.iter().take(lanes).sum();
     let need_rows = need_rows_sum.max(lanes);
 

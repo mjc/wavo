@@ -775,6 +775,24 @@ fn batch_lanes_scale_with_vram_and_keep_8_gib_safe() {
 }
 
 #[test]
+fn cap_lanes_for_binding_shrinks_wide_prefill_below_limit() {
+  // Qwen3.5-4B: d_ff = 9216, so h is 2 * 9216 = 18432 f32/row (72 KiB/row).
+  // 32 prompts of 1024 tokens need 32768 * 18432 * 4 = 2.25 GiB, past Vulkan's <2 GiB binding cap.
+  let lens = vec![1024usize; 32];
+  let row_elems = 2 * 9216;
+  let max_binding = (2u64 << 30) - 4;
+  let capped = cap_lanes_for_binding(&lens, 32, row_elems, 1024, max_binding);
+  assert!(capped < 32 && capped >= 16, "got {capped}");
+  let r = (capped * 1024).next_multiple_of(64);
+  assert!((r * row_elems * 4) as u64 <= max_binding);
+
+  // Per-lane cap shrinks lanes too (e.g., large KV slice per lane).
+  assert_eq!(cap_lanes_for_binding(&[64; 16], 16, 1024, 1 << 26, 1u64 << 30), 4);
+  // Single lane stops at 1 even when one row alone exceeds the cap.
+  assert_eq!(cap_lanes_for_binding(&[1024], 4, row_elems, 1024, 4096), 1);
+}
+
+#[test]
 fn ahead_shrinks_with_lanes_and_watchdog_risk() {
   assert_eq!(decode_ahead(1, false), 4);
   assert_eq!(decode_ahead(8, false), 4);

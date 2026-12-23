@@ -509,28 +509,7 @@ pub(super) fn detect_vram_bytes(info: &wgpu::AdapterInfo) -> Option<u64> {
     if info.device_type != wgpu::DeviceType::DiscreteGpu || info.vendor == 0 || info.device == 0 {
       return None;
     }
-    let entries = std::fs::read_dir("/sys/class/drm").ok()?;
-    for entry in entries.flatten() {
-      let name = entry.file_name();
-      let name = name.to_string_lossy();
-      if !name.starts_with("card") || name.contains('-') {
-        continue;
-      }
-      let dev = entry.path().join("device");
-      let parse_hex = |file: &str| -> Option<u32> {
-        let s = std::fs::read_to_string(dev.join(file)).ok()?;
-        u32::from_str_radix(s.trim().strip_prefix("0x")?, 16).ok()
-      };
-      if parse_hex("vendor") == Some(info.vendor) && parse_hex("device") == Some(info.device) {
-        let total = std::fs::read_to_string(dev.join("mem_info_vram_total")).ok()?;
-        if let Ok(bytes) = total.trim().parse::<u64>()
-          && bytes > 0
-        {
-          return Some(bytes);
-        }
-      }
-    }
-    None
+    unique_vram_from_drm_dir(std::path::Path::new("/sys/class/drm"), info.vendor, info.device)
   }
   #[cfg(target_os = "macos")]
   {
@@ -557,6 +536,38 @@ pub(super) fn detect_vram_bytes(info: &wgpu::AdapterInfo) -> Option<u64> {
     let _ = info;
     None
   }
+}
+
+/// Reads dedicated VRAM for `(vendor, device)` from a DRM sysfs directory, returning `None`
+/// when no card matches, a matching card has unreadable VRAM, or two matching cards disagree on
+/// total VRAM (since `wgpu::AdapterInfo` carries no PCI bus address).
+#[cfg(any(target_os = "linux", test))]
+fn unique_vram_from_drm_dir(dir: &std::path::Path, vendor: u32, device: u32) -> Option<u64> {
+  let entries = std::fs::read_dir(dir).ok()?;
+  let mut found = None;
+  for entry in entries.flatten() {
+    let name = entry.file_name();
+    let name = name.to_string_lossy();
+    if !name.starts_with("card") || name.contains('-') {
+      continue;
+    }
+    let dev = entry.path().join("device");
+    let parse_hex = |file: &str| -> Option<u32> {
+      let s = std::fs::read_to_string(dev.join(file)).ok()?;
+      u32::from_str_radix(s.trim().strip_prefix("0x")?, 16).ok()
+    };
+    if parse_hex("vendor") != Some(vendor) || parse_hex("device") != Some(device) {
+      continue;
+    }
+    let total = std::fs::read_to_string(dev.join("mem_info_vram_total")).ok()?;
+    let bytes = total.trim().parse::<u64>().ok().filter(|&b| b > 0)?;
+    match found {
+      Some(prev) if prev != bytes => return None,
+      Some(_) => {}
+      None => found = Some(bytes),
+    }
+  }
+  found
 }
 
 /// `num/den` of `total`, rounded down. `den` must be positive and `num` must not exceed `den`, so
@@ -645,5 +656,37 @@ mod tests {
   fn shared_working_set_is_half() {
     assert_eq!(shared_working_set(16 << 30), 8 << 30);
     assert_eq!(shared_working_set(8 << 30), 4 << 30);
+  }
+
+  #[test]
+  fn drm_lookup_rejects_ambiguous_matching_cards() {
+    let root = std::env::temp_dir().join(format!("wavo-drm-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let write_card = |name: &str, vendor: &str, device: &str, vram: Option<&str>| {
+      let dev = root.join(name).join("device");
+      std::fs::create_dir_all(&dev).unwrap();
+      std::fs::write(dev.join("vendor"), vendor).unwrap();
+      std::fs::write(dev.join("device"), device).unwrap();
+      if let Some(v) = vram {
+        std::fs::write(dev.join("mem_info_vram_total"), v).unwrap();
+      }
+    };
+    write_card("card0", "0x1002\n", "0x731f\n", Some("8589934592\n"));
+    assert_eq!(unique_vram_from_drm_dir(&root, 0x1002, 0x731f), Some(8 << 30));
+
+    // A second identical-ID card with the same VRAM stays unambiguous.
+    write_card("card1", "0x1002\n", "0x731f\n", Some("8589934592\n"));
+    assert_eq!(unique_vram_from_drm_dir(&root, 0x1002, 0x731f), Some(8 << 30));
+
+    // Disagreement (e.g. 8 GiB vs 16 GiB) falls back to None.
+    write_card("card2", "0x1002\n", "0x731f\n", Some("17179869184\n"));
+    assert_eq!(unique_vram_from_drm_dir(&root, 0x1002, 0x731f), None);
+
+    // Missing VRAM on any matching card also falls back to None.
+    write_card("card2", "0x1002\n", "0x731f\n", None);
+    let _ = std::fs::remove_file(root.join("card2/device/mem_info_vram_total"));
+    assert_eq!(unique_vram_from_drm_dir(&root, 0x1002, 0x731f), None);
+
+    let _ = std::fs::remove_dir_all(&root);
   }
 }
