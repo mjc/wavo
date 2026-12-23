@@ -216,8 +216,14 @@ impl ShortBatcher {
     let batcher = Arc::clone(self);
     let thread = std::thread::Builder::new().name("wavo-batch".into());
     if let Err(e) = thread.spawn(move || batcher.work()) {
-      eprintln!("starting the batch worker: {e}");
-      Arc::clone(self).work(); // no thread to hand it to: run the queue here
+      let msg = format!("starting the batch worker: {e}");
+      let mut lane = self.lane.lock().unwrap_or_else(PoisonError::into_inner);
+      let pending = std::mem::take(&mut lane.queue);
+      lane.running = false;
+      drop(lane);
+      for job in pending {
+        let _ = job.done.send(Err(fail(503, msg.clone())));
+      }
     }
   }
 
@@ -262,14 +268,18 @@ fn take_batch(queue: &mut VecDeque<ShortJob>) -> Vec<ShortJob> {
   if batch[0].samples > SHORT_MAX {
     return batch;
   }
-  let (model, samples) = (batch[0].model, batch[0].samples);
+  let model = batch[0].model;
+  let (mut min_samples, mut max_samples) = (batch[0].samples, batch[0].samples);
   let mut i = 0;
   while i < queue.len() && batch.len() < SHORT_BATCH {
     let job = &queue[i];
-    let fits = job.model == model
-      && job.samples <= SHORT_MAX
-      && job.samples.abs_diff(samples) <= SHORT_SPREAD;
+    let next_min = min_samples.min(job.samples);
+    let next_max = max_samples.max(job.samples);
+    let fits =
+      job.model == model && job.samples <= SHORT_MAX && next_max - next_min <= SHORT_SPREAD;
     if fits {
+      min_samples = next_min;
+      max_samples = next_max;
       batch.push(queue.remove(i).expect("i is in the queue"));
     } else {
       i += 1;
@@ -3351,7 +3361,9 @@ mod tests {
         })
       });
       // Wait until the second request is queued, so it cannot take the lane itself.
+      let deadline = std::time::Instant::now() + Duration::from_secs(5);
       while ran.lane.lock().unwrap().queue.is_empty() {
+        assert!(std::time::Instant::now() < deadline, "second request never queued");
         std::thread::yield_now();
       }
       *wait.lock().unwrap() = Some(spawned);
@@ -3363,6 +3375,22 @@ mod tests {
     let second = second_thread.lock().unwrap().unwrap();
     assert_ne!(first, second, "the worker ran the queued request");
     queued.lock().unwrap().take().unwrap().join().unwrap().unwrap();
+  }
+
+  /// Spread is bounded across the whole batch (min to max), not just from the oldest request.
+  #[test]
+  fn batch_spread_checks_min_to_max() {
+    let model = &crate::hub::MODELS[0];
+    let mut queue = VecDeque::new();
+    for samples in [3 * 16_000, 16_000, 5 * 16_000] {
+      let (done, _) = std::sync::mpsc::sync_channel(1);
+      queue.push_back(ShortJob { model, samples, task: Box::new(|_| Ok(short_reply("ok"))), done });
+    }
+    let batch = take_batch(&mut queue);
+    let lens: Vec<usize> = batch.iter().map(|j| j.samples).collect();
+    assert_eq!(lens, vec![3 * 16_000, 16_000]);
+    assert_eq!(queue.len(), 1);
+    assert_eq!(queue[0].samples, 5 * 16_000);
   }
 
   /// Only `1`, `true` or `yes`, any case, turn the opt-in on.
