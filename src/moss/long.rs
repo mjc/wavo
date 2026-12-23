@@ -988,7 +988,10 @@ impl Stream {
     }
     let drain = last.samples.end - 2 * self.half;
     let plans = std::mem::take(&mut self.ready);
-    self.run(moss, &plans)?;
+    if let Err(e) = self.run(moss, &plans) {
+      self.ready = plans;
+      return Err(e);
+    }
     self.buf.drain(..drain);
     self.buf_start += drain;
     Ok(())

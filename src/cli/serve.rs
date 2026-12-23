@@ -174,11 +174,13 @@ struct Reply {
 /// What a rolling transcription was started with, to reject trailing form fields that would
 /// change it.
 struct Used {
+  model_name: String,
   language: Option<String>,
   /// The raw `hotwords` field, `None` when it wasn't sent.
   hotwords: Option<String>,
   segment_ms: Option<u32>,
   clean: bool,
+  diarize: bool,
 }
 
 /// A transcription computed while its upload streamed.
@@ -1230,7 +1232,12 @@ impl Server {
     let language = field("language")?.filter(|l| !l.is_empty());
     let hotwords = form_text(fields, HOTWORDS_FIELD, MAX_HOTWORDS)?;
     let name = field("model")?.unwrap_or_default();
-    let routed = self.choose_model_info(&name, language.as_deref(), diarize);
+    let routed = if name == used.model_name && language == used.language && diarize == used.diarize
+    {
+      Some(model)
+    } else {
+      self.choose_model_info(&name, language.as_deref(), diarize)
+    };
     check_streamed_effective(
       used,
       model,
@@ -1287,8 +1294,14 @@ impl Server {
       return Ok(None);
     }
 
-    let used =
-      Used { language: options.language.clone(), hotwords, segment_ms, clean: options.clean };
+    let used = Used {
+      model_name: name,
+      language: options.language.clone(),
+      hotwords,
+      segment_ms,
+      clean: options.clean,
+      diarize,
+    };
     let options = stream_options(&model, &options, segment_ms);
     Ok(Some(StreamStart { model, options, used }))
   }
@@ -1425,7 +1438,7 @@ fn check_streamed_effective(
   clean: bool,
   language: Option<&str>,
   hotwords: Option<&str>,
-  routed: Option<&'static ModelInfo>,
+  routed: Option<&ModelInfo>,
   model_name: &str,
   diarize: bool,
 ) -> Res<()> {
@@ -2385,7 +2398,14 @@ mod tests {
   fn streamed_fields_match_or_reject() {
     let whisper = hub::lookup("whisper-tiny").unwrap();
     let moonshine = hub::lookup("moonshine-tiny").unwrap();
-    let used = Used { language: Some("en".into()), hotwords: None, segment_ms: None, clean: false };
+    let used = Used {
+      model_name: "whisper-tiny".into(),
+      language: Some("en".into()),
+      hotwords: None,
+      segment_ms: None,
+      clean: false,
+      diarize: false,
+    };
     let check = |pairs: &[(&str, &str)], routed: Option<&'static ModelInfo>, diarize: bool| {
       let fields: Vec<(String, Vec<u8>)> =
         pairs.iter().map(|&(k, v)| (k.to_string(), v.as_bytes().to_vec())).collect();
@@ -2423,7 +2443,14 @@ mod tests {
     // A shadowed `segment` does not contradict `window_ms` when effective `segment_ms` matches.
     let used_win = Used {
       segment_ms: Some(15_000),
-      ..Used { language: None, hotwords: None, segment_ms: None, clean: false }
+      ..Used {
+        model_name: "whisper-tiny".into(),
+        language: None,
+        hotwords: None,
+        segment_ms: None,
+        clean: false,
+        diarize: false,
+      }
     };
     assert_eq!(
       check_streamed_effective(

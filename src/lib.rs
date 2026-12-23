@@ -644,21 +644,19 @@ impl Stream {
   pub fn push(&mut self, model: &Model, samples: &[f32]) -> Result<()> {
     match (&mut self.inner, &model.family) {
       (StreamInner::Moss(s), Family::Moss(m)) => {
-        s.push(m, samples)?;
         self.total += samples.len();
-        Ok(())
+        s.push(m, samples)
       }
       (StreamInner::Moss(_), _) => {
         Err(Error::Model("stream used with a different model family".into()))
       }
       (StreamInner::Pieces(p), _) => {
-        p.push(model, samples)?;
         self.total += samples.len();
-        Ok(())
+        p.push(model, samples)
       }
       (StreamInner::Buffered { pcm, .. }, _) => {
-        pcm.extend_from_slice(samples);
         self.total += samples.len();
+        pcm.extend_from_slice(samples);
         Ok(())
       }
     }
@@ -670,25 +668,23 @@ impl Stream {
     let added = samples.len();
     match (&mut self.inner, &model.family) {
       (StreamInner::Moss(s), Family::Moss(m)) => {
-        s.push_owned(m, samples)?;
         self.total += added;
-        Ok(())
+        s.push_owned(m, samples)
       }
       (StreamInner::Moss(_), _) => {
         Err(Error::Model("stream used with a different model family".into()))
       }
       (StreamInner::Pieces(p), _) => {
-        p.push_owned(model, samples)?;
         self.total += added;
-        Ok(())
+        p.push_owned(model, samples)
       }
       (StreamInner::Buffered { pcm, .. }, _) => {
+        self.total += added;
         if pcm.is_empty() {
           *pcm = samples;
         } else {
           pcm.extend_from_slice(&samples);
         }
-        self.total += added;
         Ok(())
       }
     }
