@@ -269,24 +269,31 @@ impl ShortBatcher {
     let thread = std::thread::Builder::new().name("wavo-batch".into());
     if let Err(e) = thread.spawn(move || batcher.work()) {
       let msg = format!("starting the batch worker: {e}");
-      let mut lane = self.lane.lock().unwrap_or_else(PoisonError::into_inner);
-      let pending = std::mem::take(&mut lane.queue);
-      lane.running = false;
-      drop(lane);
-      for job in pending {
-        let _ = job.done.send(Err(fail(503, msg.clone())));
-      }
+      self.fail_queued(503, &msg);
+    }
+  }
+
+  /// Releases the lane and wakes every queued request with an error.
+  fn fail_queued(&self, status: u16, msg: &str) {
+    let mut lane = self.lane.lock().unwrap_or_else(PoisonError::into_inner);
+    let pending = std::mem::take(&mut lane.queue);
+    lane.running = false;
+    drop(lane);
+    for job in pending {
+      let _ = job.done.send(Err(fail(status, msg.to_string())));
     }
   }
 
   /// Runs the queued requests, one batch at a time, until none are left.
   fn work(self: Arc<Self>) {
+    let mut guard = WorkerGuard { batcher: &self, active: true };
     loop {
       let batch = {
         let mut lane = self.lane.lock().unwrap_or_else(PoisonError::into_inner);
         let batch = take_batch(&mut lane.queue);
         if batch.is_empty() {
           lane.running = false;
+          guard.active = false;
           return;
         }
         lane.running = true;
@@ -315,6 +322,20 @@ impl ShortBatcher {
   }
 }
 
+/// Releases the lane and fails queued callers if the batch worker unwinds unexpectedly.
+struct WorkerGuard<'a> {
+  batcher: &'a ShortBatcher,
+  active: bool,
+}
+
+impl Drop for WorkerGuard<'_> {
+  fn drop(&mut self) {
+    if self.active {
+      self.batcher.fail_queued(500, "the batch worker panicked");
+    }
+  }
+}
+
 /// Dispatches a homogeneous group: one item uses `run_single`, two or more call `run_batch` once
 /// and deliver each reply to its sender.
 fn run_group<T>(
@@ -335,12 +356,19 @@ fn run_group<T>(
 }
 
 fn run_single_clip(clip: ClipJob) -> Res<Reply> {
+  run_single_clip_ref(&clip)
+}
+
+fn run_single_clip_ref(clip: &ClipJob) -> Res<Reply> {
   catch_unwind(AssertUnwindSafe(|| {
     reply(&clip.model, &clip.pcm, &clip.options, None, &clip.format, clip.diarize, None)
   }))
   .unwrap_or_else(|_| Err(fail(500, "wavo panicked")))
 }
 
+/// Runs a batch of compatible clips in one `_transcribe_batch` call, retrying individually on a
+/// 400-class error (e.g. a speech clip hitting `AudioTooLong` while a silent clip succeeds) and
+/// guarding each reply formatter against panics.
 fn run_batch_clips(batch: &[ClipJob]) -> Vec<Res<Reply>> {
   let Some(first) = batch.first() else { return Vec::new() };
   let clips: Vec<&[f32]> = batch.iter().map(|c| c.pcm.as_slice()).collect();
@@ -351,16 +379,19 @@ fn run_batch_clips(batch: &[ClipJob]) -> Vec<Res<Reply>> {
       .iter()
       .zip(list)
       .map(|(job, t)| {
-        Ok(reply_transcript(
-          &job.model,
-          &t,
-          &[0],
-          (job.pcm.len() / 16) as u32,
-          &job.format,
-          job.diarize,
-          None,
-          &job.options,
-        ))
+        catch_unwind(AssertUnwindSafe(|| {
+          reply_transcript(
+            &job.model,
+            &t,
+            &[0],
+            (job.pcm.len() / 16) as u32,
+            &job.format,
+            job.diarize,
+            None,
+            &job.options,
+          )
+        }))
+        .map_err(|_| fail(500, "wavo panicked"))
       })
       .collect(),
     Ok(Ok(list)) => {
@@ -369,9 +400,13 @@ fn run_batch_clips(batch: &[ClipJob]) -> Vec<Res<Reply>> {
     }
     Ok(Err(e)) => {
       let err = transcribe_error(e);
-      (0..batch.len())
-        .map(|_| Err(Fail { status: err.status, message: err.message.clone() }))
-        .collect()
+      if err.status == 400 {
+        batch.iter().map(run_single_clip_ref).collect()
+      } else {
+        (0..batch.len())
+          .map(|_| Err(Fail { status: err.status, message: err.message.clone() }))
+          .collect()
+      }
     }
     Err(_) => (0..batch.len()).map(|_| Err(fail(500, "wavo panicked"))).collect(),
   }
@@ -3728,5 +3763,28 @@ mod tests {
     assert_eq!(rx3.recv().unwrap().unwrap().note, "c");
     assert_eq!(single_calls.load(Ordering::Relaxed), 1);
     assert_eq!(batch_calls.load(Ordering::Relaxed), 1);
+  }
+
+  /// If the worker exits via panic, `WorkerGuard` frees the lane and fails every queued caller.
+  #[test]
+  fn worker_guard_releases_lane_and_drains_queue_on_unwind() {
+    let batcher = Arc::new(ShortBatcher::new(true));
+    let (job, rx) = short_job(short_model(), 16_000);
+    {
+      let mut lane = batcher.lane.lock().unwrap();
+      lane.running = true;
+      lane.queue.push_back(job);
+    }
+    let res = catch_unwind(AssertUnwindSafe(|| {
+      let _guard = WorkerGuard { batcher: &batcher, active: true };
+      panic!("simulated worker panic");
+    }));
+    assert!(res.is_err());
+    let lane = batcher.lane.lock().unwrap();
+    assert!(!lane.running, "lane must be released on unwind");
+    assert!(lane.queue.is_empty(), "queued callers must be drained");
+    drop(lane);
+    let Err(err) = rx.recv().unwrap() else { panic!("expected 500 error") };
+    assert_eq!(err.status, 500);
   }
 }
