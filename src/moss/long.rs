@@ -82,15 +82,20 @@ fn plan_windows(pcm: &[f32], window_ms: u32) -> Vec<WindowPlan> {
 
 /// The windows `buf` holds enough audio for, cutting one base piece after another from `lead`
 /// samples into it (`base_start` is where the base piece starts in the whole audio, `first` for
-/// the first window).
+/// the first window). Holds the first cut until `buf` exceeds `window_samples` so audio fitting
+/// inside one outer window stays one pass.
 fn cut_ready(
   buf: &[f32],
   lead: usize,
   base_max: usize,
   half: usize,
+  window_samples: usize,
   base_start: usize,
   first: bool,
 ) -> Vec<WindowPlan> {
+  if first && buf.len() <= window_samples {
+    return Vec::new();
+  }
   let mut plans = Vec::new();
   let (mut lead, mut base, mut first) = (lead, base_start, first);
   // Enough for the cut to be unclamped and for its right overlap to be in the buffer.
@@ -126,11 +131,10 @@ fn cut_rest(
     .iter()
     .enumerate()
     .map(|(i, r)| WindowPlan {
-      samples: (lead + r.start).saturating_sub(half)
-        ..match i == last {
-          true => buf.len(),
-          false => (lead + r.end + half).min(buf.len()),
-        },
+      samples: (lead + r.start).saturating_sub(half)..match i == last {
+        true => buf.len(),
+        false => (lead + r.end + half).min(buf.len()),
+      },
       cut_left_ms: (!(first && i == 0)).then_some(((base_start + r.start) / 16) as u32),
       cut_right_ms: (i < last).then_some(((base_start + r.end) / 16) as u32),
     })
@@ -728,6 +732,7 @@ impl Stitcher {
 
   /// Reconciles one window's raw output into the running transcript, returning the piece's
   /// transcript. `win_start_ms` and `win_end_ms` are the window's span of the whole audio.
+  #[allow(clippy::too_many_arguments)]
   fn window(
     &mut self,
     win_start_ms: u32,
@@ -749,8 +754,13 @@ impl Stitcher {
 
     let overlap_range =
       (self.prev_win_end_ms > win_start_ms).then_some((win_start_ms, self.prev_win_end_ms));
-    let mapping =
-      self.tracker.reconcile(&self.prev_all_global, &shifted, &local_profiles, &win_speech, overlap_range);
+    let mapping = self.tracker.reconcile(
+      &self.prev_all_global,
+      &shifted,
+      &local_profiles,
+      &win_speech,
+      overlap_range,
+    );
 
     let global_segs: Vec<Segment> = shifted
       .into_iter()
@@ -895,8 +905,7 @@ impl Stream {
     let base_max = (window_ms.saturating_sub(overlap_ms).max(MIN_MS) as usize) * 16;
     let lang = language.map(str::to_string);
     let cap = 2usize.saturating_mul(window_ms as usize).saturating_mul(16);
-    let mut buf = Vec::new();
-    buf.reserve(cap.min(2 * super::WINDOW_MS as usize * 16));
+    let buf = Vec::with_capacity(cap.min(2 * super::WINDOW_MS as usize * 16));
     Self {
       base_max,
       half,
@@ -923,9 +932,23 @@ impl Stream {
     self.window_ms as usize * 16
   }
 
-  /// Appends samples, running every window they complete.
+  /// Appends samples, running ready windows in batches once enough audio or lanes accumulate.
   pub fn push(&mut self, moss: &Moss, samples: &[f32]) -> Result<()> {
     self.buf.extend_from_slice(samples);
+    self.flush_ready(moss)
+  }
+
+  /// As [`Self::push`], moving `samples` into the buffer when empty to avoid a double copy.
+  pub fn push_owned(&mut self, moss: &Moss, samples: Vec<f32>) -> Result<()> {
+    if self.buf.is_empty() {
+      self.buf = samples;
+    } else {
+      self.buf.extend_from_slice(&samples);
+    }
+    self.flush_ready(moss)
+  }
+
+  fn flush_ready(&mut self, moss: &Moss) -> Result<()> {
     if self.auto {
       if self.buf.len() <= super::WINDOW_MS as usize * 16 {
         return Ok(());
@@ -936,8 +959,26 @@ impl Stream {
       self.auto = false;
     }
 
+    // Hold the first cut until the audio exceeds the effective outer window, matching
+    // `plan_windows` (so a 57 s upload with `window_ms=60000` runs in one pass).
+    if self.windows == 0 && self.buf.len() <= self.window_samples() {
+      return Ok(());
+    }
+
     let plans = self.ready_plans();
     let Some(last) = plans.last() else { return Ok(()) };
+    // Accumulate multiple ready windows up to the 2x default-window buffer cap (15.36 MB) so
+    // MOSS keeps using multi-lane GPU batching instead of flushing one window per call.
+    let batch_cap = (2 * super::WINDOW_MS as usize * 16).max(self.window_samples());
+    let target_lanes = match moss.gpu_batched() {
+      true => {
+        moss.batch_limit(self.window_samples(), self.language.as_deref(), &self.hotwords).max(2)
+      }
+      false => 1,
+    };
+    if plans.len() < target_lanes && self.buf.len() < batch_cap {
+      return Ok(());
+    }
     let drain = last.samples.end - 2 * self.half;
     let base = last.cut_right_ms.unwrap_or_default() as usize * 16;
     self.run(moss, &plans)?;
@@ -949,7 +990,15 @@ impl Stream {
 
   /// The windows the buffer holds enough audio for, in buffer coordinates.
   fn ready_plans(&self) -> Vec<WindowPlan> {
-    cut_ready(&self.buf, self.lead(), self.base_max, self.half, self.base_start, self.windows == 0)
+    cut_ready(
+      &self.buf,
+      self.lead(),
+      self.base_max,
+      self.half,
+      self.window_samples(),
+      self.base_start,
+      self.windows == 0,
+    )
   }
 
   /// The windows left when the audio ends, planned as [`plan_windows`] would from here on.
@@ -988,6 +1037,11 @@ impl Stream {
       return Ok((t, self.starts));
     }
     let plans = self.remaining_plans();
+    if self.windows == 0 && plans.len() <= 1 {
+      let t = moss.transcribe(&self.buf, self.language.as_deref(), &self.hotwords)?;
+      self.starts.push(0);
+      return Ok((t, self.starts));
+    }
     self.run(moss, &plans)?;
     Ok((self.stitcher.finish(), self.starts))
   }
@@ -1154,6 +1208,14 @@ mod tests {
       let got = streamed(&pcm, super::super::WINDOW_MS, 16_000, true);
       assert_eq!(got, plan_windows(&pcm, window), "{ms} ms");
     }
+
+    // Audio that fits inside an explicit outer window must stay in one pass (no split at 55 s).
+    let fit_57s = audio(57_000, &pauses);
+    assert_eq!(
+      streamed(&fit_57s, 60_000, 16_000, false),
+      plan_windows(&fit_57s, 60_000),
+      "57 s upload with window_ms=60000"
+    );
   }
 
   /// A tone whose level swings like syllables, with `pauses` filled by a low noise floor.
@@ -1206,7 +1268,8 @@ mod tests {
       }
       loop {
         let lead = base_start - buf_start;
-        let plans = cut_ready(&buf, lead, base_max, half, base_start, windows == 0);
+        let plans =
+          cut_ready(&buf, lead, base_max, half, window as usize * 16, base_start, windows == 0);
         let Some(last) = plans.last() else { break };
         let drain = last.samples.end - 2 * half;
         let base = last.cut_right_ms.unwrap() as usize * 16;
