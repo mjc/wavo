@@ -2088,8 +2088,11 @@ impl Moss {
           let max_audio = fit(max_audio, old.as_ref().map(|a| a.max_audio));
           let rows = fit(max_prefill, old.as_ref().map(|a| a.lm.rows));
           // Shrink `cols` after a much wider prior request so high-water latching doesn't starve
-          // concurrent batch size on later shorter windows.
-          let prev_cols = old.as_ref().map(|a| a.lm.cols).filter(|&pc| pc <= cap.saturating_mul(2));
+          // concurrent batch size on later shorter windows or overshoot the KV budget.
+          let prev_cols = old
+            .as_ref()
+            .map(|a| a.lm.cols)
+            .filter(|&pc| pc <= cap.saturating_mul(2) && self.lanes_for(pc) >= lanes);
           let cols = fit(cap, prev_cols).min(self.max_ctx);
           let lanes =
             fit(lanes, old.as_ref().map(|a| a.lm.lanes)).min(self.lanes_for(cols)).max(lanes);

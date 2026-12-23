@@ -1064,7 +1064,8 @@ fn batch_lanes(vram: Option<u64>, max_lanes: usize) -> usize {
 }
 
 /// Shrinks `lanes` so every packed-prefill buffer (`r * max_row_elems`, `r` rounded up to 64) and
-/// every per-lane buffer (`lanes * max_lane_elems`) fits within `max_binding_bytes`.
+/// every per-lane buffer (`lanes * max_lane_elems`) fits within `max_binding_bytes`. Stops at `1`
+/// without validating whether a single lane alone exceeds `max_binding_bytes`.
 fn cap_lanes_for_binding(
   lens_desc: &[usize],
   mut lanes: usize,
@@ -1912,11 +1913,11 @@ impl GpuModel {
   /// Generates tokens for independent prompts with per-prompt caps and continuous slot refill.
   ///
   /// Prompts are scheduled longest-first (tie-break by original index). Up to `max_lanes`
-  /// physical lanes run in parallel: a request below 8 is honored exactly, while 8 or more lets
-  /// the adapter's dedicated VRAM choose up to 32 lanes (8 on an 8 GiB card, see
-  /// [`batch_lanes`]). When a lane finishes (EOS, cap, or repetition loop) its slot is refilled
-  /// with the next pending prompt in one packed prefill pass without touching active lanes'
-  /// recurrent/KV state. Results are returned in original caller order.
+  /// physical lanes run in parallel: `max_lanes` is a hard ceiling, further capped by the
+  /// adapter's dedicated VRAM tier ([`batch_lanes`]) and storage-buffer binding limit
+  /// ([`cap_lanes_for_binding`]). When a lane finishes (EOS, cap, or repetition loop) its slot is
+  /// refilled with the next pending prompt in one packed prefill pass without touching active
+  /// lanes' recurrent/KV state. Results are returned in original caller order.
   pub fn generate_batch_stream(
     &self,
     gpu: &Gpu,
