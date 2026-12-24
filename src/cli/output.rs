@@ -186,6 +186,34 @@ pub fn diarized_json_with_profiles(
   diarized_json_task_with_profiles(text, utterances, events, audio_ms, "transcribe", profiles)
 }
 
+fn format_embedding(vec: Option<&[f32]>) -> String {
+  match vec {
+    Some(v) if v.iter().all(|x| x.is_finite()) => {
+      let nums: Vec<String> = v.iter().map(|x| format!("{x:.6}")).collect();
+      format!("[{}]", nums.join(", "))
+    }
+    _ => "null".into(),
+  }
+}
+
+fn format_members(members: &[wavo::SpeakerMember]) -> String {
+  let parts: Vec<String> = members
+    .iter()
+    .map(|m| {
+      let spans: Vec<String> =
+        m.spans.iter().map(|&(a, b)| format!("[{}, {}]", secs(a), secs(b))).collect();
+      format!(
+        "{{\"speech_ms\": {}, \"clean_ms\": {}, \"spans\": [{}], \"embedding\": {}}}",
+        m.speech_ms,
+        m.clean_ms,
+        spans.join(", "),
+        format_embedding(m.embedding.as_deref())
+      )
+    })
+    .collect();
+  format!("[{}]", parts.join(", "))
+}
+
 /// Both tasks use the same speaker embedder. Include its catalog pin once per response,
 /// alongside the profiles keyed by `segments[*].speaker`.
 pub fn diarized_json_task_with_profiles(
@@ -243,17 +271,12 @@ pub fn diarized_json_task_with_profiles(
         Some(c) if c.is_finite() => format!("{c:.4}"),
         _ => "null".into(),
       };
-      let emb = match p.embedding.as_deref() {
-        Some(v) if v.iter().all(|x| x.is_finite()) => {
-          let nums: Vec<String> = v.iter().map(|x| format!("{x:.6}")).collect();
-          format!("[{}]", nums.join(", "))
-        }
-        _ => "null".into(),
-      };
+      let emb = format_embedding(p.embedding.as_deref());
+      let members = format_members(&p.members);
       write!(
         out,
         "{sep}\n  {{\"id\": \"{id}\", \"speech_ms\": {}, \"clean_ms\": {}, \"merged_from\": {}, \
-         \"min_pair_cos\": {min_cos}, \"embedding\": {emb}}}",
+         \"min_pair_cos\": {min_cos}, \"embedding\": {emb}, \"members\": {members}}}",
         p.speech_ms, p.clean_ms, p.merged_from
       )
       .unwrap();
@@ -377,6 +400,12 @@ mod tests {
     p0.embedding = Some(vec![0.6, 0.8]);
     let mut p1 = wavo::SpeakerProfile::default();
     p1.id = 1;
+    let mut m0 = wavo::SpeakerMember::default();
+    m0.speech_ms = 3000;
+    m0.clean_ms = 2500;
+    m0.spans = vec![(0, 2500)];
+    m0.embedding = Some(vec![0.6, 0.8]);
+    p0.members = vec![m0];
     p1.speech_ms = 500;
     p1.merged_from = 1;
     let with_sp = diarized_json_with_profiles(&t.text, &u, &[], 6000, Some(&[p0, p1]));
@@ -387,9 +416,10 @@ mod tests {
       with_sp.ends_with(
         "\"speakers\": [\
          \n  {\"id\": \"S1\", \"speech_ms\": 3000, \"clean_ms\": 2500, \"merged_from\": 2, \
-         \"min_pair_cos\": 0.6650, \"embedding\": [0.600000, 0.800000]},\
+         \"min_pair_cos\": 0.6650, \"embedding\": [0.600000, 0.800000], \"members\": [\
+         {\"speech_ms\": 3000, \"clean_ms\": 2500, \"spans\": [[0.0, 2.5]], \"embedding\": [0.600000, 0.800000]}]},\
          \n  {\"id\": \"S2\", \"speech_ms\": 500, \"clean_ms\": 0, \"merged_from\": 1, \
-         \"min_pair_cos\": null, \"embedding\": null}\n]}"
+         \"min_pair_cos\": null, \"embedding\": null, \"members\": []}\n]}"
       ),
       "{with_sp}"
     );
