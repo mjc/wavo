@@ -334,6 +334,7 @@ mod text;
 mod transformer;
 mod translate;
 mod vad;
+mod voice_match;
 mod whisper;
 mod words;
 
@@ -348,11 +349,15 @@ pub use error::{Error, Result};
 #[doc(hidden)]
 pub use gguf::{ModelHeader, model_header};
 pub use gpu::{Api, Device, DeviceKind, Kernels};
-pub use redimnet::{SpeakerEmbedder, SpeakerProfile};
+pub use redimnet::{SpeakerEmbedder, SpeakerMember, SpeakerProfile};
 pub use speakers::{AcousticEvent, Turn, Utterance};
 pub use split::split;
 pub use translate::{TranslateOptions, Translator};
 pub use vad::Vad;
+pub use voice_match::{
+  AbstainReason, AssociationStatus, CharacterEntry, EnrollAction, EnrollReason, KnownVoice,
+  MatchOptions, ProfileMatch, VoiceAssociation, VoiceDictionary, match_profiles,
+};
 pub use words::Word;
 
 /// Every GPU adapter wavo can run a model on, through Vulkan, Metal or DX12, starting with the

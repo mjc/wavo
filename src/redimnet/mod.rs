@@ -34,6 +34,20 @@ const MAX_EMBED_SPANS: usize = 3;
 /// Default average-linkage cosine threshold for merging ReDimNet2+ speaker embeddings.
 const DEFAULT_CLUSTER_COS: f64 = 0.40;
 
+/// Constituent raw-speaker observation merged into a [`SpeakerProfile`].
+#[non_exhaustive]
+#[derive(Debug, Clone, Default)]
+pub struct SpeakerMember {
+  /// Total utterance duration attributed to this raw speaker ID, in milliseconds.
+  pub speech_ms: u64,
+  /// Clean non-overlapping speech sampled for embedding this raw speaker ID, in milliseconds.
+  pub clean_ms: u64,
+  /// Non-overlapping spans `(start_ms, end_ms)` sampled to compute `embedding` (up to 3).
+  pub spans: Vec<(u32, u32)>,
+  /// L2-normalized embedding for this raw speaker ID, or `None` when under 1.0 s of clean speech.
+  pub embedding: Option<Vec<f32>>,
+}
+
 /// Voiceprint summary for one canonical speaker returned by [`SpeakerEmbedder::relink_profiles`].
 #[non_exhaustive]
 #[derive(Debug, Clone, Default)]
@@ -52,6 +66,9 @@ pub struct SpeakerProfile {
   /// L2-normalized 192-d embedding (duration-weighted mean of merged raw ID embeddings), or
   /// `None` when no raw ID had at least 1.0 s of clean non-overlapping speech.
   pub embedding: Option<Vec<f32>>,
+  /// Constituent raw-speaker observations merged into this profile, ordered deterministically by
+  /// first sampled span and descending speech duration.
+  pub members: Vec<SpeakerMember>,
 }
 
 /// A loaded `ReDimNet2+` speaker-embedding model (`redimnet2-plus-F32.gguf`), run on the CPU to
@@ -1253,12 +1270,15 @@ pub(crate) fn cluster_embeddings(embeddings: &[Option<Vec<f32>>], min_cos: f64) 
 }
 
 /// Combines raw speaker embeddings into canonical [`SpeakerProfile`] entries matching the
-/// compacted speaker IDs in `utterances`.
+/// compacted speaker IDs in `utterances`, preserving each raw ID's [`SpeakerMember`] observation.
+#[allow(clippy::too_many_arguments)]
 fn build_speaker_profiles(
   utterances: &[Utterance],
   raw_present: &[bool],
+  raw_speech_ms: &[u64],
   raw_embs: &[Option<Vec<f32>>],
   raw_clean_ms: &[u64],
+  raw_spans: &[Vec<(u32, u32)>],
   remap: &[u32],
   dense: &HashMap<u32, u32>,
 ) -> Vec<SpeakerProfile> {
@@ -1313,18 +1333,29 @@ fn build_speaker_profiles(
       } else {
         None
       };
-      SpeakerProfile { id, speech_ms, clean_ms, merged_from, min_pair_cos, embedding }
+      let mut members: Vec<SpeakerMember> = raws
+        .iter()
+        .map(|&r| {
+          let mut member_spans = raw_spans.get(r).cloned().unwrap_or_default();
+          member_spans.sort_unstable();
+          SpeakerMember {
+            speech_ms: raw_speech_ms.get(r).copied().unwrap_or(0),
+            clean_ms: raw_clean_ms.get(r).copied().unwrap_or(0),
+            spans: member_spans,
+            embedding: raw_embs.get(r).and_then(Clone::clone),
+          }
+        })
+        .collect();
+      members.sort_by_key(|m| {
+        (m.spans.first().map_or(u32::MAX, |&(a, _)| a), std::cmp::Reverse(m.speech_ms))
+      });
+      SpeakerProfile { id, speech_ms, clean_ms, merged_from, min_pair_cos, embedding, members }
     })
     .collect();
   profiles.sort_by_key(|p| p.id);
   profiles
 }
 
-/// Extracts representative clean non-overlapping audio for each speaker ID in `utterances`,
-/// embeds each speaker with `embedder`, merges matching voices by average-linkage cosine
-/// clustering at `min_cos`, and compacts speaker IDs in order of first appearance. Returns
-/// `(before, after)` distinct speaker counts, plus canonical [`SpeakerProfile`]s when
-/// `want_profiles` is true.
 /// Collects per-speaker non-overlapping speech spans and presence flags in `O(U log U)`.
 fn collect_clean_spans(
   utterances: &[Utterance],
@@ -1369,6 +1400,11 @@ fn collect_clean_spans(
   (spans, raw_present)
 }
 
+/// Extracts representative clean non-overlapping audio for each speaker ID in `utterances`,
+/// embeds each speaker with `embedder`, merges matching voices by average-linkage cosine
+/// clustering at `min_cos`, and compacts speaker IDs in order of first appearance. Returns
+/// `(before, after)` distinct speaker counts, plus canonical [`SpeakerProfile`]s when
+/// `want_profiles` is true.
 fn relink_speakers(
   embedder: &SpeakerEmbedder,
   pcm: &[f32],
@@ -1387,6 +1423,12 @@ fn relink_speakers(
   };
   let n = max_id as usize + 1;
   let (mut spans, raw_present) = collect_clean_spans(utterances, events, n);
+  let mut raw_speech_ms = vec![0u64; n];
+  for u in utterances.iter() {
+    if let Some(s) = u.speaker {
+      raw_speech_ms[s as usize] += u.end_ms.saturating_sub(u.start_ms) as u64;
+    }
+  }
 
   let before =
     utterances.iter().filter_map(|u| u.speaker).collect::<std::collections::HashSet<_>>().len();
@@ -1396,10 +1438,12 @@ fn relink_speakers(
 
   let mut embs: Vec<Option<Vec<f32>>> = Vec::with_capacity(n);
   let mut clean_ms: Vec<u64> = Vec::with_capacity(n);
+  let mut sampled_spans: Vec<Vec<(u32, u32)>> = Vec::with_capacity(n);
   let mut clip = Vec::new();
   for sp in &mut spans {
     sp.sort_by_key(|&(a, b)| std::cmp::Reverse(b.saturating_sub(a)));
     clip.clear();
+    let mut used = Vec::new();
     for &(a_ms, b_ms) in sp.iter().take(MAX_EMBED_SPANS) {
       let a = (a_ms as usize).saturating_mul(16).min(pcm.len());
       let b = (b_ms as usize).saturating_mul(16).min(pcm.len());
@@ -1411,6 +1455,7 @@ fn relink_speakers(
         break;
       }
       clip.extend_from_slice(&pcm[a..a + take]);
+      used.push((a_ms, a_ms.saturating_add((take / 16) as u32)));
       if clip.len() >= MAX_EMBED_SAMPLES {
         break;
       }
@@ -1422,6 +1467,7 @@ fn relink_speakers(
       clean_ms.push(0);
       embs.push(None);
     }
+    sampled_spans.push(used);
   }
 
   let remap =
@@ -1434,7 +1480,16 @@ fn relink_speakers(
     }
   }
   let profiles = if want_profiles {
-    build_speaker_profiles(utterances, &raw_present, &embs, &clean_ms, &remap, &dense)
+    build_speaker_profiles(
+      utterances,
+      &raw_present,
+      &raw_speech_ms,
+      &embs,
+      &clean_ms,
+      &sampled_spans,
+      &remap,
+      &dense,
+    )
   } else {
     Vec::new()
   };
@@ -1512,18 +1567,33 @@ mod tests {
       Utterance { speaker: Some(1), start_ms: 5000, end_ms: 5500, ..Default::default() },
     ];
     let raw_present = [true, true, true];
+    let raw_speech_ms = [3000, 2000, 500];
     let raw_embs = [Some(vec![1.0, 0.0, 0.0]), Some(vec![0.6, 0.8, 0.0]), None];
     let raw_clean_ms = [3000, 1000, 0];
+    let raw_spans = [vec![(0, 3000)], vec![(3000, 4000)], Vec::new()];
     let remap = [0u32, 0, 2];
     let dense = HashMap::from([(0u32, 0u32), (2u32, 1u32)]);
-    let profiles =
-      build_speaker_profiles(&utterances, &raw_present, &raw_embs, &raw_clean_ms, &remap, &dense);
+    let profiles = build_speaker_profiles(
+      &utterances,
+      &raw_present,
+      &raw_speech_ms,
+      &raw_embs,
+      &raw_clean_ms,
+      &raw_spans,
+      &remap,
+      &dense,
+    );
     assert_eq!(profiles.len(), 2);
     assert_eq!(profiles[0].id, 0);
     assert_eq!(profiles[0].speech_ms, 5000);
     assert_eq!(profiles[0].clean_ms, 4000);
     assert_eq!(profiles[0].merged_from, 2);
     assert!((profiles[0].min_pair_cos.unwrap() - 0.6).abs() < 1e-6);
+    assert_eq!(profiles[0].members.len(), 2);
+    assert_eq!(profiles[0].members[0].spans, vec![(0, 3000)]);
+    assert_eq!(profiles[0].members[0].speech_ms, 3000);
+    assert_eq!(profiles[0].members[1].spans, vec![(3000, 4000)]);
+    assert_eq!(profiles[0].members[1].speech_ms, 2000);
     let e = profiles[0].embedding.as_ref().unwrap();
     // Weighted mean: 3000*[1,0,0] + 1000*[0.6,0.8,0] = [3.6, 0.8, 0], L2-normalized.
     let norm = (3.6f32 * 3.6 + 0.8 * 0.8).sqrt();
