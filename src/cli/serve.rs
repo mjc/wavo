@@ -534,6 +534,34 @@ struct StreamStart {
   used: Used,
 }
 
+/// Whether an upload streams window-by-window or buffers the full PCM before transcribing.
+enum UploadMode {
+  Stream(StreamStart),
+  Buffer,
+}
+
+/// True when the fields seen before `file` require buffering the full PCM before transcribing.
+fn upload_needs_full_audio(
+  seen: &[(String, Vec<u8>)],
+  vad_default: bool,
+  cluster_default: bool,
+) -> Res<bool> {
+  let field = |name| form_field(seen, name);
+  let segment_ms = parse_window(field("window_ms")?.as_deref(), field("segment")?.as_deref())?;
+  if matches!(segment_ms, Some(0 | u32::MAX)) {
+    return Ok(true);
+  }
+  if parse_bool("vad", field("vad")?.as_deref())?.unwrap_or(vad_default) {
+    return Ok(true);
+  }
+  if parse_channel(field("channel")?.as_deref())? != audio::ChannelMode::Mix {
+    return Ok(true);
+  }
+  // `response_format=diarized_json` or `diarize=true` may arrive after `file`, and speaker
+  // clustering needs the full PCM after transcription, so buffer whenever enabled.
+  Ok(cluster_default)
+}
+
 pub fn serve(args: &[&str]) -> Result<()> {
   wavo::cli_user_initiated_qos();
   let (mut host, mut port, mut key, mut download) = ("127.0.0.1", 8000, None, Download::Ask);
@@ -1028,7 +1056,7 @@ impl Server {
           // Past two windows: hand `pending` off before appending `samples` so the staging
           // buffer stays within `limit` instead of doubling to 2x `limit`.
           match self.stream_start(seen) {
-            Ok(Some(start)) => {
+            Ok(UploadMode::Stream(start)) => {
               rolling_model = Some(start.model);
               let model = &rolling_model.as_ref().unwrap().model;
               let mut stream = match model._stream(&start.options) {
@@ -1049,7 +1077,7 @@ impl Server {
               rolling = Some(stream);
               used = Some(start.used);
             }
-            Ok(None) => {
+            Ok(UploadMode::Buffer) => {
               give_up = true;
               pending.extend_from_slice(samples);
             }
@@ -1728,31 +1756,19 @@ impl Server {
     )
   }
 
-  /// The model and options to transcribe the file as it streams with, from the fields sent
-  /// before it; `None` when this request needs the whole audio (a VAD, another channel, or
-  /// diarization by a model without native speakers).
-  fn stream_start(&self, seen: &[(String, Vec<u8>)]) -> Res<Option<StreamStart>> {
-    let field = |name| form_field(seen, name);
-    let segment_ms = parse_window(field("window_ms")?.as_deref(), field("segment")?.as_deref())?;
-    if matches!(segment_ms, Some(0 | u32::MAX)) {
-      return Ok(None);
-    }
-    let use_vad = parse_bool("vad", field("vad")?.as_deref())?.unwrap_or(self.vad_default);
-    if use_vad {
-      return Ok(None);
-    }
-    if parse_channel(field("channel")?.as_deref())? != audio::ChannelMode::Mix {
-      return Ok(None);
+  /// Whether an upload can stream through window-by-window, or must buffer the full PCM before
+  /// transcribing (VAD, non-`Mix` channel, single-window, speaker clustering, or diarization by a
+  /// model without native speakers).
+  fn stream_start(&self, seen: &[(String, Vec<u8>)]) -> Res<UploadMode> {
+    if upload_needs_full_audio(seen, self.vad_default, self.cluster_default)? {
+      return Ok(UploadMode::Buffer);
     }
 
+    let field = |name| form_field(seen, name);
+    let segment_ms = parse_window(field("window_ms")?.as_deref(), field("segment")?.as_deref())?;
     let format = field("response_format")?.filter(|f| !f.is_empty()).unwrap_or("json".into());
     let diarize = parse_bool("diarize", field("diarize")?.as_deref())?.unwrap_or(false)
       || format == "diarized_json";
-    // `response_format=diarized_json` or `diarize=true` may arrive after `file`, and clustering
-    // needs the full PCM after transcription, so never start streaming when enabled.
-    if self.cluster_default {
-      return Ok(None);
-    }
 
     let mut options = wavo::Options::default();
     options.language = field("language")?.filter(|l| !l.is_empty());
@@ -1771,7 +1787,7 @@ impl Server {
     let name = field("model")?.unwrap_or_default();
     let model = self.select(&name, options.language.as_deref(), diarize)?;
     if diarize && !model.model.has_speakers() {
-      return Ok(None);
+      return Ok(UploadMode::Buffer);
     }
 
     let used = Used {
@@ -1783,7 +1799,7 @@ impl Server {
       diarize,
     };
     let options = stream_options(&model, &options, segment_ms);
-    Ok(Some(StreamStart { model, options, used }))
+    Ok(UploadMode::Stream(StreamStart { model, options, used }))
   }
 
   /// Loads `m`, using a CLI-given slot when present, else the on-demand cache. 404 when not
@@ -2914,6 +2930,24 @@ mod tests {
     assert_eq!(wanted("whisper-tin"), None, "no typo suggestions");
     assert_eq!(wanted("gigaam-vad"), None, "not a speech-to-text model");
     assert_eq!(wanted("index-translate-2b"), None, "not a speech-to-text model");
+  }
+
+  #[test]
+  fn upload_needs_full_audio_buffers_when_required() {
+    let fields = |pairs: &[(&str, &str)]| -> Vec<(String, Vec<u8>)> {
+      pairs.iter().map(|&(k, v)| (k.to_string(), v.as_bytes().to_vec())).collect()
+    };
+    assert!(!upload_needs_full_audio(&fields(&[]), false, false).unwrap());
+    // When `--cluster-speakers` is on, even empty pre-file fields must buffer because
+    // `response_format=diarized_json` or `diarize=true` may arrive after `file`.
+    assert!(upload_needs_full_audio(&fields(&[]), false, true).unwrap());
+    assert!(
+      upload_needs_full_audio(&fields(&[("model", "moss-transcribe")]), false, true).unwrap()
+    );
+    assert!(upload_needs_full_audio(&fields(&[]), true, false).unwrap());
+    assert!(!upload_needs_full_audio(&fields(&[("vad", "false")]), true, false).unwrap());
+    assert!(upload_needs_full_audio(&fields(&[("window_ms", "0")]), false, false).unwrap());
+    assert!(upload_needs_full_audio(&fields(&[("channel", "center")]), false, false).unwrap());
   }
 
   /// Effective trailing form fields are fine when they match what the stream started with

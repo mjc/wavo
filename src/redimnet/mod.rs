@@ -23,8 +23,10 @@ const HEAD_OUT: usize = 224;
 const EMB_DIM: usize = 192;
 const CX_KERNELS: [usize; 4] = [7, 19, 31, 59];
 const TIME_STRIDE: usize = 4;
-/// Minimum clean non-overlapping speech needed to embed one speaker cluster (0.4 s at 16 kHz).
-const MIN_EMBED_SAMPLES: usize = 6_400;
+/// Minimum clean non-overlapping speech needed to embed one speaker cluster (1.0 s at 16 kHz).
+/// Shorter clips (`<1 s`, e.g. single words like "Hey.") produce noisy voiceprints that merge
+/// unrelated speakers.
+const MIN_EMBED_SAMPLES: usize = 16_000;
 /// Maximum concatenated representative audio embedded per speaker cluster (6 s at 16 kHz).
 const MAX_EMBED_SAMPLES: usize = 96_000;
 /// Maximum longest non-overlapping spans concatenated per speaker cluster.
