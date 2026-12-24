@@ -1748,7 +1748,9 @@ impl Server {
     let format = field("response_format")?.filter(|f| !f.is_empty()).unwrap_or("json".into());
     let diarize = parse_bool("diarize", field("diarize")?.as_deref())?.unwrap_or(false)
       || format == "diarized_json";
-    if diarize && self.cluster_default {
+    // `response_format=diarized_json` or `diarize=true` may arrive after `file`, and clustering
+    // needs the full PCM after transcription, so never start streaming when enabled.
+    if self.cluster_default {
       return Ok(None);
     }
 
