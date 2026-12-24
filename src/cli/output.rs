@@ -186,8 +186,8 @@ pub fn diarized_json_with_profiles(
   diarized_json_task_with_profiles(text, utterances, events, audio_ms, "transcribe", profiles)
 }
 
-/// Like [`diarized_json_task`], optionally including a `"speakers"` array with per-speaker
-/// voiceprint profiles matching `segments[*].speaker`.
+/// Both tasks use the same speaker embedder. Include its catalog pin once per response,
+/// alongside the profiles keyed by `segments[*].speaker`.
 pub fn diarized_json_task_with_profiles(
   text: &str,
   utterances: &[Utterance],
@@ -228,7 +228,14 @@ pub fn diarized_json_task_with_profiles(
     out += "\n]";
   }
   if let Some(profiles) = profiles {
-    out += ", \"speakers\": [";
+    let model = wavo::hub::lookup(crate::CLUSTERER).expect("the clusterer is a catalog model");
+    write!(
+      out,
+      ", \"embedding_model\": {}, \"embedding_revision\": {}, \"speakers\": [",
+      quote(model.name),
+      quote(model.revision())
+    )
+    .unwrap();
     for (i, p) in profiles.iter().enumerate() {
       let sep = if i == 0 { "" } else { "," };
       let id = speaker_tag(Some(p.id));
@@ -353,6 +360,13 @@ mod tests {
     assert!(diarized_json(&t.text, &none, &[], 6000).contains("\"speaker\": \"S1\""));
     assert!(diarized_json("", &[], &[], 40).ends_with("\"segments\": []}"));
 
+    let model = wavo::hub::lookup(crate::CLUSTERER).unwrap();
+    let empty = diarized_json_task_with_profiles("", &[], &[], 40, "translate", Some(&[]));
+    let empty: serde_json::Value = serde_json::from_str(&empty).unwrap();
+    assert_eq!(empty["embedding_model"], model.name);
+    assert_eq!(empty["embedding_revision"], model.revision());
+    assert!(empty["speakers"].as_array().unwrap().is_empty());
+
     // Inline speaker profiles keep exact S<N> IDs and handle null embeddings/min_pair_cos.
     let mut p0 = wavo::SpeakerProfile::default();
     p0.id = 0;
@@ -366,6 +380,9 @@ mod tests {
     p1.speech_ms = 500;
     p1.merged_from = 1;
     let with_sp = diarized_json_with_profiles(&t.text, &u, &[], 6000, Some(&[p0, p1]));
+    let parsed: serde_json::Value = serde_json::from_str(&with_sp).unwrap();
+    assert_eq!(parsed["embedding_model"], model.name);
+    assert_eq!(parsed["embedding_revision"], model.revision());
     assert!(
       with_sp.ends_with(
         "\"speakers\": [\

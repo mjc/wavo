@@ -1023,6 +1023,7 @@ impl Server {
     // What streaming the file decided while the upload arrived.
     let mut buffered: Option<Vec<f32>> = None;
     let mut rolled: Option<Rolled> = None;
+    let mut embeddings_before_file = false;
     let mut failure: Option<Fail> = None;
 
     let found = http::multipart_stream_with(
@@ -1033,6 +1034,7 @@ impl Server {
       "file",
       &mut fields,
       |filename, reader, seen| {
+        embeddings_before_file = seen.iter().any(|(name, _)| name == "include_embeddings");
         let ext = extension(filename);
         if channel != audio::ChannelMode::Mix {
           // Channel selection needs the whole interleaved track.
@@ -1157,11 +1159,13 @@ impl Server {
       return Err(fail(400, "include_embeddings requires response_format=diarized_json"));
     }
 
+    // Enforce the same field order for short buffered clips and long streamed recordings.
+    if include_embeddings && !embeddings_before_file {
+      return Err(fail(400, "include_embeddings must be sent before file"));
+    }
+
     // The audio streamed through: only the fields after the file still wait to be applied.
     if let Some(rolled) = rolled {
-      if include_embeddings {
-        return Err(fail(400, "include_embeddings must be sent before file"));
-      }
       let speakers = rolled.model.model.has_speakers();
       let takes_language = rolled.model.model.takes_language();
       let langs = rolled.model.model.languages();
@@ -2359,11 +2363,6 @@ fn parse_window(window_ms: Option<&str>, segment: Option<&str>) -> Res<Option<u3
   Ok(None)
 }
 
-/// Transcribes `pcm` with `m` into `format`, one of `FORMATS`; `diarized_json` (or `diarize`) by
-/// the speakers of `turns` (or native speakers on MOSS). Callers validate `o.language` with
-/// [`check_language`] first; for a model that detects among several languages itself (Parakeet v3
-/// and ultra), the hint is cleared before calling `split::transcribe` so VAD and hotword setup run
-/// only once.
 type Clustered<'a> = (Option<&'a [wavo::Turn]>, Option<Vec<wavo::SpeakerProfile>>);
 
 fn cluster_transcript<'a>(
@@ -2375,8 +2374,9 @@ fn cluster_transcript<'a>(
 ) -> Res<Clustered<'a>> {
   let Some(c) = clusterer else { return Ok((turns, None)) };
   let mut utterances = t.utterances(turns.unwrap_or_default());
-  if utterances.is_empty() {
-    return Ok((turns, want_profiles.then(Vec::new)));
+  // MOSS can attribute an event to a speaker even when the recording has no dialogue.
+  if utterances.is_empty() && !want_profiles {
+    return Ok((turns, None));
   }
   let t0 = Instant::now();
   let ((before, after), profiles) = if want_profiles {
@@ -2399,6 +2399,11 @@ fn cluster_transcript<'a>(
   Ok((None, profiles))
 }
 
+/// Transcribes `pcm` with `m` into `format`, one of `FORMATS`; `diarized_json` (or `diarize`) by
+/// the speakers of `turns` (or native speakers on MOSS). Callers validate `o.language` with
+/// [`check_language`] first; for a model that detects among several languages itself (Parakeet v3
+/// and ultra), the hint is cleared before calling `split::transcribe` so VAD and hotword setup run
+/// only once.
 #[allow(clippy::too_many_arguments)]
 fn reply(
   m: &Loaded,
@@ -2607,12 +2612,13 @@ fn reply_translate_transcript_with_profiles(
 ) -> Res<Reply> {
   let translator = load()?;
   let mut t_in = t.clone();
-  if t_in.utterances.is_empty() && diarize {
-    let mut utterances = t.utterances(turns.unwrap_or_default());
-    if !m.timed && !m.model.has_speakers() {
-      output::stretch(&mut utterances, ms);
+  if diarize {
+    if t_in.utterances.is_empty() {
+      t_in.utterances = t.utterances(turns.unwrap_or_default());
     }
-    t_in.utterances = utterances;
+    if !m.timed && !m.model.has_speakers() {
+      output::stretch(&mut t_in.utterances, ms);
+    }
   }
   let input_cues = if !t_in.utterances.is_empty() {
     Vec::new()
@@ -3064,6 +3070,23 @@ mod tests {
     assert_eq!(wanted("whisper-tin"), None, "no typo suggestions");
     assert_eq!(wanted("gigaam-vad"), None, "not a speech-to-text model");
     assert_eq!(wanted("index-translate-2b"), None, "not a speech-to-text model");
+  }
+
+  #[test]
+  #[ignore = "requires the cached redimnet2-plus model"]
+  fn profiles_include_event_only_speakers() {
+    let embedder = load_cached(crate::CLUSTERER, crate::load_clusterer).unwrap();
+    let mut t = wavo::Transcript::default();
+    let mut event = wavo::AcousticEvent::default();
+    (event.speaker, event.label) = (Some(7), "laughter".into());
+    t.events.push(event);
+
+    let (_, profiles) = cluster_transcript(&mut t, &[], None, Some(&embedder), true).unwrap();
+    let profiles = profiles.unwrap();
+    assert_eq!(profiles.len(), 1);
+    assert_eq!(Some(profiles[0].id), t.events[0].speaker);
+    assert_eq!(profiles[0].speech_ms, 0);
+    assert!(profiles[0].embedding.is_none());
   }
 
   #[test]
