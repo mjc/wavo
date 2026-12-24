@@ -361,7 +361,17 @@ fn run_single_clip(clip: ClipJob) -> Res<Reply> {
 
 fn run_single_clip_ref(clip: &ClipJob) -> Res<Reply> {
   catch_unwind(AssertUnwindSafe(|| {
-    reply(&clip.model, &clip.pcm, &clip.options, None, &clip.format, clip.diarize, None, None)
+    reply(
+      &clip.model,
+      &clip.pcm,
+      &clip.options,
+      None,
+      &clip.format,
+      clip.diarize,
+      None,
+      None,
+      false,
+    )
   }))
   .unwrap_or_else(|_| Err(fail(500, "wavo panicked")))
 }
@@ -555,6 +565,9 @@ fn upload_needs_full_audio(
     return Ok(true);
   }
   if parse_channel(field("channel")?.as_deref())? != audio::ChannelMode::Mix {
+    return Ok(true);
+  }
+  if parse_bool("include_embeddings", field("include_embeddings")?.as_deref())?.unwrap_or(false) {
     return Ok(true);
   }
   // `response_format=diarized_json` or `diarize=true` may arrive after `file`, and speaker
@@ -1010,6 +1023,7 @@ impl Server {
     // What streaming the file decided while the upload arrived.
     let mut buffered: Option<Vec<f32>> = None;
     let mut rolled: Option<Rolled> = None;
+    let mut embeddings_before_file = false;
     let mut failure: Option<Fail> = None;
 
     let found = http::multipart_stream_with(
@@ -1020,6 +1034,7 @@ impl Server {
       "file",
       &mut fields,
       |filename, reader, seen| {
+        embeddings_before_file = seen.iter().any(|(name, _)| name == "include_embeddings");
         let ext = extension(filename);
         if channel != audio::ChannelMode::Mix {
           // Channel selection needs the whole interleaved track.
@@ -1138,6 +1153,16 @@ impl Server {
     }
     let diarize_flag = parse_bool("diarize", field("diarize")?.as_deref())?.unwrap_or(false);
     let diarize = diarize_flag || format == "diarized_json";
+    let include_embeddings =
+      parse_bool("include_embeddings", field("include_embeddings")?.as_deref())?.unwrap_or(false);
+    if include_embeddings && format != "diarized_json" {
+      return Err(fail(400, "include_embeddings requires response_format=diarized_json"));
+    }
+
+    // Enforce the same field order for short buffered clips and long streamed recordings.
+    if include_embeddings && !embeddings_before_file {
+      return Err(fail(400, "include_embeddings must be sent before file"));
+    }
 
     // The audio streamed through: only the fields after the file still wait to be applied.
     if let Some(rolled) = rolled {
@@ -1198,8 +1223,22 @@ impl Server {
       Some(s) => Some(s.diarize(&pcm).map_err(|e| fail(500, format!("diarizing: {e}")))?),
       None => None,
     };
-    let clusterer = if diarize && self.cluster_default { Some(self.clusterer()?) } else { None };
-    self.run_short(model, pcm, options, segment_ms, &format, diarize, turns, clusterer)
+    let clusterer = if diarize && (self.cluster_default || include_embeddings) {
+      Some(self.clusterer()?)
+    } else {
+      None
+    };
+    self.run_short(
+      model,
+      pcm,
+      options,
+      segment_ms,
+      &format,
+      diarize,
+      turns,
+      clusterer,
+      include_embeddings,
+    )
   }
 
   #[allow(clippy::too_many_arguments)]
@@ -1213,6 +1252,7 @@ impl Server {
     diarize: bool,
     turns: Option<Vec<wavo::Turn>>,
     clusterer: Option<Arc<wavo::SpeakerEmbedder>>,
+    include_embeddings: bool,
   ) -> Res<Reply> {
     let samples = pcm.len();
     let single_window =
@@ -1223,6 +1263,7 @@ impl Server {
       && options.vad.is_none()
       && turns.is_none()
       && clusterer.is_none()
+      && !include_embeddings
       && single_window
     {
       return self.batch.run_clip(ClipJob {
@@ -1244,6 +1285,7 @@ impl Server {
         diarize,
         turns.as_deref(),
         clusterer.as_deref(),
+        include_embeddings,
       )
     })
   }
@@ -1290,6 +1332,11 @@ impl Server {
     }
     let diarize = parse_bool("diarize", query("diarize").as_deref())?.unwrap_or(false)
       || format == "diarized_json";
+    let include_embeddings =
+      parse_bool("include_embeddings", query("include_embeddings").as_deref())?.unwrap_or(false);
+    if include_embeddings && format != "diarized_json" {
+      return Err(fail(400, "include_embeddings requires output=diarized_json"));
+    }
     let model_name = query("model").unwrap_or_default();
     let model = self.select(&model_name, query("language").as_deref(), diarize)?;
     // Fail before reading the upload when the translation model isn't there.
@@ -1319,6 +1366,7 @@ impl Server {
     // rolling window of audio.
     let streamable = channel == audio::ChannelMode::Mix
       && !use_vad
+      && !include_embeddings
       && (!diarize || (model.model.has_speakers() && !self.cluster_default))
       && !matches!(segment_ms, Some(0 | u32::MAX));
     if streamable {
@@ -1366,7 +1414,11 @@ impl Server {
       Some(s) => Some(s.diarize(&pcm).map_err(|e| fail(500, format!("diarizing: {e}")))?),
       None => None,
     };
-    let clusterer = if diarize && self.cluster_default { Some(self.clusterer()?) } else { None };
+    let clusterer = if diarize && (self.cluster_default || include_embeddings) {
+      Some(self.clusterer()?)
+    } else {
+      None
+    };
     match translate_to.as_deref() {
       Some(target) => reply_translate(
         &model,
@@ -1377,11 +1429,22 @@ impl Server {
         diarize,
         turns.as_deref(),
         clusterer.as_deref(),
+        include_embeddings,
         || self.translator(),
         target,
         &glossary,
       ),
-      None => self.run_short(model, pcm, options, segment_ms, format, diarize, turns, clusterer),
+      None => self.run_short(
+        model,
+        pcm,
+        options,
+        segment_ms,
+        format,
+        diarize,
+        turns,
+        clusterer,
+        include_embeddings,
+      ),
     }
   }
 
@@ -2300,35 +2363,47 @@ fn parse_window(window_ms: Option<&str>, segment: Option<&str>) -> Res<Option<u3
   Ok(None)
 }
 
-/// Transcribes `pcm` with `m` into `format`, one of `FORMATS`; `diarized_json` (or `diarize`) by
-/// the speakers of `turns` (or native speakers on MOSS). Callers validate `o.language` with
-/// [`check_language`] first; for a model that detects among several languages itself (Parakeet v3
-/// and ultra), the hint is cleared before calling `split::transcribe` so VAD and hotword setup run
-/// only once.
+type Clustered<'a> = (Option<&'a [wavo::Turn]>, Option<Vec<wavo::SpeakerProfile>>);
+
 fn cluster_transcript<'a>(
   t: &mut wavo::Transcript,
   pcm: &[f32],
   turns: Option<&'a [wavo::Turn]>,
   clusterer: Option<&wavo::SpeakerEmbedder>,
-) -> Res<Option<&'a [wavo::Turn]>> {
-  let Some(c) = clusterer else { return Ok(turns) };
+  want_profiles: bool,
+) -> Res<Clustered<'a>> {
+  let Some(c) = clusterer else { return Ok((turns, None)) };
   let mut utterances = t.utterances(turns.unwrap_or_default());
-  if utterances.is_empty() {
-    return Ok(turns);
+  // MOSS can attribute an event to a speaker even when the recording has no dialogue.
+  if utterances.is_empty() && !want_profiles {
+    return Ok((turns, None));
   }
   let t0 = Instant::now();
-  let (before, after) = c
-    .relink_slice(pcm, &mut utterances, &mut t.events)
-    .map_err(|e| fail(500, format!("clustering speakers: {e}")))?;
+  let ((before, after), profiles) = if want_profiles {
+    let (counts, p) = c
+      .relink_profiles(pcm, &mut utterances, &mut t.events)
+      .map_err(|e| fail(500, format!("clustering speakers: {e}")))?;
+    (counts, Some(p))
+  } else {
+    let counts = c
+      .relink_slice(pcm, &mut utterances, &mut t.events)
+      .map_err(|e| fail(500, format!("clustering speakers: {e}")))?;
+    (counts, None)
+  };
   eprintln!(
     "cluster {before} -> {after} speakers ({:.1} s of audio, {} ms)",
     pcm.len() as f64 / 16_000.0,
     t0.elapsed().as_millis()
   );
   t.utterances = utterances;
-  Ok(None)
+  Ok((None, profiles))
 }
 
+/// Transcribes `pcm` with `m` into `format`, one of `FORMATS`; `diarized_json` (or `diarize`) by
+/// the speakers of `turns` (or native speakers on MOSS). Callers validate `o.language` with
+/// [`check_language`] first; for a model that detects among several languages itself (Parakeet v3
+/// and ultra), the hint is cleared before calling `split::transcribe` so VAD and hotword setup run
+/// only once.
 #[allow(clippy::too_many_arguments)]
 fn reply(
   m: &Loaded,
@@ -2339,10 +2414,21 @@ fn reply(
   diarize: bool,
   turns: Option<&[wavo::Turn]>,
   clusterer: Option<&wavo::SpeakerEmbedder>,
+  include_embeddings: bool,
 ) -> Res<Reply> {
   let (mut t, starts) = transcribe_pcm(m, pcm, o, segment_ms)?;
-  let turns = cluster_transcript(&mut t, pcm, turns, clusterer)?;
-  Ok(reply_transcript(m, &t, &starts, (pcm.len() / 16) as u32, format, diarize, turns, o))
+  let (turns, profiles) = cluster_transcript(&mut t, pcm, turns, clusterer, include_embeddings)?;
+  Ok(reply_transcript_with_profiles(
+    m,
+    &t,
+    &starts,
+    (pcm.len() / 16) as u32,
+    format,
+    diarize,
+    turns,
+    o,
+    profiles.as_deref(),
+  ))
 }
 
 /// `pcm` through [`split::transcribe`], with `segment_ms` as the piece length.
@@ -2381,6 +2467,21 @@ fn reply_transcript(
   turns: Option<&[wavo::Turn]>,
   o: &wavo::Options,
 ) -> Reply {
+  reply_transcript_with_profiles(m, t, starts, ms, format, diarize, turns, o, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reply_transcript_with_profiles(
+  m: &Loaded,
+  t: &wavo::Transcript,
+  starts: &[usize],
+  ms: u32,
+  format: &str,
+  diarize: bool,
+  turns: Option<&[wavo::Turn]>,
+  o: &wavo::Options,
+  profiles: Option<&[wavo::SpeakerProfile]>,
+) -> Reply {
   let speaker_utterances = || {
     let mut utterances = t.utterances(turns.unwrap_or_default());
     if !m.timed && !m.model.has_speakers() {
@@ -2418,7 +2519,10 @@ fn reply_transcript(
     "vtt" => ("text/vtt; charset=utf-8", subtitles::vtt(&cues())),
     "diarized_json" => {
       let utterances = speaker_utterances();
-      (JSON, output::diarized_json(&t.text, &utterances, &t.events, ms) + "\n")
+      (
+        JSON,
+        output::diarized_json_with_profiles(&t.text, &utterances, &t.events, ms, profiles) + "\n",
+      )
     }
     _ => {
       // The language the model wrote in, else the one asked for (Parakeet v3 doesn't say).
@@ -2440,6 +2544,7 @@ fn reply_translate(
   diarize: bool,
   turns: Option<&[wavo::Turn]>,
   clusterer: Option<&wavo::SpeakerEmbedder>,
+  include_embeddings: bool,
   load: impl FnOnce() -> Res<Arc<wavo::Translator>>,
   target: &str,
   glossary: &[(String, String)],
@@ -2447,12 +2552,24 @@ fn reply_translate(
   let t_asr = Instant::now();
   let (mut t, starts) = transcribe_pcm(m, &pcm, o, segment_ms)?;
   let asr_ms = t_asr.elapsed().as_millis();
-  let turns = cluster_transcript(&mut t, &pcm, turns, clusterer)?;
+  let (turns, profiles) = cluster_transcript(&mut t, &pcm, turns, clusterer, include_embeddings)?;
   let ms = (pcm.len() / 16) as u32;
   // The audio is no longer needed: free it before the translation model loads.
   drop(pcm);
-  reply_translate_transcript(
-    m, t, &starts, ms, format, diarize, turns, o, load, target, glossary, asr_ms,
+  reply_translate_transcript_with_profiles(
+    m,
+    t,
+    &starts,
+    ms,
+    format,
+    diarize,
+    turns,
+    o,
+    load,
+    target,
+    glossary,
+    asr_ms,
+    profiles.as_deref(),
   )
 }
 
@@ -2472,14 +2589,36 @@ fn reply_translate_transcript(
   glossary: &[(String, String)],
   asr_ms: u128,
 ) -> Res<Reply> {
+  reply_translate_transcript_with_profiles(
+    m, t, starts, ms, format, diarize, turns, o, load, target, glossary, asr_ms, None,
+  )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reply_translate_transcript_with_profiles(
+  m: &Loaded,
+  t: wavo::Transcript,
+  starts: &[usize],
+  ms: u32,
+  format: &str,
+  diarize: bool,
+  turns: Option<&[wavo::Turn]>,
+  o: &wavo::Options,
+  load: impl FnOnce() -> Res<Arc<wavo::Translator>>,
+  target: &str,
+  glossary: &[(String, String)],
+  asr_ms: u128,
+  profiles: Option<&[wavo::SpeakerProfile]>,
+) -> Res<Reply> {
   let translator = load()?;
   let mut t_in = t.clone();
-  if t_in.utterances.is_empty() && diarize {
-    let mut utterances = t.utterances(turns.unwrap_or_default());
-    if !m.timed && !m.model.has_speakers() {
-      output::stretch(&mut utterances, ms);
+  if diarize {
+    if t_in.utterances.is_empty() {
+      t_in.utterances = t.utterances(turns.unwrap_or_default());
     }
-    t_in.utterances = utterances;
+    if !m.timed && !m.model.has_speakers() {
+      output::stretch(&mut t_in.utterances, ms);
+    }
   }
   let input_cues = if !t_in.utterances.is_empty() {
     Vec::new()
@@ -2506,12 +2645,13 @@ fn reply_translate_transcript(
     "vtt" => ("text/vtt; charset=utf-8", subtitles::vtt(&translated.cues)),
     "diarized_json" => (
       JSON,
-      output::diarized_json_task(
+      output::diarized_json_task_with_profiles(
         &translated.text,
         &translated.utterances,
         &t.events,
         ms,
         "translate",
+        profiles,
       ) + "\n",
     ),
     _ => {
@@ -2933,6 +3073,23 @@ mod tests {
   }
 
   #[test]
+  #[ignore = "requires the cached redimnet2-plus model"]
+  fn profiles_include_event_only_speakers() {
+    let embedder = load_cached(crate::CLUSTERER, crate::load_clusterer).unwrap();
+    let mut t = wavo::Transcript::default();
+    let mut event = wavo::AcousticEvent::default();
+    (event.speaker, event.label) = (Some(7), "laughter".into());
+    t.events.push(event);
+
+    let (_, profiles) = cluster_transcript(&mut t, &[], None, Some(&embedder), true).unwrap();
+    let profiles = profiles.unwrap();
+    assert_eq!(profiles.len(), 1);
+    assert_eq!(Some(profiles[0].id), t.events[0].speaker);
+    assert_eq!(profiles[0].speech_ms, 0);
+    assert!(profiles[0].embedding.is_none());
+  }
+
+  #[test]
   fn upload_needs_full_audio_buffers_when_required() {
     let fields = |pairs: &[(&str, &str)]| -> Vec<(String, Vec<u8>)> {
       pairs.iter().map(|&(k, v)| (k.to_string(), v.as_bytes().to_vec())).collect()
@@ -2948,6 +3105,12 @@ mod tests {
     assert!(!upload_needs_full_audio(&fields(&[("vad", "false")]), true, false).unwrap());
     assert!(upload_needs_full_audio(&fields(&[("window_ms", "0")]), false, false).unwrap());
     assert!(upload_needs_full_audio(&fields(&[("channel", "center")]), false, false).unwrap());
+    assert!(
+      upload_needs_full_audio(&fields(&[("include_embeddings", "true")]), false, false).unwrap()
+    );
+    assert!(
+      !upload_needs_full_audio(&fields(&[("include_embeddings", "false")]), false, false).unwrap()
+    );
   }
 
   /// Effective trailing form fields are fine when they match what the stream started with

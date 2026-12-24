@@ -215,7 +215,14 @@ GET /status answer as whisper-asr-webservice does, for Bazarr's subtitles, with
 --hotwords, --clean and --vad by default; POST /asr also accepts
 task=translate (target in to=en, keeping language= as the ASR hint),
 output=verbose_json|diarized_json and query params model, {field}, clean, vad,
-diarize, glossary, window_ms and segment.";
+diarize, glossary, window_ms and segment.
+
+For diarized_json, set include_embeddings=true before file on
+/v1/audio/transcriptions or in the /asr query. This clusters speakers with
+redimnet2-plus (must be downloaded) and returns embedding_model,
+embedding_revision (the pinned model commit) and speakers. Each profile
+uses the segment speaker ID. Its embedding is null without enough clean
+speech. Compare vectors only when the model and revision match.";
 
 const PULL_HELP: &str = "\
 Usage: wavo pull MODEL...

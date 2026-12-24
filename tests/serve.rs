@@ -617,6 +617,15 @@ fn http_request_options() {
   assert_eq!(status("/v1/audio/transcriptions", &[&file, "vad=maybe"]), "400");
   assert_eq!(status("/v1/audio/transcriptions", &[&file, "segment=abc"]), "400");
 
+  // Even a short upload that fits in the buffer must declare embeddings before the file.
+  assert_eq!(
+    status(
+      "/v1/audio/transcriptions",
+      &["response_format=diarized_json", &file, "include_embeddings=true"]
+    ),
+    "400"
+  );
+
   // `diarize=true` with `response_format=text` and `json` returns speaker-attributed output.
   let by_spk = post(
     "/v1/audio/transcriptions",
@@ -632,5 +641,8 @@ fn http_request_options() {
     "/asr?model=whisper-tiny&language=en&output=diarized_json&vad=false&window_ms=0",
     &[&audio_file],
   );
-  assert!(asr_diar.contains("\"speaker\": \"A\""), "{asr_diar}");
+  assert!(asr_diar.contains("\"speaker\": \"S1\""), "{asr_diar}");
+  assert!(!asr_diar.contains("\"embedding_model\""));
+  assert!(!asr_diar.contains("\"embedding_revision\""));
+  assert!(!asr_diar.contains("\"speakers\""));
 }

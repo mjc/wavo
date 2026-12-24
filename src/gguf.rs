@@ -1084,7 +1084,7 @@ impl Gguf {
   }
 
   /// The header alone, its tensors read as zeros: `Model::load`'s checks without the data.
-  #[cfg(feature = "hub")]
+  #[cfg(any(feature = "hub", test))]
   pub fn without_data(mut self) -> Self {
     self.file = None;
     self.head.truncate(self.data);

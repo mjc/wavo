@@ -164,22 +164,37 @@ fn speaker_tag(speaker: Option<u32>) -> String {
 /// OpenAI's `diarized_json`: the text, and the utterances as segments with times in seconds and
 /// speakers as `S1`, `S2`, … (`S1` for the first to talk and when there were no turns), plus
 /// non-speech `events` when present.
+#[cfg(test)]
 pub fn diarized_json(
   text: &str,
   utterances: &[Utterance],
   events: &[AcousticEvent],
   audio_ms: u32,
 ) -> String {
-  diarized_json_task(text, utterances, events, audio_ms, "transcribe")
+  diarized_json_task_with_profiles(text, utterances, events, audio_ms, "transcribe", None)
 }
 
-/// Like [`diarized_json`], with an explicit `"task"` field (`"transcribe"` or `"translate"`).
-pub fn diarized_json_task(
+/// Like [`diarized_json`], optionally including a `"speakers"` array with per-speaker voiceprint
+/// profiles matching `segments[*].speaker`.
+pub fn diarized_json_with_profiles(
+  text: &str,
+  utterances: &[Utterance],
+  events: &[AcousticEvent],
+  audio_ms: u32,
+  profiles: Option<&[wavo::SpeakerProfile]>,
+) -> String {
+  diarized_json_task_with_profiles(text, utterances, events, audio_ms, "transcribe", profiles)
+}
+
+/// Both tasks use the same speaker embedder. Include its catalog pin once per response,
+/// alongside the profiles keyed by `segments[*].speaker`.
+pub fn diarized_json_task_with_profiles(
   text: &str,
   utterances: &[Utterance],
   events: &[AcousticEvent],
   audio_ms: u32,
   task: &str,
+  profiles: Option<&[wavo::SpeakerProfile]>,
 ) -> String {
   let (task, duration, text) = (quote(task), secs(audio_ms), quote(text));
   let mut out =
@@ -211,6 +226,39 @@ pub fn diarized_json_task(
       .unwrap();
     }
     out += "\n]";
+  }
+  if let Some(profiles) = profiles {
+    let model = wavo::hub::lookup(crate::CLUSTERER).expect("the clusterer is a catalog model");
+    write!(
+      out,
+      ", \"embedding_model\": {}, \"embedding_revision\": {}, \"speakers\": [",
+      quote(model.name),
+      quote(model.revision())
+    )
+    .unwrap();
+    for (i, p) in profiles.iter().enumerate() {
+      let sep = if i == 0 { "" } else { "," };
+      let id = speaker_tag(Some(p.id));
+      let min_cos = match p.min_pair_cos {
+        Some(c) if c.is_finite() => format!("{c:.4}"),
+        _ => "null".into(),
+      };
+      let emb = match p.embedding.as_deref() {
+        Some(v) if v.iter().all(|x| x.is_finite()) => {
+          let nums: Vec<String> = v.iter().map(|x| format!("{x:.6}")).collect();
+          format!("[{}]", nums.join(", "))
+        }
+        _ => "null".into(),
+      };
+      write!(
+        out,
+        "{sep}\n  {{\"id\": \"{id}\", \"speech_ms\": {}, \"clean_ms\": {}, \"merged_from\": {}, \
+         \"min_pair_cos\": {min_cos}, \"embedding\": {emb}}}",
+        p.speech_ms, p.clean_ms, p.merged_from
+      )
+      .unwrap();
+    }
+    out += if profiles.is_empty() { "]" } else { "\n]" };
   }
 
   out + "}"
@@ -311,6 +359,40 @@ mod tests {
     );
     assert!(diarized_json(&t.text, &none, &[], 6000).contains("\"speaker\": \"S1\""));
     assert!(diarized_json("", &[], &[], 40).ends_with("\"segments\": []}"));
+
+    let model = wavo::hub::lookup(crate::CLUSTERER).unwrap();
+    let empty = diarized_json_task_with_profiles("", &[], &[], 40, "translate", Some(&[]));
+    let empty: serde_json::Value = serde_json::from_str(&empty).unwrap();
+    assert_eq!(empty["embedding_model"], model.name);
+    assert_eq!(empty["embedding_revision"], model.revision());
+    assert!(empty["speakers"].as_array().unwrap().is_empty());
+
+    // Inline speaker profiles keep exact S<N> IDs and handle null embeddings/min_pair_cos.
+    let mut p0 = wavo::SpeakerProfile::default();
+    p0.id = 0;
+    p0.speech_ms = 3000;
+    p0.clean_ms = 2500;
+    p0.merged_from = 2;
+    p0.min_pair_cos = Some(0.665);
+    p0.embedding = Some(vec![0.6, 0.8]);
+    let mut p1 = wavo::SpeakerProfile::default();
+    p1.id = 1;
+    p1.speech_ms = 500;
+    p1.merged_from = 1;
+    let with_sp = diarized_json_with_profiles(&t.text, &u, &[], 6000, Some(&[p0, p1]));
+    let parsed: serde_json::Value = serde_json::from_str(&with_sp).unwrap();
+    assert_eq!(parsed["embedding_model"], model.name);
+    assert_eq!(parsed["embedding_revision"], model.revision());
+    assert!(
+      with_sp.ends_with(
+        "\"speakers\": [\
+         \n  {\"id\": \"S1\", \"speech_ms\": 3000, \"clean_ms\": 2500, \"merged_from\": 2, \
+         \"min_pair_cos\": 0.6650, \"embedding\": [0.600000, 0.800000]},\
+         \n  {\"id\": \"S2\", \"speech_ms\": 500, \"clean_ms\": 0, \"merged_from\": 1, \
+         \"min_pair_cos\": null, \"embedding\": null}\n]}"
+      ),
+      "{with_sp}"
+    );
 
     // Acoustic events and speakers past 26 keep the same S<N> format.
     let mut ev = AcousticEvent::default();

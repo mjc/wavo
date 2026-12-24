@@ -34,6 +34,26 @@ const MAX_EMBED_SPANS: usize = 3;
 /// Default average-linkage cosine threshold for merging ReDimNet2+ speaker embeddings.
 const DEFAULT_CLUSTER_COS: f64 = 0.40;
 
+/// Voiceprint summary for one canonical speaker returned by [`SpeakerEmbedder::relink_profiles`].
+#[non_exhaustive]
+#[derive(Debug, Clone, Default)]
+pub struct SpeakerProfile {
+  /// Canonical 0-based speaker index matching [`Utterance::speaker`].
+  pub id: u32,
+  /// Total utterance duration attributed to this speaker, in milliseconds.
+  pub speech_ms: u64,
+  /// Total clean non-overlapping speech sampled for embedding across merged raw IDs, in ms.
+  pub clean_ms: u64,
+  /// Number of raw speaker IDs merged into this canonical speaker.
+  pub merged_from: usize,
+  /// Minimum pairwise cosine similarity among embedded raw IDs merged into this speaker, or
+  /// `None` when fewer than two raw IDs had embeddings.
+  pub min_pair_cos: Option<f64>,
+  /// L2-normalized 192-d embedding (duration-weighted mean of merged raw ID embeddings), or
+  /// `None` when no raw ID had at least 1.0 s of clean non-overlapping speech.
+  pub embedding: Option<Vec<f32>>,
+}
+
 /// A loaded `ReDimNet2+` speaker-embedding model (`redimnet2-plus-F32.gguf`), run on the CPU to
 /// extract 192-dimensional L2-normalized voiceprints and collapse matching speaker IDs across
 /// scenes.
@@ -488,7 +508,25 @@ impl SpeakerEmbedder {
     utterances: &mut [Utterance],
     events: &mut [AcousticEvent],
   ) -> Result<(usize, usize)> {
-    relink_speakers(self, pcm, utterances, events, DEFAULT_CLUSTER_COS)
+    let (counts, _) = relink_speakers(self, pcm, utterances, events, DEFAULT_CLUSTER_COS, false)?;
+    Ok(counts)
+  }
+
+  /// Like [`Self::relink_slice`], also returning per-speaker [`SpeakerProfile`] summaries
+  /// (duration-weighted L2-normalized embeddings, clean speech sampled, merge count, and minimum
+  /// pairwise cosine among merged raw IDs). Unlike [`Self::relink_slice`], a single-speaker input
+  /// is still embedded when it has at least 1.0 s of clean speech.
+  ///
+  /// # Errors
+  ///
+  /// Returns an error if embedding a representative speech span fails.
+  pub fn relink_profiles(
+    &self,
+    pcm: &[f32],
+    utterances: &mut [Utterance],
+    events: &mut [AcousticEvent],
+  ) -> Result<((usize, usize), Vec<SpeakerProfile>)> {
+    relink_speakers(self, pcm, utterances, events, DEFAULT_CLUSTER_COS, true)
   }
 
   /// Computes `[t][72]` mean-normalized log-mel spectrogram using the GGUF's bundled `mel.dft`
@@ -1131,29 +1169,101 @@ pub(crate) fn cluster_embeddings(embeddings: &[Option<Vec<f32>>], min_cos: f64) 
   out
 }
 
+/// Combines raw speaker embeddings into canonical [`SpeakerProfile`] entries matching the
+/// compacted speaker IDs in `utterances`.
+fn build_speaker_profiles(
+  utterances: &[Utterance],
+  raw_present: &[bool],
+  raw_embs: &[Option<Vec<f32>>],
+  raw_clean_ms: &[u64],
+  remap: &[u32],
+  dense: &HashMap<u32, u32>,
+) -> Vec<SpeakerProfile> {
+  let mut speech_by_id: HashMap<u32, u64> = HashMap::new();
+  for u in utterances {
+    if let Some(id) = u.speaker {
+      *speech_by_id.entry(id).or_default() += u.end_ms.saturating_sub(u.start_ms) as u64;
+    }
+  }
+  let mut groups: HashMap<u32, Vec<usize>> = HashMap::new();
+  for (raw, &present) in raw_present.iter().enumerate() {
+    if !present {
+      continue;
+    }
+    let target = remap.get(raw).copied().unwrap_or(raw as u32);
+    if let Some(&canon) = dense.get(&target) {
+      groups.entry(canon).or_default().push(raw);
+    }
+  }
+  let mut profiles: Vec<SpeakerProfile> = groups
+    .into_iter()
+    .map(|(id, raws)| {
+      let speech_ms = speech_by_id.get(&id).copied().unwrap_or(0);
+      let merged_from = raws.len();
+      let embedded: Vec<(&[f32], u64)> = raws
+        .iter()
+        .filter_map(|&r| raw_embs.get(r)?.as_deref().map(|e| (e, raw_clean_ms[r])))
+        .collect();
+      let clean_ms: u64 = embedded.iter().map(|&(_, ms)| ms).sum();
+      let min_pair_cos = if embedded.len() >= 2 {
+        let mut min_c = f64::INFINITY;
+        for i in 0..embedded.len() {
+          for j in (i + 1)..embedded.len() {
+            min_c = min_c.min(cosine(embedded[i].0, embedded[j].0));
+          }
+        }
+        Some(min_c)
+      } else {
+        None
+      };
+      let embedding = if let Some(&(first, _)) = embedded.first() {
+        let mut sum = vec![0.0f64; first.len()];
+        for &(vec, ms) in &embedded {
+          let w = (ms.max(1)) as f64;
+          for (s, &v) in sum.iter_mut().zip(vec) {
+            *s += (v as f64) * w;
+          }
+        }
+        let mut avg: Vec<f32> = sum.into_iter().map(|v| v as f32).collect();
+        l2_normalize(&mut avg);
+        Some(avg)
+      } else {
+        None
+      };
+      SpeakerProfile { id, speech_ms, clean_ms, merged_from, min_pair_cos, embedding }
+    })
+    .collect();
+  profiles.sort_by_key(|p| p.id);
+  profiles
+}
+
 /// Extracts representative clean non-overlapping audio for each speaker ID in `utterances`,
 /// embeds each speaker with `embedder`, merges matching voices by average-linkage cosine
 /// clustering at `min_cos`, and compacts speaker IDs in order of first appearance. Returns
-/// `(before, after)` distinct speaker counts.
+/// `(before, after)` distinct speaker counts, plus canonical [`SpeakerProfile`]s when
+/// `want_profiles` is true.
 fn relink_speakers(
   embedder: &SpeakerEmbedder,
   pcm: &[f32],
   utterances: &mut [Utterance],
   events: &mut [AcousticEvent],
   min_cos: f64,
-) -> Result<(usize, usize)> {
+  want_profiles: bool,
+) -> Result<((usize, usize), Vec<SpeakerProfile>)> {
   let max_id = utterances
     .iter()
     .filter_map(|u| u.speaker)
     .chain(events.iter().filter_map(|e| e.speaker))
     .max();
   let Some(max_id) = max_id else {
-    return Ok((0, 0));
+    return Ok(((0, 0), Vec::new()));
   };
   let n = max_id as usize + 1;
   let mut spans: Vec<Vec<(u32, u32)>> = vec![Vec::new(); n];
+  let mut raw_present = vec![false; n];
   for (i, u) in utterances.iter().enumerate() {
     let Some(s) = u.speaker else { continue };
+    raw_present[s as usize] = true;
     if u.end_ms <= u.start_ms {
       continue;
     }
@@ -1164,14 +1274,20 @@ fn relink_speakers(
       spans[s as usize].push((u.start_ms, u.end_ms));
     }
   }
+  for e in events.iter() {
+    if let Some(s) = e.speaker {
+      raw_present[s as usize] = true;
+    }
+  }
 
   let before =
     utterances.iter().filter_map(|u| u.speaker).collect::<std::collections::HashSet<_>>().len();
-  if before <= 1 {
-    return Ok((before, before));
+  if before <= 1 && !want_profiles {
+    return Ok(((before, before), Vec::new()));
   }
 
   let mut embs: Vec<Option<Vec<f32>>> = Vec::with_capacity(n);
+  let mut clean_ms: Vec<u64> = Vec::with_capacity(n);
   let mut clip = Vec::new();
   for sp in &mut spans {
     sp.sort_by_key(|&(a, b)| std::cmp::Reverse(b.saturating_sub(a)));
@@ -1192,21 +1308,29 @@ fn relink_speakers(
       }
     }
     if clip.len() >= MIN_EMBED_SAMPLES {
+      clean_ms.push((clip.len() / 16) as u64);
       embs.push(Some(embedder.embed(&clip)?));
     } else {
+      clean_ms.push(0);
       embs.push(None);
     }
   }
 
-  let remap = cluster_embeddings(&embs, min_cos);
-  apply_speaker_map_slice(utterances, events, &remap);
+  let remap =
+    if before <= 1 { (0..n as u32).collect() } else { cluster_embeddings(&embs, min_cos) };
+  let dense = apply_speaker_map_slice(utterances, events, &remap);
   let mut seen: HashMap<u32, ()> = HashMap::new();
   for u in utterances.iter() {
     if let Some(s) = u.speaker {
       seen.insert(s, ());
     }
   }
-  Ok((before, seen.len()))
+  let profiles = if want_profiles {
+    build_speaker_profiles(utterances, &raw_present, &embs, &clean_ms, &remap, &dense)
+  } else {
+    Vec::new()
+  };
+  Ok(((before, seen.len()), profiles))
 }
 
 #[cfg(test)]
@@ -1239,6 +1363,41 @@ mod tests {
   }
 
   #[test]
+  fn weighted_profiles_merge_and_track_min_pair_cos() {
+    // Post-remap utterances: raw 0 and 1 merged into canonical 0; raw 2 compacted to canonical 1.
+    let utterances = vec![
+      Utterance { speaker: Some(0), start_ms: 0, end_ms: 3000, ..Default::default() },
+      Utterance { speaker: Some(0), start_ms: 3000, end_ms: 4000, ..Default::default() },
+      Utterance { speaker: Some(0), start_ms: 4000, end_ms: 5000, ..Default::default() },
+      Utterance { speaker: Some(1), start_ms: 5000, end_ms: 5500, ..Default::default() },
+    ];
+    let raw_present = [true, true, true];
+    let raw_embs = [Some(vec![1.0, 0.0, 0.0]), Some(vec![0.6, 0.8, 0.0]), None];
+    let raw_clean_ms = [3000, 1000, 0];
+    let remap = [0u32, 0, 2];
+    let dense = HashMap::from([(0u32, 0u32), (2u32, 1u32)]);
+    let profiles =
+      build_speaker_profiles(&utterances, &raw_present, &raw_embs, &raw_clean_ms, &remap, &dense);
+    assert_eq!(profiles.len(), 2);
+    assert_eq!(profiles[0].id, 0);
+    assert_eq!(profiles[0].speech_ms, 5000);
+    assert_eq!(profiles[0].clean_ms, 4000);
+    assert_eq!(profiles[0].merged_from, 2);
+    assert!((profiles[0].min_pair_cos.unwrap() - 0.6).abs() < 1e-6);
+    let e = profiles[0].embedding.as_ref().unwrap();
+    // Weighted mean: 3000*[1,0,0] + 1000*[0.6,0.8,0] = [3.6, 0.8, 0], L2-normalized.
+    let norm = (3.6f32 * 3.6 + 0.8 * 0.8).sqrt();
+    assert!((e[0] - 3.6 / norm).abs() < 1e-5);
+    assert!((e[1] - 0.8 / norm).abs() < 1e-5);
+    assert_eq!(profiles[1].id, 1);
+    assert_eq!(profiles[1].speech_ms, 500);
+    assert_eq!(profiles[1].clean_ms, 0);
+    assert_eq!(profiles[1].merged_from, 1);
+    assert_eq!(profiles[1].min_pair_cos, None);
+    assert!(profiles[1].embedding.is_none());
+  }
+
+  #[test]
   #[ignore]
   fn real_model_separates_speakers() {
     fn load_wav(path: &str) -> Vec<f32> {
@@ -1250,8 +1409,10 @@ mod tests {
         off += 8;
         if id == b"data" {
           return bytes[off..off + sz]
-            .chunks_exact(2)
-            .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0)
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| i16::from_le_bytes(c) as f32 / 32768.0)
             .collect();
         }
         off += sz + (sz & 1);

@@ -3484,7 +3484,7 @@ mod tests {
     assert_eq!(ahead_for((1 << 5) - 1), AHEAD);
     assert_eq!(ahead_for((1 << 6) - 1), AHEAD_WIDE);
     assert_eq!(ahead_for(u32::MAX), AHEAD_WIDE);
-    assert!(AHEAD_WIDE > AHEAD);
+    const { assert!(AHEAD_WIDE > AHEAD) };
   }
 
   #[test]

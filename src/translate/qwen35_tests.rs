@@ -785,7 +785,7 @@ fn cap_lanes_for_binding_shrinks_wide_prefill_below_limit() {
   let row_elems = 2 * 9216;
   let max_binding = (2u64 << 30) - 4;
   let capped = cap_lanes_for_binding(&lens, 32, row_elems, 1024, max_binding);
-  assert!(capped < 32 && capped >= 16, "got {capped}");
+  assert!((16..32).contains(&capped), "got {capped}");
   let r = (capped * 1024).next_multiple_of(64);
   assert!((r * row_elems * 4) as u64 <= max_binding);
 

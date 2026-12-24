@@ -392,6 +392,18 @@ impl ModelInfo {
     scores::SPEED.iter().find(|x| x.0 == self.name).map(|x| x.1)
   }
 
+  /// The pinned repository commit for this model. Compare it alongside the model name
+  /// before reusing saved speaker embeddings.
+  ///
+  /// ```
+  /// let model = wavo::hub::lookup("redimnet2-plus")?;
+  /// assert_eq!(model.revision().len(), 40);
+  /// # Ok::<(), wavo::Error>(())
+  /// ```
+  pub fn revision(&self) -> &'static str {
+    self.commit
+  }
+
   /// The file a [`Hub`] downloads and finds: [`file`](Self::file) at the pinned commit.
   fn pin(&self) -> Pin {
     let (commit, sha256) = (self.commit.into(), self.sha256.into());
