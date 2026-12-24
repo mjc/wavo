@@ -348,7 +348,7 @@ pub use error::{Error, Result};
 #[doc(hidden)]
 pub use gguf::{ModelHeader, model_header};
 pub use gpu::{Api, Device, DeviceKind, Kernels};
-pub use redimnet::SpeakerEmbedder;
+pub use redimnet::{SpeakerEmbedder, SpeakerProfile};
 pub use speakers::{AcousticEvent, Turn, Utterance};
 pub use split::split;
 pub use translate::{TranslateOptions, Translator};

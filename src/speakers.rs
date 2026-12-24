@@ -119,20 +119,20 @@ impl Transcript {
 /// Applies a `0`-based speaker relabel map to a transcript's utterances and acoustic events,
 /// compacting resulting IDs in order of first appearance.
 pub(crate) fn apply_speaker_map(t: &mut Transcript, remap: &[u32]) {
-  apply_speaker_map_slice(&mut t.utterances, &mut t.events, remap);
+  let _ = apply_speaker_map_slice(&mut t.utterances, &mut t.events, remap);
 }
 
 /// Applies a `0`-based speaker relabel map to standalone `utterances` and `events`, compacting
-/// resulting IDs in order of first appearance.
+/// resulting IDs in order of first appearance. Returns the `target_id -> compact_id` map.
 pub(crate) fn apply_speaker_map_slice(
   utterances: &mut [Utterance],
   events: &mut [AcousticEvent],
   remap: &[u32],
-) {
-  if remap.is_empty() {
-    return;
-  }
+) -> HashMap<u32, u32> {
   let mut dense: HashMap<u32, u32> = HashMap::new();
+  if remap.is_empty() {
+    return dense;
+  }
   let mut map_one = |s: u32| -> u32 {
     let target = remap.get(s as usize).copied().unwrap_or(s);
     let next = dense.len() as u32;
@@ -148,6 +148,7 @@ pub(crate) fn apply_speaker_map_slice(
       *s = map_one(*s);
     }
   }
+  dense
 }
 
 /// Per speaker, the milliseconds of `turns` that overlap `start..end`, in first-seen order:
