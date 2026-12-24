@@ -8,7 +8,7 @@ use std::path::Path;
 use crate::error::{Result, bail};
 use crate::gguf::{Gguf, Type};
 use crate::gpu::Epilogue;
-use crate::speakers::apply_speaker_map_slice;
+use crate::speakers::{agglomerate, apply_speaker_map_slice};
 use crate::{AcousticEvent, Transcript, Utterance, cpu};
 
 const N_MELS: usize = 72;
@@ -119,10 +119,8 @@ struct ResBlock {
 
 struct ConvNeXt1d {
   k: usize,
-  dw: Vec<f32>, // [k][tc_h]
-  dwb: Vec<f32>,
-  scale: Vec<f32>,
-  shift: Vec<f32>,
+  dw: Vec<f32>,  // [k][tc_h], with scale folded in at load
+  dwb: Vec<f32>, // [tc_h], with scale and shift folded in at load
   pw: Linear,
 }
 
@@ -160,6 +158,72 @@ struct Stage {
   tc: TimeContext,
 }
 
+fn fold_depthwise_affine(dw: &mut [f32], dwb: &mut [f32], scale: &[f32], shift: &[f32]) {
+  let dim = dwb.len();
+  for tap in dw.chunks_exact_mut(dim) {
+    for (w, &s) in tap.iter_mut().zip(scale) {
+      *w *= s;
+    }
+  }
+  for ((b, &s), &sh) in dwb.iter_mut().zip(scale).zip(shift) {
+    *b = *b * s + sh;
+  }
+}
+
+fn span_3(k: usize, f: usize) -> (usize, usize, usize) {
+  match k {
+    0 => (1, 0, f.saturating_sub(1)),
+    1 => (0, 0, f),
+    _ => (0, 1, f.saturating_sub(1)),
+  }
+}
+
+/// Computes `dst[fr][d] = sum_j st_agg[j][d] * outs[j][fr][d]` across frame bands, avoiding a
+/// separate zero-fill pass by initializing from `outs[0]`.
+fn aggregate_stages(outs: &[Vec<f32>], weights: &[f32], t: usize, cf: usize, dst: &mut [f32]) {
+  let band = (t / (cpu::threads() * 2)).clamp(4, 64);
+  cpu::par_each(
+    dst.chunks_mut(band * cf).enumerate(),
+    || (),
+    |_, (bi, dst_band)| {
+      let fr0 = bi * band;
+      let rows = dst_band.len() / cf;
+      let w0 = &weights[..cf];
+      let s0 = &outs[0][fr0 * cf..][..rows * cf];
+      for r in 0..rows {
+        let drow = &mut dst_band[r * cf..(r + 1) * cf];
+        let srow = &s0[r * cf..(r + 1) * cf];
+        for ((d, &s), &w) in drow.iter_mut().zip(srow).zip(w0) {
+          *d = s * w;
+        }
+      }
+      for (j, prev) in outs.iter().enumerate().skip(1) {
+        let w = &weights[j * cf..(j + 1) * cf];
+        let sj = &prev[fr0 * cf..][..rows * cf];
+        for r in 0..rows {
+          let drow = &mut dst_band[r * cf..(r + 1) * cf];
+          let srow = &sj[r * cf..(r + 1) * cf];
+          for ((d, &s), &wv) in drow.iter_mut().zip(srow).zip(w) {
+            *d += s * wv;
+          }
+        }
+      }
+    },
+  );
+}
+
+#[derive(Default)]
+struct TcScratch {
+  h: Vec<f32>,
+  dw: Vec<f32>,
+  pw: Vec<f32>,
+  q: Vec<f32>,
+  k: Vec<f32>,
+  v: Vec<f32>,
+  ctx: Vec<f32>,
+  exp: Vec<f32>,
+}
+
 fn fold_raw_affine(w: &mut [f32], b: &mut [f32], in_dim: usize, scale: &[f32], shift: &[f32]) {
   for o in 0..b.len() {
     let s = scale[o];
@@ -180,6 +244,15 @@ fn pack_down_w(raw: &[f32], in_c: usize, out_c: usize, taps: usize) -> Vec<f32> 
     }
   }
   cpu::gemm::panels(&dense, k, out_c, k, k, false)
+}
+
+fn read_cx(g: &Gguf, prefix: &str, dim: usize, k: usize) -> Result<ConvNeXt1d> {
+  let mut dw = read_f32(g, &format!("{prefix}.dw"), &[dim, k])?;
+  let mut dwb = read_f32(g, &format!("{prefix}.dwb"), &[dim])?;
+  let scale = read_f32(g, &format!("{prefix}.scale"), &[dim])?;
+  let shift = read_f32(g, &format!("{prefix}.shift"), &[dim])?;
+  fold_depthwise_affine(&mut dw, &mut dwb, &scale, &shift);
+  Ok(ConvNeXt1d { k, dw, dwb, pw: read_linear(g, &format!("{prefix}.pw"), dim, dim)? })
 }
 
 fn read_f32(g: &Gguf, name: &str, expect_dims: &[usize]) -> Result<Vec<f32>> {
@@ -423,33 +496,26 @@ impl SpeakerEmbedder {
     // Backbone `to1d` / `to2d` permute to `[F][C]`, matching our `[T][F][C]` layout with no copy.
     let mut outs: Vec<Vec<f32>> = Vec::with_capacity(7);
     outs.push(x);
+    let mut agg = vec![0.0f32; t * self.cf];
+    let mut mid = Vec::new();
+    let mut tc_scratch = TcScratch::default();
 
     for st in &self.stages {
-      let mut agg = vec![0.0f32; t * self.cf];
-      for (j, prev) in outs.iter().enumerate() {
-        let w = &st.agg[j * self.cf..(j + 1) * self.cf];
-        for fr in 0..t {
-          let dst = &mut agg[fr * self.cf..(fr + 1) * self.cf];
-          let src = &prev[fr * self.cf..(fr + 1) * self.cf];
-          for d in 0..self.cf {
-            dst[d] += w[d] * src[d];
-          }
-        }
-      }
+      aggregate_stages(&outs, &st.agg, t, self.cf, &mut agg);
       let t_out = t / st.kt;
       let mut h = conv2d_down(
         &agg, t, st.in_f, st.in_c, st.out_f, t_out, st.hc, st.kf, st.kt, &st.down_w, &st.down_b,
       );
-      let mut scratch = vec![0.0f32; h.len()];
-      let mut mid = vec![0.0f32; h.len()];
+      let h_len = h.len();
+      mid.resize(h_len, 0.0);
       for blk in &st.blocks {
-        run_resblock(&mut h, &mut scratch, &mut mid, t_out, st.out_f, blk);
+        run_resblock(&mut h, &mut mid[..h_len], t_out, st.out_f, blk);
       }
       let mut y1d = match &st.proj {
         Some(lin) => linear_seq(&h, lin),
         None => h,
       };
-      run_tc(&mut y1d, t_out, &st.tc);
+      run_tc(&mut y1d, t_out, &st.tc, &mut tc_scratch);
       // Nearest-neighbor upsample along time back to `t`.
       let up = if st.kt == 1 {
         y1d
@@ -465,18 +531,8 @@ impl SpeakerEmbedder {
     }
 
     // Final stage aggregation -> 2D head -> reshape `[C][F]` for ASTP pooling -> embedding.
-    let mut fin = vec![0.0f32; t * self.cf];
-    for (j, prev) in outs.iter().enumerate() {
-      let w = &self.fin_agg[j * self.cf..(j + 1) * self.cf];
-      for fr in 0..t {
-        let dst = &mut fin[fr * self.cf..(fr + 1) * self.cf];
-        let src = &prev[fr * self.cf..(fr + 1) * self.cf];
-        for d in 0..self.cf {
-          dst[d] += w[d] * src[d];
-        }
-      }
-    }
-    let head_out = linear_seq(&fin, &self.head); // [t][final_f][HEAD_OUT]
+    aggregate_stages(&outs, &self.fin_agg, t, self.cf, &mut agg);
+    let head_out = linear_seq(&agg, &self.head); // [t][final_f][HEAD_OUT]
     let pooled_seq = to1d(&head_out, t, self.final_f, HEAD_OUT); // [t][HEAD_OUT * final_f]
     let mut stats = astp_pool(&pooled_seq, t, self.pool_dim, &self.pool_l1, &self.pool_l2);
     affine_last(&mut stats, self.pool_dim * 2, &self.emb_bn_scale, &self.emb_bn_shift);
@@ -582,17 +638,6 @@ impl SpeakerEmbedder {
     }
     (spec, t)
   }
-}
-
-fn read_cx(g: &Gguf, prefix: &str, dim: usize, k: usize) -> Result<ConvNeXt1d> {
-  Ok(ConvNeXt1d {
-    k,
-    dw: read_f32(g, &format!("{prefix}.dw"), &[dim, k])?,
-    dwb: read_f32(g, &format!("{prefix}.dwb"), &[dim])?,
-    scale: read_f32(g, &format!("{prefix}.scale"), &[dim])?,
-    shift: read_f32(g, &format!("{prefix}.shift"), &[dim])?,
-    pw: read_linear(g, &format!("{prefix}.pw"), dim, dim)?,
-  })
 }
 
 /// `[T][F][C]` -> `[T][C * F]` (PyTorch `to1d`: channel outer, frequency inner).
@@ -733,11 +778,7 @@ fn conv2d_same_1_to_c(
           }
           let spec_row = &spec[st as usize * f..][..f];
           for kf in 0..3usize {
-            let (f_start, s_start, len) = match kf {
-              0 => (1, 0, f.saturating_sub(1)),
-              1 => (0, 0, f),
-              _ => (0, 1, f.saturating_sub(1)),
-            };
+            let (f_start, s_start, len) = span_3(kf, f);
             let wk = &w[(kf * 3 + kt) * out_c..][..out_c];
             for i in 0..len {
               let v = spec_row[s_start + i];
@@ -807,79 +848,76 @@ fn conv2d_down(
   out
 }
 
-fn dwconv2d_3x3(x: &[f32], out: &mut [f32], t: usize, f: usize, c: usize, w: &[f32]) {
+/// Computes 3x3 depthwise convolution for frames starting at `fr0` into `out` (`[rows][f][c]`).
+fn dwconv3x3_rows(x: &[f32], t: usize, f: usize, c: usize, w: &[f32], fr0: usize, out: &mut [f32]) {
   let fc = f * c;
-  let band = (t / (cpu::threads() * 2)).clamp(2, 16);
-  cpu::par_each(
-    out.chunks_mut(band * fc).enumerate(),
-    || (),
-    |_, (bi, dst_band)| {
-      let fr0 = bi * band;
-      let rows = dst_band.len() / fc;
-      for r in 0..rows {
-        let fr = fr0 + r;
-        let dst_row = &mut dst_band[r * fc..(r + 1) * fc];
-        dst_row.fill(0.0);
-        for dt in 0..3usize {
-          let st = fr as isize + dt as isize - 1;
-          if st < 0 || st >= t as isize {
-            continue;
-          }
-          let src_t = &x[st as usize * fc..][..fc];
-          for df in 0..3usize {
-            let wk = &w[(df * 3 + dt) * c..][..c];
-            let (f_start, s_start, len) = match df {
-              0 => (1, 0, f.saturating_sub(1)),
-              1 => (0, 0, f),
-              _ => (0, 1, f.saturating_sub(1)),
-            };
-            for i in 0..len {
-              let dst = &mut dst_row[(f_start + i) * c..][..c];
-              let src = &src_t[(s_start + i) * c..][..c];
-              for ((d, &sv), &wv) in dst.iter_mut().zip(src).zip(wk) {
-                *d += sv * wv;
-              }
-            }
+  let rows = out.len() / fc;
+  for r in 0..rows {
+    let fr = fr0 + r;
+    let dst_row = &mut out[r * fc..(r + 1) * fc];
+    dst_row.fill(0.0);
+    for dt in 0..3usize {
+      let st = fr as isize + dt as isize - 1;
+      if st < 0 || st >= t as isize {
+        continue;
+      }
+      let src_t = &x[st as usize * fc..][..fc];
+      for df in 0..3usize {
+        let wk = &w[(df * 3 + dt) * c..][..c];
+        let (f_start, s_start, len) = span_3(df, f);
+        for i in 0..len {
+          let dst = &mut dst_row[(f_start + i) * c..][..c];
+          let src = &src_t[(s_start + i) * c..][..c];
+          for ((d, &sv), &wv) in dst.iter_mut().zip(src).zip(wk) {
+            *d += sv * wv;
           }
         }
       }
-    },
-  );
+    }
+  }
 }
 
-fn run_resblock(
-  h: &mut [f32],
-  scratch: &mut [f32],
-  mid: &mut [f32],
-  t: usize,
-  f: usize,
-  blk: &ResBlock,
-) {
+/// Fuses each depthwise 3x3 conv with its following pointwise 1x1 conv over frame bands so
+/// intermediate activations stay L1/L2-resident and each ResBlock uses two parallel barriers.
+fn run_resblock(h: &mut [f32], mid: &mut [f32], t: usize, f: usize, blk: &ResBlock) {
   let c = blk.hc;
-  let n = t * f;
-  let chunk = linear_chunk(n);
-  dwconv2d_3x3(h, scratch, t, f, c, &blk.dw1);
-  cpu::par_each(
-    scratch.chunks(chunk * c).zip(mid.chunks_mut(chunk * c)),
-    || (),
-    |_, (xc, oc)| {
-      let rows = xc.len() / c;
-      cpu::gemm::product_bias(xc, c, rows, &blk.pw1.w, c, c, &blk.pw1.b, oc, c, Epilogue::Relu);
-      for row in oc.chunks_exact_mut(c) {
-        for ((v, &sc), &sh) in row.iter_mut().zip(&blk.bn1_scale).zip(&blk.bn1_shift) {
-          *v = *v * sc + sh;
-        }
+  let fc = f * c;
+  let band = (t / (cpu::threads() * 2)).clamp(2, 8);
+  cpu::par_each(mid.chunks_mut(band * fc).enumerate(), Vec::<f32>::new, |patch, (bi, oc)| {
+    let fr0 = bi * band;
+    let t_rows = oc.len() / fc;
+    let n_rows = t_rows * f;
+    patch.resize(oc.len(), 0.0);
+    dwconv3x3_rows(h, t, f, c, &blk.dw1, fr0, patch);
+    cpu::gemm::product_bias(patch, c, n_rows, &blk.pw1.w, c, c, &blk.pw1.b, oc, c, Epilogue::Relu);
+    for row in oc.chunks_exact_mut(c) {
+      for ((v, &sc), &sh) in row.iter_mut().zip(&blk.bn1_scale).zip(&blk.bn1_shift) {
+        *v = *v * sc + sh;
       }
-    },
-  );
-  dwconv2d_3x3(mid, scratch, t, f, c, &blk.dw2);
+    }
+  });
   cpu::par_each(
-    scratch.chunks(chunk * c).zip(h.chunks_mut(chunk * c)),
-    Vec::<f32>::new,
-    |tmp, (xc, hc)| {
-      let rows = xc.len() / c;
-      tmp.resize(rows * c, 0.0);
-      cpu::gemm::product_bias(xc, c, rows, &blk.pw2.w, c, c, &blk.pw2.b, tmp, c, Epilogue::Bias);
+    h.chunks_mut(band * fc).enumerate(),
+    || (Vec::<f32>::new(), Vec::<f32>::new()),
+    |(patch, tmp), (bi, hc)| {
+      let fr0 = bi * band;
+      let t_rows = hc.len() / fc;
+      let n_rows = t_rows * f;
+      patch.resize(hc.len(), 0.0);
+      tmp.resize(hc.len(), 0.0);
+      dwconv3x3_rows(mid, t, f, c, &blk.dw2, fr0, patch);
+      cpu::gemm::product_bias(
+        patch,
+        c,
+        n_rows,
+        &blk.pw2.w,
+        c,
+        c,
+        &blk.pw2.b,
+        tmp,
+        c,
+        Epilogue::Bias,
+      );
       for (dst, &v) in hc.iter_mut().zip(tmp.iter()) {
         *dst = (*dst + v).max(0.0);
       }
@@ -905,123 +943,171 @@ fn gelu_new(x: f32) -> f32 {
   0.5 * x * (1.0 + (c * (x + 0.044_715 * x * x * x)).tanh())
 }
 
-fn run_tc(x: &mut [f32], t: usize, tc: &TimeContext) {
+fn run_tc(x: &mut [f32], t: usize, tc: &TimeContext, sc: &mut TcScratch) {
   let dim = tc.red.out_dim;
-  let mut h = linear_seq(x, &tc.red);
-  layernorm_last(&mut h, dim, &tc.ln);
+  let td = t * dim;
+  sc.h.resize(td, 0.0);
+  sc.dw.resize(td, 0.0);
+  sc.pw.resize(td, 0.0);
+  sc.q.resize(td, 0.0);
+  sc.k.resize(td, 0.0);
+  sc.v.resize(td, 0.0);
+  sc.ctx.resize(td, 0.0);
+  sc.exp.resize(x.len(), 0.0);
+  let (h, dw, pw, q, k, v, ctx, exp) = (
+    &mut sc.h[..td],
+    &mut sc.dw[..td],
+    &mut sc.pw[..td],
+    &mut sc.q[..td],
+    &mut sc.k[..td],
+    &mut sc.v[..td],
+    &mut sc.ctx[..td],
+    &mut sc.exp[..x.len()],
+  );
 
-  let mut dw = vec![0.0f32; t * dim];
-  let mut pw = vec![0.0f32; t * dim];
+  linear_seq_into(x, &tc.red, h);
+  layernorm_last(h, dim, &tc.ln);
+
+  let tc_band = (t / (cpu::threads() * 2)).clamp(4, 64);
   for cx in &tc.cx {
     let half = cx.k / 2;
-    for fr in 0..t {
-      let dst = &mut dw[fr * dim..(fr + 1) * dim];
-      dst.copy_from_slice(&cx.dwb);
-      for ki in 0..cx.k {
-        let st = fr as isize + ki as isize - half as isize;
-        if st < 0 || st >= t as isize {
-          continue;
+    let h_ref: &[f32] = h;
+    cpu::par_each(
+      dw.chunks_mut(tc_band * dim).enumerate(),
+      || (),
+      |_, (bi, dw_band)| {
+        let fr0 = bi * tc_band;
+        let rows = dw_band.len() / dim;
+        for r in 0..rows {
+          let fr = fr0 + r;
+          let dst = &mut dw_band[r * dim..(r + 1) * dim];
+          dst.copy_from_slice(&cx.dwb);
+          for ki in 0..cx.k {
+            let st = fr as isize + ki as isize - half as isize;
+            if st < 0 || st >= t as isize {
+              continue;
+            }
+            let src = &h_ref[st as usize * dim..][..dim];
+            let wk = &cx.dw[ki * dim..][..dim];
+            for ((d, &sv), &wv) in dst.iter_mut().zip(src).zip(wk) {
+              *d += sv * wv;
+            }
+          }
+          for d in dst {
+            *d = gelu_exact(*d);
+          }
         }
-        let src = &h[st as usize * dim..][..dim];
-        let wk = &cx.dw[ki * dim..][..dim];
-        for ((d, &sv), &wv) in dst.iter_mut().zip(src).zip(wk) {
-          *d += sv * wv;
-        }
-      }
-      for ((d, &sc), &sh) in dst.iter_mut().zip(&cx.scale).zip(&cx.shift) {
-        *d = gelu_exact(*d * sc + sh);
-      }
-    }
-    linear_seq_into(&dw, &cx.pw, &mut pw);
-    for (hv, &pv) in h.iter_mut().zip(&pw) {
+      },
+    );
+    linear_seq_into(dw, &cx.pw, pw);
+    for (hv, &pv) in h.iter_mut().zip(pw.iter()) {
       *hv += pv;
     }
   }
 
-  // Post-LN TransformerEncoderLayer (4 heads, non-causal).
+  // Post-LN TransformerEncoderLayer (4 heads, non-causal), parallelized across query frames.
   let att = &tc.att;
-  let q = linear_seq(&h, &att.q);
-  let k = linear_seq(&h, &att.k);
-  let v = linear_seq(&h, &att.v);
+  linear_seq_into(h, &att.q, q);
+  linear_seq_into(h, &att.k, k);
+  linear_seq_into(h, &att.v, v);
   let hd = dim / N_HEAD;
   let scale = (hd as f32).powf(-0.5);
-  let mut ctx = vec![0.0f32; t * dim];
-  let mut scores = vec![0.0f32; t];
-  for qt in 0..t {
-    for hi in 0..N_HEAD {
-      let off = hi * hd;
-      let qh = &q[qt * dim + off..][..hd];
-      let mut mx = f32::NEG_INFINITY;
-      for (kt, sc) in scores.iter_mut().enumerate() {
-        let kh = &k[kt * dim + off..][..hd];
-        let s = cpu::dot(qh, kh) * scale;
-        *sc = s;
-        if s > mx {
-          mx = s;
+  let (q_ref, k_ref, v_ref): (&[f32], &[f32], &[f32]) = (q, k, v);
+  cpu::par_each(
+    ctx.chunks_mut(tc_band * dim).enumerate(),
+    Vec::<f32>::new,
+    |scores, (bi, ctx_band)| {
+      scores.resize(t, 0.0);
+      let qt0 = bi * tc_band;
+      let rows = ctx_band.len() / dim;
+      for r in 0..rows {
+        let qt = qt0 + r;
+        let ctx_row = &mut ctx_band[r * dim..(r + 1) * dim];
+        for hi in 0..N_HEAD {
+          let off = hi * hd;
+          let qh = &q_ref[qt * dim + off..][..hd];
+          let mut mx = f32::NEG_INFINITY;
+          for (kt, sslot) in scores.iter_mut().enumerate() {
+            let kh = &k_ref[kt * dim + off..][..hd];
+            let s = cpu::dot(qh, kh) * scale;
+            *sslot = s;
+            if s > mx {
+              mx = s;
+            }
+          }
+          let mut sum = 0.0f32;
+          for sslot in scores.iter_mut() {
+            *sslot = (*sslot - mx).exp();
+            sum += *sslot;
+          }
+          let inv = 1.0 / sum;
+          let dst = &mut ctx_row[off..][..hd];
+          dst.fill(0.0);
+          for (kt, &sval) in scores.iter().enumerate() {
+            let p = sval * inv;
+            let vh = &v_ref[kt * dim + off..][..hd];
+            for (d, &vv) in dst.iter_mut().zip(vh) {
+              *d += p * vv;
+            }
+          }
         }
       }
-      let mut sum = 0.0f32;
-      for sc in &mut scores {
-        *sc = (*sc - mx).exp();
-        sum += *sc;
-      }
-      let inv = 1.0 / sum;
-      let dst = &mut ctx[qt * dim + off..][..hd];
-      dst.fill(0.0);
-      for (kt, &sc) in scores.iter().enumerate() {
-        let p = sc * inv;
-        let vh = &v[kt * dim + off..][..hd];
-        for (d, &vv) in dst.iter_mut().zip(vh) {
-          *d += p * vv;
-        }
-      }
-    }
-  }
-  linear_seq_into(&ctx, &att.o, &mut pw);
-  for (hv, &av) in h.iter_mut().zip(&pw) {
+    },
+  );
+  linear_seq_into(ctx, &att.o, pw);
+  for (hv, &av) in h.iter_mut().zip(pw.iter()) {
     *hv += av;
   }
-  layernorm_last(&mut h, dim, &att.ln1);
+  layernorm_last(h, dim, &att.ln1);
 
-  linear_seq_into(&h, &att.ff1, &mut dw);
-  for fv in &mut dw {
-    *fv = gelu_new(*fv);
-  }
-  linear_seq_into(&dw, &att.ff2, &mut pw);
-  for (hv, &fv) in h.iter_mut().zip(&pw) {
+  linear_seq_into(h, &att.ff1, dw);
+  cpu::par_each(
+    dw.chunks_mut(tc_band * dim),
+    || (),
+    |_, chunk| {
+      for fv in chunk {
+        *fv = gelu_new(*fv);
+      }
+    },
+  );
+  linear_seq_into(dw, &att.ff2, pw);
+  for (hv, &fv) in h.iter_mut().zip(pw.iter()) {
     *hv += fv;
   }
-  layernorm_last(&mut h, dim, &att.ln2);
+  layernorm_last(h, dim, &att.ln2);
 
-  let mut exp = vec![0.0f32; x.len()];
-  linear_seq_into(&h, &tc.exp, &mut exp);
-  for (xv, &ev) in x.iter_mut().zip(&exp) {
+  linear_seq_into(h, &tc.exp, exp);
+  for (xv, &ev) in x.iter_mut().zip(exp.iter()) {
     *xv += ev;
   }
 }
 
 fn astp_pool(x: &[f32], t: usize, dim: usize, l1: &Linear, l2: &Linear) -> Vec<f32> {
-  let inv_t = 1.0 / t as f32;
-  let mut ctx_mean = vec![0.0f32; dim];
-  let mut ctx_std = vec![0.0f32; dim];
-  for d in 0..dim {
-    let mut sum = 0.0f64;
-    for fr in 0..t {
-      sum += x[fr * dim + d] as f64;
+  // Row-major mean/std passes avoid strided column reads over `[t][dim]`.
+  let mut sum_x = vec![0.0f64; dim];
+  for row in x.chunks_exact(dim) {
+    for (s, &v) in sum_x.iter_mut().zip(row) {
+      *s += v as f64;
     }
-    let m = sum * inv_t as f64;
-    ctx_mean[d] = m as f32;
-    let var = if t > 1 {
-      let mut vs = 0.0f64;
-      for fr in 0..t {
-        let diff = x[fr * dim + d] as f64 - m;
-        vs += diff * diff;
+  }
+  let inv_t = 1.0 / t as f64;
+  let mean_f64: Vec<f64> = sum_x.into_iter().map(|s| s * inv_t).collect();
+  let ctx_mean: Vec<f32> = mean_f64.iter().map(|&m| m as f32).collect();
+  let mut ctx_std = vec![0.0f32; dim];
+  if t > 1 {
+    let mut var_sum = vec![0.0f64; dim];
+    for row in x.chunks_exact(dim) {
+      for ((vs, &v), &m) in var_sum.iter_mut().zip(row).zip(&mean_f64) {
+        let diff = v as f64 - m;
+        *vs += diff * diff;
       }
-      vs / (t - 1) as f64
-    } else {
-      0.0
-    };
-    ctx_std[d] = (var as f32 + POOL_EPS).sqrt();
+    }
+    let inv_tm1 = 1.0 / (t - 1) as f64;
+    for (dst, vs) in ctx_std.iter_mut().zip(var_sum) {
+      *dst = ((vs * inv_tm1) as f32 + POOL_EPS).sqrt();
+    }
+  } else {
+    ctx_std.fill(POOL_EPS.sqrt());
   }
 
   let chunk = linear_chunk(t);
@@ -1069,26 +1155,38 @@ fn astp_pool(x: &[f32], t: usize, dim: usize, l1: &Linear, l2: &Linear) -> Vec<f
     },
   );
 
+  // Row-major softmax + weighted stats: compute `exp()` once per entry instead of twice.
+  let mut mx = vec![f32::NEG_INFINITY; dim];
+  for row in logits.chunks_exact(dim) {
+    for (m, &v) in mx.iter_mut().zip(row) {
+      if v > *m {
+        *m = v;
+      }
+    }
+  }
+  let mut exp_sum = vec![0.0f64; dim];
+  for row in logits.chunks_exact_mut(dim) {
+    for ((e, &m), s) in row.iter_mut().zip(&mx).zip(exp_sum.iter_mut()) {
+      let ev = (*e - m).exp();
+      *e = ev;
+      *s += ev as f64;
+    }
+  }
+  let mut w_mean = vec![0.0f64; dim];
+  let mut w_sq = vec![0.0f64; dim];
+  for (lrow, xrow) in logits.chunks_exact(dim).zip(x.chunks_exact(dim)) {
+    for (((&e, &v), m), sq) in lrow.iter().zip(xrow).zip(w_mean.iter_mut()).zip(w_sq.iter_mut()) {
+      let w = e as f64;
+      let vf = v as f64;
+      *m += w * vf;
+      *sq += w * vf * vf;
+    }
+  }
   let mut stats = vec![0.0f32; dim * 2];
   for d in 0..dim {
-    let mut mx = f32::NEG_INFINITY;
-    for fr in 0..t {
-      mx = mx.max(logits[fr * dim + d]);
-    }
-    let mut sum = 0.0f64;
-    for fr in 0..t {
-      sum += (logits[fr * dim + d] - mx).exp() as f64;
-    }
-    let inv = 1.0 / sum;
-    let mut mean = 0.0f64;
-    let mut sq = 0.0f64;
-    for fr in 0..t {
-      let a = (logits[fr * dim + d] - mx).exp() as f64 * inv;
-      let v = x[fr * dim + d] as f64;
-      mean += a * v;
-      sq += a * v * v;
-    }
-    let var = (sq - mean * mean).max(POOL_EPS as f64);
+    let inv = 1.0 / exp_sum[d];
+    let mean = w_mean[d] * inv;
+    let var = (w_sq[d] * inv - mean * mean).max(POOL_EPS as f64);
     stats[d] = mean as f32;
     stats[dim + d] = var.sqrt() as f32;
   }
@@ -1106,7 +1204,6 @@ fn l2_normalize(v: &mut [f32]) {
 }
 
 /// Cosine similarity between two L2-normalized embeddings.
-#[allow(dead_code)]
 pub(crate) fn cosine(a: &[f32], b: &[f32]) -> f64 {
   let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
   for (&x, &y) in a.iter().zip(b) {
@@ -1121,52 +1218,38 @@ pub(crate) fn cosine(a: &[f32], b: &[f32]) -> f64 {
 /// Episode-level average-linkage agglomerative clustering over per-speaker embeddings.
 /// Returns a map `old_id -> canonical_id` (0-based), merging two clusters only when their mean
 /// pairwise cosine similarity is at least `min_cos`.
-#[allow(dead_code)]
+///
+/// Precomputes pairwise cosines once and updates inter-cluster sums incrementally (Lance-Williams
+/// exact average linkage: `sum(A ∪ B, C) = sum(A, C) + sum(B, C)`).
 pub(crate) fn cluster_embeddings(embeddings: &[Option<Vec<f32>>], min_cos: f64) -> Vec<u32> {
   let n = embeddings.len();
   if n <= 1 {
     return (0..n as u32).collect();
   }
-  let mut groups: Vec<Vec<usize>> = (0..n).map(|i| vec![i]).collect();
-  let mut active: Vec<bool> = embeddings.iter().map(Option::is_some).collect();
-  loop {
-    let mut best: Option<(f64, usize, usize)> = None;
-    for i in 0..n {
-      if !active[i] || groups[i].is_empty() {
-        continue;
-      }
-      for j in (i + 1)..n {
-        if !active[j] || groups[j].is_empty() {
-          continue;
-        }
-        let mut sum = 0.0f64;
-        let mut count = 0usize;
-        for &a in &groups[i] {
-          let ea = embeddings[a].as_deref().unwrap();
-          for &b in &groups[j] {
-            let eb = embeddings[b].as_deref().unwrap();
-            sum += cosine(ea, eb);
-            count += 1;
-          }
-        }
-        let avg = sum / count as f64;
-        if avg >= min_cos && best.is_none_or(|(b, _, _)| avg > b) {
-          best = Some((avg, i, j));
-        }
-      }
-    }
-    let Some((_, a, b)) = best else { break };
-    let moved = std::mem::take(&mut groups[b]);
-    groups[a].extend(moved);
-    active[b] = false;
-  }
-  let mut out = (0..n as u32).collect::<Vec<_>>();
-  for (canon, members) in groups.into_iter().enumerate() {
-    for m in members {
-      out[m] = canon as u32;
+  let active: Vec<bool> = embeddings.iter().map(Option::is_some).collect();
+  let mut pair_sum: Vec<Option<f64>> = vec![None; n * n];
+  for i in 0..n {
+    let Some(ei) = embeddings[i].as_deref() else { continue };
+    for j in (i + 1)..n {
+      let Some(ej) = embeddings[j].as_deref() else { continue };
+      let c = cosine(ei, ej);
+      pair_sum[i * n + j] = Some(c);
+      pair_sum[j * n + i] = Some(c);
     }
   }
-  out
+  agglomerate(
+    n,
+    active,
+    pair_sum,
+    |sizes, i, j, sum| {
+      let avg = sum / (sizes[i] * sizes[j]) as f64;
+      (avg >= min_cos).then_some(avg)
+    },
+    |ac, bc| match (ac, bc) {
+      (Some(x), Some(y)) => Some(x + y),
+      _ => None,
+    },
+  )
 }
 
 /// Combines raw speaker embeddings into canonical [`SpeakerProfile`] entries matching the
@@ -1242,6 +1325,50 @@ fn build_speaker_profiles(
 /// clustering at `min_cos`, and compacts speaker IDs in order of first appearance. Returns
 /// `(before, after)` distinct speaker counts, plus canonical [`SpeakerProfile`]s when
 /// `want_profiles` is true.
+/// Collects per-speaker non-overlapping speech spans and presence flags in `O(U log U)`.
+fn collect_clean_spans(
+  utterances: &[Utterance],
+  events: &[AcousticEvent],
+  n: usize,
+) -> (Vec<Vec<(u32, u32)>>, Vec<bool>) {
+  let mut spans: Vec<Vec<(u32, u32)>> = vec![Vec::new(); n];
+  let mut raw_present = vec![false; n];
+  let mut order: Vec<usize> = (0..utterances.len()).collect();
+  order.sort_by_key(|&i| (utterances[i].start_ms, utterances[i].end_ms));
+  let mut overlaps = vec![false; utterances.len()];
+  let mut active: Vec<(u32, u32, usize)> = Vec::new(); // (end_ms, speaker, idx)
+  for &i in &order {
+    let u = &utterances[i];
+    let Some(s) = u.speaker else { continue };
+    raw_present[s as usize] = true;
+    if u.end_ms <= u.start_ms {
+      continue;
+    }
+    active.retain(|&(end_ms, _, _)| end_ms > u.start_ms);
+    for &(_, other_sp, other_idx) in &active {
+      if other_sp != s {
+        overlaps[i] = true;
+        overlaps[other_idx] = true;
+      }
+    }
+    active.push((u.end_ms, s, i));
+  }
+  for (i, u) in utterances.iter().enumerate() {
+    if let Some(s) = u.speaker
+      && u.end_ms > u.start_ms
+      && !overlaps[i]
+    {
+      spans[s as usize].push((u.start_ms, u.end_ms));
+    }
+  }
+  for e in events {
+    if let Some(s) = e.speaker {
+      raw_present[s as usize] = true;
+    }
+  }
+  (spans, raw_present)
+}
+
 fn relink_speakers(
   embedder: &SpeakerEmbedder,
   pcm: &[f32],
@@ -1259,26 +1386,7 @@ fn relink_speakers(
     return Ok(((0, 0), Vec::new()));
   };
   let n = max_id as usize + 1;
-  let mut spans: Vec<Vec<(u32, u32)>> = vec![Vec::new(); n];
-  let mut raw_present = vec![false; n];
-  for (i, u) in utterances.iter().enumerate() {
-    let Some(s) = u.speaker else { continue };
-    raw_present[s as usize] = true;
-    if u.end_ms <= u.start_ms {
-      continue;
-    }
-    let overlaps_other = utterances.iter().enumerate().any(|(j, other)| {
-      j != i && other.speaker != u.speaker && other.start_ms < u.end_ms && u.start_ms < other.end_ms
-    });
-    if !overlaps_other {
-      spans[s as usize].push((u.start_ms, u.end_ms));
-    }
-  }
-  for e in events.iter() {
-    if let Some(s) = e.speaker {
-      raw_present[s as usize] = true;
-    }
-  }
+  let (mut spans, raw_present) = collect_clean_spans(utterances, events, n);
 
   let before =
     utterances.iter().filter_map(|u| u.speaker).collect::<std::collections::HashSet<_>>().len();
@@ -1360,6 +1468,38 @@ mod tests {
     let missing = None;
     let map = cluster_embeddings(&[a1, b1, a2, missing], 0.65);
     assert_eq!(map, vec![0, 1, 0, 3]);
+  }
+
+  #[test]
+  fn collect_clean_spans_drops_cross_speaker_overlaps() {
+    let utterances = [
+      Utterance { speaker: Some(0), start_ms: 0, end_ms: 2000, ..Default::default() },
+      Utterance { speaker: Some(1), start_ms: 1500, end_ms: 3000, ..Default::default() },
+      Utterance { speaker: Some(0), start_ms: 3000, end_ms: 5000, ..Default::default() },
+      Utterance { speaker: Some(0), start_ms: 4000, end_ms: 6000, ..Default::default() },
+    ];
+    let events = [AcousticEvent { speaker: Some(2), start_ms: 0, end_ms: 500, label: "x".into() }];
+    let (spans, present) = collect_clean_spans(&utterances, &events, 3);
+    assert_eq!(present, vec![true, true, true]);
+    assert_eq!(spans[0], vec![(3000, 5000), (4000, 6000)]);
+    assert!(spans[1].is_empty());
+    assert!(spans[2].is_empty());
+  }
+
+  #[test]
+  fn fold_depthwise_affine_preserves_output() {
+    let mut dw = vec![1.0, -2.0, 0.5, 3.0];
+    let mut dwb = vec![0.25, -0.5];
+    let scale = [2.0, -3.0];
+    let shift = [1.0, 0.5];
+    let (x0, x1) = ([4.0, 1.0], [-1.0, 2.0]);
+    let want0 = (x0[0] * dw[0] + x1[0] * dw[2] + dwb[0]) * scale[0] + shift[0];
+    let want1 = (x0[1] * dw[1] + x1[1] * dw[3] + dwb[1]) * scale[1] + shift[1];
+    fold_depthwise_affine(&mut dw, &mut dwb, &scale, &shift);
+    let got0 = x0[0] * dw[0] + x1[0] * dw[2] + dwb[0];
+    let got1 = x0[1] * dw[1] + x1[1] * dw[3] + dwb[1];
+    assert!((got0 - want0).abs() < 1e-6);
+    assert!((got1 - want1).abs() < 1e-6);
   }
 
   #[test]

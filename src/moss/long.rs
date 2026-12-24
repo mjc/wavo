@@ -608,73 +608,45 @@ impl SpeakerTracker {
   /// merge; short profiles keep their own identity until a neural speaker embedder is used.
   fn episode_merge_map(&self) -> Vec<u32> {
     let n = self.profiles.len();
-    let mut parent: Vec<usize> = (0..n).collect();
     if n <= 1 || self.global_speech.frames < MIN_PROFILE_FRAMES {
       return (0..n as u32).collect();
     }
 
     let bg = self.global_speech.mean();
-    let mut means: Vec<Option<Vec<f64>>> =
+    let means: Vec<Option<Vec<f64>>> =
       self.profiles.iter().map(|p| (p.frames >= MIN_PROFILE_FRAMES).then(|| p.mean())).collect();
-    let active: Vec<usize> =
-      means.iter().enumerate().filter_map(|(i, m)| m.is_some().then_some(i)).collect();
-    if active.len() <= 1 {
+    let active: Vec<bool> = means.iter().map(Option::is_some).collect();
+    if active.iter().filter(|&&a| a).count() <= 1 {
       return (0..n as u32).collect();
     }
 
-    // Complete-linkage groups indexed by canonical (lowest) member ID.
-    let mut groups: Vec<Vec<usize>> = (0..n).map(|i| vec![i]).collect();
-    loop {
-      let mut best: Option<(f64, usize, usize)> = None;
-      for i_pos in 0..n {
-        if groups[i_pos].is_empty() || means[i_pos].is_none() {
-          continue;
-        }
-        for j_pos in (i_pos + 1)..n {
-          if groups[j_pos].is_empty() || means[j_pos].is_none() {
-            continue;
-          }
-          // Every pair across the two clusters must clear both thresholds.
-          let mut min_cos = f64::INFINITY;
-          let mut ok = true;
-          for &a in &groups[i_pos] {
-            let ma = self.profiles[a].mean();
-            for &b in &groups[j_pos] {
-              let mb = self.profiles[b].mean();
-              let cc = centered_cosine(&ma, &mb, &bg);
-              let bc = bin_centered_cosine(&ma, &mb);
-              if cc < EPISODE_MERGE_COS || bc < EPISODE_MERGE_BIN_COS {
-                ok = false;
-                break;
-              }
-              min_cos = min_cos.min(cc);
-            }
-            if !ok {
-              break;
-            }
-          }
-          if ok && best.is_none_or(|(b_cos, _, _)| min_cos > b_cos) {
-            best = Some((min_cos, i_pos, j_pos));
-          }
+    // Complete-linkage matrix: `Some(min_cc)` when every pair across two clusters clears both
+    // thresholds, else `None`. Updating `pair[a, c]` to `min(pair[a, c], pair[b, c])` keeps each
+    // merge exact without recomputing profile means.
+    let mut pair: Vec<Option<f64>> = vec![None; n * n];
+    for i in 0..n {
+      let Some(mi) = means[i].as_deref() else { continue };
+      for j in (i + 1)..n {
+        let Some(mj) = means[j].as_deref() else { continue };
+        let cc = centered_cosine(mi, mj, &bg);
+        let bc = bin_centered_cosine(mi, mj);
+        if cc >= EPISODE_MERGE_COS && bc >= EPISODE_MERGE_BIN_COS {
+          pair[i * n + j] = Some(cc);
+          pair[j * n + i] = Some(cc);
         }
       }
-      let Some((_, a, b)) = best else { break };
-      let moved = std::mem::take(&mut groups[b]);
-      for m in moved {
-        parent[m] = a;
-        groups[a].push(m);
-      }
-      // Update canonical mean for bookkeeping.
-      let mut combined = MelProfile::new(self.mels);
-      for &m in &groups[a] {
-        combined.merge(&self.profiles[m]);
-      }
-      means[a] = Some(combined.mean());
-      means[b] = None;
     }
 
-    // Flatten parent pointers to canonical 0-based IDs.
-    (0..n).map(|i| parent[i] as u32).collect()
+    crate::speakers::agglomerate(
+      n,
+      active,
+      pair,
+      |_, _, _, min_cc| Some(min_cc),
+      |ac, bc| match (ac, bc) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        _ => None,
+      },
+    )
   }
 }
 
