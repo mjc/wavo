@@ -175,15 +175,79 @@ pub fn diarized_json(
 }
 
 /// Like [`diarized_json`], optionally including a `"speakers"` array with per-speaker voiceprint
-/// profiles matching `segments[*].speaker`.
-pub fn diarized_json_with_profiles(
+/// profiles matching `segments[*].speaker`, and, when `matches` is `Some`, `"match"` on each
+/// speaker entry plus top-level `"proposed_updates"`.
+pub fn diarized_json_with_matches(
   text: &str,
   utterances: &[Utterance],
   events: &[AcousticEvent],
   audio_ms: u32,
   profiles: Option<&[wavo::SpeakerProfile]>,
+  matches: Option<&[wavo::ProfileMatch]>,
 ) -> String {
-  diarized_json_task_with_profiles(text, utterances, events, audio_ms, "transcribe", profiles)
+  diarized_json_task_with_matches(
+    text,
+    utterances,
+    events,
+    audio_ms,
+    "transcribe",
+    profiles,
+    matches,
+  )
+}
+
+fn format_opt_f64(val: Option<f64>) -> String {
+  match val {
+    Some(c) if c.is_finite() => format!("{c:.4}"),
+    _ => "null".into(),
+  }
+}
+
+fn format_opt_str(val: Option<&str>) -> String {
+  val.map_or_else(|| "null".into(), quote)
+}
+
+fn format_match(m: &wavo::ProfileMatch) -> String {
+  let assoc = m.association_status.map(wavo::AssociationStatus::as_str);
+  format!(
+    "{{\"voice_id\": {}, \"cosine\": {}, \"second_cosine\": {}, \"margin\": {}, \
+     \"abstain_reason\": {}, \"character_id\": {}, \"name\": {}, \"association_status\": {}}}",
+    format_opt_str(m.voice_id.as_deref()),
+    format_opt_f64(m.cosine),
+    format_opt_f64(m.second_cosine),
+    format_opt_f64(m.margin),
+    format_opt_str(m.abstain_reason.map(wavo::AbstainReason::as_str)),
+    format_opt_str(m.character_id.as_deref()),
+    format_opt_str(m.character_name.as_deref()),
+    format_opt_str(assoc),
+  )
+}
+
+fn format_proposed_updates(
+  profiles: &[wavo::SpeakerProfile],
+  matches: &[wavo::ProfileMatch],
+) -> String {
+  let parts: Vec<String> = profiles
+    .iter()
+    .zip(matches)
+    .filter(|(_, m)| m.enroll_action == wavo::EnrollAction::AddObservation)
+    .filter_map(|(p, m)| {
+      let vid = m.voice_id.as_deref()?;
+      Some(format!(
+        "\n  {{\"speaker\": \"{}\", \"voice_id\": {}, \"action\": \"{}\", \"reason\": \"{}\", \
+         \"clean_ms\": {}, \"min_pair_cos\": {}, \"cosine\": {}, \"margin\": {}}}",
+        speaker_tag(Some(p.id)),
+        quote(vid),
+        m.enroll_action.as_str(),
+        m.enroll_reason.as_str(),
+        p.clean_ms,
+        format_opt_f64(p.min_pair_cos),
+        format_opt_f64(m.cosine),
+        format_opt_f64(m.margin),
+      ))
+    })
+    .collect();
+  if parts.is_empty() { "[]".into() } else { format!("[{}\n]", parts.join(",")) }
 }
 
 fn format_embedding(vec: Option<&[f32]>) -> String {
@@ -223,6 +287,20 @@ pub fn diarized_json_task_with_profiles(
   audio_ms: u32,
   task: &str,
   profiles: Option<&[wavo::SpeakerProfile]>,
+) -> String {
+  diarized_json_task_with_matches(text, utterances, events, audio_ms, task, profiles, None)
+}
+
+/// Like [`diarized_json_task_with_profiles`], adding `"match"` per speaker and top-level
+/// `"proposed_updates"` when `matches` is provided.
+pub fn diarized_json_task_with_matches(
+  text: &str,
+  utterances: &[Utterance],
+  events: &[AcousticEvent],
+  audio_ms: u32,
+  task: &str,
+  profiles: Option<&[wavo::SpeakerProfile]>,
+  matches: Option<&[wavo::ProfileMatch]>,
 ) -> String {
   let (task, duration, text) = (quote(task), secs(audio_ms), quote(text));
   let mut out =
@@ -267,21 +345,26 @@ pub fn diarized_json_task_with_profiles(
     for (i, p) in profiles.iter().enumerate() {
       let sep = if i == 0 { "" } else { "," };
       let id = speaker_tag(Some(p.id));
-      let min_cos = match p.min_pair_cos {
-        Some(c) if c.is_finite() => format!("{c:.4}"),
-        _ => "null".into(),
-      };
+      let min_cos = format_opt_f64(p.min_pair_cos);
       let emb = format_embedding(p.embedding.as_deref());
       let members = format_members(&p.members);
+      let match_field = match matches.and_then(|ms| ms.get(i)) {
+        Some(m) => format!(", \"match\": {}", format_match(m)),
+        None => String::new(),
+      };
       write!(
         out,
         "{sep}\n  {{\"id\": \"{id}\", \"speech_ms\": {}, \"clean_ms\": {}, \"merged_from\": {}, \
-         \"min_pair_cos\": {min_cos}, \"embedding\": {emb}, \"members\": {members}}}",
+         \"min_pair_cos\": {min_cos}, \"embedding\": {emb}, \"members\": {members}{match_field}}}",
         p.speech_ms, p.clean_ms, p.merged_from
       )
       .unwrap();
     }
     out += if profiles.is_empty() { "]" } else { "\n]" };
+    if let Some(matches) = matches {
+      write!(out, ", \"proposed_updates\": {}", format_proposed_updates(profiles, matches))
+        .unwrap();
+    }
   }
 
   out + "}"
@@ -408,7 +491,7 @@ mod tests {
     p0.members = vec![m0];
     p1.speech_ms = 500;
     p1.merged_from = 1;
-    let with_sp = diarized_json_with_profiles(&t.text, &u, &[], 6000, Some(&[p0, p1]));
+    let with_sp = diarized_json_with_matches(&t.text, &u, &[], 6000, Some(&[p0, p1]), None);
     let parsed: serde_json::Value = serde_json::from_str(&with_sp).unwrap();
     assert_eq!(parsed["embedding_model"], model.name);
     assert_eq!(parsed["embedding_revision"], model.revision());
@@ -506,5 +589,60 @@ mod tests {
       by_speaker(&t.utterances),
       "Speaker 1: Straddling utterance.\nSpeaker ?: Plain fallback.\n"
     );
+  }
+
+  #[test]
+  fn diarized_json_renders_matches_and_proposed_updates() {
+    let mut p0 = wavo::SpeakerProfile::default();
+    p0.id = 0;
+    p0.speech_ms = 5000;
+    p0.clean_ms = 5000;
+    p0.merged_from = 1;
+    p0.embedding = Some(vec![1.0, 0.0, 0.0]);
+    let mut p1 = wavo::SpeakerProfile::default();
+    p1.id = 1;
+    p1.speech_ms = 3000;
+    p1.clean_ms = 3000;
+    p1.merged_from = 1;
+    p1.embedding = Some(vec![0.0, 0.0, 1.0]);
+
+    let mut dict = wavo::VoiceDictionary::default();
+    dict.embedding_model = "redimnet2-plus".into();
+    dict.embedding_revision = "rev1".into();
+    let mut v = wavo::KnownVoice::default();
+    v.id = "v1".into();
+    v.embedding = vec![0.96, 0.28, 0.0];
+    dict.voices.push(v);
+    let mut c = wavo::CharacterEntry::default();
+    c.id = "c1".into();
+    c.name = "Alice".into();
+    dict.characters.push(c);
+    let mut a = wavo::VoiceAssociation::default();
+    a.voice_id = "v1".into();
+    a.character_id = "c1".into();
+    a.status = wavo::AssociationStatus::Confirmed;
+    dict.associations.push(a);
+
+    let matches = wavo::match_profiles(
+      &[p0.clone(), p1.clone()],
+      "redimnet2-plus",
+      "rev1",
+      &dict,
+      &wavo::MatchOptions::default(),
+    )
+    .unwrap();
+    let rendered =
+      diarized_json_with_matches("hi", &[], &[], 8000, Some(&[p0, p1]), Some(&matches));
+    let parsed: serde_json::Value = serde_json::from_str(&rendered).unwrap();
+    assert_eq!(parsed["speakers"][0]["match"]["voice_id"], "v1");
+    assert_eq!(parsed["speakers"][0]["match"]["character_id"], "c1");
+    assert_eq!(parsed["speakers"][0]["match"]["name"], "Alice");
+    assert_eq!(parsed["speakers"][0]["match"]["association_status"], "confirmed");
+    assert_eq!(parsed["speakers"][0]["match"]["abstain_reason"], serde_json::Value::Null);
+    assert_eq!(parsed["speakers"][1]["match"]["voice_id"], serde_json::Value::Null);
+    assert_eq!(parsed["speakers"][1]["match"]["abstain_reason"], "below_threshold");
+    assert_eq!(parsed["proposed_updates"].as_array().unwrap().len(), 1);
+    assert_eq!(parsed["proposed_updates"][0]["speaker"], "S1");
+    assert_eq!(parsed["proposed_updates"][0]["action"], "add_observation");
   }
 }

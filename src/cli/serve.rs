@@ -41,6 +41,13 @@ const USAGE: &str = "usage: wavo serve [MODEL...] [--host ADDR] [--port PORT] [-
 pub const HOTWORDS_FIELD: &str = "hotwords";
 /// The longest hotwords field, in bytes: thousands of terms.
 const MAX_HOTWORDS: usize = 64 << 10;
+/// The form field of a request's caller-supplied voice dictionary.
+pub const SPEAKER_CONTEXT_FIELD: &str = "speaker_context";
+/// Dedicated size bound for `speaker_context`, in bytes (1 MiB).
+const MAX_SPEAKER_CONTEXT: usize = 1 << 20;
+const MAX_CONTEXT_VOICES: usize = 256;
+const MAX_CONTEXT_CHARACTERS: usize = 512;
+const MAX_CONTEXT_ASSOCIATIONS: usize = 512;
 /// Connections served at once; as many more get 503, and past that they are dropped.
 const MAX_CONNECTIONS: usize = 16;
 /// Inference requests executed at once per GPU/model until GPU batching lands.
@@ -371,6 +378,7 @@ fn run_single_clip_ref(clip: &ClipJob) -> Res<Reply> {
       None,
       None,
       false,
+      None,
     )
   }))
   .unwrap_or_else(|_| Err(fail(500, "wavo panicked")))
@@ -570,9 +578,162 @@ fn upload_needs_full_audio(
   if parse_bool("include_embeddings", field("include_embeddings")?.as_deref())?.unwrap_or(false) {
     return Ok(true);
   }
+  if seen.iter().any(|(name, _)| name == SPEAKER_CONTEXT_FIELD) {
+    return Ok(true);
+  }
   // `response_format=diarized_json` or `diarize=true` may arrive after `file`, and speaker
   // clustering needs the full PCM after transcription, so buffer whenever enabled.
   Ok(cluster_default)
+}
+
+fn parse_speaker_context(raw: &str) -> Res<wavo::VoiceDictionary> {
+  let val: serde_json::Value =
+    serde_json::from_str(raw).map_err(|_| fail(400, "speaker_context is not valid JSON"))?;
+  let obj = val.as_object().ok_or_else(|| fail(400, "speaker_context must be a JSON object"))?;
+  if obj.is_empty() {
+    return Ok(wavo::VoiceDictionary::default());
+  }
+  match obj.get("version").and_then(serde_json::Value::as_u64) {
+    Some(1) => {}
+    Some(v) => return Err(fail(400, format!("unsupported speaker_context version {v}"))),
+    None => return Err(fail(400, "speaker_context requires integer version: 1")),
+  }
+
+  let opt_str = |key: &str| -> Res<String> {
+    match obj.get(key) {
+      None | Some(serde_json::Value::Null) => Ok(String::new()),
+      Some(v) => v
+        .as_str()
+        .map(str::to_string)
+        .ok_or_else(|| fail(400, format!("speaker_context.{key} must be a string"))),
+    }
+  };
+  let mut dict = wavo::VoiceDictionary::default();
+  dict.embedding_model = opt_str("embedding_model")?;
+  dict.embedding_revision = opt_str("embedding_revision")?;
+
+  if let Some(voices_val) = obj.get("voices") {
+    let arr =
+      voices_val.as_array().ok_or_else(|| fail(400, "speaker_context.voices must be an array"))?;
+    if arr.len() > MAX_CONTEXT_VOICES {
+      return Err(fail(
+        400,
+        format!("speaker_context.voices exceeds max {MAX_CONTEXT_VOICES} entries"),
+      ));
+    }
+    for (i, item) in arr.iter().enumerate() {
+      let vo = item
+        .as_object()
+        .ok_or_else(|| fail(400, format!("speaker_context.voices[{i}] must be an object")))?;
+      let id = vo
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| fail(400, format!("speaker_context.voices[{i}].id must be a string")))?;
+      let emb_arr = vo.get("embedding").and_then(serde_json::Value::as_array).ok_or_else(|| {
+        fail(400, format!("speaker_context.voices[{i}].embedding must be an array"))
+      })?;
+      let mut embedding = Vec::with_capacity(emb_arr.len());
+      for x in emb_arr {
+        let f = x.as_f64().ok_or_else(|| {
+          fail(400, format!("speaker_context.voices[{i}].embedding must contain numbers"))
+        })?;
+        if !f.is_finite() {
+          return Err(fail(
+            400,
+            format!("speaker_context.voices[{i}].embedding contains a non-finite number"),
+          ));
+        }
+        embedding.push(f as f32);
+      }
+      let mut v = wavo::KnownVoice::default();
+      v.id = id.to_string();
+      v.embedding = embedding;
+      dict.voices.push(v);
+    }
+  }
+
+  if let Some(chars_val) = obj.get("characters") {
+    let arr = chars_val
+      .as_array()
+      .ok_or_else(|| fail(400, "speaker_context.characters must be an array"))?;
+    if arr.len() > MAX_CONTEXT_CHARACTERS {
+      return Err(fail(
+        400,
+        format!("speaker_context.characters exceeds max {MAX_CONTEXT_CHARACTERS} entries"),
+      ));
+    }
+    for (i, item) in arr.iter().enumerate() {
+      let co = item
+        .as_object()
+        .ok_or_else(|| fail(400, format!("speaker_context.characters[{i}] must be an object")))?;
+      let id = co
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| fail(400, format!("speaker_context.characters[{i}].id must be a string")))?;
+      let name = co.get("name").and_then(serde_json::Value::as_str).ok_or_else(|| {
+        fail(400, format!("speaker_context.characters[{i}].name must be a string"))
+      })?;
+      let mut aliases = Vec::new();
+      if let Some(av) = co.get("aliases") {
+        let a_arr = av.as_array().ok_or_else(|| {
+          fail(400, format!("speaker_context.characters[{i}].aliases must be an array"))
+        })?;
+        for a in a_arr {
+          let s = a.as_str().ok_or_else(|| {
+            fail(400, format!("speaker_context.characters[{i}].aliases must contain strings"))
+          })?;
+          aliases.push(s.to_string());
+        }
+      }
+      let mut c = wavo::CharacterEntry::default();
+      c.id = id.to_string();
+      c.name = name.to_string();
+      c.aliases = aliases;
+      dict.characters.push(c);
+    }
+  }
+
+  if let Some(assocs_val) = obj.get("associations") {
+    let arr = assocs_val
+      .as_array()
+      .ok_or_else(|| fail(400, "speaker_context.associations must be an array"))?;
+    if arr.len() > MAX_CONTEXT_ASSOCIATIONS {
+      return Err(fail(
+        400,
+        format!("speaker_context.associations exceeds max {MAX_CONTEXT_ASSOCIATIONS} entries"),
+      ));
+    }
+    for (i, item) in arr.iter().enumerate() {
+      let ao = item
+        .as_object()
+        .ok_or_else(|| fail(400, format!("speaker_context.associations[{i}] must be an object")))?;
+      let voice_id = ao.get("voice_id").and_then(serde_json::Value::as_str).ok_or_else(|| {
+        fail(400, format!("speaker_context.associations[{i}].voice_id must be a string"))
+      })?;
+      let character_id =
+        ao.get("character_id").and_then(serde_json::Value::as_str).ok_or_else(|| {
+          fail(400, format!("speaker_context.associations[{i}].character_id must be a string"))
+        })?;
+      let status = match ao.get("status").and_then(serde_json::Value::as_str) {
+        None | Some("proposed") => wavo::AssociationStatus::Proposed,
+        Some("confirmed") => wavo::AssociationStatus::Confirmed,
+        Some("rejected") => wavo::AssociationStatus::Rejected,
+        Some(other) => {
+          return Err(fail(
+            400,
+            format!("speaker_context.associations[{i}].status {other:?} is invalid"),
+          ));
+        }
+      };
+      let mut a = wavo::VoiceAssociation::default();
+      a.voice_id = voice_id.to_string();
+      a.character_id = character_id.to_string();
+      a.status = status;
+      dict.associations.push(a);
+    }
+  }
+
+  Ok(dict)
 }
 
 pub fn serve(args: &[&str]) -> Result<()> {
@@ -1024,17 +1185,20 @@ impl Server {
     let mut buffered: Option<Vec<f32>> = None;
     let mut rolled: Option<Rolled> = None;
     let mut embeddings_before_file = false;
+    let mut context_before_file = false;
     let mut failure: Option<Fail> = None;
 
-    let found = http::multipart_stream_with(
+    let found = http::multipart_stream_with_limits(
       r,
       w,
       head,
       MAX_BODY,
       "file",
+      &[(SPEAKER_CONTEXT_FIELD, MAX_SPEAKER_CONTEXT)],
       &mut fields,
       |filename, reader, seen| {
         embeddings_before_file = seen.iter().any(|(name, _)| name == "include_embeddings");
+        context_before_file = seen.iter().any(|(name, _)| name == SPEAKER_CONTEXT_FIELD);
         let ext = extension(filename);
         if channel != audio::ChannelMode::Mix {
           // Channel selection needs the whole interleaved track.
@@ -1153,14 +1317,34 @@ impl Server {
     }
     let diarize_flag = parse_bool("diarize", field("diarize")?.as_deref())?.unwrap_or(false);
     let diarize = diarize_flag || format == "diarized_json";
-    let include_embeddings =
-      parse_bool("include_embeddings", field("include_embeddings")?.as_deref())?.unwrap_or(false);
+    let explicit_embeddings =
+      parse_bool("include_embeddings", field("include_embeddings")?.as_deref())?;
+    let raw_context = form_text(&fields, SPEAKER_CONTEXT_FIELD, MAX_SPEAKER_CONTEXT)?;
+    let speaker_context = match raw_context {
+      Some(raw) => {
+        if format != "diarized_json" {
+          return Err(fail(400, "speaker_context requires response_format=diarized_json"));
+        }
+        if !context_before_file {
+          return Err(fail(400, "speaker_context must be sent before file"));
+        }
+        if explicit_embeddings == Some(false) {
+          return Err(fail(400, "speaker_context conflicts with include_embeddings=false"));
+        }
+        let dict = parse_speaker_context(&raw)?;
+        let pin = hub::lookup(crate::CLUSTERER).expect("the clusterer is a catalog model");
+        dict.validate(pin.name, pin.revision()).map_err(|e| fail(400, e.to_string()))?;
+        Some(Arc::new(dict))
+      }
+      None => None,
+    };
+    let include_embeddings = explicit_embeddings.unwrap_or(false) || speaker_context.is_some();
     if include_embeddings && format != "diarized_json" {
       return Err(fail(400, "include_embeddings requires response_format=diarized_json"));
     }
 
     // Enforce the same field order for short buffered clips and long streamed recordings.
-    if include_embeddings && !embeddings_before_file {
+    if include_embeddings && speaker_context.is_none() && !embeddings_before_file {
       return Err(fail(400, "include_embeddings must be sent before file"));
     }
 
@@ -1238,6 +1422,7 @@ impl Server {
       turns,
       clusterer,
       include_embeddings,
+      speaker_context,
     )
   }
 
@@ -1253,6 +1438,7 @@ impl Server {
     turns: Option<Vec<wavo::Turn>>,
     clusterer: Option<Arc<wavo::SpeakerEmbedder>>,
     include_embeddings: bool,
+    speaker_context: Option<Arc<wavo::VoiceDictionary>>,
   ) -> Res<Reply> {
     let samples = pcm.len();
     let single_window =
@@ -1264,6 +1450,7 @@ impl Server {
       && turns.is_none()
       && clusterer.is_none()
       && !include_embeddings
+      && speaker_context.is_none()
       && single_window
     {
       return self.batch.run_clip(ClipJob {
@@ -1286,6 +1473,7 @@ impl Server {
         turns.as_deref(),
         clusterer.as_deref(),
         include_embeddings,
+        speaker_context.as_deref(),
       )
     })
   }
@@ -1444,6 +1632,7 @@ impl Server {
         turns,
         clusterer,
         include_embeddings,
+        None,
       ),
     }
   }
@@ -2415,10 +2604,21 @@ fn reply(
   turns: Option<&[wavo::Turn]>,
   clusterer: Option<&wavo::SpeakerEmbedder>,
   include_embeddings: bool,
+  speaker_context: Option<&wavo::VoiceDictionary>,
 ) -> Res<Reply> {
   let (mut t, starts) = transcribe_pcm(m, pcm, o, segment_ms)?;
   let (turns, profiles) = cluster_transcript(&mut t, pcm, turns, clusterer, include_embeddings)?;
-  Ok(reply_transcript_with_profiles(
+  let matches = match (speaker_context, profiles.as_deref()) {
+    (Some(dict), Some(profs)) => {
+      let pin = hub::lookup(crate::CLUSTERER).expect("the clusterer is a catalog model");
+      Some(
+        wavo::match_profiles(profs, pin.name, pin.revision(), dict, &wavo::MatchOptions::default())
+          .map_err(|e| fail(400, e.to_string()))?,
+      )
+    }
+    _ => None,
+  };
+  Ok(reply_transcript_with_matches(
     m,
     &t,
     &starts,
@@ -2428,6 +2628,7 @@ fn reply(
     turns,
     o,
     profiles.as_deref(),
+    matches.as_deref(),
   ))
 }
 
@@ -2482,6 +2683,22 @@ fn reply_transcript_with_profiles(
   o: &wavo::Options,
   profiles: Option<&[wavo::SpeakerProfile]>,
 ) -> Reply {
+  reply_transcript_with_matches(m, t, starts, ms, format, diarize, turns, o, profiles, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reply_transcript_with_matches(
+  m: &Loaded,
+  t: &wavo::Transcript,
+  starts: &[usize],
+  ms: u32,
+  format: &str,
+  diarize: bool,
+  turns: Option<&[wavo::Turn]>,
+  o: &wavo::Options,
+  profiles: Option<&[wavo::SpeakerProfile]>,
+  matches: Option<&[wavo::ProfileMatch]>,
+) -> Reply {
   let speaker_utterances = || {
     let mut utterances = t.utterances(turns.unwrap_or_default());
     if !m.timed && !m.model.has_speakers() {
@@ -2521,7 +2738,8 @@ fn reply_transcript_with_profiles(
       let utterances = speaker_utterances();
       (
         JSON,
-        output::diarized_json_with_profiles(&t.text, &utterances, &t.events, ms, profiles) + "\n",
+        output::diarized_json_with_matches(&t.text, &utterances, &t.events, ms, profiles, matches)
+          + "\n",
       )
     }
     _ => {
@@ -3111,6 +3329,58 @@ mod tests {
     assert!(
       !upload_needs_full_audio(&fields(&[("include_embeddings", "false")]), false, false).unwrap()
     );
+    assert!(upload_needs_full_audio(&fields(&[("speaker_context", "{}")]), false, false).unwrap());
+  }
+
+  #[test]
+  fn parse_speaker_context_validates_bootstrap_v1_and_errors() {
+    let pin = hub::lookup(crate::CLUSTERER).unwrap();
+    let empty = parse_speaker_context("{}").unwrap();
+    assert!(empty.voices.is_empty());
+    empty.validate(pin.name, pin.revision()).unwrap();
+
+    let v1 = format!(
+      "{{\"version\": 1, \"embedding_model\": {:?}, \"embedding_revision\": {:?}, \
+       \"voices\": [{{\"id\": \"v1\", \"embedding\": [1.0, 0.0, 0.0]}}], \
+       \"characters\": [{{\"id\": \"c1\", \"name\": \"Alice\", \"aliases\": [\"Al\"]}}, \
+       {{\"id\": \"cG\", \"name\": \"Guest\"}}], \
+       \"associations\": [{{\"voice_id\": \"v1\", \"character_id\": \"c1\", \"status\": \"confirmed\"}}]}}",
+      pin.name,
+      pin.revision()
+    );
+    let dict = parse_speaker_context(&v1).unwrap();
+    dict.validate(pin.name, pin.revision()).unwrap();
+    assert_eq!(dict.voices.len(), 1);
+    assert_eq!(dict.characters.len(), 2);
+    assert_eq!(dict.associations[0].status, wavo::AssociationStatus::Confirmed);
+
+    for bad in [
+      "not-json",
+      "[]",
+      "{\"version\": 2}",
+      "{\"voices\": []}",
+      "{\"version\": 1, \"voices\": \"nope\"}",
+      "{\"version\": 1, \"voices\": [{\"id\": \"v1\", \"embedding\": [\"bad\"]}]}",
+      "{\"version\": 1, \"associations\": [{\"voice_id\": \"v1\", \"character_id\": \"c1\", \"status\": \"bogus\"}]}",
+    ] {
+      assert!(parse_speaker_context(bad).is_err(), "expected error for {bad}");
+    }
+
+    let too_many_voices = format!(
+      "{{\"version\": 1, \"voices\": [{}]}}",
+      (0..=MAX_CONTEXT_VOICES)
+        .map(|i| format!("{{\"id\": \"v{i}\", \"embedding\": [1.0, 0.0]}}"))
+        .collect::<Vec<_>>()
+        .join(",")
+    );
+    assert!(parse_speaker_context(&too_many_voices).is_err());
+
+    let bad_pin = parse_speaker_context(
+      "{\"version\": 1, \"embedding_model\": \"redimnet2-plus\", \"embedding_revision\": \"wrong\", \
+       \"voices\": [{\"id\": \"v1\", \"embedding\": [1.0, 0.0]}]}",
+    )
+    .unwrap();
+    assert!(bad_pin.validate(pin.name, pin.revision()).is_err());
   }
 
   /// Effective trailing form fields are fine when they match what the stream started with

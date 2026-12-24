@@ -220,9 +220,19 @@ diarize, glossary, window_ms and segment.
 For diarized_json, set include_embeddings=true before file on
 /v1/audio/transcriptions or in the /asr query. This clusters speakers with
 redimnet2-plus (must be downloaded) and returns embedding_model,
-embedding_revision (the pinned model commit) and speakers. Each profile
-uses the segment speaker ID. Its embedding is null without enough clean
-speech. Compare vectors only when the model and revision match.";
+embedding_revision (the pinned model commit), and speakers (each with its
+segment speaker ID, merged stats, embedding or null, and constituent members).
+Compare vectors only when the model and revision match.
+
+POST /v1/audio/transcriptions also accepts speaker_context before file (up to
+1 MiB JSON, requires response_format=diarized_json, implies
+include_embeddings=true). An empty object bootstraps, or version 1 with optional
+embedding_model, embedding_revision (required when voices is non-empty),
+voices (max 256), characters (max 512, unassociated guests allowed), and
+associations (max 512, status confirmed|rejected|proposed). Each speaker then
+includes match (voice_id, cosine, second_cosine, margin, abstain_reason,
+character_id, name, association_status) and top-level proposed_updates lists
+conservative enrollment proposals without modifying the input dictionary.";
 
 const PULL_HELP: &str = "\
 Usage: wavo pull MODEL...

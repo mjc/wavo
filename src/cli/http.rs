@@ -619,16 +619,16 @@ impl<'a, R: BufRead> Form<'a, R> {
     Ok(())
   }
 
-  /// Reads the current part as a small field into `out`, failing past `MAX_FORM_FIELD`.
-  fn field(&mut self, out: &mut Vec<u8>) -> Res<()> {
+  /// Reads the current part as a form field into `out`, failing past `max` bytes.
+  fn field_limit(&mut self, out: &mut Vec<u8>, max: usize) -> Res<()> {
     let mut tmp = [0u8; 8192];
     loop {
       let n = self.read_part(&mut tmp)?;
       if n == 0 {
         return Ok(());
       }
-      if out.len().saturating_add(n) > MAX_FORM_FIELD {
-        return Err(fail(400, format!("the form field is over {MAX_FORM_FIELD} bytes")));
+      if out.len().saturating_add(n) > max {
+        return Err(fail(400, format!("the form field is over {max} bytes")));
       }
       out.extend_from_slice(&tmp[..n]);
     }
@@ -661,6 +661,21 @@ pub fn multipart_stream_with<'a, R: BufRead, T>(
   limit: usize,
   file_field: &str,
   fields: &mut Vec<(String, Vec<u8>)>,
+  file: impl FnMut(Option<&str>, &mut FileReader<'_, 'a, R>, &[(String, Vec<u8>)]) -> Res<T>,
+) -> Res<Option<T>> {
+  multipart_stream_with_limits(r, w, head, limit, file_field, &[], fields, file)
+}
+
+/// Like [`multipart_stream_with`], allowing per-field byte limits overriding `MAX_FORM_FIELD`.
+#[allow(clippy::too_many_arguments)]
+pub fn multipart_stream_with_limits<'a, R: BufRead, T>(
+  r: &'a mut R,
+  w: &mut impl Write,
+  head: &Head,
+  limit: usize,
+  file_field: &str,
+  field_limits: &[(&str, usize)],
+  fields: &mut Vec<(String, Vec<u8>)>,
   mut file: impl FnMut(Option<&str>, &mut FileReader<'_, 'a, R>, &[(String, Vec<u8>)]) -> Res<T>,
 ) -> Res<Option<T>> {
   let mut form = Form::new(r, w, head, limit)?;
@@ -680,8 +695,9 @@ pub fn multipart_stream_with<'a, R: BufRead, T>(
     } else if name == file_field {
       form.skip_part()?;
     } else {
+      let max = field_limits.iter().find(|&&(k, _)| k == name).map_or(MAX_FORM_FIELD, |&(_, v)| v);
       let mut value = Vec::new();
-      form.field(&mut value)?;
+      form.field_limit(&mut value, max)?;
       fields.push((name, value));
     }
   }
