@@ -116,6 +116,59 @@ impl Transcript {
   }
 }
 
+/// Greedy agglomerative clustering over `n` items given `active` flags and a symmetric `n * n`
+/// pairwise state matrix (`None` forbids merging). `sizes` tracks each cluster's member count.
+/// `eval(sizes, i, j, raw)` returns the merge score (or `None` if below threshold), and
+/// `combine(a_c, b_c)` updates the linkage state after merging `b` into `a`.
+/// Returns a `0`-based `old_id -> canonical_id` map.
+pub(crate) fn agglomerate(
+  n: usize,
+  mut active: Vec<bool>,
+  mut pair: Vec<Option<f64>>,
+  eval: impl Fn(&[usize], usize, usize, f64) -> Option<f64>,
+  combine: impl Fn(Option<f64>, Option<f64>) -> Option<f64>,
+) -> Vec<u32> {
+  let mut sizes: Vec<usize> = active.iter().map(|&a| usize::from(a)).collect();
+  let mut parent: Vec<usize> = (0..n).collect();
+  loop {
+    let mut best: Option<(f64, usize, usize)> = None;
+    for i in 0..n {
+      if !active[i] {
+        continue;
+      }
+      for j in (i + 1)..n {
+        if !active[j] {
+          continue;
+        }
+        if let Some(raw) = pair[i * n + j]
+          && let Some(score) = eval(&sizes, i, j, raw)
+          && best.is_none_or(|(b, _, _)| score > b)
+        {
+          best = Some((score, i, j));
+        }
+      }
+    }
+    let Some((_, a, b)) = best else { break };
+    for c in 0..n {
+      if c == a || c == b || !active[c] {
+        continue;
+      }
+      let merged = combine(pair[a * n + c], pair[b * n + c]);
+      pair[a * n + c] = merged;
+      pair[c * n + a] = merged;
+    }
+    sizes[a] += sizes[b];
+    sizes[b] = 0;
+    active[b] = false;
+    for p in &mut parent {
+      if *p == b {
+        *p = a;
+      }
+    }
+  }
+  parent.into_iter().map(|p| p as u32).collect()
+}
+
 /// Applies a `0`-based speaker relabel map to a transcript's utterances and acoustic events,
 /// compacting resulting IDs in order of first appearance.
 pub(crate) fn apply_speaker_map(t: &mut Transcript, remap: &[u32]) {
