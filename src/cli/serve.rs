@@ -2298,8 +2298,15 @@ fn cluster_transcript<'a>(
   if utterances.is_empty() {
     return Ok(turns);
   }
-  c.relink_slice(pcm, &mut utterances, &mut t.events)
+  let t0 = Instant::now();
+  let (before, after) = c
+    .relink_slice(pcm, &mut utterances, &mut t.events)
     .map_err(|e| fail(500, format!("clustering speakers: {e}")))?;
+  eprintln!(
+    "cluster {before} -> {after} speakers ({:.1} s of audio, {} ms)",
+    pcm.len() as f64 / 16_000.0,
+    t0.elapsed().as_millis()
+  );
   t.utterances = utterances;
   Ok(None)
 }
