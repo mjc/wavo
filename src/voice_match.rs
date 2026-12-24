@@ -54,6 +54,17 @@ pub enum AssociationStatus {
   Proposed,
 }
 
+impl AssociationStatus {
+  /// Stable snake_case wire label for JSON responses.
+  pub const fn as_str(self) -> &'static str {
+    match self {
+      Self::Confirmed => "confirmed",
+      Self::Rejected => "rejected",
+      Self::Proposed => "proposed",
+    }
+  }
+}
+
 /// Relationship linking a [`KnownVoice`] to a [`CharacterEntry`].
 #[non_exhaustive]
 #[derive(Debug, Clone, Default)]
@@ -680,8 +691,14 @@ mod tests {
     let p = profile(0, 5_000, 1, None, Some(norm(vec![1.0, 0.0, 0.0, 0.0])));
     let d = dict_two();
     assert!(
-      match_profiles(&[p.clone()], "redimnet2-plus", "wrong-rev", &d, &MatchOptions::default())
-        .is_err()
+      match_profiles(
+        std::slice::from_ref(&p),
+        "redimnet2-plus",
+        "wrong-rev",
+        &d,
+        &MatchOptions::default(),
+      )
+      .is_err()
     );
 
     let mut dup = dict_two();
