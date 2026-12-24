@@ -356,7 +356,8 @@ pub use translate::{TranslateOptions, Translator};
 pub use vad::Vad;
 pub use voice_match::{
   AbstainReason, AssociationStatus, CharacterEntry, EnrollAction, EnrollReason, KnownVoice,
-  MatchOptions, ProfileMatch, VoiceAssociation, VoiceDictionary, match_profiles,
+  MatchOptions, ProfileMatch, ProposedAssociation, VoiceAssociation, VoiceDictionary,
+  match_profiles, propose_character_associations,
 };
 pub use words::Word;
 

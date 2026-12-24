@@ -2629,6 +2629,7 @@ fn reply(
     o,
     profiles.as_deref(),
     matches.as_deref(),
+    speaker_context,
   ))
 }
 
@@ -2683,7 +2684,7 @@ fn reply_transcript_with_profiles(
   o: &wavo::Options,
   profiles: Option<&[wavo::SpeakerProfile]>,
 ) -> Reply {
-  reply_transcript_with_matches(m, t, starts, ms, format, diarize, turns, o, profiles, None)
+  reply_transcript_with_matches(m, t, starts, ms, format, diarize, turns, o, profiles, None, None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2698,6 +2699,7 @@ fn reply_transcript_with_matches(
   o: &wavo::Options,
   profiles: Option<&[wavo::SpeakerProfile]>,
   matches: Option<&[wavo::ProfileMatch]>,
+  speaker_context: Option<&wavo::VoiceDictionary>,
 ) -> Reply {
   let speaker_utterances = || {
     let mut utterances = t.utterances(turns.unwrap_or_default());
@@ -2736,10 +2738,22 @@ fn reply_transcript_with_matches(
     "vtt" => ("text/vtt; charset=utf-8", subtitles::vtt(&cues())),
     "diarized_json" => {
       let utterances = speaker_utterances();
+      let proposals = match (speaker_context, matches) {
+        (Some(dict), Some(ms)) => Some(wavo::propose_character_associations(&utterances, dict, ms)),
+        _ => None,
+      };
       (
         JSON,
-        output::diarized_json_with_matches(&t.text, &utterances, &t.events, ms, profiles, matches)
-          + "\n",
+        output::diarized_json_task_with_matches_and_proposals(
+          &t.text,
+          &utterances,
+          &t.events,
+          ms,
+          "transcribe",
+          profiles,
+          matches,
+          proposals.as_deref(),
+        ) + "\n",
       )
     }
     _ => {

@@ -177,6 +177,7 @@ pub fn diarized_json(
 /// Like [`diarized_json`], optionally including a `"speakers"` array with per-speaker voiceprint
 /// profiles matching `segments[*].speaker`, and, when `matches` is `Some`, `"match"` on each
 /// speaker entry plus top-level `"proposed_updates"`.
+#[cfg(test)]
 pub fn diarized_json_with_matches(
   text: &str,
   utterances: &[Utterance],
@@ -368,6 +369,51 @@ pub fn diarized_json_task_with_matches(
   }
 
   out + "}"
+}
+
+fn format_proposed_associations(proposals: &[wavo::ProposedAssociation]) -> String {
+  let parts: Vec<String> = proposals
+    .iter()
+    .map(|p| {
+      let ev: Vec<String> = p.evidence.iter().map(|e| quote(e)).collect();
+      format!(
+        "\n  {{\"speaker\": \"{}\", \"voice_id\": {}, \"character_id\": {}, \
+         \"character_name\": {}, \"confidence\": {:.2}, \"uncertainty\": {}, \"evidence\": [{}]}}",
+        speaker_tag(Some(p.speaker_id)),
+        quote(&p.voice_id),
+        quote(&p.character_id),
+        quote(&p.character_name),
+        p.confidence,
+        quote(p.uncertainty),
+        ev.join(", "),
+      )
+    })
+    .collect();
+  if parts.is_empty() { "[]".into() } else { format!("[{}\n]", parts.join(",")) }
+}
+
+/// Like [`diarized_json_task_with_matches`], optionally including `"proposed_associations"`.
+#[allow(clippy::too_many_arguments)]
+pub fn diarized_json_task_with_matches_and_proposals(
+  text: &str,
+  utterances: &[Utterance],
+  events: &[AcousticEvent],
+  audio_ms: u32,
+  task: &str,
+  profiles: Option<&[wavo::SpeakerProfile]>,
+  matches: Option<&[wavo::ProfileMatch]>,
+  proposed_associations: Option<&[wavo::ProposedAssociation]>,
+) -> String {
+  let mut out =
+    diarized_json_task_with_matches(text, utterances, events, audio_ms, task, profiles, matches);
+  if let Some(proposals) = proposed_associations
+    && out.ends_with('}')
+  {
+    out.pop();
+    write!(out, ", \"proposed_associations\": {}}}", format_proposed_associations(proposals))
+      .unwrap();
+  }
+  out
 }
 
 /// Milliseconds as exact decimal seconds: `1.5`, `0.04`, `2.0`.
@@ -644,5 +690,60 @@ mod tests {
     assert_eq!(parsed["proposed_updates"].as_array().unwrap().len(), 1);
     assert_eq!(parsed["proposed_updates"][0]["speaker"], "S1");
     assert_eq!(parsed["proposed_updates"][0]["action"], "add_observation");
+  }
+
+  #[test]
+  fn diarized_json_renders_proposed_associations() {
+    let mut p0 = wavo::SpeakerProfile::default();
+    p0.id = 0;
+    p0.speech_ms = 5000;
+    p0.clean_ms = 5000;
+    p0.merged_from = 1;
+    p0.embedding = Some(vec![1.0, 0.0, 0.0]);
+    let mut dict = wavo::VoiceDictionary::default();
+    dict.embedding_model = "redimnet2-plus".into();
+    dict.embedding_revision = "rev1".into();
+    let mut v = wavo::KnownVoice::default();
+    v.id = "v1".into();
+    v.embedding = vec![0.96, 0.28, 0.0];
+    dict.voices.push(v);
+    let mut c = wavo::CharacterEntry::default();
+    c.id = "c1".into();
+    c.name = "Alice".into();
+    c.aliases = vec!["Al".into()];
+    dict.characters.push(c);
+
+    let mut u = Utterance::default();
+    u.speaker = Some(0);
+    u.start_ms = 0;
+    u.end_ms = 2000;
+    u.text = "Hello, I'm Al.".into();
+    let utts = vec![u];
+    let matches = wavo::match_profiles(
+      std::slice::from_ref(&p0),
+      "redimnet2-plus",
+      "rev1",
+      &dict,
+      &wavo::MatchOptions::default(),
+    )
+    .unwrap();
+    let proposals = wavo::propose_character_associations(&utts, &dict, &matches);
+    let rendered = diarized_json_task_with_matches_and_proposals(
+      "Hello, I'm Al.",
+      &utts,
+      &[],
+      5000,
+      "transcribe",
+      Some(&[p0]),
+      Some(&matches),
+      Some(&proposals),
+    );
+    let parsed: serde_json::Value = serde_json::from_str(&rendered).unwrap();
+    assert_eq!(parsed["proposed_associations"].as_array().unwrap().len(), 1);
+    assert_eq!(parsed["proposed_associations"][0]["speaker"], "S1");
+    assert_eq!(parsed["proposed_associations"][0]["voice_id"], "v1");
+    assert_eq!(parsed["proposed_associations"][0]["character_id"], "c1");
+    assert_eq!(parsed["proposed_associations"][0]["character_name"], "Alice");
+    assert_eq!(parsed["proposed_associations"][0]["uncertainty"], "single_self_intro");
   }
 }

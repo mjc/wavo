@@ -556,6 +556,231 @@ pub fn match_profiles(
   Ok(out)
 }
 
+/// Conservative character-name proposal backed by self-identification evidence.
+///
+/// Returned alongside [`ProfileMatch`] results without mutating the caller's
+/// dictionary or rewriting speaker IDs or transcript text.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProposedAssociation {
+  /// Canonical 0-based speaker ID matching [`SpeakerProfile::id`].
+  pub speaker_id: u32,
+  /// Matched caller-assigned voice ID (`KnownVoice::id`).
+  pub voice_id: String,
+  /// Matched caller-assigned character ID (`CharacterEntry::id`).
+  pub character_id: String,
+  /// Canonical display name for `character_id`.
+  pub character_name: String,
+  /// Heuristic evidence confidence in `[0.0, 1.0]` (not a calibrated probability).
+  pub confidence: f64,
+  /// Summary of evidence strength / remaining uncertainty.
+  pub uncertainty: &'static str,
+  /// References to supporting transcript utterances (e.g. `"self_intro:S1:seg_0"`).
+  pub evidence: Vec<String>,
+}
+
+const INTRO_EXCLUDED_PREV: &[&str] = &[
+  "like",
+  "pretend",
+  "as",
+  "if",
+  "called",
+  "named",
+  "playing",
+  "play",
+  "say",
+  "saying",
+  "said",
+  "told",
+  "asked",
+  "not",
+  "never",
+  "wasn't",
+  "isn't",
+  "weren't",
+  "aren't",
+  "be",
+  "being",
+  "impersonating",
+];
+
+fn normalize_name_key(raw: &str) -> String {
+  raw
+    .split_whitespace()
+    .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'' && c != '-'))
+    .filter(|w| !w.is_empty())
+    .collect::<Vec<_>>()
+    .join(" ")
+    .to_ascii_lowercase()
+}
+
+fn find_intro_matches<'a>(
+  text: &str,
+  name_to_char: &HashMap<String, &'a CharacterEntry>,
+) -> Vec<&'a CharacterEntry> {
+  const PREFIXES: &[&str] = &["i'm ", "i am ", "my name is ", "this is "];
+  let lower = text.to_ascii_lowercase();
+  let mut found = Vec::new();
+  let mut search_from = 0usize;
+
+  while search_from < lower.len() {
+    let slice = &lower[search_from..];
+    let mut best: Option<(usize, usize)> = None;
+    for prefix in PREFIXES {
+      if let Some(pos) = slice.find(prefix) {
+        let abs = search_from + pos;
+        let starts_word = abs == 0 || !lower.as_bytes()[abs - 1].is_ascii_alphanumeric();
+        if starts_word && best.is_none_or(|(b, _)| abs < b) {
+          best = Some((abs, prefix.len()));
+        }
+      }
+    }
+    let Some((start, plen)) = best else { break };
+    let prev_word = lower[..start]
+      .split_whitespace()
+      .next_back()
+      .map(|w| w.trim_matches(|c: char| !c.is_ascii_alphabetic() && c != '\''))
+      .unwrap_or("");
+    let after = start + plen;
+    if !INTRO_EXCLUDED_PREV.contains(&prev_word) {
+      let rest = text[after..].trim_start();
+      let candidate_words: Vec<&str> = rest
+        .split_whitespace()
+        .take(3)
+        .take_while(|w| {
+          let cleaned = w.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'' && c != '-');
+          !cleaned.is_empty() && cleaned.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+        })
+        .collect();
+      // Match longest capitalized phrase first (e.g. "First Last Jr" before "First Last").
+      for len in (1..=candidate_words.len()).rev() {
+        let key = normalize_name_key(&candidate_words[..len].join(" "));
+        if let Some(&ch) = name_to_char.get(&key) {
+          found.push(ch);
+          break;
+        }
+        // Stop stripping after a phrase terminator inside the candidate word.
+        if candidate_words[len - 1].ends_with(['.', ',', '!', '?', ';', ':']) && len == 1 {
+          break;
+        }
+      }
+    }
+    search_from = after.min(lower.len());
+  }
+  found
+}
+
+/// Proposes voice-to-character associations for matched voices from first-person
+/// self-introductions in `utterances`, grounded exclusively in `dict.characters`
+/// and their aliases.
+///
+/// Respects existing `Confirmed` overrides and explicit `Rejected` pairs, leaves
+/// conflicting or weak evidence unproposed, and stores no state across calls.
+pub fn propose_character_associations(
+  utterances: &[crate::Utterance],
+  dict: &VoiceDictionary,
+  matches: &[ProfileMatch],
+) -> Vec<ProposedAssociation> {
+  if dict.characters.is_empty() || matches.is_empty() || utterances.is_empty() {
+    return Vec::new();
+  }
+
+  let mut name_to_char: HashMap<String, &CharacterEntry> = HashMap::new();
+  let mut ambiguous_keys: HashSet<String> = HashSet::new();
+  for ch in &dict.characters {
+    for raw in std::iter::once(ch.name.as_str()).chain(ch.aliases.iter().map(String::as_str)) {
+      let key = normalize_name_key(raw);
+      if key.is_empty() {
+        continue;
+      }
+      match name_to_char.get(&key) {
+        Some(existing) if existing.id != ch.id => {
+          ambiguous_keys.insert(key);
+        }
+        None => {
+          name_to_char.insert(key, ch);
+        }
+        _ => {}
+      }
+    }
+  }
+  for key in ambiguous_keys {
+    name_to_char.remove(&key);
+  }
+  if name_to_char.is_empty() {
+    return Vec::new();
+  }
+
+  let confirmed_voices: HashSet<&str> = dict
+    .associations
+    .iter()
+    .filter(|a| a.status == AssociationStatus::Confirmed)
+    .map(|a| a.voice_id.as_str())
+    .collect();
+  let rejected_pairs: HashSet<(&str, &str)> = dict
+    .associations
+    .iter()
+    .filter(|a| a.status == AssociationStatus::Rejected)
+    .map(|a| (a.voice_id.as_str(), a.character_id.as_str()))
+    .collect();
+
+  let match_by_speaker: HashMap<u32, &ProfileMatch> =
+    matches.iter().map(|m| (m.speaker_id, m)).collect();
+
+  let mut evidence_by_speaker: HashMap<u32, HashMap<&str, (&CharacterEntry, Vec<String>)>> =
+    HashMap::new();
+  for (seg_idx, u) in utterances.iter().enumerate() {
+    let Some(speaker_id) = u.speaker else { continue };
+    let Some(m) = match_by_speaker.get(&speaker_id) else { continue };
+    let Some(voice_id) = m.voice_id.as_deref() else { continue };
+    if confirmed_voices.contains(voice_id) {
+      continue;
+    }
+    for ch in find_intro_matches(&u.text, &name_to_char) {
+      let entry = evidence_by_speaker
+        .entry(speaker_id)
+        .or_default()
+        .entry(ch.id.as_str())
+        .or_insert_with(|| (ch, Vec::new()));
+      entry.1.push(format!("self_intro:S{}:seg_{seg_idx}", speaker_id + 1));
+    }
+  }
+
+  let mut proposals = Vec::new();
+  let mut speaker_ids: Vec<u32> = evidence_by_speaker.keys().copied().collect();
+  speaker_ids.sort_unstable();
+  for speaker_id in speaker_ids {
+    let Some(by_char) = evidence_by_speaker.get(&speaker_id) else { continue };
+    // Conflicting self-introductions for one speaker leave the name unknown.
+    if by_char.len() != 1 {
+      continue;
+    }
+    let Some((ch, evidence)) = by_char.values().next() else { continue };
+    let Some(voice_id) = match_by_speaker.get(&speaker_id).and_then(|m| m.voice_id.as_deref())
+    else {
+      continue;
+    };
+    if rejected_pairs.contains(&(voice_id, ch.id.as_str())) {
+      continue;
+    }
+    let (confidence, uncertainty) = if evidence.len() >= 2 {
+      (0.95, "corroborated_self_intro")
+    } else {
+      (0.85, "single_self_intro")
+    };
+    proposals.push(ProposedAssociation {
+      speaker_id,
+      voice_id: voice_id.to_string(),
+      character_id: ch.id.clone(),
+      character_name: ch.name.clone(),
+      confidence,
+      uncertainty,
+      evidence: evidence.clone(),
+    });
+  }
+  proposals
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -755,5 +980,111 @@ mod tests {
     let o4 =
       match_profiles(&profiles, "redimnet2-plus", "rev1", &d1, &MatchOptions::default()).unwrap();
     assert_eq!(o4[0].character_id.as_deref(), Some("cA"));
+  }
+
+  #[test]
+  fn propose_character_associations_handles_aliases_address_conflicts_and_overrides() {
+    use crate::Utterance;
+
+    let mut dict = VoiceDictionary {
+      embedding_model: "redimnet2-plus".into(),
+      embedding_revision: "rev1".into(),
+      voices: vec![
+        KnownVoice { id: "v1".into(), embedding: norm(vec![1.0, 0.0, 0.0, 0.0]) },
+        KnownVoice { id: "v2".into(), embedding: norm(vec![0.0, 1.0, 0.0, 0.0]) },
+      ],
+      characters: vec![
+        CharacterEntry {
+          id: "c1".into(),
+          name: "Michael Kosta".into(),
+          aliases: vec!["Michael Costa".into()],
+        },
+        CharacterEntry { id: "c2".into(), name: "Desi Lydic".into(), aliases: vec![] },
+      ],
+      associations: vec![],
+    };
+    let profiles = [
+      profile(0, 5_000, 1, None, Some(norm(vec![1.0, 0.0, 0.0, 0.0]))),
+      profile(1, 5_000, 1, None, Some(norm(vec![0.0, 1.0, 0.0, 0.0]))),
+      profile(2, 5_000, 1, None, Some(norm(vec![0.0, 0.0, 1.0, 0.0]))),
+    ];
+    let matches =
+      match_profiles(&profiles, "redimnet2-plus", "rev1", &dict, &MatchOptions::default()).unwrap();
+
+    // 1. Alias match + direct address ignored + unmatched guest ignored + corroborated confidence.
+    let utts = vec![
+      Utterance {
+        speaker: Some(0),
+        start_ms: 0,
+        end_ms: 2000,
+        text: "I'm Michael Costa.".into(),
+        tokens: 0..0,
+      },
+      Utterance {
+        speaker: Some(0),
+        start_ms: 2000,
+        end_ms: 4000,
+        text: "Welcome, Desi Lydic! My name is Michael Kosta.".into(),
+        tokens: 0..0,
+      },
+      Utterance {
+        speaker: Some(1),
+        start_ms: 4000,
+        end_ms: 6000,
+        text: "Pretend I'm Michael Kosta, like I'm Desi Lydic.".into(),
+        tokens: 0..0,
+      },
+      Utterance {
+        speaker: Some(2),
+        start_ms: 6000,
+        end_ms: 8000,
+        text: "I'm Desi Lydic.".into(),
+        tokens: 0..0,
+      },
+    ];
+    let props = propose_character_associations(&utts, &dict, &matches);
+    assert_eq!(props.len(), 1);
+    assert_eq!(props[0].speaker_id, 0);
+    assert_eq!(props[0].voice_id, "v1");
+    assert_eq!(props[0].character_id, "c1");
+    assert_eq!(props[0].character_name, "Michael Kosta");
+    assert_eq!(props[0].confidence, 0.95);
+    assert_eq!(props[0].uncertainty, "corroborated_self_intro");
+    assert_eq!(props[0].evidence, vec!["self_intro:S1:seg_0", "self_intro:S1:seg_1"]);
+
+    // 2. Conflicting self-introductions for the same speaker leave the name unknown.
+    let conflict = vec![
+      Utterance {
+        speaker: Some(0),
+        start_ms: 0,
+        end_ms: 1000,
+        text: "I'm Michael Kosta.".into(),
+        tokens: 0..0,
+      },
+      Utterance {
+        speaker: Some(0),
+        start_ms: 1000,
+        end_ms: 2000,
+        text: "I'm Desi Lydic.".into(),
+        tokens: 0..0,
+      },
+    ];
+    assert!(propose_character_associations(&conflict, &dict, &matches).is_empty());
+
+    // 3. Explicit rejection suppresses re-proposal.
+    dict.associations.push(VoiceAssociation {
+      voice_id: "v1".into(),
+      character_id: "c1".into(),
+      status: AssociationStatus::Rejected,
+    });
+    assert!(propose_character_associations(&utts, &dict, &matches).is_empty());
+
+    // 4. Confirmed override on v1 suppresses any competing character proposal.
+    dict.associations = vec![VoiceAssociation {
+      voice_id: "v1".into(),
+      character_id: "c2".into(),
+      status: AssociationStatus::Confirmed,
+    }];
+    assert!(propose_character_associations(&utts, &dict, &matches).is_empty());
   }
 }
