@@ -1068,7 +1068,7 @@ mod tests {
     assert_eq!(find(b"xx\r\r\n--b", b"\r\n--b", 0), Some(3));
 
     // One-byte reads force the cached `scanned` cursor through every partial overlap.
-    let payload = [b"abc\r\n--fake\r\n".as_slice(), &vec![b'\r'; 200], b"end"].concat();
+    let payload = [b"abc\r\n--fake\r\n".as_slice(), &[b'\r'; 200], b"end"].concat();
     let body = [
       b"--XyZ\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\n".as_slice(),
       &payload,
