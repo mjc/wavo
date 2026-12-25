@@ -4,20 +4,6 @@
 // cache, with an optional sliding window. No subgroup operations, so every adapter (and FXC
 // through naga) compiles it; the reductions are subgroup ones where the adapter has them.
 
-// One immediate struct for all kernels: naga sizes a module's immediates from its first one.
-struct Params {
-  a: u32,
-  b: u32,
-  c: u32,
-  d: u32,
-  e: u32,
-  f: u32,
-  g: u32,
-  h: u32,
-}
-
-var<immediate> p: Params;
-
 @group(0) @binding(0) var<storage, read_write> g4_a: array<f32>;
 @group(0) @binding(1) var<storage, read_write> g4_b: array<f32>;
 @group(0) @binding(2) var<storage, read_write> g4_c: array<f32>;
@@ -30,12 +16,6 @@ var<workgroup> g4_red: array<f32, 64>;
 const G4_TILE: u32 = 256u;
 var<workgroup> g4_w: array<f32, 256>;
 
-// GELU, the tanh form (`gelu_pytorch_tanh`): 0.5·x·(1 + tanh(√(2/π)·(x + 0.044715·x³))).
-fn g4_gelu(x: f32) -> f32 {
-  let k = 0.7978845608028654;
-  return 0.5 * x * (1.0 + tanh(k * (x + 0.044715 * x * x * x)));
-}
-
 // o = gelu(a) · b[row · p.b + p.c + i] for p.a columns of p rows: the FFN's GeGLU (stride p.b = p.a,
 // offset 0) and the PLE gate (one 256-wide slice of the per-layer rows).
 @compute @workgroup_size(256)
@@ -43,7 +23,7 @@ fn g4_gelu_mul(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_i
   let i = wg.x * 256u + lid;
   if (i < p.a) {
     let row = wg.y;
-    g4_c[row * p.a + i] = g4_gelu(g4_a[row * p.a + i]) * g4_b[row * p.b + p.c + i];
+    g4_c[row * p.a + i] = gelu_tanh(g4_a[row * p.a + i]) * g4_b[row * p.b + p.c + i];
   }
 }
 
@@ -119,14 +99,14 @@ fn g4_head_norm_rows(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invoca
   let r = 1.0 / sqrt(g4_sum(s, lid) / f32(hd) + bitcast<f32>(p.d));
   let t = bitcast<u32>(g4_d[wg.y]) * hd;
   for (var i = lid; i < half; i += 64u) {
-    let w0 = g4_b[p.e + i];
-    let w1 = g4_b[p.e + half + i];
-    let x0 = g4_a[at + i] * r * w0;
-    let x1 = g4_a[at + half + i] * r * w1;
-    let cs = g4_c[t + i];
-    let sn = g4_c[t + half + i];
-    g4_a[at + i] = x0 * cs - x1 * sn;
-    g4_a[at + half + i] = x1 * cs + x0 * sn;
+    let rot = rope_rot(
+      g4_a[at + i] * r * g4_b[p.e + i],
+      g4_a[at + half + i] * r * g4_b[p.e + half + i],
+      g4_c[t + i],
+      g4_c[t + half + i],
+    );
+    g4_a[at + i] = rot.x;
+    g4_a[at + half + i] = rot.y;
   }
 }
 

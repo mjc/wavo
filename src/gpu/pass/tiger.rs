@@ -1,6 +1,6 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
 
-use super::super::{Buffer, Gpu, Linear, LinearWeight, Pipeline, module, pipeline};
+use super::super::{Buffer, Gpu, Linear, LinearWeight, Pipeline, module, pipeline, shader};
 use super::Pass;
 
 /// `tiger.wgsl` portable FXC-safe kernels for DBS-TIGER-DnR separator.
@@ -25,7 +25,7 @@ pub(in crate::gpu) struct Tiger {
 
 impl Tiger {
   pub(super) fn compile(gpu: &Gpu) -> Self {
-    let m = module(&gpu.device, include_str!("../tiger.wgsl"));
+    let m = module(&gpu.device, &shader::tiger_source());
     let k = |entry: &str| pipeline(&gpu.device, &m, entry, &[]);
     Self {
       glob_ln: k("glob_ln"),

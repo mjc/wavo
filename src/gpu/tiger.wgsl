@@ -2,20 +2,6 @@
 // Portable FXC-safe kernels for DBS-TIGER-DnR separator (no f16 extension, no subgroups).
 // All 1x1 convs and attention Q@K^T / Attn@V GEMMs reuse Pass::gemm.
 
-// One immediate struct for all kernels: naga sizes a module's immediates from its first one.
-struct Params {
-  a: u32,
-  b: u32,
-  c: u32,
-  d: u32,
-  e: u32,
-  f: u32,
-  g: u32,
-  h: u32,
-}
-
-var<immediate> p: Params;
-
 var<workgroup> red: array<f32, 256>;
 var<workgroup> red_n: array<f32, 256>;
 var<workgroup> red_m: array<f32, 256>;
@@ -24,46 +10,28 @@ var<workgroup> red_v: array<f32, 256>;
 var<workgroup> qkv_tile: array<f32, 1568>; // 32 * 49
 var<workgroup> hp_lds: array<f32, 99>;     // 2 * 48 + 3
 
-fn sum256(v: f32, lid: u32) -> f32 {
-  red[lid] = v;
-  workgroupBarrier();
-  for (var s = 128u; s > 0u; s >>= 1u) {
-    if (lid < s) {
-      red[lid] += red[lid + s];
-    }
-    workgroupBarrier();
+fn chan_merge(acc: vec3<f32>, n2: f32, m2: f32, v2: f32) -> vec3<f32> {
+  if (n2 <= 0.0) {
+    return acc;
   }
-  let r = red[0];
-  workgroupBarrier();
-  return r;
+  if (acc.x == 0.0) {
+    return vec3(n2, m2, v2);
+  }
+  let tot = acc.x + n2;
+  let delta = m2 - acc.y;
+  return vec3(tot, acc.y + delta * (n2 / tot), acc.z + v2 + delta * delta * (acc.x * n2 / tot));
 }
 
-fn max256(v: f32, lid: u32) -> f32 {
-  red[lid] = v;
-  workgroupBarrier();
-  for (var s = 128u; s > 0u; s >>= 1u) {
-    if (lid < s) {
-      red[lid] = max(red[lid], red[lid + s]);
-    }
-    workgroupBarrier();
+fn shifted_step(acc: vec3<f32>, v: f32, lo: u32) -> vec3<f32> {
+  if (lo == 0u) {
+    return vec3(v, 0.0, 0.0);
   }
-  let r = red[0];
-  workgroupBarrier();
-  return r;
+  let d = v - acc.x;
+  return vec3(acc.x, acc.y + d, acc.z + d * d);
 }
 
-fn sum64(v: f32, lid: u32) -> f32 {
-  red[lid] = v;
-  workgroupBarrier();
-  for (var s = 32u; s > 0u; s >>= 1u) {
-    if (lid < s) {
-      red[lid] += red[lid + s];
-    }
-    workgroupBarrier();
-  }
-  let r = red[0];
-  workgroupBarrier();
-  return r;
+fn chan_push_shifted(t: vec3<f32>, s: vec3<f32>, len: u32, inv_l: f32) -> vec3<f32> {
+  return chan_merge(t, f32(len), s.x + s.y * inv_l, max(s.z - s.y * s.y * inv_l, 0.0));
 }
 
 // Parallel Chan merge of per-thread (count, mean, m2) moments -> vec2(mean, rstd).
@@ -74,23 +42,15 @@ fn moments256(n: f32, mean: f32, m2: f32, eps: f32, lid: u32) -> vec2<f32> {
   workgroupBarrier();
   for (var s = 128u; s > 0u; s >>= 1u) {
     if (lid < s) {
-      let na = red_n[lid];
-      let nb = red_n[lid + s];
-      if (nb > 0.0) {
-        if (na == 0.0) {
-          red_n[lid] = nb;
-          red_m[lid] = red_m[lid + s];
-          red_v[lid] = red_v[lid + s];
-        } else {
-          let tot = na + nb;
-          let ma = red_m[lid];
-          let mb = red_m[lid + s];
-          let delta = mb - ma;
-          red_m[lid] = ma + delta * (nb / tot);
-          red_v[lid] = red_v[lid] + red_v[lid + s] + delta * delta * (na * nb / tot);
-          red_n[lid] = tot;
-        }
-      }
+      let merged = chan_merge(
+        vec3(red_n[lid], red_m[lid], red_v[lid]),
+        red_n[lid + s],
+        red_m[lid + s],
+        red_v[lid + s],
+      );
+      red_n[lid] = merged.x;
+      red_m[lid] = merged.y;
+      red_v[lid] = merged.z;
     }
     workgroupBarrier();
   }
@@ -130,36 +90,17 @@ fn glob_ln(
   let base = o * len * c;
   let inv_l = 1.0 / f32(max(len, 1u));
 
-  var t_n = 0.0;
-  var t_m = 0.0;
-  var t_v = 0.0;
+  var t_acc = vec3(0.0);
   if (valid) {
     for (var ch = lid; ch < c; ch += 256u) {
-      let anchor = gln_x[base + ch];
-      var s = 0.0;
-      var q = 0.0;
+      var s_acc = vec3(gln_x[base + ch], 0.0, 0.0);
       for (var t = 1u; t < len; t++) {
-        let d = gln_x[base + t * c + ch] - anchor;
-        s += d;
-        q += d * d;
+        s_acc = shifted_step(s_acc, gln_x[base + t * c + ch], t);
       }
-      let cm = anchor + s * inv_l;
-      let cv = max(q - s * s * inv_l, 0.0);
-      let cl = f32(len);
-      if (t_n == 0.0) {
-        t_n = cl;
-        t_m = cm;
-        t_v = cv;
-      } else {
-        let tot = t_n + cl;
-        let delta = cm - t_m;
-        t_m += delta * (cl / tot);
-        t_v += cv + delta * delta * (t_n * cl / tot);
-        t_n = tot;
-      }
+      t_acc = chan_push_shifted(t_acc, s_acc, len, inv_l);
     }
   }
-  let mv = moments256(t_n, t_m, t_v, bitcast<f32>(p.c), lid);
+  let mv = moments256(t_acc.x, t_acc.y, t_acc.z, bitcast<f32>(p.c), lid);
   let mean = mv.x;
   let rstd = mv.y;
   let do_prelu = p.d != 0u;
@@ -194,6 +135,78 @@ fn glob_ln(
 @group(0) @binding(3) var<storage, read> dw_nw: array<f32>;
 @group(0) @binding(4) var<storage, read> dw_nb: array<f32>;
 @group(0) @binding(5) var<storage, read_write> dw_out: array<f32>;
+
+// Shifted (anchor, sum, sum_sq) over one channel's depthwise conv1d output; touches only `dw_x`
+// and `dw_w` so `dw_conv_norm` and `dw_conv_norm_ims` share it with no binding overlap.
+fn dw_pass1_stats(
+  in_base: u32,
+  in_len: u32,
+  out_len: u32,
+  c: u32,
+  ch: u32,
+  kernel: u32,
+  stride: u32,
+  bv: f32,
+) -> vec3<f32> {
+  let pad = kernel / 2u;
+  var acc = vec3(0.0);
+  if (kernel == 1u && stride == 1u) {
+    let w0 = dw_w[ch];
+    for (var lo = 0u; lo < out_len; lo++) {
+      acc = shifted_step(acc, w0 * dw_x[in_base + lo * c + ch] + bv, lo);
+    }
+  } else if (kernel == 5u && stride == 1u) {
+    let w0 = dw_w[ch];
+    let w1 = dw_w[c + ch];
+    let w2 = dw_w[2u * c + ch];
+    let w3 = dw_w[3u * c + ch];
+    let w4 = dw_w[4u * c + ch];
+    var x0 = 0.0;
+    var x1 = 0.0;
+    var x2 = dw_x[in_base + ch];
+    var x3 = select(0.0, dw_x[in_base + c + ch], in_len > 1u);
+    for (var lo = 0u; lo < out_len; lo++) {
+      let x4 = select(0.0, dw_x[in_base + (lo + 2u) * c + ch], lo + 2u < in_len);
+      acc = shifted_step(acc, bv + w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3 + w4 * x4, lo);
+      x0 = x1;
+      x1 = x2;
+      x2 = x3;
+      x3 = x4;
+    }
+  } else if (kernel == 5u && stride == 2u) {
+    let w0 = dw_w[ch];
+    let w1 = dw_w[c + ch];
+    let w2 = dw_w[2u * c + ch];
+    let w3 = dw_w[3u * c + ch];
+    let w4 = dw_w[4u * c + ch];
+    var x0 = 0.0;
+    var x1 = 0.0;
+    var x2 = dw_x[in_base + ch];
+    for (var lo = 0u; lo < out_len; lo++) {
+      let i3 = lo * 2u + 1u;
+      let i4 = lo * 2u + 2u;
+      let x3 = select(0.0, dw_x[in_base + i3 * c + ch], i3 < in_len);
+      let x4 = select(0.0, dw_x[in_base + i4 * c + ch], i4 < in_len);
+      acc = shifted_step(acc, bv + w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3 + w4 * x4, lo);
+      x0 = x2;
+      x1 = x3;
+      x2 = x4;
+    }
+  } else {
+    for (var lo = 0u; lo < out_len; lo++) {
+      var v = bv;
+      let base_i = i32(lo * stride) - i32(pad);
+      for (var kk = 0u; kk < kernel; kk++) {
+        let li = base_i + i32(kk);
+        if (li >= 0 && u32(li) < in_len) {
+          v += dw_w[kk * c + ch] * dw_x[in_base + u32(li) * c + ch];
+        }
+      }
+      acc = shifted_step(acc, v, lo);
+    }
+  }
+  return acc;
+}
 
 @compute @workgroup_size(256)
 fn dw_conv_norm(
@@ -266,115 +279,16 @@ fn dw_conv_norm(
   }
 
   // Pass 1: compute shifted (count, mean, m2) straight from dw_x (no write to dw_out).
-  var t_n = 0.0;
-  var t_m = 0.0;
-  var t_v = 0.0;
+  var t_acc = vec3(0.0);
   if (valid) {
     for (var ch = lid; ch < c; ch += 256u) {
       let bv = select(0.0, dw_b[ch], has_bias);
-      var anchor = 0.0;
-      var s = 0.0;
-      var q = 0.0;
-      if (kernel == 1u && stride == 1u) {
-        let w0 = dw_w[ch];
-        for (var lo = 0u; lo < out_len; lo++) {
-          let v = w0 * dw_x[in_base + lo * c + ch] + bv;
-          if (lo == 0u) {
-            anchor = v;
-          } else {
-            let d = v - anchor;
-            s += d;
-            q += d * d;
-          }
-        }
-      } else if (kernel == 5u && stride == 1u) {
-        let w0 = dw_w[ch];
-        let w1 = dw_w[c + ch];
-        let w2 = dw_w[2u * c + ch];
-        let w3 = dw_w[3u * c + ch];
-        let w4 = dw_w[4u * c + ch];
-        var x0 = 0.0;
-        var x1 = 0.0;
-        var x2 = dw_x[in_base + ch];
-        var x3 = select(0.0, dw_x[in_base + c + ch], in_len > 1u);
-        for (var lo = 0u; lo < out_len; lo++) {
-          let x4 = select(0.0, dw_x[in_base + (lo + 2u) * c + ch], lo + 2u < in_len);
-          let v = bv + w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3 + w4 * x4;
-          if (lo == 0u) {
-            anchor = v;
-          } else {
-            let d = v - anchor;
-            s += d;
-            q += d * d;
-          }
-          x0 = x1;
-          x1 = x2;
-          x2 = x3;
-          x3 = x4;
-        }
-      } else if (kernel == 5u && stride == 2u) {
-        let w0 = dw_w[ch];
-        let w1 = dw_w[c + ch];
-        let w2 = dw_w[2u * c + ch];
-        let w3 = dw_w[3u * c + ch];
-        let w4 = dw_w[4u * c + ch];
-        var x0 = 0.0;
-        var x1 = 0.0;
-        var x2 = dw_x[in_base + ch];
-        for (var lo = 0u; lo < out_len; lo++) {
-          let i3 = lo * 2u + 1u;
-          let i4 = lo * 2u + 2u;
-          let x3 = select(0.0, dw_x[in_base + i3 * c + ch], i3 < in_len);
-          let x4 = select(0.0, dw_x[in_base + i4 * c + ch], i4 < in_len);
-          let v = bv + w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3 + w4 * x4;
-          if (lo == 0u) {
-            anchor = v;
-          } else {
-            let d = v - anchor;
-            s += d;
-            q += d * d;
-          }
-          x0 = x2;
-          x1 = x3;
-          x2 = x4;
-        }
-      } else {
-        for (var lo = 0u; lo < out_len; lo++) {
-          var v = bv;
-          let base_i = i32(lo * stride) - i32(pad);
-          for (var kk = 0u; kk < kernel; kk++) {
-            let li = base_i + i32(kk);
-            if (li >= 0 && u32(li) < in_len) {
-              v += dw_w[kk * c + ch] * dw_x[in_base + u32(li) * c + ch];
-            }
-          }
-          if (lo == 0u) {
-            anchor = v;
-          } else {
-            let d = v - anchor;
-            s += d;
-            q += d * d;
-          }
-        }
-      }
-      let cm = anchor + s * inv_l;
-      let cv = max(q - s * s * inv_l, 0.0);
-      let cl = f32(out_len);
-      if (t_n == 0.0) {
-        t_n = cl;
-        t_m = cm;
-        t_v = cv;
-      } else {
-        let tot = t_n + cl;
-        let delta = cm - t_m;
-        t_m += delta * (cl / tot);
-        t_v += cv + delta * delta * (t_n * cl / tot);
-        t_n = tot;
-      }
+      let s_acc = dw_pass1_stats(in_base, in_len, out_len, c, ch, kernel, stride, bv);
+      t_acc = chan_push_shifted(t_acc, s_acc, out_len, inv_l);
     }
   }
 
-  let mv = moments256(t_n, t_m, t_v, bitcast<f32>(p.e), lid);
+  let mv = moments256(t_acc.x, t_acc.y, t_acc.z, bitcast<f32>(p.e), lid);
   let mean = mv.x;
   let rstd = mv.y;
 
@@ -479,37 +393,19 @@ fn dw_conv_norm_pair(
   let vnw_off = vw_off + kernel * c;
   let vnb_off = vnw_off + c;
 
-  var t_n = 0.0;
-  var tg_m = 0.0;
-  var tg_v = 0.0;
-  var tv_m = 0.0;
-  var tv_v = 0.0;
+  var tg_acc = vec3(0.0);
+  var tv_acc = vec3(0.0);
   if (valid) {
     for (var ch = lid; ch < c; ch += 256u) {
-      var ag = 0.0;
-      var sg = 0.0;
-      var qg = 0.0;
-      var av = 0.0;
-      var sv = 0.0;
-      var qv = 0.0;
+      var sg_acc = vec3(0.0);
+      var sv_acc = vec3(0.0);
       if (kernel == 1u) {
         let gw0 = gp_p[gw_off + ch];
         let vw0 = gp_p[vw_off + ch];
         for (var lo = 0u; lo < in_len; lo++) {
           let x = gp_x[base + lo * c + ch];
-          let vg = gw0 * x;
-          let vv = vw0 * x;
-          if (lo == 0u) {
-            ag = vg;
-            av = vv;
-          } else {
-            let dg = vg - ag;
-            sg += dg;
-            qg += dg * dg;
-            let dv = vv - av;
-            sv += dv;
-            qv += dv * dv;
-          }
+          sg_acc = shifted_step(sg_acc, gw0 * x, lo);
+          sv_acc = shifted_step(sv_acc, vw0 * x, lo);
         }
       } else if (kernel == 5u) {
         let gw0 = gp_p[gw_off + ch];
@@ -528,19 +424,8 @@ fn dw_conv_norm_pair(
         var x3 = select(0.0, gp_x[base + c + ch], in_len > 1u);
         for (var lo = 0u; lo < in_len; lo++) {
           let x4 = select(0.0, gp_x[base + (lo + 2u) * c + ch], lo + 2u < in_len);
-          let vg = gw0 * x0 + gw1 * x1 + gw2 * x2 + gw3 * x3 + gw4 * x4;
-          let vv = vw0 * x0 + vw1 * x1 + vw2 * x2 + vw3 * x3 + vw4 * x4;
-          if (lo == 0u) {
-            ag = vg;
-            av = vv;
-          } else {
-            let dg = vg - ag;
-            sg += dg;
-            qg += dg * dg;
-            let dv = vv - av;
-            sv += dv;
-            qv += dv * dv;
-          }
+          sg_acc = shifted_step(sg_acc, gw0 * x0 + gw1 * x1 + gw2 * x2 + gw3 * x3 + gw4 * x4, lo);
+          sv_acc = shifted_step(sv_acc, vw0 * x0 + vw1 * x1 + vw2 * x2 + vw3 * x3 + vw4 * x4, lo);
           x0 = x1;
           x1 = x2;
           x2 = x3;
@@ -559,46 +444,18 @@ fn dw_conv_norm_pair(
               vv += gp_p[vw_off + kk * c + ch] * x;
             }
           }
-          if (lo == 0u) {
-            ag = vg;
-            av = vv;
-          } else {
-            let dg = vg - ag;
-            sg += dg;
-            qg += dg * dg;
-            let dv = vv - av;
-            sv += dv;
-            qv += dv * dv;
-          }
+          sg_acc = shifted_step(sg_acc, vg, lo);
+          sv_acc = shifted_step(sv_acc, vv, lo);
         }
       }
-      let cmg = ag + sg * inv_l;
-      let cvg = max(qg - sg * sg * inv_l, 0.0);
-      let cmv = av + sv * inv_l;
-      let cvv = max(qv - sv * sv * inv_l, 0.0);
-      let cl = f32(in_len);
-      if (t_n == 0.0) {
-        t_n = cl;
-        tg_m = cmg;
-        tg_v = cvg;
-        tv_m = cmv;
-        tv_v = cvv;
-      } else {
-        let tot = t_n + cl;
-        let dg = cmg - tg_m;
-        tg_m += dg * (cl / tot);
-        tg_v += cvg + dg * dg * (t_n * cl / tot);
-        let dv = cmv - tv_m;
-        tv_m += dv * (cl / tot);
-        tv_v += cvv + dv * dv * (t_n * cl / tot);
-        t_n = tot;
-      }
+      tg_acc = chan_push_shifted(tg_acc, sg_acc, in_len, inv_l);
+      tv_acc = chan_push_shifted(tv_acc, sv_acc, in_len, inv_l);
     }
   }
 
   let eps = bitcast<f32>(p.e);
-  let mg = moments256(t_n, tg_m, tg_v, eps, lid);
-  let mv = moments256(t_n, tv_m, tv_v, eps, lid);
+  let mg = moments256(tg_acc.x, tg_acc.y, tg_acc.z, eps, lid);
+  let mv = moments256(tv_acc.x, tv_acc.y, tv_acc.z, eps, lid);
 
   if (valid) {
     for (var ch = lid; ch < c; ch += 256u) {
@@ -667,8 +524,7 @@ fn dw_conv_norm_pair(
 // a: local_len, b: global_len, c: c, d: kernel, e: other_len, f: eps bits.
 // Grid: (other.min(65535), ceil(other / 65535), 1).
 
-@group(0) @binding(0) var<storage, read> im_loc: array<f32>;
-@group(0) @binding(1) var<storage, read> im_w: array<f32>;
+// Bindings 0 and 1 reuse `dw_x` and `dw_w` so `dw_pass1_stats` is shared with `dw_conv_norm`.
 @group(0) @binding(2) var<storage, read> im_nw: array<f32>;
 @group(0) @binding(3) var<storage, read> im_nb: array<f32>;
 @group(0) @binding(4) var<storage, read> im_gate: array<f32>;
@@ -691,118 +547,45 @@ fn dw_conv_norm_ims(
   let g_base = o * glo_len * c;
   let inv_l = 1.0 / f32(max(loc_len, 1u));
 
-  // Pass 1: compute shifted moments straight from im_loc (no write to im_out).
-  var t_n = 0.0;
-  var t_m = 0.0;
-  var t_v = 0.0;
+  // Pass 1: compute shifted moments straight from dw_x (no write to im_out).
+  var t_acc = vec3(0.0);
   if (valid) {
     for (var ch = lid; ch < c; ch += 256u) {
-      var anchor = 0.0;
-      var s = 0.0;
-      var q = 0.0;
-      if (kernel == 1u) {
-        let w0 = im_w[ch];
-        for (var lo = 0u; lo < loc_len; lo++) {
-          let v = w0 * im_loc[l_base + lo * c + ch];
-          if (lo == 0u) {
-            anchor = v;
-          } else {
-            let d = v - anchor;
-            s += d;
-            q += d * d;
-          }
-        }
-      } else if (kernel == 5u) {
-        let w0 = im_w[ch];
-        let w1 = im_w[c + ch];
-        let w2 = im_w[2u * c + ch];
-        let w3 = im_w[3u * c + ch];
-        let w4 = im_w[4u * c + ch];
-        var x0 = 0.0;
-        var x1 = 0.0;
-        var x2 = im_loc[l_base + ch];
-        var x3 = select(0.0, im_loc[l_base + c + ch], loc_len > 1u);
-        for (var lo = 0u; lo < loc_len; lo++) {
-          let x4 = select(0.0, im_loc[l_base + (lo + 2u) * c + ch], lo + 2u < loc_len);
-          let v = w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3 + w4 * x4;
-          if (lo == 0u) {
-            anchor = v;
-          } else {
-            let d = v - anchor;
-            s += d;
-            q += d * d;
-          }
-          x0 = x1;
-          x1 = x2;
-          x2 = x3;
-          x3 = x4;
-        }
-      } else {
-        for (var lo = 0u; lo < loc_len; lo++) {
-          var v = 0.0;
-          let base_i = i32(lo) - i32(pad);
-          for (var kk = 0u; kk < kernel; kk++) {
-            let li = base_i + i32(kk);
-            if (li >= 0 && u32(li) < loc_len) {
-              v += im_w[kk * c + ch] * im_loc[l_base + u32(li) * c + ch];
-            }
-          }
-          if (lo == 0u) {
-            anchor = v;
-          } else {
-            let d = v - anchor;
-            s += d;
-            q += d * d;
-          }
-        }
-      }
-      let cm = anchor + s * inv_l;
-      let cv = max(q - s * s * inv_l, 0.0);
-      let cl = f32(loc_len);
-      if (t_n == 0.0) {
-        t_n = cl;
-        t_m = cm;
-        t_v = cv;
-      } else {
-        let tot = t_n + cl;
-        let delta = cm - t_m;
-        t_m += delta * (cl / tot);
-        t_v += cv + delta * delta * (t_n * cl / tot);
-        t_n = tot;
-      }
+      let s_acc = dw_pass1_stats(l_base, loc_len, loc_len, c, ch, kernel, 1u, 0.0);
+      t_acc = chan_push_shifted(t_acc, s_acc, loc_len, inv_l);
     }
   }
 
-  let mv = moments256(t_n, t_m, t_v, bitcast<f32>(p.f), lid);
+  let mv = moments256(t_acc.x, t_acc.y, t_acc.z, bitcast<f32>(p.f), lid);
   let mean = mv.x;
   let rstd = mv.y;
 
-  // Pass 2: recompute conv from L1/L2-hot im_loc, fuse norm + gate + val, write im_out once.
+  // Pass 2: recompute conv from L1/L2-hot dw_x, fuse norm + gate + val, write im_out once.
   if (valid) {
     for (var ch = lid; ch < c; ch += 256u) {
       let scale = rstd * im_nw[ch];
       let bias = im_nb[ch] - mean * scale;
       if (kernel == 1u) {
-        let w0 = im_w[ch];
+        let w0 = dw_w[ch];
         for (var lo = 0u; lo < loc_len; lo++) {
           let src_i = min((lo * glo_len) / loc_len, glo_len - 1u);
           let l_idx = l_base + lo * c + ch;
           let g_idx = g_base + src_i * c + ch;
-          let normed = (w0 * im_loc[l_idx]) * scale + bias;
+          let normed = (w0 * dw_x[l_idx]) * scale + bias;
           im_out[l_idx] = normed * im_gate[g_idx] + im_val[g_idx];
         }
       } else if (kernel == 5u) {
-        let w0 = im_w[ch];
-        let w1 = im_w[c + ch];
-        let w2 = im_w[2u * c + ch];
-        let w3 = im_w[3u * c + ch];
-        let w4 = im_w[4u * c + ch];
+        let w0 = dw_w[ch];
+        let w1 = dw_w[c + ch];
+        let w2 = dw_w[2u * c + ch];
+        let w3 = dw_w[3u * c + ch];
+        let w4 = dw_w[4u * c + ch];
         var x0 = 0.0;
         var x1 = 0.0;
-        var x2 = im_loc[l_base + ch];
-        var x3 = select(0.0, im_loc[l_base + c + ch], loc_len > 1u);
+        var x2 = dw_x[l_base + ch];
+        var x3 = select(0.0, dw_x[l_base + c + ch], loc_len > 1u);
         for (var lo = 0u; lo < loc_len; lo++) {
-          let x4 = select(0.0, im_loc[l_base + (lo + 2u) * c + ch], lo + 2u < loc_len);
+          let x4 = select(0.0, dw_x[l_base + (lo + 2u) * c + ch], lo + 2u < loc_len);
           let v = w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3 + w4 * x4;
           let src_i = min((lo * glo_len) / loc_len, glo_len - 1u);
           let l_idx = l_base + lo * c + ch;
@@ -821,7 +604,7 @@ fn dw_conv_norm_ims(
           for (var kk = 0u; kk < kernel; kk++) {
             let li = base_i + i32(kk);
             if (li >= 0 && u32(li) < loc_len) {
-              v += im_w[kk * c + ch] * im_loc[l_base + u32(li) * c + ch];
+              v += dw_w[kk * c + ch] * dw_x[l_base + u32(li) * c + ch];
             }
           }
           let src_i = min((lo * glo_len) / loc_len, glo_len - 1u);
@@ -846,6 +629,10 @@ fn dw_conv_norm_ims(
 @group(0) @binding(4) var<storage, read> ap_s4: array<f32>;
 @group(0) @binding(5) var<storage, read_write> ap_out: array<f32>;
 
+fn avg_pool_bounds(pos: u32, src_len: u32, dst_len: u32) -> vec2<u32> {
+  return vec2((pos * src_len) / dst_len, min(((pos + 1u) * src_len + dst_len - 1u) / dst_len, src_len));
+}
+
 @compute @workgroup_size(256)
 fn avg_pool5(
   @builtin(workgroup_id) wg: vec3<u32>,
@@ -861,45 +648,25 @@ fn avg_pool5(
   let dst_len = p.c;
   var acc = 0.0;
 
-  let b0 = o * p.d * c;
-  let st0 = (pos * p.d) / dst_len;
-  let en0 = min(((pos + 1u) * p.d + dst_len - 1u) / dst_len, p.d);
-  let inv0 = 1.0 / f32(max(en0 - st0, 1u));
-  for (var i = st0; i < en0; i++) {
-    acc += ap_s0[b0 + i * c + ch] * inv0;
-  }
+  let r0 = avg_pool_bounds(pos, p.d, dst_len);
+  let inv0 = 1.0 / f32(max(r0.y - r0.x, 1u));
+  for (var i = r0.x; i < r0.y; i++) { acc += ap_s0[(o * p.d + i) * c + ch] * inv0; }
 
-  let b1 = o * p.e * c;
-  let st1 = (pos * p.e) / dst_len;
-  let en1 = min(((pos + 1u) * p.e + dst_len - 1u) / dst_len, p.e);
-  let inv1 = 1.0 / f32(max(en1 - st1, 1u));
-  for (var i = st1; i < en1; i++) {
-    acc += ap_s1[b1 + i * c + ch] * inv1;
-  }
+  let r1 = avg_pool_bounds(pos, p.e, dst_len);
+  let inv1 = 1.0 / f32(max(r1.y - r1.x, 1u));
+  for (var i = r1.x; i < r1.y; i++) { acc += ap_s1[(o * p.e + i) * c + ch] * inv1; }
 
-  let b2 = o * p.f * c;
-  let st2 = (pos * p.f) / dst_len;
-  let en2 = min(((pos + 1u) * p.f + dst_len - 1u) / dst_len, p.f);
-  let inv2 = 1.0 / f32(max(en2 - st2, 1u));
-  for (var i = st2; i < en2; i++) {
-    acc += ap_s2[b2 + i * c + ch] * inv2;
-  }
+  let r2 = avg_pool_bounds(pos, p.f, dst_len);
+  let inv2 = 1.0 / f32(max(r2.y - r2.x, 1u));
+  for (var i = r2.x; i < r2.y; i++) { acc += ap_s2[(o * p.f + i) * c + ch] * inv2; }
 
-  let b3 = o * p.g * c;
-  let st3 = (pos * p.g) / dst_len;
-  let en3 = min(((pos + 1u) * p.g + dst_len - 1u) / dst_len, p.g);
-  let inv3 = 1.0 / f32(max(en3 - st3, 1u));
-  for (var i = st3; i < en3; i++) {
-    acc += ap_s3[b3 + i * c + ch] * inv3;
-  }
+  let r3 = avg_pool_bounds(pos, p.g, dst_len);
+  let inv3 = 1.0 / f32(max(r3.y - r3.x, 1u));
+  for (var i = r3.x; i < r3.y; i++) { acc += ap_s3[(o * p.g + i) * c + ch] * inv3; }
 
-  let b4 = o * p.h * c;
-  let st4 = (pos * p.h) / dst_len;
-  let en4 = min(((pos + 1u) * p.h + dst_len - 1u) / dst_len, p.h);
-  let inv4 = 1.0 / f32(max(en4 - st4, 1u));
-  for (var i = st4; i < en4; i++) {
-    acc += ap_s4[b4 + i * c + ch] * inv4;
-  }
+  let r4 = avg_pool_bounds(pos, p.h, dst_len);
+  let inv4 = 1.0 / f32(max(r4.y - r4.x, 1u));
+  for (var i = r4.x; i < r4.y; i++) { acc += ap_s4[(o * p.h + i) * c + ch] * inv4; }
 
   ap_out[(o * dst_len + pos) * c + ch] = acc;
 }
@@ -926,11 +693,10 @@ fn avg_pool_add(
   let dst_len = p.c;
   let src_len = p.d;
   let base = o * src_len * c;
-  let st = (pos * src_len) / dst_len;
-  let en = min(((pos + 1u) * src_len + dst_len - 1u) / dst_len, src_len);
-  let inv = 1.0 / f32(max(en - st, 1u));
+  let rng = avg_pool_bounds(pos, src_len, dst_len);
+  let inv = 1.0 / f32(max(rng.y - rng.x, 1u));
   var acc = 0.0;
-  for (var i = st; i < en; i++) {
+  for (var i = rng.x; i < rng.y; i++) {
     acc += apa_src[base + i * c + ch] * inv;
   }
   let dst_idx = (o * dst_len + pos) * c + ch;
@@ -1026,6 +792,39 @@ fn add_pack_res(
 @group(0) @binding(3) var<storage, read_write> qp_k: array<f32>;
 @group(0) @binding(4) var<storage, read_write> qp_vt: array<f32>;
 
+fn ln_in_lds(row_l: u32, n: u32, inv_n: f32, w_off: u32, b_off: u32, alpha: f32) {
+  var sum = 0.0;
+  for (var ch = 0u; ch < n; ch++) {
+    let v = prelu_val(qkv_tile[row_l + ch], alpha);
+    qkv_tile[row_l + ch] = v;
+    sum += v;
+  }
+  let mean = sum * inv_n;
+  var sq = 0.0;
+  for (var ch = 0u; ch < n; ch++) {
+    let diff = qkv_tile[row_l + ch] - mean;
+    sq += diff * diff;
+  }
+  let rstd = inverseSqrt(sq * inv_n + 1e-5);
+  for (var ch = 0u; ch < n; ch++) {
+    qkv_tile[row_l + ch] = (qkv_tile[row_l + ch] - mean) * rstd * hp_lds[w_off + ch] + hp_lds[b_off + ch];
+  }
+}
+
+fn qkv_ln_stats(base: u32, len: u32, inv_len: f32, alpha: f32) -> vec2<f32> {
+  var sum = 0.0;
+  for (var ch = 0u; ch < len; ch++) {
+    sum += prelu_val(qp_in[base + ch], alpha);
+  }
+  let mean = sum * inv_len;
+  var sq = 0.0;
+  for (var ch = 0u; ch < len; ch++) {
+    let d = prelu_val(qp_in[base + ch], alpha) - mean;
+    sq += d * d;
+  }
+  return vec2(mean, inverseSqrt(sq * inv_len + 1e-5));
+}
+
 @compute @workgroup_size(256)
 fn qkv_post_tiled(
   @builtin(workgroup_id) wg: vec3<u32>,
@@ -1082,66 +881,15 @@ fn qkv_post_tiled(
 
   // 2. PReLU + LayerNorm4D in LDS: lanes 0..31 handle Q+K, lanes 32..63 handle V (disjoint slices).
   if (lid < 32u) {
-    let r = lid;
-    if (s0 + r < seq_len) {
-      let row_l = r * 49u;
-      var q_sum = 0.0;
-      for (var ch = 0u; ch < hc; ch++) {
-        let v = prelu_val(qkv_tile[row_l + ch], qp_alpha);
-        qkv_tile[row_l + ch] = v;
-        q_sum += v;
-      }
-      let q_mean = q_sum * inv_hc;
-      var q_sq = 0.0;
-      for (var ch = 0u; ch < hc; ch++) {
-        let diff = qkv_tile[row_l + ch] - q_mean;
-        q_sq += diff * diff;
-      }
-      let q_rstd = inverseSqrt(q_sq * inv_hc + 1e-5);
-      for (var ch = 0u; ch < hc; ch++) {
-        qkv_tile[row_l + ch] =
-          (qkv_tile[row_l + ch] - q_mean) * q_rstd * hp_lds[qw_off + ch] + hp_lds[qb_off + ch];
-      }
-
-      var k_sum = 0.0;
-      for (var ch = 0u; ch < hc; ch++) {
-        let v = prelu_val(qkv_tile[row_l + hc + ch], kp_alpha);
-        qkv_tile[row_l + hc + ch] = v;
-        k_sum += v;
-      }
-      let k_mean = k_sum * inv_hc;
-      var k_sq = 0.0;
-      for (var ch = 0u; ch < hc; ch++) {
-        let diff = qkv_tile[row_l + hc + ch] - k_mean;
-        k_sq += diff * diff;
-      }
-      let k_rstd = inverseSqrt(k_sq * inv_hc + 1e-5);
-      for (var ch = 0u; ch < hc; ch++) {
-        qkv_tile[row_l + hc + ch] =
-          (qkv_tile[row_l + hc + ch] - k_mean) * k_rstd * hp_lds[kw_off + ch] + hp_lds[kb_off + ch];
-      }
+    if (s0 + lid < seq_len) {
+      let row_l = lid * 49u;
+      ln_in_lds(row_l, hc, inv_hc, qw_off, qb_off, qp_alpha);
+      ln_in_lds(row_l + hc, hc, inv_hc, kw_off, kb_off, kp_alpha);
     }
   } else if (lid < 64u) {
     let r = lid - 32u;
     if (s0 + r < seq_len) {
-      let row_l = r * 49u + 2u * hc;
-      var v_sum = 0.0;
-      for (var ch = 0u; ch < vh; ch++) {
-        let v = prelu_val(qkv_tile[row_l + ch], vp_alpha);
-        qkv_tile[row_l + ch] = v;
-        v_sum += v;
-      }
-      let v_mean = v_sum * inv_vh;
-      var v_sq = 0.0;
-      for (var ch = 0u; ch < vh; ch++) {
-        let diff = qkv_tile[row_l + ch] - v_mean;
-        v_sq += diff * diff;
-      }
-      let v_rstd = inverseSqrt(v_sq * inv_vh + 1e-5);
-      for (var ch = 0u; ch < vh; ch++) {
-        qkv_tile[row_l + ch] =
-          (qkv_tile[row_l + ch] - v_mean) * v_rstd * hp_lds[vw_off + ch] + hp_lds[vb_off + ch];
-      }
+      ln_in_lds(r * 49u + 2u * hc, vh, inv_vh, vw_off, vb_off, vp_alpha);
     }
   }
   workgroupBarrier();
@@ -1256,37 +1004,17 @@ fn qkv_post(
     let inv_hc = 1.0 / f32(hc);
     let inv_vh = 1.0 / f32(vh);
 
-    var q_sum = 0.0;
-    for (var ch = 0u; ch < hc; ch++) {
-      q_sum += prelu_val(qp_in[row_base + ch], qp_alpha);
-    }
-    let q_mean = q_sum * inv_hc;
-    var q_sq = 0.0;
-    for (var ch = 0u; ch < hc; ch++) {
-      let d = prelu_val(qp_in[row_base + ch], qp_alpha) - q_mean;
-      q_sq += d * d;
-    }
-    let q_rstd = inverseSqrt(q_sq * inv_hc + 1e-5);
+    let q_mv = qkv_ln_stats(row_base, hc, inv_hc, qp_alpha);
     let q_dst = s * qk_dim_p + o * hc;
     for (var ch = 0u; ch < hc; ch++) {
       let v = prelu_val(qp_in[row_base + ch], qp_alpha);
-      qp_q[q_dst + ch] = (v - q_mean) * q_rstd * qp_hp[qw_off + ch] + qp_hp[qb_off + ch];
+      qp_q[q_dst + ch] = (v - q_mv.x) * q_mv.y * qp_hp[qw_off + ch] + qp_hp[qb_off + ch];
     }
 
-    var k_sum = 0.0;
-    for (var ch = 0u; ch < hc; ch++) {
-      k_sum += prelu_val(qp_in[row_base + hc + ch], kp_alpha);
-    }
-    let k_mean = k_sum * inv_hc;
-    var k_sq = 0.0;
-    for (var ch = 0u; ch < hc; ch++) {
-      let d = prelu_val(qp_in[row_base + hc + ch], kp_alpha) - k_mean;
-      k_sq += d * d;
-    }
-    let k_rstd = inverseSqrt(k_sq * inv_hc + 1e-5);
+    let k_mv = qkv_ln_stats(row_base + hc, hc, inv_hc, kp_alpha);
     for (var ch = 0u; ch < hc; ch++) {
       let v = prelu_val(qp_in[row_base + hc + ch], kp_alpha);
-      qp_k[q_dst + ch] = (v - k_mean) * k_rstd * qp_hp[kw_off + ch] + qp_hp[kb_off + ch];
+      qp_k[q_dst + ch] = (v - k_mv.x) * k_mv.y * qp_hp[kw_off + ch] + qp_hp[kb_off + ch];
     }
 
     if (o == 0u) {
@@ -1297,22 +1025,12 @@ fn qkv_post(
     }
 
     let v_base = row_base + 2u * hc;
-    var v_sum = 0.0;
-    for (var ch = 0u; ch < vh; ch++) {
-      v_sum += prelu_val(qp_in[v_base + ch], vp_alpha);
-    }
-    let v_mean = v_sum * inv_vh;
-    var v_sq = 0.0;
-    for (var ch = 0u; ch < vh; ch++) {
-      let d = prelu_val(qp_in[v_base + ch], vp_alpha) - v_mean;
-      v_sq += d * d;
-    }
-    let v_rstd = inverseSqrt(v_sq * inv_vh + 1e-5);
+    let v_mv = qkv_ln_stats(v_base, vh, inv_vh, vp_alpha);
     let vt_col_base = o * vh * seq_len_k + s;
     for (var ch = 0u; ch < vh; ch++) {
       let v = prelu_val(qp_in[v_base + ch], vp_alpha);
       qp_vt[vt_col_base + ch * seq_len_k] =
-        (v - v_mean) * v_rstd * qp_hp[vw_off + ch] + qp_hp[vb_off + ch];
+        (v - v_mv.x) * v_mv.y * qp_hp[vw_off + ch] + qp_hp[vb_off + ch];
     }
 
     if (s == 0u && seq_len_k > seq_len) {
@@ -1409,204 +1127,6 @@ fn scatter_ctx(
   if (is_last) {
     for (var ch = d + lid; ch < d_k; ch += 64u) {
       sc_out[dst_base + ch] = 0.0;
-    }
-  }
-}
-
-// Fused out_proj PReLU + LayerNorm4D(eps=1e-5) + residual add into dst [rows, d_k].
-// a: rows, b: d, c: d_n, d: d_k, e: prelu bits.
-// Grid: (rows.min(65535), ceil(rows / 65535), 1).
-
-@group(0) @binding(0) var<storage, read> op_src: array<f32>;
-@group(0) @binding(1) var<storage, read> op_nw: array<f32>;
-@group(0) @binding(2) var<storage, read> op_nb: array<f32>;
-@group(0) @binding(3) var<storage, read_write> op_dst: array<f32>;
-
-@compute @workgroup_size(64)
-fn out_proj_post(
-  @builtin(workgroup_id) wg: vec3<u32>,
-  @builtin(local_invocation_index) lid: u32,
-) {
-  let row = wg.y * 65535u + wg.x;
-  let valid = row < p.a;
-  let d = p.b;
-  let d_n = p.c;
-  let d_k = p.d;
-  let alpha = bitcast<f32>(p.e);
-  let inv_d = 1.0 / f32(d);
-  let s_base = row * d_n;
-  let r_base = row * d_k;
-
-  var s = 0.0;
-  if (valid) {
-    for (var ch = lid; ch < d; ch += 64u) {
-      s += prelu_val(op_src[s_base + ch], alpha);
-    }
-  }
-  let mean = sum64(s, lid) * inv_d;
-
-  var sq = 0.0;
-  if (valid) {
-    for (var ch = lid; ch < d; ch += 64u) {
-      let diff = prelu_val(op_src[s_base + ch], alpha) - mean;
-      sq += diff * diff;
-    }
-  }
-  let rstd = inverseSqrt(sum64(sq, lid) * inv_d + 1e-5);
-
-  if (valid) {
-    for (var ch = lid; ch < d_k; ch += 64u) {
-      if (ch < d) {
-        let v = prelu_val(op_src[s_base + ch], alpha);
-        op_dst[r_base + ch] += (v - mean) * rstd * op_nw[ch] + op_nb[ch];
-      } else {
-        op_dst[r_base + ch] = 0.0;
-      }
-    }
-  }
-}
-
-// LayerNorm4D(src, eps=1e-5) + res written transposed [d0, d1, d_k] -> [d1, d0, d_k].
-// a: d0, b: d1, c: d, d: d_k.
-// Grid: (d1, d0, 1).
-
-@group(0) @binding(0) var<storage, read> lt_src: array<f32>;
-@group(0) @binding(1) var<storage, read> lt_res: array<f32>;
-@group(0) @binding(2) var<storage, read> lt_nw: array<f32>;
-@group(0) @binding(3) var<storage, read> lt_nb: array<f32>;
-@group(0) @binding(4) var<storage, read_write> lt_dst: array<f32>;
-
-@compute @workgroup_size(64)
-fn ln_add_res_transpose(
-  @builtin(workgroup_id) wg: vec3<u32>,
-  @builtin(local_invocation_index) lid: u32,
-) {
-  let j = wg.x;
-  let i = wg.y;
-  let d0 = p.a;
-  let d1 = p.b;
-  let d = p.c;
-  let d_k = p.d;
-  let inv_d = 1.0 / f32(d);
-  let s_base = (i * d1 + j) * d_k;
-  let d_base = (j * d0 + i) * d_k;
-
-  var s = 0.0;
-  for (var ch = lid; ch < d; ch += 64u) {
-    s += lt_src[s_base + ch];
-  }
-  let mean = sum64(s, lid) * inv_d;
-
-  var sq = 0.0;
-  for (var ch = lid; ch < d; ch += 64u) {
-    let diff = lt_src[s_base + ch] - mean;
-    sq += diff * diff;
-  }
-  let rstd = inverseSqrt(sum64(sq, lid) * inv_d + 1e-5);
-
-  for (var ch = lid; ch < d_k; ch += 64u) {
-    var v = 0.0;
-    if (ch < d) {
-      v = lt_res[s_base + ch] + (lt_src[s_base + ch] - mean) * rstd * lt_nw[ch] + lt_nb[ch];
-    }
-    lt_dst[d_base + ch] = v;
-  }
-}
-
-// In-place LayerNorm4D(src, eps=1e-5) + dst (final separator iteration, no transpose).
-// a: rows, b: d, c: d_k.
-// Grid: (rows.min(65535), ceil(rows / 65535), 1).
-
-@group(0) @binding(0) var<storage, read> li_src: array<f32>;
-@group(0) @binding(1) var<storage, read> li_nw: array<f32>;
-@group(0) @binding(2) var<storage, read> li_nb: array<f32>;
-@group(0) @binding(3) var<storage, read_write> li_dst: array<f32>;
-
-@compute @workgroup_size(64)
-fn ln_add_res_inplace(
-  @builtin(workgroup_id) wg: vec3<u32>,
-  @builtin(local_invocation_index) lid: u32,
-) {
-  let row = wg.y * 65535u + wg.x;
-  let valid = row < p.a;
-  let d = p.b;
-  let d_k = p.c;
-  let inv_d = 1.0 / f32(d);
-  let base = row * d_k;
-
-  var s = 0.0;
-  if (valid) {
-    for (var ch = lid; ch < d; ch += 64u) {
-      s += li_src[base + ch];
-    }
-  }
-  let mean = sum64(s, lid) * inv_d;
-
-  var sq = 0.0;
-  if (valid) {
-    for (var ch = lid; ch < d; ch += 64u) {
-      let diff = li_src[base + ch] - mean;
-      sq += diff * diff;
-    }
-  }
-  let rstd = inverseSqrt(sum64(sq, lid) * inv_d + 1e-5);
-
-  if (valid) {
-    for (var ch = lid; ch < d_k; ch += 64u) {
-      if (ch < d) {
-        li_dst[base + ch] += (li_src[base + ch] - mean) * rstd * li_nw[ch] + li_nb[ch];
-      } else {
-        li_dst[base + ch] = 0.0;
-      }
-    }
-  }
-}
-
-// Final-iteration LayerNorm4D(src, eps=1e-5) + res written unpadded [rows, d] straight for
-// readback (avoids padded readback and CPU unpad copy).
-// a: rows, b: d, c: d_k.
-// Grid: (rows.min(65535), ceil(rows / 65535), 1).
-
-@group(0) @binding(0) var<storage, read> lp_src: array<f32>;
-@group(0) @binding(1) var<storage, read> lp_res: array<f32>;
-@group(0) @binding(2) var<storage, read> lp_nw: array<f32>;
-@group(0) @binding(3) var<storage, read> lp_nb: array<f32>;
-@group(0) @binding(4) var<storage, read_write> lp_dst: array<f32>;
-
-@compute @workgroup_size(64)
-fn ln_add_res_pack(
-  @builtin(workgroup_id) wg: vec3<u32>,
-  @builtin(local_invocation_index) lid: u32,
-) {
-  let row = wg.y * 65535u + wg.x;
-  let valid = row < p.a;
-  let d = p.b;
-  let d_k = p.c;
-  let inv_d = 1.0 / f32(d);
-  let s_base = row * d_k;
-  let d_base = row * d;
-
-  var s = 0.0;
-  if (valid) {
-    for (var ch = lid; ch < d; ch += 64u) {
-      s += lp_src[s_base + ch];
-    }
-  }
-  let mean = sum64(s, lid) * inv_d;
-
-  var sq = 0.0;
-  if (valid) {
-    for (var ch = lid; ch < d; ch += 64u) {
-      let diff = lp_src[s_base + ch] - mean;
-      sq += diff * diff;
-    }
-  }
-  let rstd = inverseSqrt(sum64(sq, lid) * inv_d + 1e-5);
-
-  if (valid) {
-    for (var ch = lid; ch < d; ch += 64u) {
-      lp_dst[d_base + ch] =
-        lp_res[s_base + ch] + (lp_src[s_base + ch] - mean) * rstd * lp_nw[ch] + lp_nb[ch];
     }
   }
 }

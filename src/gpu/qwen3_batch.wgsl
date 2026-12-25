@@ -4,43 +4,22 @@
 // Portable WGSL (no subgroup ops here): on adapters with `wgpu::Features::SUBGROUP`,
 // `reduce256`/`reduce128`/`sum64` are shader.rs's subgroup versions.
 
-struct Params {
-  a: u32,
-  b: u32,
-  c: u32,
-  d: u32,
-  e: u32,
-  f: u32,
-  g: u32,
-  h: u32,
-}
-
-var<immediate> p: Params;
-
-fn to_half(x: f32) -> f32 {
-  let b = bitcast<u32>(x);
-  let normal = bitcast<f32>((b + 0xfffu + ((b >> 13u) & 1u)) & 0xffffe000u);
-  return select(normal, round(x * 0x1p24) * 0x1p-24, abs(x) < 0x1p-14);
-}
-
-// Physical KV lane of compact row `lane`: the `lane`-th set bit of the active-lane mask `map`.
-// Compact rows follow the physical lanes in increasing order, so one 16-bit mask covers all 16
-// lanes (the widest batch) in a single uniform word.
-fn lane_phys(map: u32, lane: u32) -> u32 {
-  var seen = 0u;
-  for (var i = 0u; i < 16u; i++) {
-    if (((map >> i) & 1u) != 0u) {
-      if (seen == lane) {
-        return i;
-      }
-      seen += 1u;
-    }
-  }
-  return 0u;
-}
-
 var<workgroup> red: array<f32, 256>;
 var<workgroup> red2: array<f32, 256>;
+
+fn online_merge_exp(m: f32, l: f32, mt: f32, lt: f32) -> vec3<f32> {
+  let nm = max(m, mt);
+  let a = select(0.0, exp(m - nm), l > 0.0);
+  let b = select(0.0, exp(mt - nm), lt > 0.0);
+  return vec3(nm, a, b);
+}
+
+fn online_merge_exp2(m: f32, l: f32, mt: f32, lt: f32) -> vec3<f32> {
+  let nm = max(m, mt);
+  let a = select(0.0, exp2(m - nm), l > 0.0);
+  let b = select(0.0, exp2(mt - nm), lt > 0.0);
+  return vec3(nm, a, b);
+}
 
 // Sum over 64-thread workgroup. Replaced with subgroupAdd on SUBGROUP GPUs.
 
@@ -66,6 +45,112 @@ var<workgroup> red2: array<f32, 256>;
 
 var<workgroup> qnp_tmp: array<f32, 256>;
 
+// Normalizes and RoPE-rotates one Q or K head. Writes Q directly to `qnp_x` and returns `false`
+// (0 barriers on the HD=128 fast path); leaves K in `qnp_tmp` behind a barrier and returns `true`.
+fn qnp_norm_rope(
+  head: u32,
+  is_k: bool,
+  compact: u32,
+  pos: u32,
+  heads: u32,
+  hd: u32,
+  rope_dim: u32,
+  stride: u32,
+  eps: f32,
+  rope_first: bool,
+  no_norm: bool,
+  lid: u32,
+) -> bool {
+  let base = compact * stride + head * hd;
+  let w_off = select(0u, hd, is_k);
+
+  // Fast register-resident path for HD=128, full rope (MOSS / Qwen3 / Riva): each thread owns one
+  // pair, NeoX `(lid, lid + 64)` or, with no_norm, interleaved `(2*lid, 2*lid + 1)`, avoiding
+  // staging round-trips (0 barriers for Q, 1 for K pack).
+  if (hd == 128u && rope_dim == 128u) {
+    let i0 = select(lid, 2u * lid, no_norm);
+    let i1 = select(lid + 64u, 2u * lid + 1u, no_norm);
+    let x0 = qnp_x[base + i0];
+    let x1 = qnp_x[base + i1];
+    // The reduction (and its barrier) always runs; no_norm only ignores its result.
+    let inv = select(inverseSqrt(sum64(x0 * x0 + x1 * x1, lid) / 128.0 + eps), 1.0, no_norm);
+    let tbl = pos * 128u;
+    let co = qnp_rope[tbl + lid];
+    let si = qnp_rope[tbl + 64u + lid];
+    let w0 = select(qnp_w[w_off + lid], 1.0, no_norm);
+    let w1 = select(qnp_w[w_off + 64u + lid], 1.0, no_norm);
+    var r0: f32;
+    var r1: f32;
+    if (rope_first) {
+      let rot = rope_rot(x0 * inv, x1 * inv, co, si);
+      r0 = rot.x * w0;
+      r1 = rot.y * w1;
+    } else {
+      let rot = rope_rot(x0 * inv * w0, x1 * inv * w1, co, si);
+      r0 = rot.x;
+      r1 = rot.y;
+    }
+    if (!is_k) {
+      qnp_x[base + i0] = r0;
+      qnp_x[base + i1] = r1;
+      return false;
+    }
+    qnp_tmp[i0] = r0;
+    qnp_tmp[i1] = r1;
+    workgroupBarrier();
+    return true;
+  }
+
+  var ss = 0.0;
+  for (var i = lid; i < hd; i += 64u) {
+    let v = qnp_x[base + i];
+    qnp_tmp[i] = v;
+    ss += v * v;
+  }
+  // The reduction (and its barrier) always runs; no_norm only ignores its result.
+  let inv = select(inverseSqrt(sum64(ss, lid) / f32(hd) + eps), 1.0, no_norm);
+  workgroupBarrier();
+
+  let half = rope_dim / 2u;
+  let tbl = pos * rope_dim;
+  if (rope_first) {
+    for (var i = lid; i < hd; i += 64u) {
+      qnp_tmp[i] *= inv;
+    }
+  } else {
+    for (var i = lid; i < hd; i += 64u) {
+      qnp_tmp[i] = qnp_tmp[i] * inv * select(qnp_w[w_off + i], 1.0, no_norm);
+    }
+  }
+  workgroupBarrier();
+  for (var i = lid; i < half; i += 64u) {
+    let i0 = select(i, 2u * i, no_norm);
+    let i1 = select(i + half, 2u * i + 1u, no_norm);
+    let rot = rope_rot(qnp_tmp[i0], qnp_tmp[i1], qnp_rope[tbl + i], qnp_rope[tbl + half + i]);
+    qnp_tmp[i0] = rot.x;
+    qnp_tmp[i1] = rot.y;
+  }
+  workgroupBarrier();
+  if (rope_first) {
+    for (var i = lid; i < hd; i += 64u) {
+      let v = qnp_tmp[i] * select(qnp_w[w_off + i], 1.0, no_norm);
+      qnp_tmp[i] = v;
+      if (!is_k) {
+        qnp_x[base + i] = v;
+      }
+    }
+  } else if (!is_k) {
+    for (var i = lid; i < hd; i += 64u) {
+      qnp_x[base + i] = qnp_tmp[i];
+    }
+  }
+  if (is_k) {
+    workgroupBarrier();
+    return true;
+  }
+  return false;
+}
+
 @compute @workgroup_size(64)
 fn qkv_norm_pack_b(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
   let heads = p.a;
@@ -90,132 +175,32 @@ fn qkv_norm_pack_b(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocati
     let src = compact * stride + (heads + kv_heads + vh) * hd;
     let dst = kv_lane + kv_pairs * cols + pos * kv_pairs + vh * pairs;
     for (var i = lid; i < pairs; i += 64u) {
-      let v0 = to_half(qnp_x[src + 2u * i]);
-      let v1 = to_half(qnp_x[src + 2u * i + 1u]);
-      qnp_kv[dst + i] = pack2x16float(vec2(v0, v1));
+      qnp_kv[dst + i] = pack_half2(qnp_x[src + 2u * i], qnp_x[src + 2u * i + 1u]);
     }
     return;
   }
 
   let is_k = head >= heads;
-  let eps = bitcast<f32>(p.d);
-  let base = compact * stride + head * hd;
-  let w_off = select(0u, hd, is_k);
-
-  // Fast register-resident path for HD=128, full rope (MOSS / Qwen3 / Riva): each thread owns one
-  // pair, NeoX `(lid, lid + 64)` or, with no_norm, interleaved `(2*lid, 2*lid + 1)`, avoiding
-  // staging round-trips (0 barriers for Q, 1 for K pack).
-  if (hd == 128u && rope_dim == 128u) {
-    let i0 = select(lid, 2u * lid, no_norm);
-    let i1 = select(lid + 64u, 2u * lid + 1u, no_norm);
-    let x0 = qnp_x[base + i0];
-    let x1 = qnp_x[base + i1];
-    // The reduction (and its barrier) always runs; no_norm only ignores its result.
-    let inv = select(inverseSqrt(sum64(x0 * x0 + x1 * x1, lid) / 128.0 + eps), 1.0, no_norm);
-    let tbl = pos * 128u;
-    let co = qnp_rope[tbl + lid];
-    let si = qnp_rope[tbl + 64u + lid];
-    let w0 = select(qnp_w[w_off + lid], 1.0, no_norm);
-    let w1 = select(qnp_w[w_off + 64u + lid], 1.0, no_norm);
-    var r0: f32;
-    var r1: f32;
-    if (rope_first) {
-      let a0 = x0 * inv;
-      let a1 = x1 * inv;
-      r0 = (a0 * co - a1 * si) * w0;
-      r1 = (a1 * co + a0 * si) * w1;
-    } else {
-      let a0 = x0 * inv * w0;
-      let a1 = x1 * inv * w1;
-      r0 = a0 * co - a1 * si;
-      r1 = a1 * co + a0 * si;
-    }
-    if (!is_k) {
-      qnp_x[base + i0] = r0;
-      qnp_x[base + i1] = r1;
-    } else {
-      qnp_tmp[i0] = r0;
-      qnp_tmp[i1] = r1;
-      workgroupBarrier();
-      let kh = head - heads;
-      let dst_base = kv_lane + kh * 64u * cols + pos;
-      let v0 = to_half(qnp_tmp[2u * lid]);
-      let v1 = to_half(qnp_tmp[2u * lid + 1u]);
-      qnp_kv[dst_base + lid * cols] = pack2x16float(vec2(v0, v1));
-    }
+  if (!qnp_norm_rope(
+    head,
+    is_k,
+    compact,
+    pos,
+    heads,
+    hd,
+    rope_dim,
+    stride,
+    bitcast<f32>(p.d),
+    rope_first,
+    no_norm,
+    lid,
+  )) {
     return;
   }
-
-  var ss = 0.0;
-  for (var i = lid; i < hd; i += 64u) {
-    let v = qnp_x[base + i];
-    qnp_tmp[i] = v;
-    ss += v * v;
-  }
-  // The reduction (and its barrier) always runs; no_norm only ignores its result.
-  let inv = select(inverseSqrt(sum64(ss, lid) / f32(hd) + eps), 1.0, no_norm);
-  workgroupBarrier();
-
-  if (rope_first) {
-    // Apply RoPE to normalized values, then multiply by learned norm weights.
-    let half = rope_dim / 2u;
-    let tbl = pos * rope_dim;
-    for (var i = lid; i < hd; i += 64u) {
-      qnp_tmp[i] *= inv;
-    }
-    workgroupBarrier();
-    for (var i = lid; i < half; i += 64u) {
-      let i0 = select(i, 2u * i, no_norm);
-      let i1 = select(i + half, 2u * i + 1u, no_norm);
-      let x0 = qnp_tmp[i0];
-      let x1 = qnp_tmp[i1];
-      let co = qnp_rope[tbl + i];
-      let si = qnp_rope[tbl + half + i];
-      qnp_tmp[i0] = x0 * co - x1 * si;
-      qnp_tmp[i1] = x1 * co + x0 * si;
-    }
-    workgroupBarrier();
-    for (var i = lid; i < hd; i += 64u) {
-      let v = qnp_tmp[i] * select(qnp_w[w_off + i], 1.0, no_norm);
-      qnp_tmp[i] = v;
-      if (!is_k) {
-        qnp_x[base + i] = v;
-      }
-    }
-  } else {
-    // Multiply by learned norm weights first, then apply NeoX or interleaved RoPE.
-    for (var i = lid; i < hd; i += 64u) {
-      qnp_tmp[i] = qnp_tmp[i] * inv * select(qnp_w[w_off + i], 1.0, no_norm);
-    }
-    workgroupBarrier();
-    let half = rope_dim / 2u;
-    let tbl = pos * rope_dim;
-    for (var i = lid; i < half; i += 64u) {
-      let i0 = select(i, 2u * i, no_norm);
-      let i1 = select(i + half, 2u * i + 1u, no_norm);
-      let x0 = qnp_tmp[i0];
-      let x1 = qnp_tmp[i1];
-      let co = qnp_rope[tbl + i];
-      let si = qnp_rope[tbl + half + i];
-      qnp_tmp[i0] = x0 * co - x1 * si;
-      qnp_tmp[i1] = x1 * co + x0 * si;
-    }
-    workgroupBarrier();
-    if (!is_k) {
-      for (var i = lid; i < hd; i += 64u) {
-        qnp_x[base + i] = qnp_tmp[i];
-      }
-    }
-  }
-
-  if (is_k) {
-    let kh = head - heads;
-    let dst_base = kv_lane + kh * pairs * cols + pos;
-    for (var i = lid; i < pairs; i += 64u) {
-      let v0 = to_half(qnp_tmp[2u * i]);
-      let v1 = to_half(qnp_tmp[2u * i + 1u]);
-      qnp_kv[dst_base + i * cols] = pack2x16float(vec2(v0, v1));
-    }
+  let kh = head - heads;
+  let dst_base = kv_lane + kh * pairs * cols + pos;
+  for (var i = lid; i < pairs; i += 64u) {
+    qnp_kv[dst_base + i * cols] = pack_half2(qnp_tmp[2u * i], qnp_tmp[2u * i + 1u]);
   }
 }
 
@@ -382,19 +367,15 @@ fn attend_b(
         l1 = lt1;
         acc_o1 = o1;
       } else {
-        let nm0 = max(m0, mt0);
-        let a0 = select(0.0, exp(m0 - nm0), l0 > 0.0);
-        let b0 = select(0.0, exp(mt0 - nm0), lt0 > 0.0);
-        acc_o0 = acc_o0 * a0 + o0 * b0;
-        l0 = l0 * a0 + lt0 * b0;
-        m0 = nm0;
+        let m0_next = online_merge_exp(m0, l0, mt0, lt0);
+        acc_o0 = acc_o0 * m0_next.y + o0 * m0_next.z;
+        l0 = l0 * m0_next.y + lt0 * m0_next.z;
+        m0 = m0_next.x;
 
-        let nm1 = max(m1, mt1);
-        let a1 = select(0.0, exp(m1 - nm1), l1 > 0.0);
-        let b1 = select(0.0, exp(mt1 - nm1), lt1 > 0.0);
-        acc_o1 = acc_o1 * a1 + o1 * b1;
-        l1 = l1 * a1 + lt1 * b1;
-        m1 = nm1;
+        let m1_next = online_merge_exp(m1, l1, mt1, lt1);
+        acc_o1 = acc_o1 * m1_next.y + o1 * m1_next.z;
+        l1 = l1 * m1_next.y + lt1 * m1_next.z;
+        m1 = m1_next.x;
       }
       if (t + 1u < tpw) {
         workgroupBarrier();
@@ -458,13 +439,7 @@ fn attend_b(
       let n = min(keys - j0, KEYS);
       var x = -3.0e38;
       if (lid < n) {
-        var acc = 0.0;
-        let kp = k0 + j0 + lid;
-        for (var i = 0u; i < pairs; i++) {
-          let k = unpack2x16float(at_kv[kp + i * cols]);
-          acc += q0[2u * i] * k.x + q0[2u * i + 1u] * k.y;
-        }
-        x = acc * scale;
+        x = kv_dot_k(k0 + j0 + lid, cols, pairs) * scale;
       }
       let mt = reduce256(x, lid, true);
       let e = select(0.0, exp(x - mt), lid < n);
@@ -472,22 +447,17 @@ fn attend_b(
       let lt = reduce256(e, lid, false);
       var o = vec2(0.0);
       if (g < groups) {
-        let vp = v0 + j0 * kv_pairs + c;
-        for (var j = g; j < n; j += groups) {
-          o += s0[j] * unpack2x16float(at_kv[vp + j * kv_pairs]);
-        }
+        o = kv_v_acc(v0 + j0 * kv_pairs + c, kv_pairs, g, groups, n);
       }
       if (t == 0u) {
         m = mt;
         l = lt;
         acc_o = o;
       } else {
-        let nm = max(m, mt);
-        let a = select(0.0, exp(m - nm), l > 0.0);
-        let b = select(0.0, exp(mt - nm), lt > 0.0);
-        acc_o = acc_o * a + o * b;
-        l = l * a + lt * b;
-        m = nm;
+        let mn = online_merge_exp(m, l, mt, lt);
+        acc_o = acc_o * mn.y + o * mn.z;
+        l = l * mn.y + lt * mn.z;
+        m = mn.x;
       }
       if (t + 1u < tpw) {
         workgroupBarrier();
@@ -518,84 +488,6 @@ fn attend_b(
   }
 }
 
-@group(0) @binding(0) var<storage, read> cb_part: array<f32>;
-@group(0) @binding(1) var<storage, read_write> cb_o: array<f32>;
-
-var<workgroup> cb_w: array<f32, 256>;
-
-// Merges `attend_b` parts for all compact active lanes when `max_n > tpw * KEYS`.
-// a: max_n, b: hd, h: heads | (tpw << 16). Grid: (heads, n_active, 1).
-// Requires `parts = ceil(max_n / (tpw * KEYS)) <= 256`.
-@compute @workgroup_size(128)
-fn combine_b(
-  @builtin(workgroup_id) wg: vec3<u32>,
-  @builtin(num_workgroups) num_workgroups: vec3<u32>,
-  @builtin(local_invocation_index) lid: u32,
-) {
-  let lane = wg.y;
-  let hd = p.b;
-  let heads = num_workgroups.x;
-  let tpw = max(p.h >> 16u, 1u);
-  let part_keys = tpw * KEYS;
-  let parts = (p.a + part_keys - 1u) / part_keys;
-  let head = lane * heads + wg.x;
-  let base = head * parts * (hd + 2u);
-  let stride = hd + 2u;
-
-  var mc = -3.0e38;
-  var lc = 0.0;
-  if (lid < parts) {
-    let at = base + lid * stride + hd;
-    mc = cb_part[at];
-    lc = cb_part[at + 1u];
-  }
-  if (parts <= 128u) {
-    let m = reduce128(mc, lid, true);
-    let w = select(0.0, exp(mc - m), lid < parts);
-    cb_w[lid] = w;
-    let inv = 1.0 / reduce128(w * lc, lid, false);
-    for (var i = lid; i < hd; i += 128u) {
-      var o = 0.0;
-      for (var c = 0u; c < parts; c++) {
-        let wc = cb_w[c];
-        if (wc > 0.0) {
-          o += wc * cb_part[base + c * stride + i];
-        }
-      }
-      cb_o[head * hd + i] = o * inv;
-    }
-    return;
-  }
-  if (lid == 0u) {
-    var m = -3.0e38;
-    for (var c = 0u; c < parts; c++) {
-      m = max(m, cb_part[base + c * stride + hd]);
-    }
-    var l = 0.0;
-    for (var c = 0u; c < parts; c++) {
-      let at = base + c * stride + hd;
-      let w = exp(cb_part[at] - m);
-      cb_w[c] = w;
-      l += w * cb_part[at + 1u];
-    }
-    let inv = 1.0 / l;
-    for (var c = 0u; c < parts; c++) {
-      cb_w[c] *= inv;
-    }
-  }
-  workgroupBarrier();
-  for (var i = lid; i < hd; i += 128u) {
-    var o = 0.0;
-    for (var c = 0u; c < parts; c++) {
-      let wc = cb_w[c];
-      if (wc > 0.0) {
-        o += wc * cb_part[base + c * stride + i];
-      }
-    }
-    cb_o[head * hd + i] = o;
-  }
-}
-
 // Max over each 32-thread half of a 64-thread workgroup. Replaced with subgroupMax on SUBGROUP GPUs.
 
 // Clamps to finite binary16 max so extreme outliers never pack `inf` scales and poison softmax.
@@ -610,6 +502,27 @@ fn pack_i8x4(a: i32, b: i32, c: i32, d: i32) -> u32 {
     | ((u32(d) & 0xffu) << 24u);
 }
 
+var<workgroup> q8_abs: array<f32, 64>;
+var<workgroup> q8_q: array<i32, 64>;
+
+fn q8_quantize_pair(val: f32, lid: u32) {
+  let sc = half_scale(max32(abs(val), lid));
+  let inv = select(0.0, 1.0 / sc, sc > 0.0);
+  q8_q[lid] = clamp(i32(round(val * inv)), -127, 127);
+  if ((lid & 31u) == 0u) {
+    q8_abs[lid & 32u] = sc;
+  }
+  workgroupBarrier();
+}
+
+fn q8_pack_quad(lid: u32) -> u32 {
+  return pack_i8x4(q8_q[4u * lid], q8_q[4u * lid + 1u], q8_q[4u * lid + 2u], q8_q[4u * lid + 3u]);
+}
+
+fn q8_pack_scales(dim0: u32, hd: u32) -> u32 {
+  return pack2x16float(vec2(q8_abs[0], select(0.0, q8_abs[32], dim0 + 32u < hd)));
+}
+
 // Quantizes `rows` of K and V from `[rows][stride]` F32 into a lane's per-32-element Q8_0 KV
 // cache (`cache`: `[lanes][2][kv_heads][quads][cols]` K / `[cols][kv_heads][quads]` V;
 // `scales`: `[lanes][2][kv_heads][sc_pairs][cols]` K / `[cols][kv_heads][sc_pairs]` V).
@@ -621,9 +534,6 @@ fn pack_i8x4(a: i32, b: i32, c: i32, d: i32) -> u32 {
 @group(0) @binding(0) var<storage, read> pq8_x: array<f32>;
 @group(0) @binding(1) var<storage, read_write> pq8_kv: array<u32>;
 @group(0) @binding(2) var<storage, read_write> pq8_sc: array<u32>;
-
-var<workgroup> pq8_abs: array<f32, 64>;
-var<workgroup> pq8_q: array<i32, 64>;
 
 @compute @workgroup_size(64)
 fn pack_q8_at(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
@@ -644,33 +554,18 @@ fn pack_q8_at(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_in
   let kh = y / sc_pairs;
   let sp = y % sc_pairs;
   let dim0 = sp * 64u;
-  let valid = (dim0 + lid) < hd;
   let row_base = wg.x * stride + src_off + select(0u, kv_heads * hd, is_v) + kh * hd;
   var val = 0.0;
-  if (valid) {
+  if ((dim0 + lid) < hd) {
     val = pq8_x[row_base + dim0 + lid];
   }
-  let half_off = lid & 32u;
-  let sub = lid & 31u;
-  let amax = max32(abs(val), lid);
-  let sc = half_scale(amax);
-  let inv = select(0.0, 1.0 / sc, sc > 0.0);
-  pq8_q[lid] = clamp(i32(round(val * inv)), -127, 127);
-  if (sub == 0u) {
-    pq8_abs[half_off] = sc;
-  }
-  workgroupBarrier();
+  q8_quantize_pair(val, lid);
 
   let kv_lane = lane * 2u * kv_quads * cols;
   let sc_lane = lane * 2u * kv_heads * sc_pairs * cols;
   let q_base = sp * 16u;
   if (lid < 16u && q_base + lid < quads) {
-    let word = pack_i8x4(
-      pq8_q[4u * lid],
-      pq8_q[4u * lid + 1u],
-      pq8_q[4u * lid + 2u],
-      pq8_q[4u * lid + 3u],
-    );
+    let word = q8_pack_quad(lid);
     if (!is_v) {
       pq8_kv[kv_lane + kh * quads * cols + (q_base + lid) * cols + pos] = word;
     } else {
@@ -678,9 +573,7 @@ fn pack_q8_at(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_in
     }
   }
   if (lid == 0u) {
-    let sc0 = pq8_abs[0];
-    let sc1 = select(0.0, pq8_abs[32], dim0 + 32u < hd);
-    let packed = pack2x16float(vec2(sc0, sc1));
+    let packed = q8_pack_scales(dim0, hd);
     if (!is_v) {
       pq8_sc[sc_lane + kh * sc_pairs * cols + sp * cols + pos] = packed;
     } else {
@@ -698,9 +591,6 @@ fn pack_q8_at(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_in
 // learned Q/K norms are skipped and the pairs (2i, 2i + 1) rotate (interleaved RoPE).
 // Grid: (heads + 2 * kv_heads, n_active, 1).
 @group(0) @binding(5) var<storage, read_write> qnp_sc: array<u32>;
-
-var<workgroup> qnp_abs: array<f32, 64>;
-var<workgroup> qnp_q: array<i32, 64>;
 
 @compute @workgroup_size(64)
 fn qkv_norm_pack_b_q8(
@@ -726,185 +616,52 @@ fn qkv_norm_pack_b_q8(
   let kv_lane = phys * 2u * kv_quads * cols;
   let sc_lane = phys * 2u * kv_heads * sc_pairs * cols;
 
-  // V head: quantize directly from compact `qkv` into V data + V scales.
-  if (head >= heads + kv_heads) {
-    let vh = head - (heads + kv_heads);
-    let src = compact * stride + (heads + kv_heads + vh) * hd;
-    let v_dst = kv_lane + kv_quads * cols + pos * kv_quads + vh * quads;
-    let vs_dst = sc_lane + kv_heads * sc_pairs * cols + (pos * kv_heads + vh) * sc_pairs;
-    let half_off = lid & 32u;
-    let sub = lid & 31u;
-    for (var sp = 0u; sp < sc_pairs; sp++) {
-      let dim0 = sp * 64u;
-      let valid = (dim0 + lid) < hd;
-      var val = 0.0;
-      if (valid) {
-        val = qnp_x[src + dim0 + lid];
-      }
-      let amax = max32(abs(val), lid);
-      let sc = half_scale(amax);
-      let inv = select(0.0, 1.0 / sc, sc > 0.0);
-      qnp_q[lid] = clamp(i32(round(val * inv)), -127, 127);
-      if (sub == 0u) {
-        qnp_abs[half_off] = sc;
-      }
-      workgroupBarrier();
-      let q_base = sp * 16u;
-      if (lid < 16u && q_base + lid < quads) {
-        qnp_kv[v_dst + q_base + lid] = pack_i8x4(
-          qnp_q[4u * lid],
-          qnp_q[4u * lid + 1u],
-          qnp_q[4u * lid + 2u],
-          qnp_q[4u * lid + 3u],
-        );
-      }
-      if (lid == 0u) {
-        let sc0 = qnp_abs[0];
-        let sc1 = select(0.0, qnp_abs[32], dim0 + 32u < hd);
-        qnp_sc[vs_dst + sp] = pack2x16float(vec2(sc0, sc1));
-      }
-      if (sp + 1u < sc_pairs) {
-        workgroupBarrier();
-      }
-    }
-    return;
-  }
-
-  let is_k = head >= heads;
-  let eps = bitcast<f32>(p.d);
-  let base = compact * stride + head * hd;
-  let w_off = select(0u, hd, is_k);
-
-  if (hd == 128u && rope_dim == 128u) {
-    let i0 = select(lid, 2u * lid, no_norm);
-    let i1 = select(lid + 64u, 2u * lid + 1u, no_norm);
-    let x0 = qnp_x[base + i0];
-    let x1 = qnp_x[base + i1];
-    // The reduction (and its barrier) always runs; no_norm only ignores its result.
-    let inv = select(inverseSqrt(sum64(x0 * x0 + x1 * x1, lid) / 128.0 + eps), 1.0, no_norm);
-    let tbl = pos * 128u;
-    let co = qnp_rope[tbl + lid];
-    let si = qnp_rope[tbl + 64u + lid];
-    let w0 = select(qnp_w[w_off + lid], 1.0, no_norm);
-    let w1 = select(qnp_w[w_off + 64u + lid], 1.0, no_norm);
-    var r0: f32;
-    var r1: f32;
-    if (rope_first) {
-      let a0 = x0 * inv;
-      let a1 = x1 * inv;
-      r0 = (a0 * co - a1 * si) * w0;
-      r1 = (a1 * co + a0 * si) * w1;
-    } else {
-      let a0 = x0 * inv * w0;
-      let a1 = x1 * inv * w1;
-      r0 = a0 * co - a1 * si;
-      r1 = a1 * co + a0 * si;
-    }
-    if (!is_k) {
-      qnp_x[base + i0] = r0;
-      qnp_x[base + i1] = r1;
-      return;
-    }
-    qnp_tmp[i0] = r0;
-    qnp_tmp[i1] = r1;
-    workgroupBarrier();
-  } else {
-    var ss = 0.0;
-    for (var i = lid; i < hd; i += 64u) {
-      let v = qnp_x[base + i];
-      qnp_tmp[i] = v;
-      ss += v * v;
-    }
-    // The reduction (and its barrier) always runs; no_norm only ignores its result.
-    let inv = select(inverseSqrt(sum64(ss, lid) / f32(hd) + eps), 1.0, no_norm);
-    workgroupBarrier();
-    if (rope_first) {
-      let half = rope_dim / 2u;
-      let tbl = pos * rope_dim;
-      for (var i = lid; i < hd; i += 64u) {
-        qnp_tmp[i] *= inv;
-      }
-      workgroupBarrier();
-      for (var i = lid; i < half; i += 64u) {
-        let i0 = select(i, 2u * i, no_norm);
-        let i1 = select(i + half, 2u * i + 1u, no_norm);
-        let x0 = qnp_tmp[i0];
-        let x1 = qnp_tmp[i1];
-        let co = qnp_rope[tbl + i];
-        let si = qnp_rope[tbl + half + i];
-        qnp_tmp[i0] = x0 * co - x1 * si;
-        qnp_tmp[i1] = x1 * co + x0 * si;
-      }
-      workgroupBarrier();
-      for (var i = lid; i < hd; i += 64u) {
-        let v = qnp_tmp[i] * select(qnp_w[w_off + i], 1.0, no_norm);
-        qnp_tmp[i] = v;
-        if (!is_k) {
-          qnp_x[base + i] = v;
-        }
-      }
-    } else {
-      for (var i = lid; i < hd; i += 64u) {
-        qnp_tmp[i] = qnp_tmp[i] * inv * select(qnp_w[w_off + i], 1.0, no_norm);
-      }
-      workgroupBarrier();
-      let half = rope_dim / 2u;
-      let tbl = pos * rope_dim;
-      for (var i = lid; i < half; i += 64u) {
-        let i0 = select(i, 2u * i, no_norm);
-        let i1 = select(i + half, 2u * i + 1u, no_norm);
-        let x0 = qnp_tmp[i0];
-        let x1 = qnp_tmp[i1];
-        let co = qnp_rope[tbl + i];
-        let si = qnp_rope[tbl + half + i];
-        qnp_tmp[i0] = x0 * co - x1 * si;
-        qnp_tmp[i1] = x1 * co + x0 * si;
-      }
-      workgroupBarrier();
-      if (!is_k) {
-        for (var i = lid; i < hd; i += 64u) {
-          qnp_x[base + i] = qnp_tmp[i];
-        }
-      }
-    }
-    if (!is_k) {
+  let is_v = head >= heads + kv_heads;
+  if (!is_v) {
+    if (!qnp_norm_rope(
+      head,
+      head >= heads,
+      compact,
+      pos,
+      heads,
+      hd,
+      rope_dim,
+      stride,
+      bitcast<f32>(p.d),
+      rope_first,
+      no_norm,
+      lid,
+    )) {
       return;
     }
   }
-
-  let kh = head - heads;
-  let k_dst = kv_lane + kh * quads * cols + pos;
-  let ks_dst = sc_lane + kh * sc_pairs * cols + pos;
-  let half_off = lid & 32u;
-  let sub = lid & 31u;
+  let idx = select(head - heads, head - (heads + kv_heads), is_v);
+  let v_src = compact * stride + (heads + kv_heads + idx) * hd;
+  let dst = select(
+    kv_lane + idx * quads * cols + pos,
+    kv_lane + kv_quads * cols + pos * kv_quads + idx * quads,
+    is_v,
+  );
+  let d_stride = select(cols, 1u, is_v);
+  let s_dst = select(
+    sc_lane + idx * sc_pairs * cols + pos,
+    sc_lane + kv_heads * sc_pairs * cols + (pos * kv_heads + idx) * sc_pairs,
+    is_v,
+  );
+  let s_stride = select(cols, 1u, is_v);
   for (var sp = 0u; sp < sc_pairs; sp++) {
     let dim0 = sp * 64u;
-    let valid = (dim0 + lid) < hd;
     var val = 0.0;
-    if (valid) {
-      val = qnp_tmp[dim0 + lid];
+    if ((dim0 + lid) < hd) {
+      val = select(qnp_tmp[dim0 + lid], qnp_x[v_src + dim0 + lid], is_v);
     }
-    let amax = max32(abs(val), lid);
-    let sc = half_scale(amax);
-    let inv = select(0.0, 1.0 / sc, sc > 0.0);
-    qnp_q[lid] = clamp(i32(round(val * inv)), -127, 127);
-    if (sub == 0u) {
-      qnp_abs[half_off] = sc;
-    }
-    workgroupBarrier();
+    q8_quantize_pair(val, lid);
     let q_base = sp * 16u;
     if (lid < 16u && q_base + lid < quads) {
-      qnp_kv[k_dst + (q_base + lid) * cols] = pack_i8x4(
-        qnp_q[4u * lid],
-        qnp_q[4u * lid + 1u],
-        qnp_q[4u * lid + 2u],
-        qnp_q[4u * lid + 3u],
-      );
+      qnp_kv[dst + (q_base + lid) * d_stride] = q8_pack_quad(lid);
     }
     if (lid == 0u) {
-      let sc0 = qnp_abs[0];
-      let sc1 = select(0.0, qnp_abs[32], dim0 + 32u < hd);
-      qnp_sc[ks_dst + sp * cols] = pack2x16float(vec2(sc0, sc1));
+      qnp_sc[s_dst + sp * s_stride] = q8_pack_scales(dim0, hd);
     }
     if (sp + 1u < sc_pairs) {
       workgroupBarrier();
@@ -974,18 +731,8 @@ fn attend_b_q8(
     let qb1 = lane * stride + h1 * hd;
     if (lid < quads) {
       let d = 4u * lid;
-      q0v[lid] = vec4(
-        to_half(at_q[qb0 + d]),
-        to_half(at_q[qb0 + d + 1u]),
-        to_half(at_q[qb0 + d + 2u]),
-        to_half(at_q[qb0 + d + 3u]),
-      );
-      q1v[lid] = vec4(
-        to_half(at_q[qb1 + d]),
-        to_half(at_q[qb1 + d + 1u]),
-        to_half(at_q[qb1 + d + 2u]),
-        to_half(at_q[qb1 + d + 3u]),
-      );
+      q0v[lid] = half4(vec4(at_q[qb0 + d], at_q[qb0 + d + 1u], at_q[qb0 + d + 2u], at_q[qb0 + d + 3u]));
+      q1v[lid] = half4(vec4(at_q[qb1 + d], at_q[qb1 + d + 1u], at_q[qb1 + d + 2u], at_q[qb1 + d + 3u]));
     }
     workgroupBarrier();
 
@@ -1119,19 +866,15 @@ fn attend_b_q8(
         l1 = lt1;
         acc_o1 = o1;
       } else {
-        let nm0 = max(m0, mt0);
-        let a0 = select(0.0, exp2(m0 - nm0), l0 > 0.0);
-        let b0 = select(0.0, exp2(mt0 - nm0), lt0 > 0.0);
-        acc_o0 = acc_o0 * a0 + o0 * b0;
-        l0 = l0 * a0 + lt0 * b0;
-        m0 = nm0;
+        let m0_next = online_merge_exp2(m0, l0, mt0, lt0);
+        acc_o0 = acc_o0 * m0_next.y + o0 * m0_next.z;
+        l0 = l0 * m0_next.y + lt0 * m0_next.z;
+        m0 = m0_next.x;
 
-        let nm1 = max(m1, mt1);
-        let a1 = select(0.0, exp2(m1 - nm1), l1 > 0.0);
-        let b1 = select(0.0, exp2(mt1 - nm1), lt1 > 0.0);
-        acc_o1 = acc_o1 * a1 + o1 * b1;
-        l1 = l1 * a1 + lt1 * b1;
-        m1 = nm1;
+        let m1_next = online_merge_exp2(m1, l1, mt1, lt1);
+        acc_o1 = acc_o1 * m1_next.y + o1 * m1_next.z;
+        l1 = l1 * m1_next.y + lt1 * m1_next.z;
+        m1 = m1_next.x;
       }
       if (t + 1u < tpw) {
         workgroupBarrier();
@@ -1189,12 +932,7 @@ fn attend_b_q8(
     let qb = lane * stride + h * hd;
     if (lid < quads) {
       let d = 4u * lid;
-      q0v[lid] = vec4(
-        to_half(at_q[qb + d]),
-        to_half(at_q[qb + d + 1u]),
-        to_half(at_q[qb + d + 2u]),
-        to_half(at_q[qb + d + 3u]),
-      );
+      q0v[lid] = half4(vec4(at_q[qb + d], at_q[qb + d + 1u], at_q[qb + d + 2u], at_q[qb + d + 3u]));
     }
     workgroupBarrier();
     var m = -3.0e38;
@@ -1257,12 +995,10 @@ fn attend_b_q8(
         l = lt;
         acc_o = o;
       } else {
-        let nm = max(m, mt);
-        let a = select(0.0, exp2(m - nm), l > 0.0);
-        let b = select(0.0, exp2(mt - nm), lt > 0.0);
-        acc_o = acc_o * a + o * b;
-        l = l * a + lt * b;
-        m = nm;
+        let mn = online_merge_exp2(m, l, mt, lt);
+        acc_o = acc_o * mn.y + o * mn.z;
+        l = l * mn.y + lt * mn.z;
+        m = mn.x;
       }
       if (t + 1u < tpw) {
         workgroupBarrier();

@@ -2,21 +2,24 @@
 // Cohere Transcribe kernels over time-major F32 activations: the RMS norm of each attention head
 // (q_norm and k_norm) with the rotary embedding after it, and SwiGLU over rows.
 
-// One immediate struct for all kernels: naga sizes a module's immediates from its first one.
-struct Params {
-  a: u32,
-  b: u32,
-  c: u32,
-  d: u32,
-  e: u32,
-  f: u32,
-  g: u32,
-  h: u32,
-}
-
-var<immediate> p: Params;
-
 var<workgroup> red: array<f32, 64>;
+
+fn norm_rotate_pair(
+  x0: f32,
+  x1: f32,
+  w0: f32,
+  w1: f32,
+  cs: f32,
+  sn: f32,
+  r: f32,
+  rope_first: bool,
+) -> vec2<f32> {
+  if (rope_first) {
+    let rot = rope_rot(x0 * r, x1 * r, cs, sn);
+    return vec2(rot.x * w0, rot.y * w1);
+  }
+  return rope_rot(x0 * r * w0, x1 * r * w1, cs, sn);
+}
 
 // Head wg.x of row wg.y in place: x · w / √(mean(x²) + eps) over its hd values, then with g = 1
 // pairs (i, i + hd/2) by the table's [position][cos | sin] of hd/2 frequencies each, at position
@@ -50,25 +53,22 @@ fn head_norm(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_ind
     let i1 = select(half + i, 2u * i + 1u, skip);
     let w0 = select(hn_w[e + i], 1.0, skip);
     let w1 = select(hn_w[e + half + i], 1.0, skip);
-    if (p.g == 2u) {
-      let x0 = hn_x[at + i0] * r;
-      let x1 = hn_x[at + i1] * r;
-      let cs = hn_t[t + i];
-      let sn = hn_t[t + half + i];
-      hn_x[at + i0] = (x0 * cs - x1 * sn) * w0;
-      hn_x[at + i1] = (x1 * cs + x0 * sn) * w1;
+    if (p.g == 1u || p.g == 2u || skip) {
+      let rot = norm_rotate_pair(
+        hn_x[at + i0],
+        hn_x[at + i1],
+        w0,
+        w1,
+        hn_t[t + i],
+        hn_t[t + half + i],
+        r,
+        p.g == 2u,
+      );
+      hn_x[at + i0] = rot.x;
+      hn_x[at + i1] = rot.y;
     } else {
-      let x0 = hn_x[at + i0] * r * w0;
-      let x1 = hn_x[at + i1] * r * w1;
-      if (p.g == 1u || skip) {
-        let cs = hn_t[t + i];
-        let sn = hn_t[t + half + i];
-        hn_x[at + i0] = x0 * cs - x1 * sn;
-        hn_x[at + i1] = x1 * cs + x0 * sn;
-      } else {
-        hn_x[at + i0] = x0;
-        hn_x[at + i1] = x1;
-      }
+      hn_x[at + i0] = hn_x[at + i0] * r * w0;
+      hn_x[at + i1] = hn_x[at + i1] * r * w1;
     }
   }
 }
@@ -85,11 +85,9 @@ fn swiglu_rows(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_i
   if (c < p.a) {
     if (p.b == 1u) {
       let base = wg.y * 2u * p.a + 2u * c;
-      let g = sw_h[base + 1u];
-      sw_y[wg.y * p.a + c] = g / (1.0 + exp(-g)) * sw_h[base];
+      sw_y[wg.y * p.a + c] = silu(sw_h[base + 1u]) * sw_h[base];
     } else {
-      let g = sw_h[wg.y * 2u * p.a + p.a + c];
-      sw_y[wg.y * p.a + c] = g / (1.0 + exp(-g)) * sw_h[wg.y * 2u * p.a + c];
+      sw_y[wg.y * p.a + c] = silu(sw_h[wg.y * 2u * p.a + p.a + c]) * sw_h[wg.y * 2u * p.a + c];
     }
   }
 }
@@ -102,12 +100,6 @@ fn swiglu_rows(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_i
 @group(0) @binding(3) var<storage, read_write> qp_kv: array<u32>;
 
 var<workgroup> qp_tmp: array<f32, 128>;
-
-fn to_half_qp(x: f32) -> f32 {
-  let b = bitcast<u32>(x);
-  let normal = bitcast<f32>((b + 0xfffu + ((b >> 13u) & 1u)) & 0xffffe000u);
-  return select(normal, round(x * 0x1p24) * 0x1p-24, abs(x) < 0x1p-14);
-}
 
 @compute @workgroup_size(64)
 fn qkv_norm_pack(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
@@ -128,9 +120,7 @@ fn qkv_norm_pack(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation
     let src = q_len + kv_len + vh * hd;
     let dst = kv_pairs * cols + pos * kv_pairs + vh * pairs;
     for (var i = lid; i < pairs; i += 64u) {
-      let v0 = to_half_qp(hn_x[src + 2u * i]);
-      let v1 = to_half_qp(hn_x[src + 2u * i + 1u]);
-      qp_kv[dst + i] = pack2x16float(vec2(v0, v1));
+      qp_kv[dst + i] = pack_half2(hn_x[src + 2u * i], hn_x[src + 2u * i + 1u]);
     }
     return;
   }
@@ -152,38 +142,31 @@ fn qkv_norm_pack(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation
   for (var i = lid; i < half; i += 64u) {
     let i0 = select(i, 2u * i, skip);
     let i1 = select(half + i, 2u * i + 1u, skip);
-    let cs = hn_t[t + i];
-    let sn = hn_t[t + half + i];
     let w0 = select(hn_w[w_off + i], 1.0, skip);
     let w1 = select(hn_w[w_off + half + i], 1.0, skip);
-    var r0: f32;
-    var r1: f32;
-    if (p.g == 1u) {
-      let x0 = hn_x[at + i0] * r;
-      let x1 = hn_x[at + i1] * r;
-      r0 = (x0 * cs - x1 * sn) * w0;
-      r1 = (x1 * cs + x0 * sn) * w1;
-    } else {
-      let x0 = hn_x[at + i0] * r * w0;
-      let x1 = hn_x[at + i1] * r * w1;
-      r0 = x0 * cs - x1 * sn;
-      r1 = x1 * cs + x0 * sn;
-    }
+    let rot = norm_rotate_pair(
+      hn_x[at + i0],
+      hn_x[at + i1],
+      w0,
+      w1,
+      hn_t[t + i],
+      hn_t[t + half + i],
+      r,
+      p.g == 1u,
+    );
     if (is_k) {
-      qp_tmp[i0] = r0;
-      qp_tmp[i1] = r1;
+      qp_tmp[i0] = rot.x;
+      qp_tmp[i1] = rot.y;
     } else {
-      hn_x[at + i0] = r0;
-      hn_x[at + i1] = r1;
+      hn_x[at + i0] = rot.x;
+      hn_x[at + i1] = rot.y;
     }
   }
   if (is_k) {
     workgroupBarrier();
     let dst_base = idx * pairs * cols + pos;
     for (var i = lid; i < pairs; i += 64u) {
-      let v0 = to_half_qp(qp_tmp[2u * i]);
-      let v1 = to_half_qp(qp_tmp[2u * i + 1u]);
-      qp_kv[dst_base + i * cols] = pack2x16float(vec2(v0, v1));
+      qp_kv[dst_base + i * cols] = pack_half2(qp_tmp[2u * i], qp_tmp[2u * i + 1u]);
     }
   }
 }
