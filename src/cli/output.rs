@@ -101,6 +101,78 @@ pub fn quote(s: &str) -> String {
   out + "\""
 }
 
+/// Stem RMS values and energy shares computed from `[music, sfx, speech]`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StemStats {
+  pub rms: [f64; 3],
+  pub energy_share_pct: [f64; 3],
+}
+
+/// Computes per-stem RMS and percentage energy shares for `[music, sfx, speech]`.
+pub fn stem_stats(stems: &[Vec<f32>; 3]) -> StemStats {
+  let energies: [f64; 3] =
+    std::array::from_fn(|i| stems[i].iter().map(|&s| (s as f64) * (s as f64)).sum::<f64>());
+  let rms: [f64; 3] = std::array::from_fn(|i| {
+    if stems[i].is_empty() { 0.0 } else { (energies[i] / stems[i].len() as f64).sqrt() }
+  });
+  let total: f64 = energies.iter().sum();
+  let energy_share_pct =
+    std::array::from_fn(|i| if total > 0.0 { 100.0 * energies[i] / total } else { 0.0 });
+  StemStats { rms, energy_share_pct }
+}
+
+/// Compact stderr summary for soundtrack separation: elapsed time, stem count, RMS, and energy
+/// shares (never dialogue text).
+pub fn separation_summary(
+  stems: &[Vec<f32>; 3],
+  elapsed_ms: f64,
+  device: impl std::fmt::Display,
+) -> String {
+  let stats = stem_stats(stems);
+  format!(
+    "separation ({device}): {:.1} ms, {} stems, \
+     music rms {:.4} ({:.1}%), sfx rms {:.4} ({:.1}%), speech rms {:.4} ({:.1}%)",
+    elapsed_ms,
+    stems.len(),
+    stats.rms[0],
+    stats.energy_share_pct[0],
+    stats.rms[1],
+    stats.energy_share_pct[1],
+    stats.rms[2],
+    stats.energy_share_pct[2],
+  )
+}
+
+/// Opt-in metadata attached to `verbose_json` and `diarized_json` when `separate=true`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SeparationMeta {
+  pub model: String,
+  pub sample_rate: usize,
+  pub duration_ms: u64,
+  pub stats: StemStats,
+}
+
+/// Optional preprocessing metadata appended to `verbose_json`.
+#[derive(Clone, Copy, Default)]
+pub struct VerboseMeta<'a> {
+  pub channel_selection: Option<&'a crate::audio::ChannelSelection>,
+  pub separation: Option<&'a SeparationMeta>,
+}
+
+fn format_separation(sep: &SeparationMeta) -> String {
+  format!(
+    "{{\"model\": {}, \"sample_rate\": {}, \"duration_ms\": {}, \
+     \"stems\": [\"music\", \"sfx\", \"speech\"], \
+     \"music_rms\": {:.6}, \"sfx_rms\": {:.6}, \"speech_rms\": {:.6}}}",
+    quote(&sep.model),
+    sep.sample_rate,
+    sep.duration_ms,
+    sep.stats.rms[0],
+    sep.stats.rms[1],
+    sep.stats.rms[2],
+  )
+}
+
 /// OpenAI's `verbose_json`: the text, the cues as segments and, from token times, the words, with
 /// times in seconds. `language` is the code asked for, or empty; `task` is `"transcribe"` or
 /// `"translate"`.
@@ -112,6 +184,27 @@ pub fn verbose_json(
   audio_ms: u32,
   task: &str,
   channel_selection: Option<&crate::audio::ChannelSelection>,
+) -> String {
+  verbose_json_meta(
+    text,
+    tokens,
+    cues,
+    language,
+    audio_ms,
+    task,
+    VerboseMeta { channel_selection, separation: None },
+  )
+}
+
+/// [`verbose_json`] with optional channel-selection and soundtrack-separation metadata.
+pub fn verbose_json_meta(
+  text: &str,
+  tokens: &[wavo::Token],
+  cues: &[Cue],
+  language: &str,
+  audio_ms: u32,
+  task: &str,
+  meta: VerboseMeta<'_>,
 ) -> String {
   let (task, language, duration, text) =
     (quote(task), quote(language), secs(audio_ms), quote(text));
@@ -143,8 +236,11 @@ pub fn verbose_json(
     }
     out += "\n]";
   }
-  if let Some(sel) = channel_selection {
+  if let Some(sel) = meta.channel_selection {
     write!(out, ", \"channel_selection\": {}", format_channel_selection(sel)).unwrap();
+  }
+  if let Some(sep) = meta.separation {
+    write!(out, ", \"separation\": {}", format_separation(sep)).unwrap();
   }
   out + "}"
 }
@@ -175,6 +271,7 @@ pub struct Diarized<'a> {
   pub profiles: Option<&'a [wavo::SpeakerProfile]>,
   pub matches: Option<&'a [wavo::ProfileMatch]>,
   pub channel_selection: Option<&'a crate::audio::ChannelSelection>,
+  pub separation: Option<&'a SeparationMeta>,
 }
 
 fn format_channel_selection(sel: &crate::audio::ChannelSelection) -> String {
@@ -370,6 +467,9 @@ pub fn diarized_json(d: &Diarized<'_>) -> String {
   if let Some(sel) = d.channel_selection {
     write!(out, ", \"channel_selection\": {}", format_channel_selection(sel)).unwrap();
   }
+  if let Some(sep) = d.separation {
+    write!(out, ", \"separation\": {}", format_separation(sep)).unwrap();
+  }
 
   out + "}"
 }
@@ -466,6 +566,7 @@ mod tests {
         profiles: None,
         matches: None,
         channel_selection: None,
+        separation: None,
       }),
       "{\"task\": \"transcribe\", \"duration\": 6.0, \"text\": \"Hi. Yes. And then\", \
        \"segments\": [\
@@ -486,6 +587,7 @@ mod tests {
         profiles: None,
         matches: None,
         channel_selection: None,
+        separation: None,
       })
       .contains("\"speaker\": \"S?\"")
     );
@@ -499,6 +601,7 @@ mod tests {
         profiles: None,
         matches: None,
         channel_selection: None,
+        separation: None,
       })
       .ends_with("\"segments\": []}")
     );
@@ -513,6 +616,7 @@ mod tests {
       profiles: Some(&[]),
       matches: None,
       channel_selection: None,
+      separation: None,
     });
     let empty: serde_json::Value = serde_json::from_str(&empty).unwrap();
     assert_eq!(empty["embedding_model"], pin.model);
@@ -546,6 +650,7 @@ mod tests {
       profiles: Some(&[p0, p1]),
       matches: None,
       channel_selection: None,
+      separation: None,
     });
     let parsed: serde_json::Value = serde_json::from_str(&with_sp).unwrap();
     assert_eq!(parsed["embedding_model"], pin.model);
@@ -582,6 +687,7 @@ mod tests {
       profiles: None,
       matches: None,
       channel_selection: None,
+      separation: None,
     });
     assert!(
       diar.contains(
@@ -705,6 +811,7 @@ mod tests {
       profiles: Some(&[p0, p1]),
       matches: Some(&matches),
       channel_selection: None,
+      separation: None,
     });
     let parsed: serde_json::Value = serde_json::from_str(&rendered).unwrap();
     assert_eq!(parsed["speakers"][0]["match"]["voice_id"], "v1");
@@ -789,6 +896,7 @@ mod tests {
         profiles: None,
         matches: None,
         channel_selection: None,
+        separation: None,
       }),
       "{\"task\": \"transcribe\", \"duration\": 3.0, \"text\": \"Hello world. Wait.\", \
        \"segments\": [\
@@ -817,6 +925,7 @@ mod tests {
         profiles: Some(&profiles),
         matches: None,
         channel_selection: None,
+        separation: None,
       }),
       format!(
         "{{\"task\": \"transcribe\", \"duration\": 3.0, \"text\": \"Hello world. Wait.\", \
@@ -870,6 +979,7 @@ mod tests {
         profiles: Some(&profiles),
         matches: Some(&matches),
         channel_selection: None,
+        separation: None,
       }),
       format!(
         "{{\"task\": \"transcribe\", \"duration\": 3.0, \"text\": \"Hello world. Wait.\", \
@@ -955,6 +1065,7 @@ mod tests {
       profiles: None,
       matches: None,
       channel_selection: None,
+      separation: None,
     });
     assert!(!plain_v.contains("channel_selection"), "{plain_v}");
     assert!(!plain_d.contains("channel_selection"), "{plain_d}");
@@ -1016,6 +1127,7 @@ mod tests {
       profiles: None,
       matches: None,
       channel_selection: Some(&clean),
+      separation: None,
     }))
     .unwrap();
     assert_eq!(
@@ -1040,6 +1152,7 @@ mod tests {
       profiles: None,
       matches: None,
       channel_selection: Some(&whole),
+      separation: None,
     }))
     .unwrap();
     assert_eq!(
@@ -1053,5 +1166,91 @@ mod tests {
         "whole_track_fallback": true,
       })
     );
+  }
+
+  #[test]
+  fn separation_json_and_coexistence() {
+    use crate::audio::{ChannelMode, ChannelSelection, SelectedSource};
+
+    let sel = ChannelSelection {
+      mode: ChannelMode::AutoCenter,
+      selected_source: SelectedSource::FrontCenter,
+      fallback_reason: None,
+      layout: "[FL,FR,FC]".into(),
+      channel_count: 3,
+      sample_rate: 48_000,
+      fallback_windows: 0,
+      fallback_spans: 0,
+      whole_track_fallback: false,
+    };
+    let stats = stem_stats(&[vec![0.0; 10], vec![0.3; 10], vec![0.4; 10]]);
+    assert!((stats.rms[0] - 0.0).abs() < 1e-6);
+    assert!((stats.rms[1] - 0.3).abs() < 1e-6);
+    assert!((stats.rms[2] - 0.4).abs() < 1e-6);
+    assert!((stats.energy_share_pct[1] - 36.0).abs() < 1e-4);
+    assert!((stats.energy_share_pct[2] - 64.0).abs() < 1e-4);
+
+    let sep = SeparationMeta {
+      model: "dbs-tiger-dnr-F16.gguf".into(),
+      sample_rate: 44_100,
+      duration_ms: 1234,
+      stats,
+    };
+
+    let mut t = Transcript::default();
+    (t.text, t.tokens) = ("Hi.".into(), tokens(&[("▁Hi.", 0)]));
+    let timed_cues = cues(&t.tokens, &[], 1000, true);
+
+    // Omitted when None.
+    let plain_v = verbose_json_meta(
+      &t.text,
+      &t.tokens,
+      &timed_cues,
+      "en",
+      1000,
+      "transcribe",
+      VerboseMeta::default(),
+    );
+    assert!(!plain_v.contains("\"separation\""), "{plain_v}");
+
+    // verbose_json includes both channel_selection and separation when both are set.
+    let v_both: serde_json::Value = serde_json::from_str(&verbose_json_meta(
+      &t.text,
+      &t.tokens,
+      &timed_cues,
+      "en",
+      1000,
+      "transcribe",
+      VerboseMeta { channel_selection: Some(&sel), separation: Some(&sep) },
+    ))
+    .unwrap();
+    assert_eq!(v_both["channel_selection"]["mode"], "auto-center");
+    assert_eq!(v_both["separation"]["model"], "dbs-tiger-dnr-F16.gguf");
+    assert_eq!(v_both["separation"]["sample_rate"], 44_100);
+    assert_eq!(v_both["separation"]["duration_ms"], 1234);
+    assert_eq!(v_both["separation"]["stems"], serde_json::json!(["music", "sfx", "speech"]));
+    assert!((v_both["separation"]["music_rms"].as_f64().unwrap() - 0.0).abs() < 1e-6);
+    assert!((v_both["separation"]["sfx_rms"].as_f64().unwrap() - 0.3).abs() < 1e-6);
+    assert!((v_both["separation"]["speech_rms"].as_f64().unwrap() - 0.4).abs() < 1e-6);
+
+    // diarized_json includes both channel_selection and separation cleanly.
+    let d_both: serde_json::Value = serde_json::from_str(&diarized_json(&Diarized {
+      text: &t.text,
+      utterances: &[],
+      events: &[],
+      audio_ms: 1000,
+      task: "transcribe",
+      profiles: None,
+      matches: None,
+      channel_selection: Some(&sel),
+      separation: Some(&sep),
+    }))
+    .unwrap();
+    assert_eq!(d_both["channel_selection"]["selected_source"], "center");
+    assert_eq!(d_both["separation"]["model"], "dbs-tiger-dnr-F16.gguf");
+    assert_eq!(d_both["separation"]["sample_rate"], 44_100);
+    assert_eq!(d_both["separation"]["duration_ms"], 1234);
+    assert_eq!(d_both["separation"]["stems"], serde_json::json!(["music", "sfx", "speech"]));
+    assert!((d_both["separation"]["speech_rms"].as_f64().unwrap() - 0.4).abs() < 1e-6);
   }
 }

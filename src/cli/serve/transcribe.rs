@@ -9,7 +9,8 @@ use wavo::hub::{self, Hub};
 use super::batch::{ClipJob, SHORT_MAX};
 use super::options::{
   ResponseFormat, SpeakerCluster, Speakers, TranscribeRequest, Window, extension, parse_channel,
-  parse_form_channel, query_value, resolve_channel, stream_options, upload_needs_full_audio,
+  parse_form_channel, parse_form_separate, query_value, resolve_channel, resolve_separate,
+  stream_options, upload_needs_full_audio,
 };
 use super::reply::{Report, finish_reply};
 use super::route::Route;
@@ -20,13 +21,64 @@ use super::speaker_context::{
 };
 use super::translate::{TranslateJob, TranslateSpec, reply_translate, reply_translate_report};
 use super::upload::{
-  extend_capped, stream_audio, stream_audio_into, stream_form_audio, stream_form_audio_into,
+  extend_capped, stream_audio_at_rate, stream_audio_into, stream_form_audio_at_rate,
+  stream_form_audio_into,
 };
 use super::{
   MAX_BODY, MAX_SPEAKER_CONTEXT, Reply, SPEAKER_CONTEXT_FIELD, Server, Used, not_downloaded,
 };
 use crate::http::{self, Fail, Head, Res, fail};
 use crate::{audio, output, split, translate};
+
+/// Input sample rate expected by DBS-TIGER soundtrack separation uploads.
+pub(super) const SEPARATION_SAMPLE_RATE: usize = 44_100;
+
+/// Resolves `separate` after all multipart fields arrived, rejecting values that disagree with
+/// how the upload was already streamed/buffered.
+pub(super) fn check_final_separate(
+  query: Option<bool>,
+  fields: &[(String, Vec<u8>)],
+  used_separate: bool,
+) -> Res<bool> {
+  let final_separate = resolve_separate(query, parse_form_separate(fields)?)?;
+  if final_separate != used_separate {
+    return Err(fail(
+      400,
+      "separate must be in the query or before file when the audio is streamed",
+    ));
+  }
+  Ok(final_separate)
+}
+
+/// Separates 44.1 kHz mono `pcm` into `[music, sfx, speech]`, logs compact stem stats (no
+/// dialogue text), resamples speech to 16 kHz, and returns the speech stem with JSON metadata.
+pub(super) fn separate_pcm(
+  separator: &wavo::Separator,
+  model_name: &str,
+  pcm: Vec<f32>,
+) -> Res<(Vec<f32>, output::SeparationMeta)> {
+  let sep_rate = separator.sample_rate();
+  let input = if sep_rate == SEPARATION_SAMPLE_RATE {
+    pcm
+  } else {
+    audio::resample_mono(&pcm, SEPARATION_SAMPLE_RATE, sep_rate)
+      .map_err(|e| fail(500, format!("resampling for separation: {e:#}")))?
+  };
+  let t0 = Instant::now();
+  let stems = separator.separate(&input);
+  let sep_ms = t0.elapsed().as_secs_f64() * 1e3;
+  eprintln!("{}", output::separation_summary(&stems, sep_ms, separator.device()));
+  let stats = output::stem_stats(&stems);
+  let speech = audio::resample_mono(&stems[2], sep_rate, 16_000)
+    .map_err(|e| fail(500, format!("resampling separated speech: {e:#}")))?;
+  let meta = output::SeparationMeta {
+    model: model_name.to_string(),
+    sample_rate: sep_rate,
+    duration_ms: sep_ms.round() as u64,
+    stats,
+  };
+  Ok((speech, meta))
+}
 
 /// Runs speaker diarization on `pcm` and logs turn count, audio duration, and elapsed time.
 pub(super) fn diarize_pcm(
@@ -241,6 +293,7 @@ struct ShortConfig {
   format: ResponseFormat,
   speakers: Speakers,
   channel_selection: Option<audio::ChannelSelection>,
+  separator: Option<(Arc<wavo::Separator>, &'static str)>,
 }
 
 /// Metadata and finalized upload state returned by the multipart `file` callback.
@@ -249,6 +302,7 @@ struct FileOutcome {
   pre: Option<TranscribeRequest>,
   pre_field_count: usize,
   used_channel: audio::ChannelMode,
+  used_separate: bool,
   embeddings_before_file: bool,
   context_before_file: bool,
 }
@@ -274,8 +328,9 @@ fn resolve_speaker_context(
 impl Server {
   /// `POST /v1/audio/transcriptions` with OpenAI's form: `file`, `model`, `language`,
   /// `response_format`, and wavo's `hotwords`, which replace `--hotwords`, `clean`, `vad`,
-  /// `diarize`, `window_ms` (or `segment` in seconds; `0` runs one pass), and optional `channel`
-  /// (`mix|center|auto-center`, via query param or form field). The rest is ignored,
+  /// `diarize`, `window_ms` (or `segment` in seconds; `0` runs one pass), optional `channel`
+  /// (`mix|center|auto-center`, via query param or form field), and optional `separate`
+  /// (`true|false`, via query param or form field). The rest is ignored,
   /// `prompt` too: free text for Whisper, split into terms it would boost arbitrary words.
   pub(super) fn transcribe(
     &self,
@@ -289,6 +344,11 @@ impl Server {
       .filter(|v| !v.is_empty())
       .map(|v| parse_channel(Some(v)))
       .transpose()?;
+    let query_separate =
+      super::options::parse_bool("separate", http::query(&head.query, "separate"))?;
+    if query_separate == Some(true) {
+      self.ensure_separator_configured()?;
+    }
     let mut fields = Vec::new();
 
     let found = http::multipart_stream_with_limits(
@@ -305,10 +365,19 @@ impl Server {
         let ext = extension(filename);
         let pre_channel = parse_form_channel(seen)?;
         let effective_channel = resolve_channel(query_channel, pre_channel)?;
-        let (upload, pre, pre_field_count) = if effective_channel != audio::ChannelMode::Mix {
-          // Channel selection needs the whole interleaved track.
+        let pre_separate = parse_form_separate(seen)?;
+        let effective_separate = resolve_separate(query_separate, pre_separate)?;
+        if effective_separate {
+          self.ensure_separator_configured()?;
+        }
+        let target_rate = if effective_separate { SEPARATION_SAMPLE_RATE } else { 16_000 };
+        let (upload, pre, pre_field_count) = if effective_channel != audio::ChannelMode::Mix
+          || effective_separate
+        {
+          // Channel selection and soundtrack separation both need the full track before inference.
           let mut pcm = Vec::new();
-          let selection = stream_audio(reader, ext, false, effective_channel, &mut pcm)?;
+          let selection =
+            stream_audio_at_rate(reader, ext, false, effective_channel, target_rate, &mut pcm)?;
           (Upload::whole_file(pcm, selection), None, 0)
         } else {
           let pre = TranscribeRequest::from_form_pre_file(seen, defaults)?;
@@ -337,6 +406,7 @@ impl Server {
           pre,
           pre_field_count,
           used_channel: effective_channel,
+          used_separate: effective_separate,
           embeddings_before_file,
           context_before_file,
         })
@@ -363,6 +433,7 @@ impl Server {
       let e = "channel must be in the query or before file when the audio is streamed";
       return Err(fail(400, e));
     }
+    let final_separate = check_final_separate(query_separate, &fields, outcome.used_separate)?;
 
     let diarize = req.speakers.is_diarized();
     let include_embeddings = req.speakers.include_embeddings();
@@ -446,11 +517,19 @@ impl Server {
       None
     };
     let speakers = Speakers::from_parts(diarize, has_speakers, diarizer, cluster);
+    let separator =
+      if final_separate { Some((self.separator()?, self.separator.name)) } else { None };
     self.run_short(
       model,
       pcm,
       options,
-      ShortConfig { window: req.window, format: req.format, speakers, channel_selection },
+      ShortConfig {
+        window: req.window,
+        format: req.format,
+        speakers,
+        channel_selection,
+        separator,
+      },
     )
   }
 
@@ -461,9 +540,14 @@ impl Server {
     options: wavo::Options,
     cfg: ShortConfig,
   ) -> Res<Reply> {
-    let ShortConfig { window, format, speakers, channel_selection } = cfg;
-    let samples = pcm.len();
+    let ShortConfig { window, format, speakers, channel_selection, separator } = cfg;
+    let samples = if separator.is_some() {
+      ((pcm.len() as u64).saturating_mul(16_000) / SEPARATION_SAMPLE_RATE as u64) as usize
+    } else {
+      pcm.len()
+    };
     if self.batch.enabled
+      && separator.is_none()
       && samples <= SHORT_MAX
       && model.model._supports_batch()
       && options.vad.is_none()
@@ -480,16 +564,24 @@ impl Server {
       });
     }
     let diarizer = speakers.diarizer().cloned();
-    let (pcm, turns, t, starts, model, options) =
+    let (pcm, separation, turns, t, starts, model, options) =
       self.batch.run_value(model.info, samples, move |_| {
+        let (pcm, separation) = match separator {
+          Some((sep, sep_name)) => {
+            let (speech, meta) = separate_pcm(&sep, sep_name, pcm)?;
+            (speech, Some(meta))
+          }
+          None => (pcm, None),
+        };
         let turns = diarize_pcm(diarizer.as_deref(), &pcm)?;
         let (t, starts) = transcribe_pcm(&model, &pcm, &options, window)?;
-        Ok((pcm, turns, t, starts, model, options))
+        Ok((pcm, separation, turns, t, starts, model, options))
       })?;
     // CPU clustering and profile matching run after the lane is released.
     let report = Report {
       turns: turns.as_deref(),
       channel_selection: channel_selection.as_ref(),
+      separation: separation.as_ref(),
       ..Report::new(&model, t, &starts, (pcm.len() / 16) as u32, &options)
     };
     finish_reply(report, &pcm, format, &speakers)
@@ -519,6 +611,9 @@ impl Server {
     }
 
     let req = TranscribeRequest::from_query(&head.query, self.request_defaults())?;
+    if req.separate {
+      self.ensure_separator_configured()?;
+    }
     let diarize = req.speakers.is_diarized();
     let include_embeddings = req.speakers.include_embeddings();
     let model = self.select(&req.model, req.language.as_deref(), diarize)?;
@@ -538,6 +633,7 @@ impl Server {
     // rolling window of audio (and a bounded clean-span reservoir for MOSS clustering/profiles).
     let want_cluster = diarize && (self.cluster_default || include_embeddings);
     let streamable = req.channel == audio::ChannelMode::Mix
+      && !req.separate
       && !req.vad
       && (!diarize || has_speakers)
       && (!(include_embeddings || want_cluster) || has_speakers)
@@ -588,8 +684,17 @@ impl Server {
       };
     }
 
-    let (pcm, channel_selection) =
-      stream_form_audio(r, w, head, "audio_file", raw, req.channel, &mut fields)?;
+    let target_rate = if req.separate { SEPARATION_SAMPLE_RATE } else { 16_000 };
+    let (pcm, channel_selection) = stream_form_audio_at_rate(
+      r,
+      w,
+      head,
+      "audio_file",
+      raw,
+      req.channel,
+      target_rate,
+      &mut fields,
+    )?;
     options.vad = self.vad(req.vad)?;
     let cluster = if want_cluster {
       Some(SpeakerCluster { embedder: self.clusterer()?, include_embeddings, context: None })
@@ -597,6 +702,8 @@ impl Server {
       None
     };
     let speakers = Speakers::from_parts(diarize, has_speakers, diarizer, cluster);
+    let separator =
+      if req.separate { Some((self.separator()?, self.separator.name)) } else { None };
     match translate_to.as_deref() {
       Some(target) => {
         let translator = Arc::clone(&self.translator);
@@ -616,6 +723,7 @@ impl Server {
             target: target.to_string(),
             glossary,
             channel_selection,
+            separator,
           },
           move || load_translator_in(&translator, &translate_model, backend),
         )
@@ -624,7 +732,13 @@ impl Server {
         model,
         pcm,
         options,
-        ShortConfig { window: req.window, format: req.format, speakers, channel_selection },
+        ShortConfig {
+          window: req.window,
+          format: req.format,
+          speakers,
+          channel_selection,
+          separator,
+        },
       ),
     }
   }

@@ -107,13 +107,14 @@ pub fn decode_bytes_with_mode(
   )
 }
 
-/// Decodes `bytes` to 16 kHz mono using `mode`, without retaining a separate comparison `Mix`
-/// track: the server uses the selected PCM alone, and its [`ChannelSelection`] for the log.
-pub fn decode_bytes_channel(
+/// Decodes `bytes` to `target_rate` Hz mono using `mode`, without retaining a separate comparison
+/// `Mix` track: the server uses the selected PCM alone, and its [`ChannelSelection`] for the log.
+pub fn decode_bytes_channel_at_rate(
   bytes: Vec<u8>,
   ext: Option<&str>,
   max_secs: usize,
   mode: ChannelMode,
+  target_rate: usize,
 ) -> Result<SelectedAudio> {
   pcm_at_rate_with_mode(
     Box::new(Cursor::new(bytes)),
@@ -121,7 +122,7 @@ pub fn decode_bytes_channel(
     Some(max_secs),
     mode,
     MixTrack::Drop,
-    RATE,
+    target_rate,
   )
 }
 
@@ -210,37 +211,54 @@ enum Step<'a> {
   Samples(&'a [f32]),
 }
 
-/// Decodes `source` to 16 kHz mono, passing the samples to `out` as they decode: a packet is
-/// downmixed, resampled and handed on, so no full native-rate buffer is held.
+/// Decodes `source` to `target_rate` Hz mono, passing the samples to `out` as they decode: a
+/// packet is downmixed, resampled and handed on, so no full native-rate buffer is held.
+fn decode_into_at_rate(
+  source: Box<dyn MediaSource + '_>,
+  ext: Option<&str>,
+  max_secs: Option<usize>,
+  target_rate: usize,
+  out: &mut impl FnMut(Step) -> ControlFlow<()>,
+) -> Result<()> {
+  if target_rate == 0 {
+    bail!("target sample rate must be > 0");
+  }
+  let mut source = source;
+  // A plain 16 kHz mono PCM16 WAV decodes sample-for-sample without Symphonia's packet copies.
+  if target_rate == RATE {
+    if source.is_seekable() {
+      if wav_pcm16(source.as_mut(), max_secs, out)? {
+        return Ok(());
+      }
+      return decode_symphonia_into(source, ext, max_secs, target_rate, out);
+    }
+    // A streaming source (such as an HTTP upload) can't seek back: record the probed header bytes
+    // up to a small cap and replay them into Symphonia if the stream isn't plain 16 kHz mono PCM16.
+    let mut seen = Vec::new();
+    if let Some(data) = wav_data_stream(source.as_mut(), &mut seen) {
+      return wav_pcm16_data(source.as_mut(), data, max_secs, out);
+    }
+    let replay = ReplaySource { prefix: Cursor::new(seen), rest: source };
+    return decode_symphonia_into(Box::new(replay), ext, max_secs, target_rate, out);
+  }
+  decode_symphonia_into(source, ext, max_secs, target_rate, out)
+}
+
 fn decode_into(
   source: Box<dyn MediaSource + '_>,
   ext: Option<&str>,
   max_secs: Option<usize>,
   out: &mut impl FnMut(Step) -> ControlFlow<()>,
 ) -> Result<()> {
-  let mut source = source;
-  // A plain 16 kHz mono PCM16 WAV decodes sample-for-sample without Symphonia's packet copies.
-  if source.is_seekable() {
-    if wav_pcm16(source.as_mut(), max_secs, out)? {
-      return Ok(());
-    }
-    return decode_symphonia_into(source, ext, max_secs, out);
-  }
-  // A streaming source (such as an HTTP upload) can't seek back: record the probed header bytes
-  // up to a small cap and replay them into Symphonia if the stream isn't plain 16 kHz mono PCM16.
-  let mut seen = Vec::new();
-  if let Some(data) = wav_data_stream(source.as_mut(), &mut seen) {
-    return wav_pcm16_data(source.as_mut(), data, max_secs, out);
-  }
-  let replay = ReplaySource { prefix: Cursor::new(seen), rest: source };
-  decode_symphonia_into(Box::new(replay), ext, max_secs, out)
+  decode_into_at_rate(source, ext, max_secs, RATE, out)
 }
 
-/// [`decode_into`] through Symphonia, for every source the WAV fast path declines.
+/// [`decode_into_at_rate`] through Symphonia, for every source the WAV fast path declines.
 fn decode_symphonia_into(
   source: Box<dyn MediaSource + '_>,
   ext: Option<&str>,
   max_secs: Option<usize>,
+  target_rate: usize,
   out: &mut impl FnMut(Step) -> ControlFlow<()>,
 ) -> Result<()> {
   let mut hint = Hint::new();
@@ -256,12 +274,12 @@ fn decode_symphonia_into(
   let codecs = symphonia::default::get_codecs();
   let mut decoder = codecs.make_audio_decoder(&params, &AudioDecoderOptions::default())?;
 
-  // Reserve from the header's frame count, scaled to 16 kHz and clamped to the longest audio
-  // taken: a forged count can never make a huge allocation.
-  let cap = max_secs.unwrap_or(DEFAULT_SECS).saturating_mul(RATE);
+  // Reserve from the header's frame count, scaled to `target_rate` and clamped to the longest
+  // audio taken: a forged count can never make a huge allocation.
+  let cap = max_secs.unwrap_or(DEFAULT_SECS).saturating_mul(target_rate);
   let (expected, exact) = match frames {
     Some(n) => {
-      let scaled = (n as u128 * RATE as u128).div_ceil(rate as u128);
+      let scaled = (n as u128 * target_rate as u128).div_ceil(rate as u128);
       (scaled.min(cap as u128) as usize, scaled <= cap as u128)
     }
     None => (0, false),
@@ -270,7 +288,8 @@ fn decode_symphonia_into(
     return Ok(());
   }
 
-  let mut resampler = (rate != RATE).then(|| Resample::new(rate)).transpose()?;
+  let mut resampler =
+    (rate != target_rate).then(|| Resample::new(rate, target_rate)).transpose()?;
   let (mut mono, mut frame) = (Vec::new(), Vec::new());
   let mut total = 0usize;
   while let Some(packet) = format.next_packet()? {
@@ -292,7 +311,7 @@ fn decode_symphonia_into(
     match &mut resampler {
       None => {
         total = total.saturating_add(mono.len());
-        if let Some(max) = max_secs.filter(|&max| total > max.saturating_mul(RATE)) {
+        if let Some(max) = max_secs.filter(|&max| total > max.saturating_mul(target_rate)) {
           return Err(too_long(max));
         }
         if out(Step::Samples(&mono)).is_break() {
@@ -648,14 +667,26 @@ fn stream_len(source: &mut dyn MediaSource) -> Option<u64> {
 /// Decodes `source`, which need not be seekable, to 16 kHz mono samples of up to `max_secs`
 /// seconds, handing each decoded chunk to `out`: a request's upload streams straight into it.
 /// Returning `ControlFlow::Break(())` stops decoding early.
+#[cfg(test)]
 pub fn decode_stream(
   source: Box<dyn MediaSource + '_>,
   ext: Option<&str>,
   max_secs: usize,
   out: &mut impl FnMut(&[f32]) -> ControlFlow<()>,
 ) -> Result<()> {
+  decode_stream_at_rate(source, ext, max_secs, RATE, out)
+}
+
+/// [`decode_stream`] targeting an explicit output sample rate `target_rate` Hz.
+pub fn decode_stream_at_rate(
+  source: Box<dyn MediaSource + '_>,
+  ext: Option<&str>,
+  max_secs: usize,
+  target_rate: usize,
+  out: &mut impl FnMut(&[f32]) -> ControlFlow<()>,
+) -> Result<()> {
   let seekable = source.is_seekable();
-  decode_into(source, ext, Some(max_secs), &mut |step| match step {
+  decode_into_at_rate(source, ext, Some(max_secs), target_rate, &mut |step| match step {
     Step::Samples(samples) => out(samples),
     Step::Reserve { .. } => ControlFlow::Continue(()),
   })
@@ -703,8 +734,8 @@ struct Resample {
 }
 
 impl Resample {
-  fn new(rate: usize) -> Result<Resample> {
-    let inner = Fft::<f32>::new(rate, RATE, 1024, 1, FixedSync::Input)?;
+  fn new(from_rate: usize, to_rate: usize) -> Result<Resample> {
+    let inner = Fft::<f32>::new(from_rate, to_rate, 1024, 1, FixedSync::Input)?;
     let delay = inner.output_delay();
     Ok(Resample {
       inner,
@@ -1023,6 +1054,33 @@ mod tests {
     assert_eq!(resample_mono(&input[..16], dst_rate, dst_rate).unwrap(), &input[..16]);
     assert!(resample_mono(&input[..16], 0, dst_rate).is_err());
     assert!(resample_mono(&input[..16], src_rate, 0).is_err());
+  }
+
+  #[test]
+  fn decode_stream_and_channel_at_44k() {
+    let tone = sine(16_000, 16_000, 440.0, 0.5);
+    let mut wav = Cursor::new(Vec::new());
+    let mut w =
+      hound::WavWriter::new(&mut wav, spec(1, 16_000, hound::SampleFormat::Float)).unwrap();
+    for &s in &tone {
+      w.write_sample(s).unwrap();
+    }
+    w.finalize().unwrap();
+    let bytes = wav.into_inner();
+
+    let mut streamed = Vec::new();
+    decode_stream_at_rate(Box::new(Cursor::new(bytes.clone())), Some("wav"), 5, 44_100, &mut |s| {
+      streamed.extend_from_slice(s);
+      ControlFlow::Continue(())
+    })
+    .unwrap();
+    assert!(streamed.len().abs_diff(44_100) <= 2, "got {}", streamed.len());
+    assert!(streamed.iter().all(|s| s.is_finite()));
+
+    let selected =
+      decode_bytes_channel_at_rate(bytes, Some("wav"), 5, ChannelMode::AutoCenter, 44_100).unwrap();
+    assert!(selected.pcm.len().abs_diff(44_100) <= 2, "got {}", selected.pcm.len());
+    assert_eq!(selected.selection.selected_source, SelectedSource::MonoPassthrough);
   }
 
   /// Interleaves per-channel impulse tracks into a flat interleaved buffer.
@@ -1374,7 +1432,7 @@ mod tests {
         let expected = resample_to_16k(input.clone(), rate).unwrap();
 
         for chunk in [17, 512, 1024, 4096] {
-          let mut rs = Resample::new(rate).unwrap();
+          let mut rs = Resample::new(rate, RATE).unwrap();
           let mut got = Vec::new();
           for part in input.chunks(chunk) {
             let flow = rs
@@ -1452,7 +1510,7 @@ mod tests {
   /// The same through Symphonia alone, the fast path's reference.
   fn decoded_by_symphonia(wav: &[u8], max: Option<usize>) -> Result<Vec<f32>> {
     let mut pcm = Vec::new();
-    decode_symphonia_into(Box::new(Cursor::new(wav.to_vec())), None, max, &mut |step| {
+    decode_symphonia_into(Box::new(Cursor::new(wav.to_vec())), None, max, RATE, &mut |step| {
       if let Step::Samples(samples) = step {
         pcm.extend_from_slice(samples);
       }

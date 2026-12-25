@@ -247,6 +247,7 @@ pub(super) struct TranscribeRequest {
   pub(super) vad: bool,
   pub(super) window: Window,
   pub(super) channel: audio::ChannelMode,
+  pub(super) separate: bool,
   pub(super) format: ResponseFormat,
   pub(super) speakers: SpeakerRequest,
   pub(super) stream_true: bool,
@@ -301,6 +302,7 @@ impl TranscribeRequest {
     };
     let stream_true = !is_asr && src.field("stream")?.is_some_and(|s| s == "true");
     let channel = parse_channel(src.field("channel")?.as_deref())?;
+    let separate = parse_bool("separate", src.field("separate")?.as_deref())?.unwrap_or(false);
     let vad = parse_bool("vad", src.field("vad")?.as_deref())?.unwrap_or(defaults.vad);
     let window =
       Window::parse(src.field("window_ms")?.as_deref(), src.field("segment")?.as_deref())?;
@@ -336,6 +338,7 @@ impl TranscribeRequest {
       vad,
       window,
       channel,
+      separate,
       format,
       speakers,
       stream_true,
@@ -424,7 +427,7 @@ fn resolve_hotwords(raw: Option<&str>, default: &[String]) -> Vec<String> {
 
 /// True when the parsed pre-file options require buffering the full PCM before transcribing.
 pub(super) fn upload_needs_full_audio(req: &TranscribeRequest) -> bool {
-  if req.window.is_whole() || req.vad || req.channel != audio::ChannelMode::Mix {
+  if req.window.is_whole() || req.vad || req.channel != audio::ChannelMode::Mix || req.separate {
     return true;
   }
   // Models with native speakers (MOSS) capture a bounded clean-span reservoir while streaming;
@@ -460,6 +463,9 @@ pub(super) fn check_streamed_effective(
   };
   if req.vad {
     return Err(change("vad=true"));
+  }
+  if req.separate {
+    return Err(change("separate=true"));
   }
   if req.window != used.window {
     return Err(change("window_ms/segment"));
@@ -542,6 +548,23 @@ pub(super) fn resolve_channel(
     (Some(q), _) => Ok(q),
     (None, Some(f)) => Ok(f),
     (None, None) => Ok(audio::ChannelMode::Mix),
+  }
+}
+
+/// Parses an explicit non-empty `separate` multipart form field, returning `None` when omitted.
+pub(super) fn parse_form_separate(fields: &[(String, Vec<u8>)]) -> Res<Option<bool>> {
+  parse_bool("separate", form_field(fields, "separate")?.as_deref())
+}
+
+/// Resolves `separate` across optional query and form values, rejecting conflicts.
+pub(super) fn resolve_separate(query: Option<bool>, form: Option<bool>) -> Res<bool> {
+  match (query, form) {
+    (Some(q), Some(f)) if q != f => {
+      Err(fail(400, "separate query parameter conflicts with the separate form field"))
+    }
+    (Some(q), _) => Ok(q),
+    (None, Some(f)) => Ok(f),
+    (None, None) => Ok(false),
   }
 }
 

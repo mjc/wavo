@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use wavo::Backend;
 use wavo::hub::{Hub, ModelInfo};
 
@@ -150,6 +150,50 @@ pub(super) fn load_translator_in(
   })
 }
 
+/// Display name reported in `/health` and `"separation.model"` (basename only, never full path).
+pub(super) fn separator_display_name(path: &Path) -> String {
+  path
+    .file_name()
+    .and_then(|n| n.to_str())
+    .filter(|n| !n.is_empty())
+    .unwrap_or("dbs-tiger")
+    .to_string()
+}
+
+/// Rejects `separate=true` when the server was not started with `--separator PATH`.
+pub(super) fn ensure_separator_configured(path: Option<&Path>) -> Res<()> {
+  if path.is_none() {
+    return Err(fail(
+      400,
+      "soundtrack separation is not configured: start wavo serve with --separator PATH",
+    ));
+  }
+  Ok(())
+}
+
+/// Validates `--separator PATH` at startup: must be an existing file with role `Separation`.
+pub(super) fn validate_separator_path(path: &Path) -> Result<()> {
+  let display = path.display();
+  let meta = match std::fs::metadata(path) {
+    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+      bail!("--separator {display}: no such file")
+    }
+    meta => meta.with_context(|| format!("--separator {display}"))?,
+  };
+  if !meta.is_file() {
+    bail!("--separator {display}: not a file");
+  }
+  if models::role(path) != models::ModelRole::Separation {
+    match models::architecture(path) {
+      Some(arch) => {
+        bail!("--separator {display}: expected a dbs_tiger separation model, got {arch:?}")
+      }
+      None => bail!("--separator {display}: not a dbs_tiger separation GGUF model"),
+    }
+  }
+  Ok(())
+}
+
 impl Server {
   /// Loads `m`, using a CLI-given slot when present, else the on-demand cache. 404 when not
   /// downloaded.
@@ -202,6 +246,22 @@ impl Server {
   /// Loads the translation model on demand; 404 when it is not downloaded.
   pub(super) fn translator(&self) -> Res<Arc<wavo::Translator>> {
     load_translator_in(&self.translator, &self.translate_model, self.backend)
+  }
+
+  /// Rejects `separate=true` early when the server was not started with `--separator PATH`.
+  pub(super) fn ensure_separator_configured(&self) -> Res<()> {
+    ensure_separator_configured(self.separator_path.as_deref())
+  }
+
+  /// Loads the configured soundtrack separator lazily; 400 when `--separator` was not provided.
+  pub(super) fn separator(&self) -> Res<Arc<wavo::Separator>> {
+    ensure_separator_configured(self.separator_path.as_deref())?;
+    let path = self.separator_path.as_deref().expect("checked above");
+    self.separator.get_or_load(|| {
+      crate::load_separator(path, self.backend)
+        .map(Arc::new)
+        .map_err(|e| fail(500, format!("{e:#}")))
+    })
   }
 
   /// Loads a downloaded model from the cache by the `name` a request gave, which `Hub::find` takes

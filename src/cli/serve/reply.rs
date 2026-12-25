@@ -31,6 +31,7 @@ pub(super) struct Report<'a> {
   pub(super) profiles: Option<&'a [wavo::SpeakerProfile]>,
   pub(super) matches: Option<&'a [wavo::ProfileMatch]>,
   pub(super) channel_selection: Option<&'a audio::ChannelSelection>,
+  pub(super) separation: Option<&'a output::SeparationMeta>,
   pub(super) translation: Option<Translation<'a>>,
 }
 
@@ -53,6 +54,7 @@ impl<'a> Report<'a> {
       profiles: None,
       matches: None,
       channel_selection: None,
+      separation: None,
       translation: None,
     }
   }
@@ -141,35 +143,26 @@ impl<'a> Report<'a> {
           profiles: self.profiles,
           matches: self.matches,
           channel_selection: self.channel_selection,
+          separation: self.separation,
         }) + "\n";
         (JSON, body)
       }
       ResponseFormat::VerboseJson => {
+        let meta = output::VerboseMeta {
+          channel_selection: self.channel_selection,
+          separation: self.separation,
+        };
         let body = match tr {
           Some(tr) => {
-            output::verbose_json(
-              tr.text,
-              &t.tokens,
-              tr.cues,
-              tr.target,
-              ms,
-              "translate",
-              self.channel_selection,
-            ) + "\n"
+            output::verbose_json_meta(tr.text, &t.tokens, tr.cues, tr.target, ms, "translate", meta)
+              + "\n"
           }
           None => {
             // The language the model wrote in, else the one asked for (Parakeet v3 doesn't say).
             let language =
               t.language.as_deref().or(self.options.language.as_deref()).unwrap_or_default();
-            output::verbose_json(
-              &t.text,
-              &t.tokens,
-              &cues(),
-              language,
-              ms,
-              "transcribe",
-              self.channel_selection,
-            ) + "\n"
+            output::verbose_json_meta(&t.text, &t.tokens, &cues(), language, ms, "transcribe", meta)
+              + "\n"
           }
         };
         (JSON, body)
