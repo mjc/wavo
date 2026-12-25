@@ -15,10 +15,10 @@ pub struct Config {
 
 pub struct Encoder {
   pub cfg: Config,
-  conv0: Linear,
-  conv1: Linear,
+  pub(super) conv0: Linear,
+  pub(super) conv1: Linear,
   /// `[frames][d]`, the start of the residual stream.
-  pos_buf: Buffer,
+  pub(super) pos_buf: Buffer,
   pub blocks: Blocks,
 }
 

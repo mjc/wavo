@@ -5,6 +5,8 @@
 //! where the last segment closed, as transcribe.cpp does for every input length.
 
 mod cpu;
+#[cfg(test)]
+mod dicow;
 mod encoder;
 pub(crate) mod frontend;
 mod search;
@@ -110,8 +112,24 @@ fn check(
   Ok(())
 }
 
-impl Whisper {
-  pub fn load(g: &Gguf, target: Target) -> Result<Self> {
+/// Validated Whisper metadata, tokenizer, and dimensions shared by Whisper and DiCoW.
+pub(super) struct Meta {
+  pub(super) enc: transformer::Config,
+  pub(super) dec: transformer::Config,
+  pub(super) vocab: usize,
+  pub(super) context: usize,
+  pub(super) sot: usize,
+  pub(super) transcribe: usize,
+  pub(super) no_speech: usize,
+  pub(super) mels: usize,
+  pub(super) tok: Tokenizer,
+  pub(super) ids: Ids,
+  pub(super) languages: Vec<usize>,
+  pub(super) frontend: Frontend,
+}
+
+impl Meta {
+  pub(super) fn load(g: &Gguf) -> Result<Self> {
     let u = |key: &str| g.get::<u32>(&format!("stt.whisper.{key}")).map(|v| v as usize);
     for (key, want) in [
       ("stt.frontend.type", "mel"),
@@ -199,15 +217,35 @@ impl Whisper {
 
     let mels = u("encoder.num_mel_bins")?;
     let frontend = Frontend::new(g, mels, SAMPLES)?;
-    let cfg = || encoder::Config { mels, frames: FRAMES };
+    Ok(Self {
+      enc,
+      dec,
+      vocab,
+      context,
+      sot,
+      transcribe,
+      no_speech: no_timestamps - 1,
+      mels,
+      tok,
+      ids,
+      languages,
+      frontend,
+    })
+  }
+}
+
+impl Whisper {
+  pub fn load(g: &Gguf, target: Target) -> Result<Self> {
+    let m = Meta::load(g)?;
+    let cfg = || encoder::Config { mels: m.mels, frames: FRAMES };
     let gpu = |gpu: &Gpu| {
-      let encoder = Encoder::load(gpu, g, cfg(), config("encoder")?)?;
-      let decoder = Decoder::load(gpu, g, config("decoder")?, vocab, context)?;
+      let encoder = Encoder::load(gpu, g, cfg(), m.enc)?;
+      let decoder = Decoder::load(gpu, g, m.dec, m.vocab, m.context)?;
       let arena = Arena {
         enc: encoder.buffers(gpu),
         dec: decoder.steps(gpu, FRAMES),
         ids: gpu.buffer(2),
-        read: gpu.readback(vocab),
+        read: gpu.readback(m.vocab),
         window: Groups::new(),
         steps: Groups::new(),
         next: None,
@@ -215,19 +253,19 @@ impl Whisper {
       Ok(OnGpu { encoder, decoder, arena: Mutex::new(arena) })
     };
     let cpu = || {
-      let encoder = cpu::Encoder::load(g, cfg(), config("encoder")?)?;
-      Ok(OnCpu { encoder, decoder: on_cpu::Decoder::load(g, config("decoder")?, vocab, context)? })
+      let encoder = cpu::Encoder::load(g, cfg(), m.enc)?;
+      Ok(OnCpu { encoder, decoder: on_cpu::Decoder::load(g, m.dec, m.vocab, m.context)? })
     };
     Ok(Self {
-      sot,
-      transcribe,
-      no_speech: no_timestamps - 1,
-      context,
-      languages,
-      frontend,
-      tok,
-      ids,
-      mels,
+      sot: m.sot,
+      transcribe: m.transcribe,
+      no_speech: m.no_speech,
+      context: m.context,
+      languages: m.languages,
+      frontend: m.frontend,
+      tok: m.tok,
+      ids: m.ids,
+      mels: m.mels,
       backend: Compute::new(target.try_into()?, gpu, cpu)?,
     })
   }
@@ -405,7 +443,7 @@ impl Whisper {
 }
 
 /// The index of the highest logit, the first of equal ones, as transcribe.cpp picks a language.
-fn best(logits: &[f32]) -> usize {
+pub(super) fn best(logits: &[f32]) -> usize {
   (0..logits.len()).fold(0, |best, i| if logits[i] > logits[best] { i } else { best })
 }
 

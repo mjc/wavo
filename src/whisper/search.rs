@@ -34,9 +34,23 @@ impl Ids {
 pub fn decode(
   ids: &Ids,
   context: usize,
+  logits: Vec<f32>,
+  prompt: usize,
+  logprobs: bool,
+  step: impl FnMut(usize, usize) -> Result<Vec<f32>>,
+) -> Result<(Vec<usize>, f32)> {
+  decode_with_options(ids, context, logits, prompt, logprobs, false, step)
+}
+
+/// [`decode`] with optional early exit on EOT at the first generated token
+/// (`WhisperTimeStampLogitsProcessorCustom` in DiCoW v3.3).
+pub(super) fn decode_with_options(
+  ids: &Ids,
+  context: usize,
   mut logits: Vec<f32>,
   prompt: usize,
   logprobs: bool,
+  allow_eos_at_start: bool,
   mut step: impl FnMut(usize, usize) -> Result<Vec<f32>>,
 ) -> Result<(Vec<usize>, f32)> {
   let mut generated = Vec::new();
@@ -50,7 +64,11 @@ pub fn decode(
         logits[id] = f32::NEG_INFINITY;
       }
     }
+    let eos_logit = logits[ids.eot];
     timestamp_rules(ids, logits, generated);
+    if allow_eos_at_start && generated.is_empty() {
+      logits[ids.eot] = eos_logit;
+    }
     let (id, lp) = argmax(logits, logprobs);
     (sum, n) = (sum + lp as f64, n + 1);
     id

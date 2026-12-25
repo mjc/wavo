@@ -12,12 +12,12 @@ use crate::gpu::Epilogue;
 use crate::transformer;
 
 pub struct Encoder {
-  cfg: Config,
-  conv0: Linear,
-  conv1: Linear,
+  pub(super) cfg: Config,
+  pub(super) conv0: Linear,
+  pub(super) conv1: Linear,
   /// `[frames][d]`, the start of the residual stream.
-  positions: Vec<f32>,
-  blocks: Blocks,
+  pub(super) positions: Vec<f32>,
+  pub(super) blocks: Blocks,
 }
 
 impl Encoder {

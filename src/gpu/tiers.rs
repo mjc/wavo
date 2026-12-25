@@ -273,6 +273,10 @@ pub(super) struct Portable {
   pub(super) argmax_merge: Pipeline,
   pub(super) mark: Pipeline,
   pub(super) copy_cols: Pipeline,
+  #[cfg(test)]
+  pub(super) fddt: Pipeline,
+  #[cfg(test)]
+  pub(super) add_inplace: Pipeline,
   /// Retained when `gemm.wgsl` was compiled eagerly; `None` on `PortableGemm::F16` so encoder-only
   /// models skip compiling `gemm.wgsl`.
   pub(super) gemm_module: Option<wgpu::ShaderModule>,
@@ -473,6 +477,10 @@ impl Portable {
       argmax_merge: pipeline(device, &ops, "argmax_merge", &[]),
       mark: pipeline(device, &ops, "mark", &[]),
       copy_cols: pipeline(device, &ops, "copy_cols", &[]),
+      #[cfg(test)]
+      fddt: pipeline(device, &ops, "fddt", &[]),
+      #[cfg(test)]
+      add_inplace: pipeline(device, &ops, "add_inplace", &[]),
       gemm_module,
       gemm_wide: OnceLock::new(),
       decoder: OnceLock::new(),
