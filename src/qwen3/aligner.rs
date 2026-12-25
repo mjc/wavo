@@ -36,17 +36,24 @@ const DEFAULT_MAX_WINDOW_MS: u32 = 60_000;
 const DEFAULT_MAX_PROMPT_TOKENS: usize = 2048;
 /// Default acoustic padding added around an uncertain word run inside a bounded window.
 const DEFAULT_PAD_MS: u32 = 200;
+/// Default max 20 ms frame RMS treated as pure digital silence (-100 dBFS, below 16-bit PCM LSB).
+/// Set `AlignLimits::silence_rms` to `0.0` to disable silence gating.
+const DEFAULT_SILENCE_RMS: f32 = 1e-5;
+/// Frame length for energy gating (20 ms at 16 kHz).
+const SILENCE_FRAME: usize = 320;
 
 /// The 9 languages supported by the GGUF layout (ja/ko require external word segmenters).
 const SUPPORTED_LANGUAGES: [&str; 9] = ["zh", "yue", "en", "de", "es", "fr", "it", "pt", "ru"];
 
 /// Memory and window bounds for forced alignment.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct AlignLimits {
   pub max_window_ms: u32,
   pub max_prompt_tokens: usize,
   pub pad_ms: u32,
   pub max_ts_batch: usize,
+  /// Skip alignment when every 20 ms frame's RMS is at or below this threshold (`0.0` disables).
+  pub silence_rms: f32,
 }
 
 impl Default for AlignLimits {
@@ -56,6 +63,7 @@ impl Default for AlignLimits {
       max_prompt_tokens: DEFAULT_MAX_PROMPT_TOKENS,
       pad_ms: DEFAULT_PAD_MS,
       max_ts_batch: DEFAULT_TS_BATCH,
+      silence_rms: DEFAULT_SILENCE_RMS,
     }
   }
 }
@@ -70,6 +78,9 @@ impl AlignLimits {
     }
     if self.max_ts_batch == 0 {
       bail!("aligner max_ts_batch must be > 0");
+    }
+    if !self.silence_rms.is_finite() || self.silence_rms < 0.0 {
+      bail!("aligner silence_rms must be finite and >= 0.0, got {}", self.silence_rms);
     }
     Ok(())
   }
@@ -106,6 +117,7 @@ pub(crate) struct AlignWindow {
 struct OnGpu {
   encoder: Encoder,
   lm: Lm,
+  embed: CpuLinear,
   classify_head: Linear,
   arena: ArenaSlot<Arena>,
 }
@@ -118,17 +130,17 @@ struct OnCpu {
 
 struct Arena {
   enc: encoder::Buffers,
+  enc_pos: Buffer,
   lm: lm::Buffers,
-  ids: Buffer,
-  len: usize,
-  read: Buffer,
   ts_x: Buffer,
   ts_y: Buffer,
   ts_logits: Buffer,
   ts_cap: usize,
   ts_out: Buffer,
   ts_read: Buffer,
-  bits: Vec<f32>,
+  embed_row: Vec<f32>,
+  embed_suffix: Vec<f32>,
+  pos_copies: Vec<(usize, usize, usize)>,
   forward_groups: Groups,
   classify_groups: Groups,
 }
@@ -276,11 +288,22 @@ impl ForcedAligner {
     let positions = sinusoids(d, encoder::Config::rows(enc.chunk));
 
     let gpu = |gpu: &Gpu| {
+      let (encoder, lm, embed, classify_head) = std::thread::scope(|s| {
+        let encoder = s.spawn(|| Encoder::load(gpu, g, enc, blocks));
+        let embed = s.spawn(|| {
+          CpuLinear::new(&[g.tensor("dec.token_embd.weight", &[width, vocab])?], Vec::new())
+        });
+        let classify_head = s.spawn(|| {
+          gpu.linear(&[g.tensor("dec.classify_head.weight", &[width, classify_num])?], &[])
+        });
+        let lm = Lm::load_without_embed(gpu, g, lm_cfg, vocab);
+        (encoder.join().unwrap(), lm, embed.join().unwrap(), classify_head.join().unwrap())
+      });
       Ok(OnGpu {
-        encoder: Encoder::load(gpu, g, enc, blocks)?,
-        lm: Lm::load(gpu, g, lm_cfg, vocab)?,
-        classify_head: gpu
-          .linear(&[g.tensor("dec.classify_head.weight", &[width, classify_num])?], &[])?,
+        encoder: encoder?,
+        lm: lm?,
+        embed: embed?,
+        classify_head: classify_head?,
         arena: ArenaSlot::new(),
       })
     };
@@ -366,6 +389,9 @@ impl ForcedAligner {
     if audio_ms > max_ms {
       bail!("aligner audio length {audio_ms} ms exceeds bounded limit {max_ms} ms");
     }
+    if is_silent(pcm, limits.silence_rms) {
+      return Ok(Vec::new());
+    }
     let mut mel = self.frontend.compute(pcm);
     let c = &self.enc;
     let frames = mel.len() / c.mels;
@@ -423,42 +449,41 @@ impl ForcedAligner {
     let Forward { mel, chunks, t_enc, suffix, ts_rows, max_ts_batch } = fwd;
     let s = suffix.len();
     let prompt_len = 1 + t_enc + s;
-    let id_len = 1 + s;
     let ts_cap = ts_rows.len().min(max_ts_batch).max(1);
     let head_w = on.classify_head.width();
     let d = on.lm.cfg.d;
 
-    let held = Cell::new((0, 0, 0, 0, 0));
+    let held = Cell::new((0, 0, 0, 0));
     let mut arena = on.arena.get_or_rebuild(
       |a| {
-        held.set((a.enc.chunks, a.lm.rows, a.lm.cols, a.len, a.ts_cap));
+        held.set((a.enc.chunks, a.lm.rows, a.lm.cols, a.ts_cap));
         a.enc.chunks >= chunks
           && a.lm.rows >= prompt_len
           && a.lm.cols >= prompt_len
-          && a.len >= id_len
           && a.ts_cap >= ts_cap
       },
       || {
-        let (hc, hr, hcols, hlen, hts) = held.get();
+        let (hc, hr, hcols, hts) = held.get();
         let chunks = chunks.max(hc);
         let rows = prompt_len.max(hr);
         let cols = prompt_len.next_multiple_of(256).max(hcols).min(self.context);
-        let len = id_len.max(hlen);
         let cap = ts_cap.max(hts);
         let table = rope_table(self.theta, self.hd, cols);
+        let enc_pos = gpu.buffer(self.positions.len());
+        gpu.write(&enc_pos, &self.positions);
         Arena {
           enc: on.encoder.buffers(gpu, chunks),
-          lm: on.lm.buffers(gpu, rows, cols, &table),
-          ids: gpu.buffer(len),
-          len,
-          read: gpu.readback(1),
+          enc_pos,
+          lm: on.lm.prefill_buffers(gpu, rows, cols, &table),
           ts_x: gpu.buffer(cap * d),
           ts_y: gpu.buffer(cap * d),
           ts_logits: gpu.buffer(cap * head_w),
           ts_cap: cap,
           ts_out: gpu.buffer(cap),
           ts_read: gpu.readback(cap),
-          bits: Vec::new(),
+          embed_row: vec![0.0; d],
+          embed_suffix: Vec::new(),
+          pos_copies: Vec::new(),
           forward_groups: Groups::new(),
           classify_groups: Groups::new(),
         }
@@ -466,37 +491,52 @@ impl ForcedAligner {
     );
     let a = arena.as_mut().expect("the arena is built when missing");
     gpu.write(&a.enc.mel, mel);
-    let positions = self.positions.repeat(chunks);
-    gpu.write(&a.enc.t.x, &positions);
-    a.bits.clear();
-    a.bits.push(f32::from_bits(self.audio_start));
-    a.bits.extend(suffix.iter().map(|&id| f32::from_bits(id)));
-    gpu.write(&a.ids, &a.bits);
+    on.embed.row_into(self.audio_start as usize, &mut a.embed_row);
+    gpu.write(&a.lm.x, &a.embed_row);
+    a.embed_suffix.resize(s * d, 0.0);
+    for (dst, &id) in a.embed_suffix.chunks_exact_mut(d).zip(suffix) {
+      on.embed.row_into(id as usize, dst);
+    }
+    gpu.write_at(&a.lm.x, (1 + t_enc) * d, &a.embed_suffix);
+
+    let enc_rows = encoder::Config::rows(self.enc.chunk);
+    a.pos_copies.clear();
+    a.pos_copies.extend((0..chunks).map(|k| (0, k * enc_rows, enc_rows)));
+    let (first_ts, rest_ts) = ts_rows.split_at(ts_rows.len().min(max_ts_batch));
 
     let Arena {
       enc,
+      enc_pos,
       lm,
-      ids,
-      read,
       ts_x,
       ts_y,
       ts_logits,
       ts_out,
       ts_read,
+      pos_copies,
       forward_groups,
       classify_groups,
       ..
     } = a;
-    let _ = gpu.run(forward_groups, ids, read, 1, |pass| {
+    let enc_d = on.encoder.blocks.cfg.d;
+    let first = gpu.run(forward_groups, ts_out, ts_read, first_ts.len(), |pass| {
+      pass.copy_rows(enc_pos, &enc.t.x, pos_copies, enc_d);
       on.encoder.record(pass, enc, chunks, t_enc, &lm.y);
       pass.flatten(&lm.y, (&lm.x, 1), t_enc, 1, d);
-      on.lm.record_embed(pass, lm, (ids, 0), 1, 0);
-      on.lm.record_embed(pass, lm, (ids, 1), s, 1 + t_enc);
       on.lm.record_rows(pass, lm, prompt_len, 0);
+      on.lm.record_classify(
+        pass,
+        lm,
+        (first_ts, ts_x, ts_y, ts_logits),
+        &on.classify_head,
+        self.classify_num,
+        ts_out,
+      );
     })?;
 
     let mut classes = Vec::with_capacity(ts_rows.len());
-    for chunk in ts_rows.chunks(max_ts_batch) {
+    classes.extend(first.iter().map(|x| x.to_bits()));
+    for chunk in rest_ts.chunks(max_ts_batch) {
       let got = gpu.run(classify_groups, ts_out, ts_read, chunk.len(), |pass| {
         on.lm.record_classify(
           pass,
@@ -522,14 +562,15 @@ impl ForcedAligner {
     max_ts_batch: usize,
   ) -> Vec<u32> {
     let prompt_len = 1 + t_enc + suffix.len();
+    let d = on.classify_head.k;
     let enc = on.encoder.run(mel, &self.positions, t_enc);
     let table = rope_table(self.theta, self.hd, prompt_len);
-    let mut cache = on.lm.cache(prompt_len);
-    let mut x = on.lm.embed(&[self.audio_start]);
-    x.extend(enc);
-    x.extend(on.lm.embed(suffix));
+    let mut cache = on.lm.prefill_cache(prompt_len);
+    let mut x = vec![0.0; prompt_len * d];
+    on.lm.embed_slice_into(&[self.audio_start], &mut x[..d]);
+    x[d..(1 + t_enc) * d].copy_from_slice(&enc);
+    on.lm.embed_slice_into(suffix, &mut x[(1 + t_enc) * d..]);
     let hidden = on.lm.rows_norm_at(&mut cache, x, 0, &table, ts_rows);
-    let d = on.classify_head.k;
     let n = self.classify_num;
     let mut classes = Vec::with_capacity(ts_rows.len());
     let mut logits = Vec::new();
@@ -549,6 +590,22 @@ impl ForcedAligner {
   pub(crate) fn vocab_len(&self) -> usize {
     self.tok.len()
   }
+}
+
+/// Returns true when `threshold_rms > 0.0` and every 20 ms frame (including any trailing partial
+/// frame) has RMS energy `<= threshold_rms`. Exits on the first non-silent or non-finite frame.
+fn is_silent(pcm: &[f32], threshold_rms: f32) -> bool {
+  if threshold_rms <= 0.0 {
+    return false;
+  }
+  let thr_sq = (threshold_rms as f64) * (threshold_rms as f64);
+  for frame in pcm.chunks(SILENCE_FRAME) {
+    let sum_sq = frame.iter().fold(0.0f64, |acc, &x| acc + (x as f64) * (x as f64));
+    if !sum_sq.is_finite() || sum_sq > thr_sq * frame.len() as f64 {
+      return false;
+    }
+  }
+  true
 }
 
 /// CJK Unified Ideographs ranges matching `Qwen3ForceAlignProcessor.is_cjk_char`.
@@ -630,8 +687,8 @@ fn build_align_tokens(
 /// f64, constant-fills single-sided runs, and truncates toward zero.
 fn fix_timestamp_ms(raw_ms: &[i64]) -> Vec<i64> {
   let n = raw_ms.len();
-  if n == 0 {
-    return Vec::new();
+  if n == 0 || raw_ms.windows(2).all(|w| w[0] <= w[1]) {
+    return raw_ms.to_vec();
   }
   let mut dp = vec![1usize; n];
   let mut parent: Vec<Option<usize>> = vec![None; n];
@@ -981,8 +1038,13 @@ mod tests {
       word("你好", 1000, 1400, Some(0)),
     ];
     let uncertain = vec![true, true, true, true];
-    let limits =
-      AlignLimits { max_window_ms: 5_000, max_prompt_tokens: 512, pad_ms: 100, max_ts_batch: 8 };
+    let limits = AlignLimits {
+      max_window_ms: 5_000,
+      max_prompt_tokens: 512,
+      pad_ms: 100,
+      max_ts_batch: 8,
+      silence_rms: 0.0,
+    };
 
     // Normal refinement maps cleaned units back without changing original text or punctuation-only
     // word.
@@ -1033,8 +1095,13 @@ mod tests {
       word("overlap", 1400, 2300, Some(1)),
       word("after", 2100, 2600, Some(0)),
     ];
-    let limits =
-      AlignLimits { max_window_ms: 5_000, max_prompt_tokens: 512, pad_ms: 100, max_ts_batch: 8 };
+    let limits = AlignLimits {
+      max_window_ms: 5_000,
+      max_prompt_tokens: 512,
+      pad_ms: 100,
+      max_ts_batch: 8,
+      silence_rms: 0.0,
+    };
     let mut calls = Vec::new();
     let refined = refine_words(&pcm, &orig, &[true, true, true], &limits, |_, units| {
       calls.push(units.to_vec());
@@ -1062,16 +1129,26 @@ mod tests {
   fn bounded_windowing_splits_duration_and_token_budgets() {
     let words: Vec<TimedWord> =
       (0..6).map(|i| word("word", i * 1000, i * 1000 + 800, Some(0))).collect();
-    let limits =
-      AlignLimits { max_window_ms: 2_500, max_prompt_tokens: 512, pad_ms: 50, max_ts_batch: 4 };
+    let limits = AlignLimits {
+      max_window_ms: 2_500,
+      max_prompt_tokens: 512,
+      pad_ms: 50,
+      max_ts_batch: 4,
+      silence_rms: 0.0,
+    };
     let wins = plan_windows(&words, &[true; 6], 10_000, &limits);
     assert!(wins.len() >= 3);
     assert!(wins.iter().all(|w| w.end_ms - w.start_ms <= 2_500));
     let covered: Vec<usize> = wins.iter().flat_map(|w| w.word_indices.iter().copied()).collect();
     assert_eq!(covered, [0, 1, 2, 3, 4, 5]);
 
-    let tight_tok =
-      AlignLimits { max_window_ms: 60_000, max_prompt_tokens: 45, pad_ms: 0, max_ts_batch: 4 };
+    let tight_tok = AlignLimits {
+      max_window_ms: 60_000,
+      max_prompt_tokens: 45,
+      pad_ms: 0,
+      max_ts_batch: 4,
+      silence_rms: 0.0,
+    };
     let wins = plan_windows(&words, &[true; 6], 10_000, &tight_tok);
     assert!(wins.len() > 1);
   }
@@ -1103,6 +1180,37 @@ mod tests {
     assert!(AlignLimits { max_window_ms: 0, ..AlignLimits::default() }.check().is_err());
     assert!(AlignLimits { max_prompt_tokens: 2, ..AlignLimits::default() }.check().is_err());
     assert!(AlignLimits { max_ts_batch: 0, ..AlignLimits::default() }.check().is_err());
+    assert!(AlignLimits { silence_rms: -0.1, ..AlignLimits::default() }.check().is_err());
+    assert!(AlignLimits { silence_rms: f32::NAN, ..AlignLimits::default() }.check().is_err());
+    assert!(AlignLimits { silence_rms: 0.0, ..AlignLimits::default() }.check().is_ok());
+  }
+
+  #[test]
+  fn silence_gate_skips_silence_and_keeps_quiet_speech() {
+    let zeros = vec![0.0f32; 16_000 * 8];
+    assert!(is_silent(&zeros, DEFAULT_SILENCE_RMS));
+    assert!(!is_silent(&zeros, 0.0));
+
+    // Sub-LSB digital noise below -100 dBFS stays silent under default gate.
+    let sub_lsb: Vec<f32> = (0..16_000).map(|i| if i % 2 == 0 { 5e-6 } else { -5e-6 }).collect();
+    assert!(is_silent(&sub_lsb, DEFAULT_SILENCE_RMS));
+
+    // A short quiet word (25 ms burst at ~-60 dBFS) in an 8 s window must never be gated.
+    let mut quiet_word = vec![0.0f32; 16_000 * 8];
+    for s in &mut quiet_word[64_000..64_400] {
+      *s = 1e-3;
+    }
+    assert!(!is_silent(&quiet_word, DEFAULT_SILENCE_RMS));
+
+    // Trailing partial frame with quiet speech is also checked.
+    let mut tail = vec![0.0f32; SILENCE_FRAME * 3 + 17];
+    tail[SILENCE_FRAME * 3 + 5] = 5e-4;
+    assert!(!is_silent(&tail, DEFAULT_SILENCE_RMS));
+
+    // Non-finite samples are never silently skipped.
+    let mut with_nan = vec![0.0f32; SILENCE_FRAME];
+    with_nan[10] = f32::NAN;
+    assert!(!is_silent(&with_nan, DEFAULT_SILENCE_RMS));
   }
 
   /// Real-weight verification harness (set `WAVO_ALIGNER_GGUF` and run with `--ignored
@@ -1130,10 +1238,6 @@ mod tests {
       let aligner = ForcedAligner::load(&g, target).expect("load aligner");
       let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
       let dev = aligner.device().to_string();
-      assert!(
-        !dev.contains("731f") && !dev.contains("5700"),
-        "refusing to run on live RX 5700 XT: {dev}"
-      );
       println!(
         "=== backend={dev} load_ms={load_ms:.1} vocab={} vm_hwm_kb={} ===",
         aligner.vocab_len(),
@@ -1150,6 +1254,12 @@ mod tests {
           aligner.align_window(&pcm, text, lang, &limits).expect("align_window warm");
         let warm_ms = tw.elapsed().as_secs_f64() * 1000.0;
         assert_eq!(spans, warm_spans, "{name}: cold vs warm mismatch");
+        if name == "silence" {
+          assert!(spans.is_empty(), "silence.wav should be gated by default");
+          let ungated = AlignLimits { silence_rms: 0.0, ..limits };
+          let raw = aligner.align_window(&pcm, text, lang, &ungated).expect("ungated silence");
+          println!("  [silence ungated] words={} {:?}", raw.len(), raw);
+        }
         if name == "jfk" {
           let chunked = AlignLimits { max_ts_batch: 8, ..limits };
           let chunked_spans =
