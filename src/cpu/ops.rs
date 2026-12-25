@@ -911,6 +911,34 @@ impl AttnLayout {
   }
 }
 
+/// Source K/V buffers and row strides for one multi-head attention call.
+struct KvSrc<'a> {
+  k: &'a [f32],
+  k_ld: usize,
+  v: &'a [f32],
+  v_ld: usize,
+}
+
+/// Packs one head's K and V panels into disjoint slices of the per-head scratch buffers.
+///
+/// # Safety
+/// Head `h` must own disjoint `k_per` and `v_per` slices inside `k_ptr` and `v_ptr`.
+unsafe fn pack_kv_head(
+  lay: &AttnLayout,
+  h: usize,
+  src: KvSrc<'_>,
+  k_ptr: Out<f32>,
+  v_ptr: Out<f32>,
+) {
+  // SAFETY: guaranteed by caller.
+  unsafe {
+    let kd = k_ptr.slice_mut(h * lay.k_per, lay.k_per);
+    let vd = v_ptr.slice_mut(h * lay.v_per, lay.v_per);
+    panels_into(&src.k[h * lay.hd..], src.k_ld, lay.t, lay.hd, lay.hd, false, kd);
+    panels_into(&src.v[h * lay.hd..], src.v_ld, lay.hd, lay.tp, lay.t, true, vd);
+  }
+}
+
 /// Output slice destination for one `(head, query_block)` attention tile.
 struct HeadBlock {
   i: usize,
@@ -995,10 +1023,7 @@ pub fn attention(
       |_, h| {
         // SAFETY: each `h` owns disjoint slices of `keys_all` and `vals_all`.
         unsafe {
-          let kd = k_ptr.slice_mut(h * lay.k_per, lay.k_per);
-          let vd = v_ptr.slice_mut(h * lay.v_per, lay.v_per);
-          panels_into(&qk[lay.ch + h * lay.hd..], ld, t, lay.hd, lay.hd, false, kd);
-          panels_into(&v[h * lay.hd..], ldv, lay.hd, lay.tp, t, true, vd);
+          pack_kv_head(&lay, h, KvSrc { k: &qk[lay.ch..], k_ld: ld, v, v_ld: ldv }, k_ptr, v_ptr);
         }
       },
     );
@@ -1087,11 +1112,14 @@ pub fn relative_attention(
       |_, h| {
         // SAFETY: each `h` owns disjoint slices of the per-head scratch buffers.
         unsafe {
-          let kd = k_ptr.slice_mut(h * lay.k_per, lay.k_per);
-          let vd = v_ptr.slice_mut(h * lay.v_per, lay.v_per);
+          pack_kv_head(
+            &lay,
+            h,
+            KvSrc { k: &qkv[lay.ch..], k_ld: 3 * lay.ch, v: &qkv[2 * lay.ch..], v_ld: 3 * lay.ch },
+            k_ptr,
+            v_ptr,
+          );
           let pd = p_ptr.slice_mut(h * p_per, p_per);
-          panels_into(&qkv[lay.ch + h * lay.hd..], 3 * lay.ch, t, lay.hd, lay.hd, false, kd);
-          panels_into(&qkv[2 * lay.ch + h * lay.hd..], 3 * lay.ch, lay.hd, lay.tp, t, true, vd);
           panels_into(&pos[h * lay.hd..], lay.ch, pos_len, lay.hd, lay.hd, false, pd);
           let bu = &uv.0[h * lay.hd..][..lay.hd];
           let bv = &uv.1[h * lay.hd..][..lay.hd];
@@ -1187,6 +1215,25 @@ mod exp_poly {
   pub const EXP_BIAS: i32 = 0x4B40_0000 - 127;
 }
 
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[inline(always)]
+fn softmax_tail_max(tail: &[f32], mut max: f32, scale: f32) -> f32 {
+  for &x in tail {
+    max = max.max(x);
+  }
+  max * scale
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[inline(always)]
+fn softmax_tail_exp_inv(tail: &mut [f32], scale: f32, max: f32, mut total: f32) -> f32 {
+  for x in tail {
+    *x = exp(*x * scale - max);
+    total += *x;
+  }
+  1.0 / total
+}
+
 /// Softmax of `row` × `scale` in place, with AVX2+FMA or NEON vectorization when available.
 pub fn softmax_row(row: &mut [f32], scale: f32) {
   #[cfg(target_arch = "x86_64")]
@@ -1213,11 +1260,7 @@ fn softmax_row_neon(row: &mut [f32], scale: f32) {
     for i in (0..n4).step_by(4) {
       vmax = vmaxq_f32(vmax, vld1q_f32(p.add(i)));
     }
-    let mut max = vmaxvq_f32(vmax);
-    for &x in &row[n4..] {
-      max = max.max(x);
-    }
-    max *= scale;
+    let max = softmax_tail_max(&row[n4..], vmaxvq_f32(vmax), scale);
 
     let vscale = vdupq_n_f32(scale);
     let vmax_s = vdupq_n_f32(max);
@@ -1255,12 +1298,7 @@ fn softmax_row_neon(row: &mut [f32], scale: f32) {
       vst1q_f32(p.add(i), y);
       vsum = vaddq_f32(vsum, y);
     }
-    let mut total = vaddvq_f32(vsum);
-    for x in &mut row[n4..] {
-      *x = exp(*x * scale - max);
-      total += *x;
-    }
-    let inv = 1.0 / total;
+    let inv = softmax_tail_exp_inv(&mut row[n4..], scale, max, vaddvq_f32(vsum));
     let vinv = vdupq_n_f32(inv);
     for i in (0..n4).step_by(4) {
       vst1q_f32(p.add(i), vmulq_f32(vld1q_f32(p.add(i)), vinv));
@@ -1295,11 +1333,11 @@ pub(crate) fn softmax_row_avx2(row: &mut [f32], scale: f32) {
     }
     let m128 = _mm_max_ps(_mm256_castps256_ps128(vmax), _mm256_extractf128_ps::<1>(vmax));
     let m128 = _mm_max_ps(m128, _mm_movehl_ps(m128, m128));
-    let mut max = _mm_cvtss_f32(_mm_max_ss(m128, _mm_shuffle_ps::<1>(m128, m128)));
-    for &x in &row[n8..] {
-      max = max.max(x);
-    }
-    max *= scale;
+    let max = softmax_tail_max(
+      &row[n8..],
+      _mm_cvtss_f32(_mm_max_ss(m128, _mm_shuffle_ps::<1>(m128, m128))),
+      scale,
+    );
 
     let vscale = _mm256_set1_ps(scale);
     let vmax_s = _mm256_set1_ps(max);
@@ -1342,12 +1380,12 @@ pub(crate) fn softmax_row_avx2(row: &mut [f32], scale: f32) {
     }
     let s128 = _mm_add_ps(_mm256_castps256_ps128(vsum), _mm256_extractf128_ps::<1>(vsum));
     let s128 = _mm_add_ps(s128, _mm_movehl_ps(s128, s128));
-    let mut total = _mm_cvtss_f32(s128) + _mm_cvtss_f32(_mm_shuffle_ps::<1>(s128, s128));
-    for x in &mut row[n8..] {
-      *x = exp(*x * scale - max);
-      total += *x;
-    }
-    let inv = 1.0 / total;
+    let inv = softmax_tail_exp_inv(
+      &mut row[n8..],
+      scale,
+      max,
+      _mm_cvtss_f32(s128) + _mm_cvtss_f32(_mm_shuffle_ps::<1>(s128, s128)),
+    );
     let vinv = _mm256_set1_ps(inv);
     for i in (0..n8).step_by(8) {
       _mm256_storeu_ps(p.add(i), _mm256_mul_ps(_mm256_loadu_ps(p.add(i)), vinv));

@@ -1255,6 +1255,24 @@ fn tile(a: [&[f32]; MR], b: &[f32], k: usize) -> [[f32; NR]; MR] {
   }
 }
 
+/// Copies four rows of Q8_0 block scales into panel layout `[blk][N]`.
+///
+/// # Safety
+/// `r0 + 4` rows of `w` must exist and `d` must hold at least `(w.k / 32) * N` floats with
+/// `j0 + 4 <= N`.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[inline(always)]
+unsafe fn pack_scales_4<const N: usize>(w: &Q8, r0: usize, j0: usize, d: &mut [f32]) {
+  let blocks = w.k / 32;
+  for j in 0..4 {
+    let src = &w.d[(r0 + j) * blocks..][..blocks];
+    for (blk, &s) in src.iter().enumerate() {
+      // SAFETY: guaranteed by caller.
+      unsafe { *d.get_unchecked_mut(blk * N + j0 + j) = s };
+    }
+  }
+}
+
 #[cfg(target_arch = "x86_64")]
 mod x86 {
   use std::arch::x86_64::*;
@@ -1377,7 +1395,6 @@ mod x86 {
   #[target_feature(enable = "avx2")]
   fn pack_full_avx2(w: &Q8, row0: usize, q: &mut [i16], d: &mut [f32]) {
     let k = w.k;
-    let blocks = k / 32;
     let qp = q.as_mut_ptr();
     for j0 in (0..NR).step_by(4) {
       let r0 = row0 + j0;
@@ -1408,12 +1425,7 @@ mod x86 {
           _mm_storeu_si128(base.add(12 * NR).cast(), _mm256_extracti128_si256::<1>(u2));
           _mm_storeu_si128(base.add(14 * NR).cast(), _mm256_extracti128_si256::<1>(u3));
         }
-        for j in 0..4 {
-          let src = &w.d[(r0 + j) * blocks..][..blocks];
-          for (blk, &s) in src.iter().enumerate() {
-            *d.get_unchecked_mut(blk * NR + j0 + j) = s;
-          }
-        }
+        super::pack_scales_4::<NR>(w, r0, j0, d);
       }
     }
   }
@@ -1996,6 +2008,53 @@ mod neon {
     }
   }
 
+  /// Transposes a 4×4 block of `u32` rows into 4 columns.
+  ///
+  /// # Safety
+  /// Requires NEON (mandatory on `aarch64`).
+  #[inline(always)]
+  unsafe fn transpose_4x4_u32(r: [uint32x4_t; 4]) -> [uint32x4_t; 4] {
+    // SAFETY: NEON intrinsics are always available on aarch64.
+    unsafe {
+      let t01 = vtrnq_u32(r[0], r[1]);
+      let t23 = vtrnq_u32(r[2], r[3]);
+      [
+        vreinterpretq_u32_u64(vcombine_u64(
+          vget_low_u64(vreinterpretq_u64_u32(t01.0)),
+          vget_low_u64(vreinterpretq_u64_u32(t23.0)),
+        )),
+        vreinterpretq_u32_u64(vcombine_u64(
+          vget_low_u64(vreinterpretq_u64_u32(t01.1)),
+          vget_low_u64(vreinterpretq_u64_u32(t23.1)),
+        )),
+        vreinterpretq_u32_u64(vcombine_u64(
+          vget_high_u64(vreinterpretq_u64_u32(t01.0)),
+          vget_high_u64(vreinterpretq_u64_u32(t23.0)),
+        )),
+        vreinterpretq_u32_u64(vcombine_u64(
+          vget_high_u64(vreinterpretq_u64_u32(t01.1)),
+          vget_high_u64(vreinterpretq_u64_u32(t23.1)),
+        )),
+      ]
+    }
+  }
+
+  /// Stores `M` rows of 4 NEON `float32x4_t` accumulators into `[[f32; 16]; M]`.
+  ///
+  /// # Safety
+  /// Requires NEON (mandatory on `aarch64`).
+  #[inline(always)]
+  unsafe fn store_f32x4_rows<const M: usize>(acc: [[float32x4_t; 4]; M]) -> [[f32; 16]; M] {
+    let mut out = [[0.0f32; 16]; M];
+    for (row, acc) in out.iter_mut().zip(acc) {
+      for (c, v) in acc.into_iter().enumerate() {
+        // SAFETY: 4 floats per chunk, 16 floats per row.
+        unsafe { vst1q_f32(row.as_mut_ptr().add(4 * c), v) };
+      }
+    }
+    out
+  }
+
   /// Packs 16 rows of `Q8_0` panel `p` into `[blk][sub: 0..8][row_half: 0..4][4 rows × 4 k] i8`
   /// and `[blk][16] f32` scales, zeroing rows `>= n`.
   pub fn pack_q8_i8_16(w: &Q8, n: usize, p: usize, pq: &mut [i8], pd: &mut [f32]) {
@@ -2013,41 +2072,15 @@ mod neon {
           for blk in 0..blocks {
             for half in 0..2 {
               let kk = blk * 32 + half * 16;
-              let r0v = vreinterpretq_u32_s8(vld1q_s8(wp[0].add(kk)));
-              let r1v = vreinterpretq_u32_s8(vld1q_s8(wp[1].add(kk)));
-              let r2v = vreinterpretq_u32_s8(vld1q_s8(wp[2].add(kk)));
-              let r3v = vreinterpretq_u32_s8(vld1q_s8(wp[3].add(kk)));
-              let t01 = vtrnq_u32(r0v, r1v);
-              let t23 = vtrnq_u32(r2v, r3v);
-              let c0 = vcombine_u64(
-                vget_low_u64(vreinterpretq_u64_u32(t01.0)),
-                vget_low_u64(vreinterpretq_u64_u32(t23.0)),
-              );
-              let c1 = vcombine_u64(
-                vget_low_u64(vreinterpretq_u64_u32(t01.1)),
-                vget_low_u64(vreinterpretq_u64_u32(t23.1)),
-              );
-              let c2 = vcombine_u64(
-                vget_high_u64(vreinterpretq_u64_u32(t01.0)),
-                vget_high_u64(vreinterpretq_u64_u32(t23.0)),
-              );
-              let c3 = vcombine_u64(
-                vget_high_u64(vreinterpretq_u64_u32(t01.1)),
-                vget_high_u64(vreinterpretq_u64_u32(t23.1)),
-              );
+              let rows = [0, 1, 2, 3].map(|j| vreinterpretq_u32_s8(vld1q_s8(wp[j].add(kk))));
+              let cols = transpose_4x4_u32(rows);
               let base = pqp.add(blk * (32 * DOT_NR) + half * (16 * DOT_NR) + dst_off);
-              vst1q_u8(base.cast(), vreinterpretq_u8_u64(c0));
-              vst1q_u8(base.add(4 * DOT_NR).cast(), vreinterpretq_u8_u64(c1));
-              vst1q_u8(base.add(8 * DOT_NR).cast(), vreinterpretq_u8_u64(c2));
-              vst1q_u8(base.add(12 * DOT_NR).cast(), vreinterpretq_u8_u64(c3));
+              for (c_i, col) in cols.into_iter().enumerate() {
+                vst1q_u8(base.add(c_i * 4 * DOT_NR).cast(), vreinterpretq_u8_u32(col));
+              }
             }
           }
-          for j in 0..4 {
-            let src = &w.d[(r0 + j) * blocks..][..blocks];
-            for (blk, &s) in src.iter().enumerate() {
-              *pd.get_unchecked_mut(blk * DOT_NR + j0 + j) = s;
-            }
-          }
+          super::pack_scales_4::<DOT_NR>(w, r0, j0, pd);
         }
       }
       return;
@@ -2056,23 +2089,17 @@ mod neon {
       let row = row0 + j;
       let rh = j / 4;
       let rl = j % 4;
-      if row >= n {
-        for blk in 0..blocks {
-          for sub in 0..8 {
-            pq[blk * (32 * DOT_NR) + sub * (4 * DOT_NR) + rh * 16 + rl * 4..][..4].fill(0);
-          }
-          pd[blk * DOT_NR + j] = 0.0;
-        }
-        continue;
-      }
-      let src_q = &w.q[row * k..][..k];
-      let src_d = &w.d[row * blocks..][..blocks];
+      let valid = row < n;
       for blk in 0..blocks {
         for sub in 0..8 {
-          pq[blk * (32 * DOT_NR) + sub * (4 * DOT_NR) + rh * 16 + rl * 4..][..4]
-            .copy_from_slice(&src_q[blk * 32 + sub * 4..][..4]);
+          let dst = &mut pq[blk * (32 * DOT_NR) + sub * (4 * DOT_NR) + rh * 16 + rl * 4..][..4];
+          if valid {
+            dst.copy_from_slice(&w.q[row * k + blk * 32 + sub * 4..][..4]);
+          } else {
+            dst.fill(0);
+          }
         }
-        pd[blk * DOT_NR + j] = src_d[blk];
+        pd[blk * DOT_NR + j] = if valid { w.d[row * blocks + blk] } else { 0.0 };
       }
     }
   }
@@ -2201,13 +2228,7 @@ mod neon {
           acc[r][3] = vfmaq_f32(acc[r][3], vcvtq_f32_s32(s3), vmulq_f32(da, d3));
         }
       }
-      let mut out = [[0.0f32; DOT_NR]; DOT_MR];
-      for r in 0..DOT_MR {
-        for c in 0..4 {
-          vst1q_f32(out[r].as_mut_ptr().add(4 * c), acc[r][c]);
-        }
-      }
-      out
+      store_f32x4_rows(acc)
     }
   }
 
@@ -2228,14 +2249,7 @@ mod neon {
         }
       }
 
-      let mut out = [[0.0; NR]; MR];
-      for (out, acc) in out.iter_mut().zip(acc) {
-        for (i, v) in acc.into_iter().enumerate() {
-          vst1q_f32(out.as_mut_ptr().add(4 * i), v);
-        }
-      }
-
-      out
+      store_f32x4_rows(acc)
     }
   }
 }
