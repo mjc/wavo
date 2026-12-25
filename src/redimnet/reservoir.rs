@@ -24,9 +24,10 @@ pub(crate) struct StoredSpan {
 /// Top clean spans retained for one raw speaker ID.
 ///
 /// Exact parity invariant: keep up to [`MAX_EMBED_SPANS`] spans ordered by descending `orig_len`,
-/// each holding at most `min(orig_len, MAX_EMBED_SAMPLES)` samples. Evict slots 1–2 once slot 0
-/// reaches `MAX_EMBED_SAMPLES`, and evict slot 2 once slots 0–1 together reach
-/// `MAX_EMBED_SAMPLES` (because no later span can push slot 2 into the concatenated 6 s prefix).
+/// with each span's stored PCM capped to the remaining budget `MAX_EMBED_SAMPLES - prefix_len`
+/// (where `prefix_len` is the sum of earlier spans' `orig_len`) so total retained PCM never
+/// exceeds [`MAX_EMBED_SAMPLES`]. Evict trailing slots once earlier spans cover
+/// `MAX_EMBED_SAMPLES` (because no later span can push them into the concatenated 6 s prefix).
 #[derive(Debug, Clone, Default)]
 struct SpeakerBucket {
   spans: Vec<StoredSpan>,
@@ -34,10 +35,13 @@ struct SpeakerBucket {
 
 impl SpeakerBucket {
   fn push(&mut self, start_ms: u32, end_ms: u32, pcm: &[f32]) {
-    if pcm.is_empty() {
+    self.push_span(start_ms, end_ms, pcm.len(), pcm);
+  }
+
+  fn push_span(&mut self, start_ms: u32, end_ms: u32, orig_len: usize, pcm: &[f32]) {
+    if pcm.is_empty() || orig_len == 0 {
       return;
     }
-    let orig_len = pcm.len();
     // Fast skip when existing retained spans already dominate this span and cover 6 s.
     if !self.spans.is_empty() && self.spans[0].orig_len >= MAX_EMBED_SAMPLES {
       return;
@@ -52,16 +56,23 @@ impl SpeakerBucket {
       return;
     }
 
-    let keep = orig_len.min(MAX_EMBED_SAMPLES);
-    let stored = StoredSpan { start_ms, end_ms, orig_len, pcm: pcm[..keep].to_vec() };
     let pos = self.spans.partition_point(|s| s.orig_len >= orig_len);
+    let prefix_len = self.spans[..pos].iter().fold(0usize, |acc, s| acc.saturating_add(s.orig_len));
+    let budget = MAX_EMBED_SAMPLES.saturating_sub(prefix_len);
+    if budget == 0 {
+      return;
+    }
+    let keep = orig_len.min(budget).min(pcm.len());
+    let stored = StoredSpan { start_ms, end_ms, orig_len, pcm: pcm[..keep].to_vec() };
     self.spans.insert(pos, stored);
     self.trim();
   }
 
   fn merge_from(&mut self, other: SpeakerBucket) {
     for s in other.spans {
-      self.push(s.start_ms, s.end_ms, &s.pcm);
+      // Preserve `s.orig_len`: trailing spans were already capped to the remaining 6 s budget
+      // behind `other`'s earlier spans, which are pushed into `self` first.
+      self.push_span(s.start_ms, s.end_ms, s.orig_len, &s.pcm);
     }
   }
 
@@ -69,18 +80,36 @@ impl SpeakerBucket {
     if self.spans.len() > MAX_EMBED_SPANS {
       self.spans.truncate(MAX_EMBED_SPANS);
     }
-    if self.spans.first().is_some_and(|s| s.orig_len >= MAX_EMBED_SAMPLES) {
-      self.spans.truncate(1);
-    } else if self.spans.len() >= 3
-      && self.spans[0].orig_len.saturating_add(self.spans[1].orig_len) >= MAX_EMBED_SAMPLES
-    {
-      self.spans.truncate(2);
+    let mut prefix_len = 0usize;
+    let mut keep_count = 0usize;
+    for s in &mut self.spans {
+      let budget = MAX_EMBED_SAMPLES.saturating_sub(prefix_len);
+      if budget == 0 {
+        break;
+      }
+      if s.pcm.len() > budget {
+        s.pcm.truncate(budget);
+        s.pcm.shrink_to_fit();
+      }
+      prefix_len = prefix_len.saturating_add(s.orig_len);
+      keep_count += 1;
     }
+    self.spans.truncate(keep_count);
   }
 
   /// Concatenates retained spans up to [`MAX_EMBED_SAMPLES`], returning `(pcm, used_ranges)`.
   fn build_clip(&self, clip: &mut Vec<f32>) -> Vec<(u32, u32)> {
     clip.clear();
+    let want = self
+      .spans
+      .iter()
+      .take(MAX_EMBED_SPANS)
+      .map(|s| s.pcm.len())
+      .sum::<usize>()
+      .min(MAX_EMBED_SAMPLES);
+    if clip.capacity() < want {
+      clip.reserve_exact(want);
+    }
     let mut used = Vec::new();
     for s in self.spans.iter().take(MAX_EMBED_SPANS) {
       let take = s.pcm.len().min(MAX_EMBED_SAMPLES.saturating_sub(clip.len()));
@@ -177,7 +206,7 @@ impl SpanReservoir {
     };
     let spans = bucket.build_clip(buf);
     if buf.len() >= MIN_EMBED_SAMPLES {
-      ReservoirClip { clean_ms: (buf.len() / 16) as u64, spans, pcm: Some(buf.clone()) }
+      ReservoirClip { clean_ms: (buf.len() / 16) as u64, spans, pcm: Some(std::mem::take(buf)) }
     } else {
       ReservoirClip { clean_ms: 0, spans, pcm: None }
     }
@@ -274,5 +303,68 @@ mod tests {
     assert_eq!(clips.len(), 1);
     assert_eq!(clips[0].clean_ms, 2000);
     assert_eq!(clips[0].spans, vec![(0, 2000)]);
+  }
+
+  #[test]
+  fn bucket_caps_trailing_slot_pcm_to_remaining_budget() {
+    let s1 = vec![1.0f32; 5_990 * 16]; // 5.99 s = 95_840 samples
+    let s2 = vec![2.0f32; 5_990 * 16]; // 5.99 s = 95_840 samples
+    let s3 = vec![3.0f32; 5_999 * 16]; // 5.999 s = 95_984 samples
+
+    let mut b = SpeakerBucket::default();
+    b.push(0, 5_990, &s1);
+    b.push(10_000, 15_990, &s2);
+    assert_eq!(b.spans.len(), 2);
+    assert_eq!(b.spans[0].pcm.len(), 95_840);
+    assert_eq!(b.spans[1].pcm.len(), 160);
+    let total_len: usize = b.spans.iter().map(|s| s.pcm.len()).sum();
+    let total_cap: usize = b.spans.iter().map(|s| s.pcm.capacity()).sum();
+    assert!(total_len <= MAX_EMBED_SAMPLES, "total_len={total_len}");
+    assert!(total_cap <= MAX_EMBED_SAMPLES, "total_cap={total_cap}");
+
+    let mut clip = Vec::new();
+    let used = b.build_clip(&mut clip);
+    assert_eq!(clip.len(), MAX_EMBED_SAMPLES);
+    assert_eq!(used, vec![(0, 5_990), (10_000, 10_010)]);
+    assert!(clip[..95_840].iter().all(|&v| v == 1.0));
+    assert!(clip[95_840..].iter().all(|&v| v == 2.0));
+
+    // A later longer span replacing slot 0 truncates and shrinks old slot 0 to 16 samples.
+    b.push(20_000, 25_999, &s3);
+    assert_eq!(b.spans.len(), 2);
+    assert_eq!(b.spans[0].pcm.len(), 95_984);
+    assert_eq!(b.spans[1].pcm.len(), 16);
+    assert_eq!(b.spans[1].pcm.capacity(), 16);
+    let total_len: usize = b.spans.iter().map(|s| s.pcm.len()).sum();
+    let total_cap: usize = b.spans.iter().map(|s| s.pcm.capacity()).sum();
+    assert_eq!(total_len, MAX_EMBED_SAMPLES);
+    assert!(total_cap <= MAX_EMBED_SAMPLES, "total_cap={total_cap}");
+
+    let used = b.build_clip(&mut clip);
+    assert_eq!(used, vec![(20_000, 25_999), (0, 1)]);
+    assert!(clip[..95_984].iter().all(|&v| v == 3.0));
+    assert!(clip[95_984..].iter().all(|&v| v == 1.0));
+
+    // Merging preserves `orig_len` so a capped 5.99 s trailing slot still beats a 3.125 s span.
+    let mut dst = SpeakerBucket::default();
+    let mid = vec![4.0f32; 50_000];
+    dst.push(30_000, 33_125, &mid);
+    let mut src = SpeakerBucket::default();
+    src.push(0, 5_990, &s1);
+    src.push(10_000, 15_990, &s2);
+    dst.merge_from(src);
+    let used = dst.build_clip(&mut clip);
+    assert_eq!(used, vec![(0, 5_990), (10_000, 10_010)]);
+    assert!(clip[95_840..].iter().all(|&v| v == 2.0));
+
+    // `extract_clip` moves `buf` out instead of cloning it when >= MIN_EMBED_SAMPLES.
+    let mut r = SpanReservoir::new();
+    r.push(0, 0, 5_990, &s1);
+    r.push(0, 10_000, 15_990, &s2);
+    let mut buf = Vec::new();
+    let extracted = r.extract_clip(0, &mut buf);
+    assert!(buf.is_empty());
+    assert_eq!(extracted.clean_ms, 6_000);
+    assert_eq!(extracted.pcm.as_ref().map(Vec::len), Some(MAX_EMBED_SAMPLES));
   }
 }

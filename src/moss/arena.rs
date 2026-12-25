@@ -6,6 +6,7 @@ use std::sync::Mutex;
 
 use super::config::Config;
 use super::encoder::{Adaptor, AudioEncoder, EncoderSite};
+use super::wave::PrefillSlot;
 use crate::gpu::{Buffer, Gpu, Groups};
 use crate::qwen3::lm::{Buffers as LmBuffers, Lm};
 use crate::transformer;
@@ -69,6 +70,20 @@ impl EncBuffers {
   }
 }
 
+/// Persisted wave decode I/O buffers and reusable host scratch vectors.
+pub(super) struct WaveBuffers {
+  pub(super) out_bufs: [Buffer; 2],
+  pub(super) pos_bufs: [Buffer; 2],
+  pub(super) read_fast: Buffer,
+  pub(super) lanes_cap: usize,
+  /// Reused prompt-ID staging buffer for initial wave prefills and lane refills.
+  pub(super) ids_bits: Vec<f32>,
+  /// Reused copy-range scratch for batched encoder-to-adaptor staging.
+  pub(super) copies: Vec<(usize, usize, usize)>,
+  /// Reused slot list for grouped prefill passes.
+  pub(super) prefill_slots: Vec<PrefillSlot>,
+}
+
 pub(super) struct Arena {
   pub(super) enc: EncBuffers,
   pub(super) adaptor_h: Buffer,
@@ -84,8 +99,8 @@ pub(super) struct Arena {
   pub(super) steps_groups: Groups,
   /// Persisted bind-group cache shared across `fresh`, `spec`, `refill`, and `mark` in waves.
   pub(super) wave_groups: Groups,
-  /// Persisted wave decode I/O buffers `(out_bufs, pos_bufs, read_fast, lanes_cap)`.
-  pub(super) wave_out: Option<([Buffer; 2], [Buffer; 2], Buffer, usize)>,
+  /// Persisted wave decode I/O buffers and reusable host staging scratch.
+  pub(super) wave_out: Option<WaveBuffers>,
   /// Extra residual buffers (alongside `lm.x`) so grouped waves prefill several lanes in one
   /// `Lm::record_prefill` layer sweep instead of one sweep per lane.
   pub(super) prefill_x: Vec<Buffer>,
