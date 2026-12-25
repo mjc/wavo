@@ -1879,9 +1879,9 @@ impl Diarizer {
 /// `[music, sfx, speech]` stems at its native sample rate (44.1 kHz).
 ///
 /// Load it once with [`Separator::load`] or [`Separator::load_with`], then call
-/// [`Separator::separate`] for each clip. Resampling to or from 16 kHz for [`Model::transcribe`]
-/// is left to the caller. It is `Send` and `Sync`: share it between threads, and concurrent calls
-/// take turns.
+/// [`Separator::separate`] or [`Separator::separate_speech`] for each clip. Resampling to or from
+/// 16 kHz for [`Model::transcribe`] is left to the caller. It is `Send` and `Sync`: share it
+/// between threads, and concurrent calls take turns.
 #[non_exhaustive]
 pub struct Separator(Box<dbs_tiger::DbsTiger>);
 
@@ -1951,6 +1951,28 @@ impl Separator {
   /// rectangular overlap-add.
   pub fn separate(&self, pcm_44k: &[f32]) -> [Vec<f32>; 3] {
     self.0.separate(pcm_44k)
+  }
+
+  /// Separates mono PCM samples at [`sample_rate`](Self::sample_rate) Hz in [-1, 1] and returns
+  /// only the `speech` stem (`separate(pcm_44k)[2]`), matching `pcm_44k.len()`. Empty input
+  /// returns an empty vector, and silence returns zeros.
+  ///
+  /// Audio longer than the model's chunk window (6 s by default) is processed with uniform
+  /// rectangular overlap-add. Unlike [`separate`](Self::separate), this allocates only one stem
+  /// buffer and runs only one inverse STFT per chunk. On CPU execution this is infallible; on GPU
+  /// execution it panics if the GPU separator fails.
+  ///
+  /// # Examples
+  ///
+  /// ```no_run
+  /// let sep = wavo::Separator::load("dbs-tiger-dnr-F16.gguf")?;
+  /// let pcm = vec![0.0f32; sep.sample_rate()]; // 1 s at 44.1 kHz mono
+  /// let speech = sep.separate_speech(&pcm);
+  /// assert_eq!(speech.len(), pcm.len());
+  /// # Ok::<(), wavo::Error>(())
+  /// ```
+  pub fn separate_speech(&self, pcm_44k: &[f32]) -> Vec<f32> {
+    self.0.separate_speech(pcm_44k)
   }
 
   /// The GPU or the CPU the separator runs on, as [`Model::device`] reports it.

@@ -14,6 +14,8 @@
 
 use crate::cpu::gemm::{Linear, NR, panels, product, product_bias};
 use crate::cpu::{ops, par_each};
+use crate::error::{Result, bail};
+use crate::gguf::{Tensor, Type};
 use crate::gpu::Epilogue;
 
 /// Dispatches a safe SIMD-friendly function to runtime-detected AVX-512F+FMA, AVX2+FMA, or
@@ -85,6 +87,74 @@ pub(super) struct PackedLinear {
   pub bias: Vec<f32>,
 }
 
+/// Writes one logical output row `row_idx` of length `k` into packed panels
+/// `[n.div_ceil(NR)][k][NR]`.
+#[inline]
+fn write_panel_row(panels: &mut [f32], k: usize, row_idx: usize, row: &[f32]) {
+  let base = (row_idx / NR) * k * NR + (row_idx % NR);
+  for (kk, &v) in row.iter().enumerate() {
+    panels[base + kk * NR] = v;
+  }
+}
+
+/// Streams one 2D GGUF weight tensor (`dims == [k, n]`) directly into `panels` starting at output
+/// row `row_off`, using at most an `NR`-row read chunk (no full dense `n * k` `Vec<f32>`).
+fn pack_tensor_into_panels(
+  t: Tensor<'_>,
+  k: usize,
+  row_off: usize,
+  panels: &mut [f32],
+  row_scratch: &mut Vec<f32>,
+) -> Result<()> {
+  let n = t.dims[1];
+  if k == 0 || n == 0 || !t.has_data() {
+    return Ok(());
+  }
+  match t.ty {
+    Type::F16 => {
+      let row_bytes = k * 2;
+      let mut r = 0usize;
+      t.read(row_bytes.saturating_mul(NR).max(1), |_, piece| {
+        for r_bytes in piece.chunks_exact(row_bytes) {
+          let row_idx = row_off + r;
+          let base = (row_idx / NR) * k * NR + (row_idx % NR);
+          for (kk, b) in r_bytes.as_chunks::<2>().0.iter().enumerate() {
+            panels[base + kk * NR] = half::f16::from_le_bytes(*b).to_f32();
+          }
+          r += 1;
+        }
+      })?;
+      debug_assert_eq!(r, n);
+      Ok(())
+    }
+    Type::F32 => {
+      let row_bytes = k * 4;
+      let mut r = 0usize;
+      t.read(row_bytes.saturating_mul(NR).max(1), |_, piece| {
+        for r_bytes in piece.chunks_exact(row_bytes) {
+          let row_idx = row_off + r;
+          let base = (row_idx / NR) * k * NR + (row_idx % NR);
+          for (kk, b) in r_bytes.as_chunks::<4>().0.iter().enumerate() {
+            panels[base + kk * NR] = f32::from_le_bytes(*b);
+          }
+          r += 1;
+        }
+      })?;
+      debug_assert_eq!(r, n);
+      Ok(())
+    }
+    _ => {
+      let lin = Linear::new(&[t], Vec::new())?;
+      row_scratch.resize(k, 0.0);
+      for r in 0..n {
+        lin.row_into(r, &mut row_scratch[..k]);
+        write_panel_row(panels, k, row_off + r, &row_scratch[..k]);
+      }
+      Ok(())
+    }
+  }
+}
+
 impl PackedLinear {
   /// Packs row-major weights `[n, k]` and `bias` (`[n]`, or empty for zeros).
   pub fn from_row_major(w: &[f32], k: usize, n: usize, bias: Vec<f32>) -> Self {
@@ -95,35 +165,61 @@ impl PackedLinear {
     Self { n, k, panels, bias }
   }
 
-  /// Packs a [`Linear`] alongside its bias vector.
-  pub fn from_linear_with_bias(lin: Linear, bias: Vec<f32>) -> Self {
-    let k = lin.k;
-    let n = lin.n;
-    let mut w = vec![0.0f32; n * k];
-    for r in 0..n {
-      lin.row_into(r, &mut w[r * k..][..k]);
+  /// Packs a 2D GGUF weight tensor (`dims == [k, n]`) directly into row panels alongside `bias`
+  /// (`[n]`, or empty for zeros), without allocating a full dense `Vec<f32>` temporary.
+  pub fn from_tensor_with_bias(t: Tensor<'_>, bias: Vec<f32>) -> Result<Self> {
+    if t.dims.len() != 2 {
+      bail!("packed linear expects 2D weight tensor, got {:?}", t.dims);
     }
-    Self::from_row_major(&w, k, n, bias)
+    let k = t.dims[0];
+    let n = t.dims[1];
+    if !bias.is_empty() && bias.len() != n {
+      bail!("packed linear {k}->{n}: bias has {} values", bias.len());
+    }
+    let mut panels =
+      if k > 0 && n > 0 { vec![0.0f32; n.div_ceil(NR) * k * NR] } else { Vec::new() };
+    let mut row_scratch = Vec::new();
+    pack_tensor_into_panels(t, k, 0, &mut panels, &mut row_scratch)?;
+    let bias = if bias.is_empty() { vec![0.0; n] } else { bias };
+    Ok(Self { n, k, panels, bias })
   }
 
-  /// Concatenates multiple [`Linear`]s along the output dimension into one packed matrix.
-  pub fn concat(parts: &[(&Linear, &[f32])]) -> Self {
-    let k = parts[0].0.k;
-    let n: usize = parts.iter().map(|(l, _)| l.n).sum();
-    let mut w = vec![0.0f32; n * k];
-    let mut bias = vec![0.0f32; n];
-    let mut off = 0usize;
-    for &(lin, b) in parts {
-      debug_assert_eq!(lin.k, k);
-      for r in 0..lin.n {
-        lin.row_into(r, &mut w[(off + r) * k..][..k]);
-      }
-      if !b.is_empty() {
-        bias[off..off + lin.n].copy_from_slice(b);
-      }
-      off += lin.n;
+  /// Concatenates multiple 2D GGUF weight tensors along the output dimension directly into one
+  /// packed panel matrix without allocating a full dense `Vec<f32>` temporary.
+  pub fn concat_tensors<const M: usize>(parts: [(Tensor<'_>, Vec<f32>); M]) -> Result<Self> {
+    if M == 0 {
+      return Ok(Self { n: 0, k: 0, panels: Vec::new(), bias: Vec::new() });
     }
-    Self::from_row_major(&w, k, n, bias)
+    for (t, _) in &parts {
+      if t.dims.len() != 2 {
+        bail!("packed linear expects 2D weight tensor, got {:?}", t.dims);
+      }
+    }
+    let k = parts[0].0.dims[0];
+    let mut n = 0usize;
+    for (t, b) in &parts {
+      if t.dims[0] != k {
+        bail!("concat packed linear input dim mismatch: got {}, expected {k}", t.dims[0]);
+      }
+      if !b.is_empty() && b.len() != t.dims[1] {
+        bail!("concat packed linear {k}->{}: bias has {} values", t.dims[1], b.len());
+      }
+      n += t.dims[1];
+    }
+    let mut panels =
+      if k > 0 && n > 0 { vec![0.0f32; n.div_ceil(NR) * k * NR] } else { Vec::new() };
+    let mut bias = vec![0.0f32; n];
+    let mut row_scratch = Vec::new();
+    let mut off = 0usize;
+    for (t, b) in parts {
+      let rows = t.dims[1];
+      pack_tensor_into_panels(t, k, off, &mut panels, &mut row_scratch)?;
+      if !b.is_empty() {
+        bias[off..off + rows].copy_from_slice(&b);
+      }
+      off += rows;
+    }
+    Ok(Self { n, k, panels, bias })
   }
 
   #[inline]
