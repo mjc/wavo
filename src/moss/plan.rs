@@ -8,7 +8,7 @@ use std::sync::{MutexGuard, PoisonError};
 use super::arena::{Arena, Batched, EncBuffers, OnGpu, alloc_enc_arena};
 use super::config::{AHEAD, Config, MIN_GEN_RESERVE, Ms, Samples, language_name};
 use super::encoder::{
-  EncoderInput, EncoderSite, compute_mel, encode_chunks_and_adapt, is_silent, run_ane,
+  ChunkEncoder, EncoderInput, EncoderSite, compute_mel, encode_chunks_and_adapt, is_silent, run_ane,
 };
 use super::guard::{DecodeGuard, is_unstructured_artifact, parse_window_output};
 use super::{Moss, long, parse};
@@ -307,9 +307,7 @@ impl Moss {
   pub(super) fn decode_prepared(&self, prep: Prepared<'_>) -> Result<Decoded> {
     let mel = self.compute_window_mel(prep.pcm);
     self.decode_with_retry(prep, mel, |prep, mel, guard| match &self.backend {
-      Compute::Gpu(b) => {
-        self.on_gpu(&b.0, &b.1, mel, &prep.chunk_toks, &prep.plan, prep.budget, guard)
-      }
+      Compute::Gpu(b) => self.on_gpu(&b.0, &b.1, mel, prep, guard),
       Compute::Cpu(on) => on.run(&self.cfg, mel, &prep.chunk_toks, &prep.plan, prep.budget, guard),
     })
   }
@@ -326,16 +324,7 @@ impl Moss {
     self.decode_with_retry(prep, mel, |prep, mel, decode_guard| {
       let enc_input =
         EncoderInput::Gpu { encoder: batched.encoder, adaptor: batched.adaptor, mel_all: mel };
-      self.on_gpu_locked(
-        batched.gpu,
-        batched.lm,
-        &mut guard,
-        enc_input,
-        &prep.chunk_toks,
-        &prep.plan,
-        prep.budget,
-        decode_guard,
-      )
+      self.on_gpu_locked(batched.gpu, batched.lm, &mut guard, enc_input, prep, decode_guard)
     })
   }
 
@@ -397,29 +386,24 @@ impl Moss {
     est.clamp(512, max).min(self.max_ctx - prompt_len)
   }
 
-  #[allow(clippy::too_many_arguments)]
   fn on_gpu(
     &self,
     gpu: &Gpu,
     on: &OnGpu,
     mel_all: &[f32],
-    chunk_toks: &[usize],
-    plan: &Plan,
-    budget: usize,
+    prep: &Prepared<'_>,
     decode_guard: &mut DecodeGuard<'_>,
   ) -> Result<Vec<u32>> {
     match &on.encoder {
       EncoderSite::Ane(model) => {
-        let emb = run_ane(model, &self.cfg, mel_all, chunk_toks)?;
+        let emb = run_ane(model, &self.cfg, mel_all, &prep.chunk_toks)?;
         let mut guard = on.arena.lock().unwrap_or_else(PoisonError::into_inner);
         self.on_gpu_locked(
           gpu,
           &on.lm,
           &mut guard,
           EncoderInput::Ane { audio_emb: &emb },
-          chunk_toks,
-          plan,
-          budget,
+          prep,
           decode_guard,
         )
       }
@@ -430,27 +414,25 @@ impl Moss {
           &on.lm,
           &mut guard,
           EncoderInput::Gpu { encoder, adaptor, mel_all },
-          chunk_toks,
-          plan,
-          budget,
+          prep,
           decode_guard,
         )
       }
     }
   }
 
-  #[allow(clippy::too_many_arguments)]
   fn on_gpu_locked(
     &self,
     gpu: &Gpu,
     lm_model: &Lm,
     guard: &mut MutexGuard<'_, Option<Arena>>,
     enc_input: EncoderInput<'_>,
-    chunk_toks: &[usize],
-    plan: &Plan,
-    budget: usize,
+    prep: &Prepared<'_>,
     decode_guard: &mut DecodeGuard<'_>,
   ) -> Result<Vec<u32>> {
+    let chunk_toks = &prep.chunk_toks;
+    let plan = &prep.plan;
+    let budget = prep.budget;
     let chunks = chunk_toks.len();
     let total_audio: usize = chunk_toks.iter().sum();
     let prefill = plan.prompt_len - 1;
@@ -557,16 +539,8 @@ impl Moss {
       if let (EncoderInput::Gpu { encoder, adaptor, .. }, EncBuffers::Gpu(enc)) =
         (&enc_input, &a.enc)
       {
-        encode_chunks_and_adapt(
-          pass,
-          &self.cfg,
-          batch_max,
-          enc,
-          encoder,
-          adaptor,
-          chunk_toks,
-          &a.adaptor_h,
-        );
+        let stage = ChunkEncoder { cfg: &self.cfg, batch_max, enc, encoder, adaptor };
+        encode_chunks_and_adapt(pass, &stage, chunk_toks, &a.adaptor_h);
       }
       pass.copy_rows(&a.adaptor_h, &lm.x, &plan.audio_copies, h);
       for &(ids_off, row, len) in &plan.text_spans {

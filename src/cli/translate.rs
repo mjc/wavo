@@ -552,8 +552,7 @@ fn should_adopt_retry(
   should_adopt_retry_with(
     source,
     retry,
-    old_hard,
-    old_leak,
+    FailureCounts { hard: old_hard, leak: old_leak },
     source_lang,
     target_norm.as_ref(),
     glossary,
@@ -561,12 +560,16 @@ fn should_adopt_retry(
   )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Clone, Copy)]
+struct FailureCounts {
+  hard: usize,
+  leak: usize,
+}
+
 fn should_adopt_retry_with(
   source: &str,
   retry: &str,
-  old_hard: usize,
-  old_leak: usize,
+  old: FailureCounts,
   source_lang: Option<&str>,
   target_norm: &str,
   glossary: &[(String, String)],
@@ -580,7 +583,7 @@ fn should_adopt_retry_with(
   if new_hard == 0 && new_leak == 0 {
     return true;
   }
-  new_hard < old_hard || (new_hard == old_hard && new_leak < old_leak)
+  new_hard < old.hard || (new_hard == old.hard && new_leak < old.leak)
 }
 
 fn dedup_translate<F>(items: &[(&str, &TranslateOptions)], translate: &mut F) -> Result<Vec<String>>
@@ -667,8 +670,7 @@ where
     if should_adopt_retry_with(
       src,
       &retry_hyp,
-      old_hard,
-      old_leak,
+      FailureCounts { hard: old_hard, leak: old_leak },
       opts.source.as_deref(),
       target_norm.as_ref(),
       &opts.glossary,

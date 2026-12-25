@@ -14,7 +14,9 @@
 
 use std::collections::HashMap;
 
-use crate::{AcousticEvent, Token, Transcript, Turn, Utterance};
+#[cfg(test)]
+use crate::Turn;
+use crate::{AcousticEvent, Token, Transcript, Utterance};
 
 const MAX_TIMESTAMP_CHARS: usize = 32;
 const MAX_SPEAKER_CHARS: usize = 16;
@@ -122,7 +124,7 @@ impl<S> Segment<S> {
   }
 }
 
-/// Options controlling [`StreamParser`] and [`parse_with`].
+/// Options controlling [`StreamParser`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ParseOptions {
   /// Trim leading/trailing whitespace from spoken dialogue text.
@@ -217,17 +219,6 @@ impl StreamParser {
     self.end_ms = None;
     self.end_token.clear();
     self.speaker = None;
-  }
-
-  /// Resets the parser completely, including repetition-tracking state.
-  #[allow(dead_code)]
-  pub fn reset(&mut self) {
-    self.reset_segment();
-    self.last_sig = None;
-    self.last_end_ms = None;
-    self.repeat_run = 0;
-    self.rapid_run = false;
-    self.loop_detected = false;
   }
 
   /// Returns `true` if [`ParseOptions::max_repeats`] suppressed a repetition loop.
@@ -441,13 +432,13 @@ impl StreamParser {
 }
 
 /// Parses a complete MOSS transcript using [`ParseOptions::default`].
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn parse(text: &str) -> Vec<Segment> {
   parse_with(text, ParseOptions::default())
 }
 
 /// Parses a complete MOSS transcript using `opts`.
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn parse_with(text: &str, opts: ParseOptions) -> Vec<Segment> {
   let mut parser = StreamParser::new(opts);
   let mut out = parser.feed(text);
@@ -471,7 +462,7 @@ fn resolve_speaker<S: SpeakerNumber>(speaker: S, has_zero: bool, map: &mut HashM
 /// Segments with zero length (`start_ms == end_ms`) are skipped. When all speakers are 1-based
 /// (`S01`, `S02`, ...), `S01` maps to `0`, `S02` to `1`, and so on; if `S00` appears, speakers are
 /// assigned dense 0-based indices in order of first appearance so `S00` and `S01` do not collide.
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn to_turns(segments: &[Segment<LocalSpeaker>]) -> Vec<Turn> {
   let has_zero = segments.iter().any(|s| s.speaker.0 == 0);
   let mut map: HashMap<LocalSpeaker, u32> = HashMap::new();

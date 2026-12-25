@@ -181,19 +181,24 @@ pub(super) fn run_ane(
   Ok(out)
 }
 
+/// Shared encoder and adaptor state for encoding one window's mel chunks.
+pub(super) struct ChunkEncoder<'a> {
+  pub(super) cfg: &'a Config,
+  pub(super) batch_max: usize,
+  pub(super) enc: &'a EncArena,
+  pub(super) encoder: &'a AudioEncoder,
+  pub(super) adaptor: &'a Adaptor,
+}
+
 /// Encodes one window's mel chunks (batching up to 4 when the adapter supports batched attention)
 /// and runs the adaptor into `adaptor_h`.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn encode_chunks_and_adapt(
   pass: &mut Pass,
-  cfg: &Config,
-  batch_max: usize,
-  enc: &EncArena,
-  encoder: &AudioEncoder,
-  adaptor: &Adaptor,
+  stage: &ChunkEncoder<'_>,
   chunk_toks: &[usize],
   adaptor_h: &Buffer,
 ) {
+  let ChunkEncoder { cfg, batch_max, enc, encoder, adaptor } = *stage;
   let (mels, d, h) = (cfg.audio.mel_bins, cfg.audio.d_model, cfg.text.hidden);
   let (src, mel_frames, merge) =
     (cfg.audio.max_src_pos, cfg.frontend.nb_max_frames, cfg.adaptor.merge_size);
