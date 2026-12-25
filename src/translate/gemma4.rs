@@ -1737,8 +1737,8 @@ impl GpuModel {
 // Batched decode bookkeeping
 // ============================================================================
 
-use super::lanes::common_prefix_len;
-use crate::lanes::{LaneScheduler, accept_token, sort_lpt_by};
+use super::lanes::{accept_token_guarded, common_prefix_len};
+use crate::lanes::{LaneScheduler, sort_lpt_by};
 
 /// One prompt's decode lane: where it is in its own KV cache, how much it may still emit and
 /// what it has emitted. A stopped lane's slot is freed for the next prompt.
@@ -1770,14 +1770,17 @@ impl LaneRun {
   }
 
   /// Takes the token the model produced at this lane's position: stops on `is_stop` or at the
-  /// end of the columns without emitting it, and at `limit` after emitting. Returns whether the
-  /// lane keeps running.
+  /// end of the columns without emitting it, trims a trailing repeated n-gram loop (`4..=12`
+  /// tokens repeated 4 times), and stops at `limit` after emitting. Returns whether the lane
+  /// keeps running.
   fn advance(&mut self, next: u32, is_stop: &impl Fn(u32) -> bool, cols: usize) -> bool {
     if self.done {
       return false;
     }
-    // Keep the lane's KV row inside the columns, then apply the stop token and cap rules.
-    if self.pos + 1 >= cols || !accept_token(&mut self.out, next, self.limit, is_stop) {
+    // Keep the lane's KV row inside the columns, then apply the stop, cap and repeat-loop rules.
+    if self.pos + 1 >= cols
+      || !accept_token_guarded(&mut self.out, next, self.limit, is_stop, 4, 12, 4)
+    {
       self.done = true;
       return false;
     }
@@ -1893,6 +1896,70 @@ mod tests {
       o
     });
     assert_eq!(out, vec![vec![5], vec![5, 6, 7], vec![5]]);
+  }
+
+  #[test]
+  fn lane_advance_trims_and_stops_on_repeat_loop() {
+    let pattern = [10u32, 11, 12, 13];
+    let seq: Vec<u32> = pattern.into_iter().cycle().take(16).collect();
+    let mut run = LaneRun::new(0, &[7], 32, 64);
+    for &t in &seq[..15] {
+      assert!(run.advance(t, &|id| id == 99, 64));
+    }
+    assert_eq!(run.pos, 15);
+    assert_eq!(run.cur, 12);
+    assert!(!run.advance(seq[15], &|id| id == 99, 64));
+    assert!(run.done);
+    assert_eq!(run.out, pattern);
+    assert_eq!(run.pos, 15);
+    assert_eq!(run.cur, 12);
+
+    // Leading text stays while the repeated tail is trimmed, even at the exact cap.
+    let mut run = LaneRun::new(0, &[7], 18, 64);
+    run.out = vec![1, 2];
+    for &t in &seq[..15] {
+      assert!(run.advance(t, &|id| id == 99, 64));
+    }
+    assert!(!run.advance(seq[15], &|id| id == 99, 64));
+    assert!(run.done);
+    assert_eq!(run.out, vec![1, 2, 10, 11, 12, 13]);
+
+    // A stop token stops without appending or trimming.
+    let mut run = LaneRun::new(0, &[7], 32, 64);
+    run.out = seq[..15].to_vec();
+    assert!(!run.advance(99, &|id| id == 99, 64));
+    assert!(run.done);
+    assert_eq!(run.out, seq[..15]);
+  }
+
+  #[test]
+  fn lane_advance_preserves_normal_text_and_short_repeats() {
+    let mut run = LaneRun::new(0, &[7], 64, 128);
+    for t in 10u32..50 {
+      assert!(run.advance(t, &|id| id == 99, 128));
+    }
+    assert!(!run.done);
+    assert_eq!(run.out, (10u32..50).collect::<Vec<_>>());
+    assert_eq!(run.pos, 40);
+    assert_eq!(run.cur, 49);
+
+    // Three repeats of a 4-token span do not trigger the 4-repeat guard.
+    let mut run = LaneRun::new(0, &[7], 32, 64);
+    let three: Vec<u32> = [10u32, 11, 12, 13].into_iter().cycle().take(12).collect();
+    for &t in &three {
+      assert!(run.advance(t, &|id| id == 99, 64));
+    }
+    assert!(!run.done);
+    assert_eq!(run.out, three);
+
+    // A 3-token repeat stays below the minimum period of 4.
+    let mut run = LaneRun::new(0, &[7], 32, 64);
+    let short: Vec<u32> = [10u32, 11, 12].into_iter().cycle().take(12).collect();
+    for &t in &short {
+      assert!(run.advance(t, &|id| id == 99, 64));
+    }
+    assert!(!run.done);
+    assert_eq!(run.out, short);
   }
 
   #[test]
