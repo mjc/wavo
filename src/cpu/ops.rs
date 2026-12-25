@@ -7,13 +7,19 @@ use std::cell::RefCell;
 
 use half::f16;
 
-use super::gemm::{NR, Out, panels, panels_into, product};
+use super::gemm::{NR, Out, panels_into, product};
 use super::{dot, par_each, par_each_n, par_range};
 use crate::gpu::pos_rows;
+
+type RelKvScratch = (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>);
 
 thread_local! {
   static ATT_KV_SCRATCH: RefCell<(Vec<f32>, Vec<f32>)> = const { RefCell::new((Vec::new(), Vec::new())) };
   static ATT_WORK_SCRATCH: RefCell<(Vec<f32>, Vec<f32>, Vec<f32>)> = const { RefCell::new((Vec::new(), Vec::new(), Vec::new())) };
+  static REL_KV_SCRATCH: RefCell<RelKvScratch> =
+    const { RefCell::new((Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new())) };
+  static REL_WORK_SCRATCH: RefCell<(Vec<f32>, Vec<f32>, Vec<f32>)> =
+    const { RefCell::new((Vec::new(), Vec::new(), Vec::new())) };
 }
 
 /// Fused multiply-add when hardware FMA is available (`aarch64` or `+fma`), else `a * b + c`
@@ -994,8 +1000,10 @@ pub fn attention(
 /// Multi-head attention with Transformer-XL relative positions over `qkv` `[t][q | k | v]`, with
 /// `pos` the projected positions `[pos_rows(t)][ch]` (row r is position t + 15 − r) and `uv` the
 /// biases u and v `[heads][head_dim]`, into `o` `[t][ch]`: score (i, j) is
-/// `((q + u)_i·k_j + (q + v)_i·pos[j − i + t + 15]) / √head_dim`. One head per job; heads of a
-/// multiple of 16 dims.
+/// `((q + u)_i·k_j + (q + v)_i·pos[j − i + t + 15]) / √head_dim`. Packs K/V/position panels and
+/// biased queries per head into reusable thread-local scratch, then splits `(head, query_block)`
+/// across pooled threads so heterogeneous big.LITTLE cores stay balanced. Heads of a multiple of
+/// 16 dims.
 pub fn relative_attention(
   qkv: &[f32],
   pos: &[f32],
@@ -1006,51 +1014,229 @@ pub fn relative_attention(
 ) {
   let ch = o.len() / t;
   let (hd, tp) = (ch / heads, t.next_multiple_of(NR));
+  let pos_len = pos_rows(t);
+  let pos_panels = pos_len.div_ceil(NR);
   // A step's queries i..i + m read the position rows t + 16 − i − m..2t + 15 − i.
   let pw = (t + QUERIES + 2 * NR).next_multiple_of(NR);
   let scale = 1.0 / (hd as f32).sqrt();
-  let mut outs = vec![Vec::new(); heads];
-  par_each(
-    outs.iter_mut().enumerate(),
-    || (vec![0.0; QUERIES * tp], vec![0.0; QUERIES * pw]),
-    |(s, sp), (h, out)| {
-      let keys = panels(&qkv[ch + h * hd..], 3 * ch, t, hd, hd, false);
-      let values = panels(&qkv[2 * ch + h * hd..], 3 * ch, hd, tp, t, true);
-      let positions = panels(&pos[h * hd..], ch, pos_rows(t), hd, hd, false);
-      let q = |b: &[f32]| -> Vec<f32> {
-        let b = &b[h * hd..][..hd];
-        let rows = qkv.chunks_exact(3 * ch).map(|r| &r[h * hd..][..hd]);
-        rows.flat_map(|q| q.iter().zip(b).map(|(q, b)| q + b)).collect()
-      };
-      let (qu, qv) = (q(uv.0), q(uv.1));
-      *out = vec![0.0; t * hd];
-      for i in (0..t).step_by(QUERIES) {
-        let m = QUERIES.min(t - i);
-        product(&qu[i * hd..], hd, m, &keys, hd, s, tp);
-        let (p0, p1) = ((t + 16 - i - m) / NR, (2 * t + 15 - i).div_ceil(NR));
-        product(&qv[i * hd..], hd, m, &positions[p0 * NR * hd..p1 * NR * hd], hd, sp, pw);
-        for (a, (s, sp)) in s.chunks_exact_mut(tp).zip(sp.chunks_exact(pw)).take(m).enumerate() {
-          // Query i + a, key j: position row j − i − a + t + 15, from p0·NR on.
-          let sp = &sp[t + 15 - i - a - p0 * NR..][..t];
-          s.iter_mut().zip(sp).for_each(|(s, p)| *s += p);
-        }
+  let k_per = tp * hd;
+  let v_per = hd.div_ceil(NR) * NR * tp;
+  let p_per = pos_panels * NR * hd;
+  let q_per = t * hd;
 
-        softmax(s, m, t, scale);
-        product(s, tp, m, &values, tp, &mut out[i * hd..], hd);
-      }
-    },
-  );
-  gather(&outs, o, hd, hd);
+  REL_KV_SCRATCH.with(|cell| {
+    let mut kv = cell.borrow_mut();
+    let (keys_all, vals_all, pos_all, qu_all, qv_all) = &mut *kv;
+    if keys_all.len() < heads * k_per {
+      keys_all.resize(heads * k_per, 0.0);
+    }
+    if vals_all.len() < heads * v_per {
+      vals_all.resize(heads * v_per, 0.0);
+    }
+    if pos_all.len() < heads * p_per {
+      pos_all.resize(heads * p_per, 0.0);
+    }
+    if qu_all.len() < heads * q_per {
+      qu_all.resize(heads * q_per, 0.0);
+    }
+    if qv_all.len() < heads * q_per {
+      qv_all.resize(heads * q_per, 0.0);
+    }
+    let k_ptr = Out(keys_all.as_mut_ptr());
+    let v_ptr = Out(vals_all.as_mut_ptr());
+    let p_ptr = Out(pos_all.as_mut_ptr());
+    let qu_ptr = Out(qu_all.as_mut_ptr());
+    let qv_ptr = Out(qv_all.as_mut_ptr());
+    par_range(
+      heads,
+      || (),
+      |_, h| {
+        // SAFETY: each `h` owns disjoint slices of the per-head scratch buffers.
+        unsafe {
+          let kd = k_ptr.slice_mut(h * k_per, k_per);
+          let vd = v_ptr.slice_mut(h * v_per, v_per);
+          let pd = p_ptr.slice_mut(h * p_per, p_per);
+          panels_into(&qkv[ch + h * hd..], 3 * ch, t, hd, hd, false, kd);
+          panels_into(&qkv[2 * ch + h * hd..], 3 * ch, hd, tp, t, true, vd);
+          panels_into(&pos[h * hd..], ch, pos_len, hd, hd, false, pd);
+          let bu = &uv.0[h * hd..][..hd];
+          let bv = &uv.1[h * hd..][..hd];
+          let qu = qu_ptr.slice_mut(h * q_per, q_per);
+          let qv = qv_ptr.slice_mut(h * q_per, q_per);
+          for (ti, row) in qkv.chunks_exact(3 * ch).enumerate() {
+            let q = &row[h * hd..][..hd];
+            let qu_r = &mut qu[ti * hd..][..hd];
+            let qv_r = &mut qv[ti * hd..][..hd];
+            for c in 0..hd {
+              qu_r[c] = q[c] + bu[c];
+              qv_r[c] = q[c] + bv[c];
+            }
+          }
+        }
+      },
+    );
+
+    let keys_ref = &keys_all[..heads * k_per];
+    let vals_ref = &vals_all[..heads * v_per];
+    let pos_ref = &pos_all[..heads * p_per];
+    let qu_ref = &qu_all[..heads * q_per];
+    let qv_ref = &qv_all[..heads * q_per];
+    let q_blocks = t.div_ceil(QUERIES);
+    let o_ptr = Out(o.as_mut_ptr());
+    let s_need = QUERIES * tp;
+    let sp_need = QUERIES * pw;
+    let ob_need = QUERIES * hd;
+    par_range(
+      heads * q_blocks,
+      || (),
+      |_, job| {
+        REL_WORK_SCRATCH.with(|wcell| {
+          let mut w = wcell.borrow_mut();
+          let (s, sp, out_blk) = &mut *w;
+          if s.len() < s_need {
+            s.resize(s_need, 0.0);
+          }
+          if sp.len() < sp_need {
+            sp.resize(sp_need, 0.0);
+          }
+          if out_blk.len() < ob_need {
+            out_blk.resize(ob_need, 0.0);
+          }
+          let h = job / q_blocks;
+          let qb = job % q_blocks;
+          let i = qb * QUERIES;
+          let m = QUERIES.min(t - i);
+          let positions = &pos_ref[h * p_per..][..p_per];
+          product(
+            &qu_ref[h * q_per + i * hd..],
+            hd,
+            m,
+            &keys_ref[h * k_per..][..k_per],
+            hd,
+            &mut s[..m * tp],
+            tp,
+          );
+          let (p0, p1) = ((t + 16 - i - m) / NR, (2 * t + 15 - i).div_ceil(NR));
+          product(
+            &qv_ref[h * q_per + i * hd..],
+            hd,
+            m,
+            &positions[p0 * NR * hd..p1 * NR * hd],
+            hd,
+            &mut sp[..m * pw],
+            pw,
+          );
+          for (a, (s_row, sp_row)) in
+            s.chunks_exact_mut(tp).zip(sp.chunks_exact(pw)).take(m).enumerate()
+          {
+            // Query i + a, key j: position row j − i − a + t + 15, from p0·NR on.
+            let sp_row = &sp_row[t + 15 - i - a - p0 * NR..][..t];
+            s_row.iter_mut().zip(sp_row).for_each(|(s, p)| *s += p);
+          }
+          softmax(&mut s[..m * tp], m, t, scale);
+          product(
+            &s[..m * tp],
+            tp,
+            m,
+            &vals_ref[h * v_per..][..v_per],
+            tp,
+            &mut out_blk[..m * hd],
+            hd,
+          );
+          for a in 0..m {
+            // SAFETY: `(h, qb)` jobs write disjoint `[i + a][h * hd .. (h + 1) * hd]` slices of
+            // `o`.
+            let dst = unsafe { o_ptr.slice_mut((i + a) * ch + h * hd, hd) };
+            dst.copy_from_slice(&out_blk[a * hd..][..hd]);
+          }
+        });
+      },
+    );
+  });
 }
 
-/// Softmax of `row` × `scale` in place, with AVX2+FMA vectorization when available.
+/// Softmax of `row` × `scale` in place, with AVX2+FMA or NEON vectorization when available.
 pub fn softmax_row(row: &mut [f32], scale: f32) {
   #[cfg(target_arch = "x86_64")]
   if super::x86::avx2() {
     // SAFETY: the CPU has AVX2 and FMA.
     return unsafe { softmax_row_avx2(row, scale) };
   }
+  #[cfg(target_arch = "aarch64")]
+  return softmax_row_neon(row, scale);
+  #[allow(unreachable_code)]
   softmax_row_scalar(row, scale);
+}
+
+#[cfg(target_arch = "aarch64")]
+fn softmax_row_neon(row: &mut [f32], scale: f32) {
+  use std::arch::aarch64::*;
+
+  let n = row.len();
+  let n4 = n / 4 * 4;
+  // SAFETY: NEON is mandatory on aarch64; all vector loads/stores are below `n4 <= n`.
+  unsafe {
+    let p = row.as_mut_ptr();
+    let mut vmax = vdupq_n_f32(f32::NEG_INFINITY);
+    for i in (0..n4).step_by(4) {
+      vmax = vmaxq_f32(vmax, vld1q_f32(p.add(i)));
+    }
+    let mut max = vmaxvq_f32(vmax);
+    for &x in &row[n4..] {
+      max = max.max(x);
+    }
+    max *= scale;
+
+    let vscale = vdupq_n_f32(scale);
+    let vmax_s = vdupq_n_f32(max);
+    let lo_clamp = vdupq_n_f32(-87.0);
+    let hi_clamp = vdupq_n_f32(88.0);
+    let log2e = vdupq_n_f32(std::f32::consts::LOG2_E);
+    let magic = vdupq_n_f32(12582912.0);
+    let ln2_hi = vdupq_n_f32(-0.693_359_4);
+    let ln2_lo = vdupq_n_f32(2.121_944_4e-4);
+    let c5 = vdupq_n_f32(1.987_569_1e-4);
+    let c4 = vdupq_n_f32(1.398_199_9e-3);
+    let c3 = vdupq_n_f32(8.333_452e-3);
+    let c2 = vdupq_n_f32(4.166_579_6e-2);
+    let c1 = vdupq_n_f32(0.166_666_65);
+    let c0 = vdupq_n_f32(0.5);
+    let one = vdupq_n_f32(1.0);
+    let bias = vdupq_n_s32(0x4B40_0000 - 127);
+
+    let mut vsum = vdupq_n_f32(0.0);
+    for i in (0..n4).step_by(4) {
+      let x = vsubq_f32(vmulq_f32(vld1q_f32(p.add(i)), vscale), vmax_s);
+      let x = vminq_f32(vmaxq_f32(x, lo_clamp), hi_clamp);
+      let t = vfmaq_f32(magic, x, log2e);
+      let nf = vsubq_f32(t, magic);
+      let r = vfmaq_f32(vfmaq_f32(x, nf, ln2_hi), nf, ln2_lo);
+      let q = vfmaq_f32(c4, c5, r);
+      let q = vfmaq_f32(c3, q, r);
+      let q = vfmaq_f32(c2, q, r);
+      let q = vfmaq_f32(c1, q, r);
+      let q = vfmaq_f32(c0, q, r);
+      let r2 = vmulq_f32(r, r);
+      let poly = vfmaq_f32(vaddq_f32(r, one), q, r2);
+      let e = vreinterpretq_f32_s32(vshlq_n_s32::<23>(vsubq_s32(vreinterpretq_s32_f32(t), bias)));
+      let y = vmulq_f32(poly, e);
+      vst1q_f32(p.add(i), y);
+      vsum = vaddq_f32(vsum, y);
+    }
+    let mut total = vaddvq_f32(vsum);
+    for x in &mut row[n4..] {
+      *x = exp(*x * scale - max);
+      total += *x;
+    }
+    let inv = 1.0 / total;
+    let vinv = vdupq_n_f32(inv);
+    for i in (0..n4).step_by(4) {
+      vst1q_f32(p.add(i), vmulq_f32(vld1q_f32(p.add(i)), vinv));
+    }
+    for x in &mut row[n4..] {
+      *x *= inv;
+    }
+  }
 }
 
 #[inline(always)]
@@ -1148,17 +1334,6 @@ fn softmax(scores: &mut [f32], m: usize, t: usize, scale: f32) {
     let (row, pad) = row.split_at_mut(t);
     softmax_row(row, scale);
     pad.fill(0.0);
-  }
-}
-
-/// The heads' outputs `[t][hp]` (the first head_dim of each row) into the rows
-/// `[t][heads · head_dim]` of `o`.
-fn gather(outs: &[Vec<f32>], o: &mut [f32], hd: usize, hp: usize) {
-  let ch = outs.len() * hd;
-  for (h, out) in outs.iter().enumerate() {
-    for (o, out) in o.chunks_exact_mut(ch).zip(out.chunks_exact(hp)) {
-      o[h * hd..][..hd].copy_from_slice(&out[..hd]);
-    }
   }
 }
 
