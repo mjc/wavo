@@ -153,9 +153,13 @@ pub fn stretch(utterances: &mut [Utterance], audio_ms: u32) {
   utterances.iter_mut().zip(nexts).for_each(|(u, next)| u.end_ms = next.max(u.start_ms));
 }
 
-/// Speaker tag for `diarized_json`: `S1`, `S2`, … (1-based, consistent past 26 speakers).
+/// Speaker tag for `diarized_json`: `S1`, `S2`, … (1-based, consistent past 26 speakers), or
+/// `S?` when unattributed.
 fn speaker_tag(speaker: Option<u32>) -> String {
-  format!("S{}", speaker.unwrap_or(0) + 1)
+  match speaker {
+    Some(id) => format!("S{}", id + 1),
+    None => "S?".into(),
+  }
 }
 
 /// Inputs for OpenAI's `diarized_json` response format.
@@ -461,7 +465,7 @@ mod tests {
         profiles: None,
         matches: None,
       })
-      .contains("\"speaker\": \"S1\"")
+      .contains("\"speaker\": \"S?\"")
     );
     assert!(
       diarized_json(&Diarized {
@@ -562,6 +566,7 @@ mod tests {
     assert_eq!(speaker_tag(Some(0)), "S1");
     assert_eq!(speaker_tag(Some(25)), "S26");
     assert_eq!(speaker_tag(Some(26)), "S27");
+    assert_eq!(speaker_tag(None), "S?");
 
     // Whisper's: each to the next one's start, the last to the audio's end.
     let mut u = u;
