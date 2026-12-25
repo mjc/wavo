@@ -1571,23 +1571,21 @@ impl GpuModel {
     let key = |i: usize| {
       prompts[i].len() + max_new_per_prompt[i].min(cols.saturating_sub(prompts[i].len()))
     };
-    order.sort_by(|&a, &b| key(b).cmp(&key(a)).then(a.cmp(&b)));
-    let mut queue: std::collections::VecDeque<usize> = order.into_iter().collect();
+    sort_lpt_by(&mut order, key);
+    let mut sched = LaneScheduler::<LaneRun>::new(lanes, order);
 
     let mut batch_guard = self.batch_cache(gpu, lanes, rows, cols);
     let bc = batch_guard.as_mut().unwrap();
     let mut pre_groups = std::mem::take(&mut bc.pre_groups);
     let mut step_groups = std::mem::take(&mut bc.step_groups);
     let mut ple = std::mem::take(&mut bc.ple);
-    let mut slots: Vec<Option<LaneRun>> = vec![None; lanes];
 
     self.refill_slots(
       gpu,
       bc,
       &mut pre_groups,
       &mut ple,
-      &mut slots,
-      &mut queue,
+      &mut sched,
       prompts,
       max_new_per_prompt,
       cols,
@@ -1597,14 +1595,13 @@ impl GpuModel {
     let mut bits = vec![0f32; lanes];
     let mut positions = vec![0f32; lanes];
     loop {
-      if slots.iter().all(Option::is_none) {
+      if sched.active_mask().is_empty() {
         let filled = self.refill_slots(
           gpu,
           bc,
           &mut pre_groups,
           &mut ple,
-          &mut slots,
-          &mut queue,
+          &mut sched,
           prompts,
           max_new_per_prompt,
           cols,
@@ -1614,7 +1611,7 @@ impl GpuModel {
         }
       }
       ple.resize(lanes * total, 0.0);
-      for (lane, slot) in slots.iter().enumerate() {
+      for (lane, slot) in sched.slots().iter().enumerate() {
         let Some(run) = slot else {
           bits[lane] = 0.0;
           positions[lane] = 0.0;
@@ -1630,7 +1627,7 @@ impl GpuModel {
       let got = gpu.run(&mut step_groups, &bc.out_ids, &bc.read, lanes, |pass| {
         self.record_step_batch(pass, bc, lanes);
       })?;
-      for (lane, slot) in slots.iter_mut().enumerate() {
+      for (lane, slot) in sched.slots_mut().iter_mut().enumerate() {
         if let Some(run) = slot
           && !run.advance(got[lane].to_bits(), &is_stop, cols)
         {
@@ -1643,8 +1640,7 @@ impl GpuModel {
         bc,
         &mut pre_groups,
         &mut ple,
-        &mut slots,
-        &mut queue,
+        &mut sched,
         prompts,
         max_new_per_prompt,
         cols,
@@ -1656,7 +1652,7 @@ impl GpuModel {
     Ok(out)
   }
 
-  /// Fills empty `slots` from `queue` and prefills those prompts into their lanes' KV caches.
+  /// Fills empty `sched` slots and prefills those prompts into their lanes' KV caches.
   /// Prompts that share a prefix run it once into the first filled lane and copy its K/V rows to
   /// the others. Returns whether any slot was filled.
   #[allow(clippy::too_many_arguments)]
@@ -1666,18 +1662,16 @@ impl GpuModel {
     bc: &mut BatchCache,
     pre_groups: &mut Groups,
     scratch: &mut Vec<f32>,
-    slots: &mut [Option<LaneRun>],
-    queue: &mut std::collections::VecDeque<usize>,
+    sched: &mut LaneScheduler<LaneRun>,
     prompts: &[&[u32]],
     caps: &[usize],
     cols: usize,
   ) -> Result<bool> {
-    let filled = schedule_fill(slots, queue, prompts, caps, cols);
+    let filled = schedule_fill(sched, prompts, caps, cols);
     if filled.is_empty() {
       return Ok(false);
     }
-    let ps: Vec<&[u32]> =
-      filled.iter().map(|&l| prompts[slots[l].as_ref().unwrap().item]).collect();
+    let ps: Vec<&[u32]> = filled.iter().map(|&l| prompts[sched.get(l).unwrap().item]).collect();
     let prefix = common_prefix_len(&ps);
     let src = filled[0];
     if prefix > 0 {
@@ -1720,7 +1714,7 @@ impl GpuModel {
       }
     }
     for &lane in &filled {
-      let prompt = prompts[slots[lane].as_ref().unwrap().item];
+      let prompt = prompts[sched.get(lane).unwrap().item];
       let last = prompt.len() - 1;
       let rows = last - prefix;
       if rows == 0 {
@@ -1743,7 +1737,8 @@ impl GpuModel {
 // Batched decode bookkeeping
 // ============================================================================
 
-use super::lanes::{accept_token, common_prefix_len, refill_slots};
+use super::lanes::common_prefix_len;
+use crate::lanes::{LaneScheduler, accept_token, sort_lpt_by};
 
 /// One prompt's decode lane: where it is in its own KV cache, how much it may still emit and
 /// what it has emitted. A stopped lane's slot is freed for the next prompt.
@@ -1815,16 +1810,15 @@ fn copy_kv_prefix(
   }
 }
 
-/// Fills the empty `slots` from `queue`, skipping prompts with nothing to decode (empty, or no
-/// room left in the columns). Returns the lanes filled.
+/// Fills the empty `sched` slots, skipping prompts with nothing to decode (empty, or no room left
+/// in the columns). Returns the lanes filled.
 fn schedule_fill(
-  slots: &mut [Option<LaneRun>],
-  queue: &mut std::collections::VecDeque<usize>,
+  sched: &mut LaneScheduler<LaneRun>,
   prompts: &[&[u32]],
   caps: &[usize],
   cols: usize,
 ) -> Vec<usize> {
-  refill_slots(slots, queue, |_, item| {
+  sched.refill(|_, item| {
     let prompt = prompts[item];
     if prompt.is_empty() || caps[item].min(cols.saturating_sub(prompt.len())) == 0 {
       return None;
@@ -1935,36 +1929,31 @@ mod tests {
     let prompts: Vec<&[u32]> = prompts_v.iter().map(|p| p.as_slice()).collect();
     let caps = vec![4usize; prompts.len()];
     let cols = 64;
-    let mut order: Vec<usize> = (0..prompts.len()).collect();
-    order.sort_by(|&a, &b| prompts[b].len().cmp(&prompts[a].len()).then(a.cmp(&b)));
+    let order = crate::lanes::sort_lpt(prompts.len(), |i| prompts[i].len());
     assert_eq!(order, vec![1, 3, 2, 0, 4]);
-    let mut queue: std::collections::VecDeque<usize> = order.into_iter().collect();
+    let mut sched = LaneScheduler::<LaneRun>::new(2, order);
 
-    let mut slots = vec![None; 2];
-    let fill = |slots: &mut Vec<Option<LaneRun>>, queue: &mut std::collections::VecDeque<usize>| {
-      schedule_fill(slots, queue, &prompts, &caps, cols)
-    };
-    assert_eq!(fill(&mut slots, &mut queue), vec![0, 1]);
-    assert_eq!(slots[0].as_ref().unwrap().item, 1);
-    assert_eq!(slots[1].as_ref().unwrap().item, 3);
+    assert_eq!(schedule_fill(&mut sched, &prompts, &caps, cols), vec![0, 1]);
+    assert_eq!(sched.get(0).unwrap().item, 1);
+    assert_eq!(sched.get(1).unwrap().item, 3);
 
     // The shorter cue finishes: its slot takes the next prompt, the long cue keeps its lane.
-    slots[0] = None;
-    assert_eq!(fill(&mut slots, &mut queue), vec![0]);
-    assert_eq!(slots[0].as_ref().unwrap().item, 2);
-    assert_eq!(slots[1].as_ref().unwrap().item, 3);
+    sched.take(0);
+    assert_eq!(schedule_fill(&mut sched, &prompts, &caps, cols), vec![0]);
+    assert_eq!(sched.get(0).unwrap().item, 2);
+    assert_eq!(sched.get(1).unwrap().item, 3);
 
-    slots[0] = None;
-    assert_eq!(fill(&mut slots, &mut queue), vec![0]);
-    assert_eq!(slots[0].as_ref().unwrap().item, 0);
-    slots[0] = None;
-    assert_eq!(fill(&mut slots, &mut queue), vec![0]);
-    assert_eq!(slots[0].as_ref().unwrap().item, 4);
+    sched.take(0);
+    assert_eq!(schedule_fill(&mut sched, &prompts, &caps, cols), vec![0]);
+    assert_eq!(sched.get(0).unwrap().item, 0);
+    sched.take(0);
+    assert_eq!(schedule_fill(&mut sched, &prompts, &caps, cols), vec![0]);
+    assert_eq!(sched.get(0).unwrap().item, 4);
 
     // Nothing is left: an empty slot stays empty.
-    slots[0] = None;
-    assert!(fill(&mut slots, &mut queue).is_empty());
-    assert!(slots[0].is_none());
+    sched.take(0);
+    assert!(schedule_fill(&mut sched, &prompts, &caps, cols).is_empty());
+    assert!(sched.get(0).is_none());
   }
 
   #[test]

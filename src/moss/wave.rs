@@ -8,7 +8,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use super::Moss;
 use super::arena::{Arena, Batched, EncArena, EncBuffers, alloc_enc_arena, ensure_prefill_x};
-use super::config::{AHEAD, AHEAD_WIDE, Config, Ms, ahead_for, lane_mask, lane_set};
+use super::config::{AHEAD, AHEAD_WIDE, Config, Ms, ahead_for};
 use super::encoder::{Adaptor, AudioEncoder, encode_chunks_and_adapt};
 use super::guard::DecodeGuard;
 use super::plan::{Plan, Prepared, WindowOutput};
@@ -16,6 +16,7 @@ use super::probe::{ProbeJob, ProbeOutcome, WaveGuard};
 use crate::Transcript;
 use crate::error::Result;
 use crate::gpu::{Buffer, DeviceKind, Gpu, Groups, Pass};
+use crate::lanes::{LaneMask, batch_budget, sort_lpt};
 use crate::qwen3::lm::{Buffers as LmBuffers, Lm, PrefillLane};
 use crate::transformer::rope_table;
 
@@ -466,8 +467,7 @@ impl Moss {
     let gpu = batched.gpu;
     // Schedule longest prompts first (LPT) so long windows enter slots immediately and shorter
     // windows fill tails, while writing outputs back into `items[wi]` in chronological order.
-    let mut order: Vec<usize> = (0..group.len()).collect();
-    order.sort_by(|&a, &b| group[b].plan.prompt_len.cmp(&group[a].plan.prompt_len).then(a.cmp(&b)));
+    let order = sort_lpt(group.len(), |i| group[i].plan.prompt_len);
 
     let group_len = group.len();
     let group_cols: Vec<usize> = group.iter().map(|w| w.cols).collect();
@@ -695,12 +695,14 @@ impl Moss {
       // Records `n` batched steps over `active` lanes into `out`, at positions from `pos0`.
       let record_steps = |pass: &mut Pass,
                           active: &[usize],
-                          mask: u32,
+                          mask: LaneMask,
                           out: &Buffer,
                           pos: &Buffer,
                           pos0: usize,
                           n: usize| {
         let na = active.len();
+        let compact = LaneMask::first_n(na).physical_mask();
+        let phys = mask.physical_mask();
         for k in 0..n {
           batched.lm.record_batch_step_fast(pass, &a.lm, active, (out, k * na), pos, pos0 + k);
           pass.q35_argmax_b(
@@ -711,9 +713,9 @@ impl Moss {
             vocab,
             width,
             (k + 1) * na,
-            lane_mask(na),
+            compact,
           );
-          pass.q35_inc_pos(pos, lanes, mask);
+          pass.q35_inc_pos(pos, lanes, phys);
         }
       };
       let mut slot_item: Vec<Option<usize>> = init.iter().map(|&wi| Some(wi)).collect();
@@ -721,10 +723,10 @@ impl Moss {
       let mut cur_tok: Vec<u32> =
         init.iter().map(|&wi| *items[wi].plan.text_ids.last().unwrap()).collect();
       let mut cur_pos: Vec<usize> = init.iter().map(|&wi| items[wi].plan.prompt_len - 1).collect();
-      let mut active_mask: u32 = 0;
+      let mut active_mask = LaneMask::EMPTY;
       for (lane, &wi) in init.iter().enumerate() {
         if items[wi].budget > 0 {
-          active_mask |= 1u32 << lane;
+          active_mask.set(lane);
         } else {
           if self.collapse(&mut items[wi]) && wi >= group_len {
             free_probes.push(wi);
@@ -747,20 +749,15 @@ impl Moss {
 
       let discrete = gpu.info().kind == DeviceKind::DiscreteGpu;
       let batch_len =
-        |items: &[WaveItem<'_>], slots: &[Option<usize>], mask: u32, after: usize| -> usize {
-          if mask == 0 {
+        |items: &[WaveItem<'_>], slots: &[Option<usize>], mask: LaneMask, after: usize| -> usize {
+          if mask.is_empty() {
             return 0;
           }
           // Non-discrete / integrated GPUs (and DX12 TDR watchdogs) stay at `AHEAD`.
           let ahead = if discrete { ahead_for(mask) } else { AHEAD };
-          ahead.min(
-            slots
-              .iter()
-              .enumerate()
-              .filter_map(|(l, &opt)| lane_set(mask, l).then_some(opt?))
-              .map(|wi| items[wi].remaining_budget(after))
-              .min()
-              .unwrap_or(0),
+          batch_budget(
+            ahead,
+            mask.iter().filter_map(|l| slots[l]).map(|wi| items[wi].remaining_budget(after)),
           )
         };
 
@@ -768,13 +765,13 @@ impl Moss {
         rec: crate::gpu::Recorded,
         n: usize,
         max_pos: usize,
-        active_mask: u32,
+        active_mask: LaneMask,
         active_lanes: Vec<usize>,
         ping: usize,
       }
       let mut pending: Option<Pending> = None;
 
-      while active_mask != 0 {
+      while !active_mask.is_empty() {
         let (rec, cur_n, rec_mask, rec_lanes, cur_ping) = if let Some(p) = pending.take() {
           (p.rec, p.n, p.active_mask, p.active_lanes, p.ping)
         } else {
@@ -786,7 +783,7 @@ impl Moss {
           let mut max_pos = 0usize;
           for lane in 0..lanes {
             pos_bits[lane] = f32::from_bits(cur_pos[lane] as u32);
-            if lane_set(active_mask, lane) {
+            if active_mask.contains(lane) {
               tok_bits[active_lanes.len()] = f32::from_bits(cur_tok[lane]);
               active_lanes.push(lane);
               max_pos = max_pos.max(cur_pos[lane]);
@@ -820,7 +817,7 @@ impl Moss {
           }
           let mut next_max_pos = 0usize;
           for lane in 0..lanes {
-            if lane_set(rec_mask, lane) {
+            if rec_mask.contains(lane) {
               let pos_after = cur_pos[lane] + cur_n;
               next_max_pos = next_max_pos.max(pos_after);
               pos_bits[lane] = f32::from_bits(pos_after as u32);
@@ -891,7 +888,7 @@ impl Moss {
             if self.collapse(item) && wi >= group_len {
               free_probes.push(wi);
             }
-            active_mask &= !(1u32 << lane);
+            active_mask.clear(lane);
             slot_item[lane] = None;
             stopped = true;
           }
@@ -960,7 +957,7 @@ impl Moss {
             slot_item[lane] = Some(wi);
             cur_tok[lane] = *w.plan.text_ids.last().unwrap();
             cur_pos[lane] = w.plan.prompt_len - 1;
-            active_mask |= 1u32 << lane;
+            active_mask.set(lane);
             refilled = true;
           } else if to_refill.len() > 1 {
             // Write each refilled lane's prompt IDs into `a.ids` at `lane * cap` (idle during
@@ -1033,7 +1030,7 @@ impl Moss {
               slot_item[lane] = Some(wi);
               cur_tok[lane] = *items[wi].plan.text_ids.last().unwrap();
               cur_pos[lane] = items[wi].plan.prompt_len - 1;
-              active_mask |= 1u32 << lane;
+              active_mask.set(lane);
             }
             refilled = true;
           }
@@ -1043,7 +1040,7 @@ impl Moss {
         if let Some(nr) = next {
           let mut max_pos2 = 0usize;
           for (lane, &pos) in cur_pos.iter().enumerate().take(lanes) {
-            if lane_set(active_mask, lane) {
+            if active_mask.contains(lane) {
               max_pos2 = max_pos2.max(pos);
             }
           }

@@ -2009,8 +2009,8 @@ fn pipeline_with_layout(
 }
 
 mod pass;
+pub(crate) use pass::KvCacheRef;
 pub use pass::Pass;
-pub(crate) use pass::{KvCacheRef, pack_lane_mask};
 
 #[cfg(test)]
 mod arena_slot_tests {

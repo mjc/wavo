@@ -22,6 +22,7 @@ use crate::ane::{Backend as DeviceBackend, ComputeTarget, Target};
 use crate::error::{Result, bail};
 use crate::gguf::Gguf;
 use crate::gpu::{Buffer, Gpu, Groups, Pass};
+use crate::lanes::{ActiveLane, LaneMask, LaneScheduler};
 use crate::qwen3::cpu::Lm as CpuLm;
 use crate::qwen3::lm::{Buffers as GpuBuffers, Config as LmConfig, Lm as GpuLm};
 use crate::transformer::rope_table;
@@ -1580,8 +1581,6 @@ impl Engine {
     let cols = self.geom.max_pos.min(MAX_CTX);
     let items = self.encode_batch_prompts(prompts, cols)?;
     let lanes = dense_batch_lanes(&self.geom, items.len());
-    let keys: Vec<usize> = items.iter().map(|(ids, _)| ids.len()).collect();
-    let order: Vec<usize> = lanes::plan_lpt(&keys, lanes).into_iter().flatten().collect();
     let max_prompt_all = items.iter().map(|(ids, _)| ids.len()).max().unwrap_or(1);
     let max_need = items
       .iter()
@@ -1594,8 +1593,7 @@ impl Engine {
     let vocab = self.geom.vocab_size;
 
     let mut out: Vec<Vec<u32>> = vec![Vec::new(); items.len()];
-    let mut slots: Vec<Option<lanes::ActiveLane>> = vec![None; lanes];
-    let mut next_order = 0usize;
+    let mut sched = LaneScheduler::<ActiveLane>::from_lpt(lanes, items.len(), |i| items[i].0.len());
 
     let prefill_id_buf = gpu.buffer(max_prompt_all.max(1));
     let prefill_read = gpu.readback(1);
@@ -1618,23 +1616,22 @@ impl Engine {
       Ok(())
     };
 
-    for (lane, slot) in slots.iter_mut().enumerate() {
-      while next_order < order.len() {
-        let oi = order[next_order];
-        next_order += 1;
+    let mut refill_dense = |sched: &mut LaneScheduler<ActiveLane>| -> Result<bool> {
+      let filled = sched.try_refill(|lane, oi| -> Result<Option<ActiveLane>> {
         let ids = &items[oi].0;
         let Some(&last_tok) = ids.last() else {
-          continue;
+          return Ok(None);
         };
         let limit = items[oi].1.min(buf_cols.saturating_sub(ids.len()));
         if limit == 0 {
-          continue;
+          return Ok(None);
         }
         prefill_one(lane, ids)?;
-        *slot = Some(lanes::ActiveLane { item: oi, cur_tok: last_tok, pos: ids.len() - 1, limit });
-        break;
-      }
-    }
+        Ok(Some(ActiveLane { item: oi, cur_tok: last_tok, pos: ids.len() - 1, limit }))
+      })?;
+      Ok(!filled.is_empty())
+    };
+    refill_dense(&mut sched)?;
 
     const AHEAD: usize = 4;
     let out_bufs = [gpu.buffer((AHEAD + 1) * lanes), gpu.buffer((AHEAD + 1) * lanes)];
@@ -1646,36 +1643,27 @@ impl Engine {
     let mut pos_bits = vec![0.0f32; lanes];
     let mut ping = 0usize;
 
-    let batch_len =
-      |slots: &[Option<lanes::ActiveLane>], out: &[Vec<u32>], after: usize| -> usize {
-        slots
-          .iter()
-          .filter_map(|&s| s)
-          .map(|st| st.limit.saturating_sub(out[st.item].len() + after))
-          .min()
-          .map_or(0, |m| AHEAD.min(m))
-      };
-
     struct Pending {
       rec: crate::gpu::Recorded,
       n: usize,
       max_pos: usize,
-      map: lanes::LaneMap,
+      map: LaneMask,
       ping: usize,
     }
     let mut pending: Option<Pending> = None;
 
-    while let Some(cur_map) = lanes::LaneMap::from_slots(&slots).filter(|m| !m.is_empty()) {
+    loop {
+      let cur_map = sched.active_mask();
+      if cur_map.is_empty() {
+        break;
+      }
       let taken = pending.take();
       // The pending call, or the fresh one, owns the lanes its steps run on.
       let rec_map = taken.as_ref().map_or(cur_map, |p| p.map);
-      let na = rec_map.len();
       let compact_mask = rec_map.compact_mask();
       let rec_mask = rec_map.physical_mask();
       let mut active_lanes = [0usize; 8];
-      for (ci, &lane) in rec_map.as_slice().iter().enumerate() {
-        active_lanes[ci] = lane as usize;
-      }
+      let na = rec_map.write_lanes(&mut active_lanes);
       // One batched decode step per lane: the step, its argmax into the next column, and the
       // position bump. Both the fresh and the speculative call record their steps through this.
       let record_steps = |pass: &mut Pass, n: usize, out: &Buffer, pos: &Buffer, first: usize| {
@@ -1705,12 +1693,12 @@ impl Engine {
       let (rec, cur_n, cur_ping) = if let Some(p) = taken {
         (p.rec, p.n, p.ping)
       } else {
-        let n = batch_len(&slots, &out, 0);
+        let n = sched.budget(&out, None, 0, AHEAD);
         if n == 0 {
           break;
         }
         let mut max_pos = 0usize;
-        for (lane, &slot) in slots.iter().enumerate() {
+        for (lane, &slot) in sched.slots().iter().enumerate() {
           match slot {
             Some(st) => {
               pos_bits[lane] = f32::from_bits(st.pos as u32);
@@ -1719,11 +1707,11 @@ impl Engine {
             None => pos_bits[lane] = 0.0,
           }
         }
-        for (ci, &lane) in cur_map.as_slice().iter().enumerate() {
-          if let Some(st) = slots[lane as usize] {
+        cur_map.for_each_lane(|ci, lane| {
+          if let Some(st) = sched.get(lane) {
             tok_bits[ci] = f32::from_bits(st.cur_tok);
           }
-        }
+        });
         gpu.write(&out_bufs[ping], &tok_bits[..na]);
         gpu.write(&pos_bufs[ping], &pos_bits);
         let rec =
@@ -1735,12 +1723,12 @@ impl Engine {
 
       let mut next: Option<Pending> = None;
       let got = gpu.finish(rec, || {
-        let next_n = batch_len(&slots, &out, cur_n);
+        let next_n = sched.budget(&out, None, cur_n, AHEAD);
         if next_n == 0 {
           return;
         }
         let mut next_max_pos = 0usize;
-        for (lane, &slot) in slots.iter().enumerate() {
+        for (lane, &slot) in sched.slots().iter().enumerate() {
           match slot {
             Some(st) => {
               let pos_after = st.pos + cur_n;
@@ -1775,24 +1763,20 @@ impl Engine {
       })?;
 
       let mut stopped = false;
-      for (ci, &lane) in rec_map.as_slice().iter().enumerate() {
-        let lane = lane as usize;
-        let Some(mut st) = slots[lane].take() else { continue };
+      rec_map.for_each_lane(|ci, lane| {
+        let Some(mut st) = sched.take(lane) else { return };
         let mut keep_lane = true;
         for s in 0..cur_n {
           let token = got[(s + 1) * na + ci].to_bits();
-          let prev_len = out[st.item].len();
-          let keep =
-            lanes::accept_token(&mut out[st.item], token, st.limit, |id| self.family.is_stop(id));
-          if out[st.item].len() > prev_len
-            && let Some(trim_to) = lanes::repeat_loop_trim(&out[st.item], 4, 12, 4)
-          {
-            out[st.item].truncate(trim_to);
-            stopped = true;
-            keep_lane = false;
-            break;
-          }
-          if !keep {
+          if !lanes::accept_token_guarded(
+            &mut out[st.item],
+            token,
+            st.limit,
+            |id| self.family.is_stop(id),
+            4,
+            12,
+            4,
+          ) {
             stopped = true;
             keep_lane = false;
             break;
@@ -1801,41 +1785,19 @@ impl Engine {
           st.pos += 1;
         }
         if keep_lane {
-          slots[lane] = Some(st);
+          sched.set(lane, st);
         }
-      }
+      });
 
       // Refill free slots (LPT queue).
-      let mut refilled = false;
-      for (lane, slot) in slots.iter_mut().enumerate() {
-        if slot.is_some() {
-          continue;
-        }
-        while next_order < order.len() {
-          let oi = order[next_order];
-          next_order += 1;
-          let ids = &items[oi].0;
-          let Some(&last_tok) = ids.last() else {
-            continue;
-          };
-          let limit = items[oi].1.min(buf_cols.saturating_sub(ids.len()));
-          if limit == 0 {
-            continue;
-          }
-          prefill_one(lane, ids)?;
-          *slot =
-            Some(lanes::ActiveLane { item: oi, cur_tok: last_tok, pos: ids.len() - 1, limit });
-          refilled = true;
-          break;
-        }
-      }
+      let refilled = refill_dense(&mut sched)?;
 
-      let now = batch_len(&slots, &out, 0);
+      let now = sched.budget(&out, None, 0, AHEAD);
       if let Some(nr) = next {
-        let max_pos2 = slots.iter().filter_map(|&s| s).map(|st| st.pos).max().unwrap_or(0);
+        let max_pos2 = sched.slots().iter().filter_map(|&s| s).map(|st| st.pos).max().unwrap_or(0);
         if !stopped
           && !refilled
-          && lanes::active_mask(&slots) == nr.map.physical_mask()
+          && sched.active_mask() == nr.map
           && now == nr.n
           && max_pos2 == nr.max_pos
         {
