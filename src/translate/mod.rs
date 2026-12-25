@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use crate::Device;
-use crate::ane::{Backend as DeviceBackend, Target};
+use crate::ane::{Backend as DeviceBackend, ComputeTarget, Target};
 use crate::error::{Result, bail};
 use crate::gguf::Gguf;
 use crate::gpu::{Buffer, Gpu, Groups, Pass};
@@ -145,16 +145,8 @@ impl Translator {
   /// ```
   pub fn load_with(path: impl AsRef<Path>, backend: crate::Backend) -> Result<Self> {
     let g = Gguf::open(path.as_ref())?;
-    let target = match backend {
-      crate::Backend::Auto if !crate::hardware_gpu() => Target::Cpu,
-      crate::Backend::Auto | crate::Backend::Gpu => Target::Gpu(None),
-      crate::Backend::GpuAt(i) => Target::Gpu(Some(i)),
-      crate::Backend::Cpu => Target::Cpu,
-      crate::Backend::NeuralEngine => {
-        bail!("translation models run on the GPU or the CPU, not the Neural Engine")
-      }
-    };
-    Ok(Self(Engine::load(&g, target)?))
+    let target = ComputeTarget::resolve(backend, "translation models run")?;
+    Ok(Self(Engine::load(&g, target.into())?))
   }
 
   /// The GPU or CPU device the model runs on.

@@ -7,7 +7,7 @@ use std::fmt;
 use std::ops::Range;
 use std::path::Path;
 
-use crate::ane::Target;
+use crate::ane::ComputeTarget;
 use crate::error::{Result, bail};
 use crate::{Backend, Device, gguf, gigaam};
 
@@ -79,16 +79,8 @@ impl Vad {
       bail!("not a voice activity detector: Model::load takes speech-to-text models");
     }
 
-    let target = match backend {
-      Backend::Auto if !crate::hardware_gpu() => Target::Cpu,
-      Backend::Auto | Backend::Gpu => Target::Gpu(None),
-      Backend::GpuAt(i) => Target::Gpu(Some(i)),
-      Backend::Cpu => Target::Cpu,
-      Backend::NeuralEngine => {
-        bail!("the voice activity detector runs on the GPU or the CPU, not the Neural Engine")
-      }
-    };
-    Ok(Self(Box::new(gigaam::vad::Vad::load(&g, target)?)))
+    let target = ComputeTarget::resolve(backend, "the voice activity detector runs")?;
+    Ok(Self(Box::new(gigaam::vad::Vad::load(&g, target.into())?)))
   }
 
   /// The speech in 16 kHz mono PCM samples in [-1, 1], of any length, as sample ranges in order,
