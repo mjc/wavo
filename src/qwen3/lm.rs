@@ -19,6 +19,14 @@ use crate::transformer::parallel;
 const PART: usize = 1 << 24;
 
 #[derive(Clone, Copy)]
+struct LayerCtx<'a> {
+  cache: &'a Buffer,
+  scales: Option<&'a Buffer>,
+  group: usize,
+  dims: [usize; 4],
+}
+
+#[derive(Clone, Copy)]
 pub struct Config {
   pub d: usize,
   pub heads: usize,
@@ -403,7 +411,8 @@ impl Lm {
         let l = &self.layers[i];
         let cache = &b.cache[i];
         let scales = b.q8_scales.as_ref().map(|s| &s[i]);
-        self.record_layer_at(p, b, lane, l, cache, scales, group, dims);
+        let ctx = LayerCtx { cache, scales, group, dims };
+        self.record_layer_at(p, b, lane, l, ctx);
         lane.x
       });
       return;
@@ -433,7 +442,8 @@ impl Lm {
         let l = &self.layers[i];
         let cache = &b.cache[i];
         let scales = b.q8_scales.as_ref().map(|s| &s[i]);
-        self.record_layer_stacked(p, b, chunk, total, l, cache, scales, group, dims);
+        let ctx = LayerCtx { cache, scales, group, dims };
+        self.record_layer_stacked(p, b, chunk, total, l, ctx);
         &b.y
       });
       let mut base = 0;
@@ -447,37 +457,20 @@ impl Lm {
 
   /// One layer of [`record_prefill`](Self::record_prefill) for one lane, over `lane.x` instead
   /// of `b.x`; `dims` is `[d, q, kv, qkv]`.
-  #[allow(clippy::too_many_arguments)]
   fn record_layer_at(
     &self,
     p: &mut Pass,
     b: &Buffers,
     lane: PrefillLane<'_>,
     l: &Layer,
-    cache: &Buffer,
-    scales: Option<&Buffer>,
-    group: usize,
-    dims: [usize; 4],
+    ctx: LayerCtx<'_>,
   ) {
     let c = &self.cfg;
     let (rows, pos, x) = (lane.rows, lane.pos, lane.x);
-    let [d, _, _, stride] = dims;
+    let [d, _, _, stride] = ctx.dims;
     p.rms_norm(x, &l.norm_attn, &b.y, None, rows, d, c.eps);
     p.gemm_stacked(&b.y, &l.qkv, &b.qkv, stride, &b.qkv_scratch, rows, Epilogue::Bias);
-    self.record_attention_at(
-      p,
-      b,
-      &b.qkv,
-      &b.att,
-      rows,
-      pos,
-      lane.lane,
-      l.heads.as_ref(),
-      cache,
-      scales,
-      group,
-      dims,
-    );
+    self.record_attention_at(p, b, (&b.qkv, &b.att), (rows, pos, lane.lane), l.heads.as_ref(), ctx);
     p.gemm(&b.att, &l.out, x, rows, Epilogue::Residual(1.0));
     p.rms_norm(x, &l.norm_ffn, &b.y, None, rows, d, c.eps);
     p.gemm(&b.y, &l.up, &b.h, rows, Epilogue::Bias);
@@ -489,7 +482,6 @@ impl Lm {
   /// `0..total` of `b.y` (the residual stream): the projections and norms run once over all rows,
   /// while each lane's head norm, KV pack, attention and Q8 pack keep their own geometry in
   /// `b.stack_qkv` / `b.stack_att`, then their attention is copied back into the stacked `b.att`.
-  #[allow(clippy::too_many_arguments)]
   fn record_layer_stacked(
     &self,
     p: &mut Pass,
@@ -497,13 +489,10 @@ impl Lm {
     lanes: &[PrefillLane<'_>],
     total: usize,
     l: &Layer,
-    cache: &Buffer,
-    scales: Option<&Buffer>,
-    group: usize,
-    dims: [usize; 4],
+    ctx: LayerCtx<'_>,
   ) {
     let c = &self.cfg;
-    let [d, q, _, stride] = dims;
+    let [d, q, _, stride] = ctx.dims;
     p.rms_norm(&b.y, &l.norm_attn, &b.x, None, total, d, c.eps);
     p.gemm_stacked(&b.x, &l.qkv, &b.qkv, stride, &b.qkv_scratch, total, Epilogue::Bias);
     let mut base = 0;
@@ -513,16 +502,10 @@ impl Lm {
       self.record_attention_at(
         p,
         b,
-        &b.stack_qkv,
-        &b.stack_att,
-        rows,
-        lane.pos,
-        lane.lane,
+        (&b.stack_qkv, &b.stack_att),
+        (rows, lane.pos, lane.lane),
         l.heads.as_ref(),
-        cache,
-        scales,
-        group,
-        dims,
+        ctx,
       );
       p.copy_rows(&b.stack_att, &b.att, &[(0, base, rows)], q);
       base += rows;
@@ -536,22 +519,16 @@ impl Lm {
 
   /// One lane's head norm, KV pack, attention and Q8 pack over rows `0..rows` of `qkv`, their
   /// attention into rows `0..rows` of `att`, at `pos` in lane `lane`'s cache.
-  #[allow(clippy::too_many_arguments)]
   fn record_attention_at(
     &self,
     p: &mut Pass,
     b: &Buffers,
-    qkv: &Buffer,
-    att: &Buffer,
-    rows: usize,
-    pos: usize,
-    lane: usize,
+    (qkv, att): (&Buffer, &Buffer),
+    (rows, pos, lane): (usize, usize, usize),
     heads: Option<&Buffer>,
-    cache: &Buffer,
-    scales: Option<&Buffer>,
-    group: usize,
-    [_, q, kv, stride]: [usize; 4],
+    ctx: LayerCtx<'_>,
   ) {
+    let LayerCtx { cache, scales, group, dims: [_, q, kv, stride] } = ctx;
     let c = &self.cfg;
     let rope = Some((&b.rope, pos));
     match (heads, rope) {
@@ -673,8 +650,8 @@ impl Lm {
       for (lane, &pos) in positions.iter().enumerate().take(lanes) {
         let kv_off = lane * b.cols * kv;
         let cache = &b.cache[i];
-        match &l.heads {
-          Some(heads) => p.qk_norm_lane(
+        if let Some(heads) = &l.heads {
+          p.qk_norm_lane(
             &b.qkv,
             heads,
             lane,
@@ -682,12 +659,11 @@ impl Lm {
             c.eps,
             (&b.rope, pos),
             c.rope_first,
-          ),
+          );
+        } else {
           // No learned head norm: rotate q and k in place, each over its own heads.
-          None => {
-            p.rope_heads(&b.qkv, 1, [stride, lane * stride, c.heads, c.hd], (&b.rope, pos));
-            p.rope_heads(&b.qkv, 1, [stride, lane * stride + q, c.kv_heads, c.hd], (&b.rope, pos));
-          }
+          p.rope_heads(&b.qkv, 1, [stride, lane * stride, c.heads, c.hd], (&b.rope, pos));
+          p.rope_heads(&b.qkv, 1, [stride, lane * stride + q, c.kv_heads, c.hd], (&b.rope, pos));
         }
         p.pack_at(&b.qkv, [lane * stride + q, stride], cache, kv_off, 1, kv, [b.cols, pos]);
         p.attend_lane(
@@ -1281,7 +1257,7 @@ mod tests {
       for (case, prompts) in cases.iter().enumerate() {
         for q8 in [false, true] {
           let lanes = prompts.len();
-          let max_pre = prompts.iter().map(|p| p.len()).max().unwrap();
+          let max_pre = prompts.iter().map(std::vec::Vec::len).max().unwrap();
           let bb = if q8 {
             lm.batch_buffers_q8(&gpu, max_pre, cols, lanes, &table)
           } else {

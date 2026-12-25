@@ -42,7 +42,7 @@ impl Encoder {
     let blocks = Blocks::load(gpu, g, blocks, "enc.final_norm")?;
     let pos_buf = gpu.buffer(positions.len());
     gpu.write(&pos_buf, &positions);
-    Ok(Self { conv0, conv1, pos_buf, blocks, cfg })
+    Ok(Self { cfg, conv0, conv1, pos_buf, blocks })
   }
 
   /// Buffers for a window; flash attention reads rows up to a multiple of 64.

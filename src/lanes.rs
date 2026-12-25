@@ -856,15 +856,15 @@ mod tests {
         cols: None,
         stop_tok,
         next_id: 1,
-        dropped: Default::default(),
+        dropped: std::rc::Rc::default(),
         events: Vec::new(),
         fail_refill_at: None,
         refill_calls: 0,
         spec_max_cols: None,
         probes: VecDeque::new(),
         on_accept_hook: None,
-        outputs: Default::default(),
-        scripted_tokens: Default::default(),
+        outputs: std::rc::Rc::default(),
+        scripted_tokens: std::collections::BTreeMap::default(),
       };
       let _ = s.refill_inner().unwrap();
       s

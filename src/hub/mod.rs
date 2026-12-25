@@ -1220,7 +1220,7 @@ mod tests {
         assert!(ok, "{}: {c:?}", m.name);
       }
       let mut unique = codes.to_vec();
-      unique.sort();
+      unique.sort_unstable();
       unique.dedup();
       assert_eq!(unique.len(), codes.len(), "{}: a code twice", m.name);
       if let Ok(n) = m.languages.split(' ').next().unwrap().parse::<usize>() {
@@ -1441,11 +1441,11 @@ mod tests {
       .filter(|m| !m.translation() && !m.speaker_embedding())
       .map(|m| m.full_name)
       .collect();
-    full.sort();
+    full.sort_unstable();
     let mut tested: Vec<&str> = (tests.lines())
       .filter_map(|l| l.trim_start().strip_prefix("check(\"")?.split('"').next())
       .collect();
-    tested.sort();
+    tested.sort_unstable();
     assert_eq!(tested, full, "tests in tests/models.rs");
   }
 }

@@ -450,7 +450,7 @@ pub(super) fn tensor_chip(name: &str) -> bool {
     let (family, n) = w.split_at_checked(1)?;
     Some((family, n.parse::<u32>().ok()?)).filter(|(f, _)| *f == "M" || *f == "A")
   });
-  matches!(chip, Some(("M", 5..)) | Some(("A", 19..)))
+  matches!(chip, Some(("M", 5..) | ("A", 19..)))
 }
 
 /// The tier `WAVO_KERNELS` forces, a test switch for running the fixtures on each tier a machine

@@ -32,7 +32,7 @@ impl Gemma3 {
   }
 }
 
-impl<'a> Pass<'a> {
+impl Pass<'_> {
   /// GeGLU over `rows` rows of `ch`: `out = gelu(gate) · up`, in place when `out` is `up`.
   pub(crate) fn g3_geglu(
     &mut self,

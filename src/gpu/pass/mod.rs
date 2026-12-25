@@ -114,6 +114,14 @@ pub(crate) enum AttentionInput<'a> {
   Relative(&'a Buffer),
 }
 
+struct GemvBatchArgs {
+  m: usize,
+  out_n: usize,
+  wgs: usize,
+  mode: u32,
+  alpha: u32,
+}
+
 impl<'a> Pass<'a> {
   pub(super) fn new(gpu: &'a Gpu, groups: &'a mut Groups, call: u32) -> Self {
     let (encoder, pass) = gpu.begin();
@@ -227,7 +235,9 @@ impl<'a> Pass<'a> {
         count as u64 * stride,
       );
     }
-    self.pass = Some(self.encoder.begin_compute_pass(&Default::default()).forget_lifetime());
+    self.pass = Some(
+      self.encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default()).forget_lifetime(),
+    );
     self.last_pipeline = None;
   }
 
@@ -294,7 +304,7 @@ impl<'a> Pass<'a> {
     layout: &wgpu::BindGroupLayout,
     buffers: &[&Buffer],
   ) -> BindGroup {
-    fn entry<'a>(i: usize, b: &'a Buffer) -> wgpu::BindGroupEntry<'a> {
+    fn entry(i: usize, b: &Buffer) -> wgpu::BindGroupEntry<'_> {
       wgpu::BindGroupEntry { binding: i as u32, resource: b.as_entire_binding() }
     }
     if buffers.len() <= 8 {
@@ -552,30 +562,25 @@ impl<'a> Pass<'a> {
   /// Dispatches one of the 8-row `gemv_b8*` kernels across `m` rows in chunks of up to 8,
   /// selecting the tightest `M_MAX` specialization (`2`, `4`, or `8`) for each chunk and splitting
   /// wide grids across `wg.y` above 65,535 workgroups.
-  #[allow(clippy::too_many_arguments)]
   fn dispatch_gemv_batch(
     &mut self,
     buffers: &[&Buffer; 5],
     l: &Linear,
-    m: usize,
-    out_n: usize,
-    wgs: usize,
-    mode: u32,
-    alpha: u32,
+    args: GemvBatchArgs,
     op: impl Fn(BatchCap) -> GemvOp,
   ) {
     let dec = self.gpu.decoder();
-    let gx = wgs.min(65535);
-    let gy = wgs.div_ceil(65535);
-    for r0 in (0..m).step_by(8) {
-      let take = 8.min(m - r0);
+    let gx = args.wgs.min(65535);
+    let gy = args.wgs.div_ceil(65535);
+    for r0 in (0..args.m).step_by(8) {
+      let take = 8.min(args.m - r0);
       let k = dec.gemvs.get(&self.gpu.device, op(BatchCap::for_rows(take)), l.weight.kind());
       let params = [
         take as u32,
-        out_n as u32,
+        args.out_n as u32,
         l.k as u32,
-        mode,
-        alpha,
+        args.mode,
+        args.alpha,
         l.dual as u32,
         r0 as u32,
         l.src_k as u32,
@@ -598,16 +603,8 @@ impl<'a> Pass<'a> {
     assert_eq!(l.src_k, 0, "gemv_batch does not support padded src_k");
     let [mode, alpha] = epilogue.params();
     let buffers = [a, &l.bias, c, l.weight.buffer(), l.weight.scales().unwrap_or(&l.bias)];
-    self.dispatch_gemv_batch(
-      &buffers,
-      l,
-      m,
-      l.cols,
-      l.cols.div_ceil(8),
-      mode,
-      alpha,
-      GemvOp::Batch,
-    );
+    let args = GemvBatchArgs { m, out_n: l.cols, wgs: l.cols.div_ceil(8), mode, alpha };
+    self.dispatch_gemv_batch(&buffers, l, args, GemvOp::Batch);
   }
 
   /// Single-pass fused `RMSNorm(x, n, eps) · Wᵀ` for `m` rows and a biasless `Linear`. With
@@ -634,7 +631,8 @@ impl<'a> Pass<'a> {
       (l.cols, l.cols.div_ceil(8))
     };
     let op = if swiglu { GemvOp::BatchRmsSwiGlu } else { GemvOp::BatchRms };
-    self.dispatch_gemv_batch(&buffers, l, m, out_n, wgs, 0, eps.to_bits(), op);
+    let args = GemvBatchArgs { m, out_n, wgs, mode: 0, alpha: eps.to_bits() };
+    self.dispatch_gemv_batch(&buffers, l, args, op);
   }
 
   /// Fused `RMSNorm(x, n, eps) · Wᵀ` into `c[offset..]` for one row `x` and a biasless `Linear`

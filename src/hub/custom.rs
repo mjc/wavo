@@ -41,7 +41,7 @@ static CHECKED: LazyLock<Mutex<HashMap<PathBuf, CheckedEntry>>> =
 
 /// The custom model of the pinned file whose header gave `facts`.
 pub(super) fn model(pin: &Pin, facts: Facts) -> &'static ModelInfo {
-  let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+  let mut made = MADE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
   let same = |m: &&&ModelInfo| {
     m.custom.is_some_and(|c| c.repo == pin.repo && c.file == pin.file)
       && (m.commit, m.sha256, m.size) == (&pin.commit, &pin.sha256, pin.size)
@@ -180,18 +180,14 @@ impl Hub {
 
   /// The custom model of a cached file, checked once per process per `(size, modified)`.
   pub(super) fn custom(&self, repo: &str, c: &Cached) -> Option<&'static ModelInfo> {
-    self.custom_result(repo, c).ok()
+    Self::custom_result(repo, c).ok()
   }
 
   /// Like [`Self::custom`], keeping the rejection reason so callers do not re-check bad GGUFs.
-  fn custom_result(
-    &self,
-    repo: &str,
-    c: &Cached,
-  ) -> std::result::Result<&'static ModelInfo, String> {
+  fn custom_result(repo: &str, c: &Cached) -> std::result::Result<&'static ModelInfo, String> {
     let meta = fs::metadata(&c.path).map_err(|e| format!("{}: {e}", c.path.display()))?;
     let (size, modified) = (meta.len(), meta.modified().ok());
-    let checked = CHECKED.lock().unwrap_or_else(|e| e.into_inner());
+    let checked = CHECKED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some((s, m, result)) = checked.get(&c.path)
       && *s == size
       && *m == modified
@@ -216,7 +212,7 @@ impl Hub {
       Err(Error::Model(s)) => Err(s),
       Err(e) => Err(e.to_string()),
     };
-    let mut checked = CHECKED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut checked = CHECKED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some((s, m, existing)) = checked.get(&c.path)
       && *s == size
       && *m == modified
@@ -257,7 +253,7 @@ impl Hub {
     let missing = || Err(super::not_found(format!("{name} is not in {self}")));
     if let Some(file) = &l.file {
       let Some(c) = files.iter().find(|c| c.file == *file) else { return missing() };
-      return self.custom_result(repo, c).map_err(Error::Model);
+      return Self::custom_result(repo, c).map_err(Error::Model);
     }
 
     let models: Vec<_> = files.iter().filter_map(|c| self.custom(repo, c)).collect();
@@ -766,7 +762,7 @@ pub(super) mod tests {
     assert_eq!(hub.pull(v1, none).unwrap(), a);
     let asked = log.lock().unwrap()[before..].to_vec();
     assert!(asked[0].starts_with("GET /api/models/org/two/revision/v1"), "{asked:?}");
-    assert!(!asked.iter().any(|l| l.starts_with("GET /cdn/") && l.ends_with(" ")), "{asked:?}");
+    assert!(!asked.iter().any(|l| l.starts_with("GET /cdn/") && l.ends_with(' ')), "{asked:?}");
     let e = hub.pull("https://hf.co/org/two/blob/aaaaaaa/a.gguf", none).unwrap_err();
     assert!(e.to_string().contains("Invalid rev id: aaaaaaa"), "{e}");
 

@@ -194,7 +194,7 @@ fn weight(w: &[f32], ty: Type) -> Vec<u8> {
     Type::Q6_K if w.len().is_multiple_of(256) => q6k_blocks(w.len() / 256),
     Type::Q5_K if w.len().is_multiple_of(256) => q5k_blocks(w.len() / 256),
     Type::Q6_K | Type::Q5_K => Vec::new(),
-    _ => unreachable!("{ty:?} is not a GEMM weight type"),
+    Type::BF16 => unreachable!("{ty:?} is not a GEMM weight type"),
   }
 }
 
@@ -591,7 +591,7 @@ fn gemm_preserves_exponent() {
     let ad = adapter().unwrap();
     let info = ad.get_info();
     let facts = AdapterFacts::from_adapter(&ad, &info);
-    let gpu = Gpu::from_plan(ad, info, &facts, plan).unwrap();
+    let gpu = Gpu::from_plan(&ad, &info, &facts, plan).unwrap();
     check_gemm_exponent(&gpu);
   }
 }
@@ -1662,10 +1662,8 @@ fn rope() {
         }
         let t = &table[(pos + r) * rot..];
         // The pair's index, and whether d is its first; the other is `step` away.
-        let (pair, first, step) = match neox {
-          false => (d / 2, d % 2 == 0, 1),
-          true => (d % (rot / 2), d < rot / 2, rot / 2),
-        };
+        let (pair, first, step) =
+          if neox { (d % (rot / 2), d < rot / 2, rot / 2) } else { (d / 2, d % 2 == 0, 1) };
         let (c, s) = (t[pair], t[rot / 2 + pair]);
         if first { x[e] * c - x[e + step] * s } else { x[e - step] * s + x[e] * c }
       })

@@ -49,7 +49,7 @@ fn section<W: Write, T>(
   writeln!(w, "\n--- {name} {}", "-".repeat(75usize.saturating_sub(name.len())))?;
   match body(w) {
     Ok(x) => Ok(Some(x)),
-    Err(e) if e.chain().any(|x| x.is::<std::io::Error>()) => Err(e),
+    Err(e) if e.chain().any(<dyn std::error::Error + 'static>::is::<std::io::Error>) => Err(e),
     Err(e) => writeln!(w, "error={e:#}").map(|_| None).map_err(Into::into),
   }
 }
@@ -415,11 +415,6 @@ mod tests {
 
   #[test]
   fn sections() {
-    let mut out = Vec::new();
-    let failed = section(&mut out, "GPU", |_| -> Result<()> { anyhow::bail!("no driver") });
-    assert!(matches!(failed, Ok(None)));
-    assert!(String::from_utf8_lossy(&out).ends_with("---\nerror=no driver\n"));
-
     // A closed pipe ends the report, quietly.
     struct Closed;
     impl Write for Closed {
@@ -431,6 +426,11 @@ mod tests {
         Ok(())
       }
     }
+    let mut out = Vec::new();
+    let failed = section(&mut out, "GPU", |_| -> Result<()> { anyhow::bail!("no driver") });
+    assert!(matches!(failed, Ok(None)));
+    assert!(String::from_utf8_lossy(&out).ends_with("---\nerror=no driver\n"));
+
     let closed = section(&mut Closed, "GPU", |_| Ok(()));
     assert!(closed.is_err_and(|e| crate::broken_pipe(&e)));
   }

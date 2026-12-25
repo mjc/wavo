@@ -184,11 +184,12 @@ impl Whisper {
       begin_suppress: list("stt.whisper.begin_suppress_tokens")?,
     };
     // English-only (`.en`) models have no language or task tokens: they prompt with SOT alone.
-    let languages = match g.get::<bool>("stt.capability.lang_detect")? {
-      true => (g.array::<&str>("general.languages")?.iter())
+    let languages = if g.get::<bool>("stt.capability.lang_detect")? {
+      (g.array::<&str>("general.languages")?.iter())
         .map(|code| tok.find(&format!("<|{code}|>")))
-        .collect::<Option<Vec<_>>>(),
-      false => Some(Vec::new()),
+        .collect::<Option<Vec<_>>>()
+    } else {
+      Some(Vec::new())
     };
     let Some(languages) = languages else { bail!("a language of general.languages has no token") };
     let all = [&ids.suppress[..], &ids.begin_suppress, &languages, &[ids.eot, no_timestamps]];
@@ -269,21 +270,20 @@ impl Whisper {
       chunk.resize(window * mels, 0.0);
       let sot = self.window(&mut a, &chunk)?;
       let no_speech = search::probability(&sot, self.no_speech);
-      let prompt = match self.multilingual() {
-        true => {
-          let i = *language.get_or_insert_with(|| best(&self.language_logits(&sot)));
-          vec![self.sot, self.languages[i], self.transcribe]
-        }
-        false => vec![self.sot],
+      let prompt = if self.multilingual() {
+        let i = *language.get_or_insert_with(|| best(&self.language_logits(&sot)));
+        vec![self.sot, self.languages[i], self.transcribe]
+      } else {
+        vec![self.sot]
       };
-      let logits = if prompt.len() > 1 { self.steps(&mut a, &prompt[1..], 1)? } else { sot };
+      let logits = if prompt.len() > 1 { Self::steps(&mut a, &prompt[1..], 1)? } else { sot };
       let (generated, logprob) = search::decode(
         &self.ids,
         self.context,
         logits,
         prompt.len(),
         no_speech > NO_SPEECH,
-        |token, pos| self.steps(&mut a, &[token], pos),
+        |token, pos| Self::steps(&mut a, &[token], pos),
       )?;
       if no_speech > NO_SPEECH && logprob < LOGPROB {
         seek += frames;
@@ -348,7 +348,7 @@ impl Whisper {
   /// On the GPU in one pass, and while the GPU runs it, the CPU records a step at the position
   /// after, which the next call takes if it is for that position. Every step has the same
   /// dispatches over the same buffers, so the bind groups are shared.
-  fn steps(&self, run: &mut Run, tokens: &[usize], pos: usize) -> Result<Vec<f32>> {
+  fn steps(run: &mut Run, tokens: &[usize], pos: usize) -> Result<Vec<f32>> {
     let (gpu, on, a) = match run {
       Run::Gpu(gpu, on, a) => (gpu, on, &mut **a),
       Run::Cpu(on, cache) => {

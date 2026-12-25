@@ -350,18 +350,15 @@ pub fn tokenize_ja(text: &str) -> Vec<String> {
       }
       continue;
     }
-    match script(c) {
-      Some(script) => {
-        if run_script != Some(script) {
-          flush_run(&mut run, &mut run_script, &mut out);
-          run_script = Some(script);
-        }
-        run.push(c);
-      }
-      None => {
+    if let Some(script) = script(c) {
+      if run_script != Some(script) {
         flush_run(&mut run, &mut run_script, &mut out);
-        out.push(c.to_string());
+        run_script = Some(script);
       }
+      run.push(c);
+    } else {
+      flush_run(&mut run, &mut run_script, &mut out);
+      out.push(c.to_string());
     }
   }
   flush_run(&mut run, &mut run_script, &mut out);
@@ -413,7 +410,7 @@ fn flush_run(run: &mut String, script: &mut Option<Script>, out: &mut Vec<String
 
 fn folded(text: &str, case_sensitive: bool) -> String {
   let text = nfc(text);
-  if case_sensitive { text } else { text.chars().flat_map(|c| c.to_lowercase()).collect() }
+  if case_sensitive { text } else { text.chars().flat_map(char::to_lowercase).collect() }
 }
 
 #[derive(Debug, Clone, Copy, Default)]

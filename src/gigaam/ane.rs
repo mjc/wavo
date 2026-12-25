@@ -171,7 +171,8 @@ fn build_zap(g: &Gguf, p: &mut Program) -> Result<Vec<Var>> {
     let mut bypass: Option<Var> = None;
     for l in 0..st.layers {
       let film = lang.as_ref().and_then(|x| x.film.get(global)).and_then(Option::as_ref);
-      h = layer(&mut gr, act, st, &format!("{pre}.layers.{l}"), &h, m, &pos, film)?;
+      let ctx = LayerCtx { act, stage: st, masks: m, pos: &pos, film };
+      h = layer(&mut gr, &format!("{pre}.layers.{l}"), &h, ctx)?;
       let y = gr.scale(&h, r[l + 1]);
       bypass = Some(match bypass {
         Some(b) => gr.binary("add", &b, &y),
@@ -270,18 +271,17 @@ fn heads(gr: &mut Graph, x: &Var, heads: usize) -> Var {
   gr.transpose(&x, &[1, 0, 2])
 }
 
-/// One layer over `l` `[t][dim]`: `zap.rs`'s `Layer::run`, the FiLM folded into its output norm.
-#[allow(clippy::too_many_arguments)]
-fn layer(
-  gr: &mut Graph,
+struct LayerCtx<'a> {
   act: Act,
-  st: &zap::Stage,
-  pre: &str,
-  l: &Var,
-  m: &Masks,
-  pos: &[Var; 2],
-  film: Option<&zap::Film>,
-) -> Result<Var> {
+  stage: &'a zap::Stage,
+  masks: &'a Masks,
+  pos: &'a [Var; 2],
+  film: Option<&'a zap::Film>,
+}
+
+/// One layer over `l` `[t][dim]`: `zap.rs`'s `Layer::run`, the FiLM folded into its output norm.
+fn layer(gr: &mut Graph, pre: &str, l: &Var, ctx: LayerCtx<'_>) -> Result<Var> {
+  let LayerCtx { act, stage: st, masks: m, pos, film } = ctx;
   let (t, e, h, qd) = (l.shape[0], st.dim, st.heads, st.qdim);
   let (hq, hv) = (h * qd, h * st.vdim);
   let ff = |gr: &mut Graph, x: &Var, n: &str| -> Result<Var> {

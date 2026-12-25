@@ -47,9 +47,10 @@ fn stacked(
 
 /// `name`, `dims` (ggml order), with its bias when `bias`.
 pub fn linear(g: &Gguf, name: &str, dims: &[usize], bias: bool) -> Result<Linear> {
-  let b = match bias {
-    true => g.tensor(&format!("{name}.bias"), &dims[dims.len() - 1..])?.to_f32()?,
-    false => Vec::new(),
+  let b = if bias {
+    g.tensor(&format!("{name}.bias"), &dims[dims.len() - 1..])?.to_f32()?
+  } else {
+    Vec::new()
   };
   Linear::new(&[g.tensor(&format!("{name}.weight"), dims)?], b)
 }

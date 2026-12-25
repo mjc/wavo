@@ -169,15 +169,12 @@ impl Ready {
 
     let (mut embs, mut kept) = (Vec::with_capacity(len * d), Vec::with_capacity(len * n));
     for pick in picks {
-      match pick.map(|f| f % padded).filter(|&i| i < frames) {
-        Some(i) => {
-          embs.extend_from_slice(&cache[i * d..(i + 1) * d]);
-          kept.extend_from_slice(&preds[i * n..(i + 1) * n]);
-        }
-        None => {
-          embs.extend_from_slice(silence_emb);
-          kept.extend(std::iter::repeat_n(0.0, n));
-        }
+      if let Some(i) = pick.map(|f| f % padded).filter(|&i| i < frames) {
+        embs.extend_from_slice(&cache[i * d..(i + 1) * d]);
+        kept.extend_from_slice(&preds[i * n..(i + 1) * n]);
+      } else {
+        embs.extend_from_slice(silence_emb);
+        kept.extend(std::iter::repeat_n(0.0, n));
       }
     }
 
