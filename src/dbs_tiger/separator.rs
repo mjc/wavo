@@ -1,13 +1,16 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
-//! Weight-shared recurrent TIGER separator for DBS-TIGER-DnR:
+//! Weight-shared recurrent TIGER separator for DBS-TIGER-DnR (`JusperLee/DBS-TIGER-DnR`):
 //! - For `iter == 0`: `h = mixture`.
 //! - For `iter >= 1`: `h = concat_block(mixture + x)` (depthwise `Conv2d(D, D, 1, groups=D)` +
 //!   `PReLU(1)`).
-//! - Each iteration runs weight-shared `freq_path` then `frame_path`, each structured as:
-//!   `UConvBlock` -> `MultiHeadSelfAttention2D` -> `LayerNorm((D, 1), eps=1e-5)` + residual.
-//! - `UConvBlock` (`D=132, H=256, depth=5`) preserves the upstream `last_layer` indexing quirk:
-//!   when `i == depth - 2` (`i = 3`), the second argument is `fused[i - 1]` (`fused[2]`), NOT
-//!   `fused[4]`.
+//! - Each iteration runs weight-shared `freq_path` then `frame_path`:
+//!   `x = LayerNorm4D(Mhsa2d(UConvBlock(x))) + x`.
+//! - `UConvBlock` (`D=132, H=256, depth=5`): `proj_1x1` -> `spp_dw` pyramid -> `global_f` via
+//!   `adaptive_avg_pool1d` sum + `globalatt` MLP -> `loc_glo_fus` (k=1, no bias) -> `last_layer`
+//!   (k=5, no bias, preserving the upstream `fused[i - 1]` quirk at `i == depth - 2`) ->
+//!   `res_conv` + residual.
+//! - `Mhsa2d`: `ATTConvActNorm` (`Conv1x1 -> PReLU -> LayerNorm4D(eps=1e-5)`) on Q/K/V and
+//!   `attn_concat_proj`, plus residual.
 
 use super::router::sigmoid;
 use crate::cpu::gemm::{Linear, NR, gemm, panels_into, product};
@@ -37,7 +40,7 @@ pub struct DwConv1d {
   pub stride: usize,
   pub pad: usize,
   pub weight: Vec<f32>, // [channels, kernel]
-  pub bias: Vec<f32>,   // [channels]
+  pub bias: Vec<f32>,   // [channels] (zeros when no bias)
 }
 
 impl DwConv1d {
@@ -79,6 +82,34 @@ impl DwConvNorm {
     let (mut y, out_len) = self.conv.forward(x, len);
     self.norm.apply(&mut y);
     (y, out_len)
+  }
+}
+
+/// `Mlp` global attention block inside `UConvBlock`.
+pub struct GlobalAttMlp {
+  pub fc1: Linear,
+  pub fc1_norm: GlobLn,
+  pub dw: DwConv1d,
+  pub fc2: Linear,
+  pub fc2_norm: GlobLn,
+}
+
+impl GlobalAttMlp {
+  pub fn forward(&self, x: &[f32], len: usize) -> Vec<f32> {
+    let h = self.fc1.n;
+    let mut y = vec![0.0f32; len * h];
+    gemm(x, &self.fc1, &mut y, len, Epilogue::Bias);
+    self.fc1_norm.apply(&mut y);
+    let (mut z, z_len) = self.dw.forward(&y, len);
+    for v in &mut z {
+      if *v < 0.0 {
+        *v = 0.0;
+      }
+    }
+    let mut out = vec![0.0f32; z_len * self.fc2.n];
+    gemm(&z, &self.fc2, &mut out, z_len, Epilogue::Bias);
+    self.fc2_norm.apply(&mut out);
+    out
   }
 }
 
@@ -126,10 +157,10 @@ pub struct UConvBlock {
   pub in_norm: GlobLn,
   pub in_prelu: f32,
   pub spp: Vec<DwConvNorm>,         // len = depth
-  pub fuse: Vec<InjectionMultiSum>, // len = depth
-  pub last: Vec<InjectionMultiSum>, // len = depth - 1
+  pub globalatt: GlobalAttMlp,      // global context MLP
+  pub fuse: Vec<InjectionMultiSum>, // len = depth (kernel=1)
+  pub last: Vec<InjectionMultiSum>, // len = depth - 1 (kernel=5)
   pub proj_out: Linear,
-  pub out_norm: GlobLn,
 }
 
 impl UConvBlock {
@@ -157,19 +188,25 @@ impl UConvBlock {
       cur_len = next_len;
     }
 
-    // Fuse each pyramid level with its coarser neighbor (nearest resize).
+    // Sum adaptive_avg_pool1d of every pyramid level to coarsest length, then run globalatt.
+    let global_len = spp_outs.last().unwrap().1;
+    let mut global_f = vec![0.0f32; global_len * h];
+    for (feat, f_len) in &spp_outs {
+      adaptive_avg_pool1d_add(feat, *f_len, h, &mut global_f, global_len);
+    }
+    let global_f = self.globalatt.forward(&global_f, global_len);
+
+    // Fuse each pyramid level with global_f (nearest resize).
     let mut fused: Vec<(Vec<f32>, usize)> = Vec::with_capacity(self.depth);
     for i in 0..self.depth {
       let (ref loc, loc_len) = spp_outs[i];
-      let (glob, glob_len) = if i + 1 < self.depth { &spp_outs[i + 1] } else { &spp_outs[i] };
-      let f_i = self.fuse[i].forward(loc, loc_len, glob, *glob_len);
+      let f_i = self.fuse[i].forward(loc, loc_len, &global_f, global_len);
       fused.push((f_i, loc_len));
     }
 
     let decoded = self.decode_last_layers(&fused);
     let mut out = vec![0.0f32; len * d];
     gemm(&decoded, &self.proj_out, &mut out, len, Epilogue::Bias);
-    self.out_norm.apply(&mut out);
     for (ov, &xv) in out.iter_mut().zip(x) {
       *ov += xv;
     }
@@ -198,25 +235,42 @@ impl UConvBlock {
   }
 }
 
+/// `ATTConvActNorm`: `Conv1x1(in -> out, bias=true) -> PReLU(1) -> LayerNorm4D((out, 1), eps=1e-5)`.
+pub struct AttConvActNorm {
+  pub linear: Linear,
+  pub norm_w: Vec<f32>,
+  pub norm_b: Vec<f32>,
+  pub prelu: f32,
+}
+
+impl AttConvActNorm {
+  /// Applies projection, PReLU, and per-position channel LayerNorm over `[rows, in]` -> `[rows, out]`.
+  pub fn forward(&self, x: &[f32], rows: usize, out: &mut [f32]) {
+    let c = self.linear.n;
+    gemm(x, &self.linear, out, rows, Epilogue::Bias);
+    prelu_inplace(&mut out[..rows * c], self.prelu);
+    let mut tmp = vec![0.0f32; rows * c];
+    layer_norm_eps(&out[..rows * c], (&self.norm_w, &self.norm_b), &mut tmp, None, 1e-5);
+    out[..rows * c].copy_from_slice(&tmp);
+  }
+}
+
 /// One head of `MultiHeadSelfAttention2D`.
 pub struct AttentionHead2d {
-  pub q: Linear, // D -> hid_chan
-  pub k: Linear, // D -> hid_chan
-  pub v: Linear, // D -> v_head
+  pub q: AttConvActNorm, // D -> hid_chan
+  pub k: AttConvActNorm, // D -> hid_chan
+  pub v: AttConvActNorm, // D -> v_head
 }
 
 /// `MultiHeadSelfAttention2D` with flattened `q/k` (`hid_chan * other`) and `v` (`v_head * other`)
-/// computed via CPU GEMM (`panels_into` + `product`) and `softmax_row`.
+/// computed via CPU GEMM (`panels_into` + `product`) and `softmax_row`, plus residual.
 pub struct Mhsa2d {
   pub dim: usize,
   pub n_head: usize,
   pub hid_chan: usize,
   pub v_head: usize,
-  pub in_norm_w: Vec<f32>,
-  pub in_norm_b: Vec<f32>,
   pub heads: Vec<AttentionHead2d>,
-  pub out_proj: Linear, // D -> D
-  pub out_prelu: f32,
+  pub out_proj: AttConvActNorm, // D -> D
 }
 
 impl Mhsa2d {
@@ -229,9 +283,6 @@ impl Mhsa2d {
     if total == 0 {
       return Vec::new();
     }
-
-    let mut normed = vec![0.0f32; total * d];
-    layer_norm_eps(x, (&self.in_norm_w, &self.in_norm_b), &mut normed, None, 1e-5);
 
     let qk_dim = self.hid_chan * other_len;
     let v_dim = self.v_head * other_len;
@@ -249,9 +300,9 @@ impl Mhsa2d {
     let mut concat = vec![0.0f32; total * d];
 
     for (h_idx, head) in self.heads.iter().enumerate() {
-      gemm(&normed, &head.q, &mut q_buf, total, Epilogue::Bias);
-      gemm(&normed, &head.k, &mut k_buf, total, Epilogue::Bias);
-      gemm(&normed, &head.v, &mut v_buf, total, Epilogue::Bias);
+      head.q.forward(x, total, &mut q_buf);
+      head.k.forward(x, total, &mut k_buf);
+      head.v.forward(x, total, &mut v_buf);
 
       // Q @ K^T: Q is [seq, qk_dim], K is [seq, qk_dim] packed as columns of K^T.
       panels_into(&k_buf, qk_dim, seq_len, qk_dim, qk_dim, false, &mut k_panels);
@@ -279,14 +330,16 @@ impl Mhsa2d {
     }
 
     let mut out = vec![0.0f32; total * d];
-    gemm(&concat, &self.out_proj, &mut out, total, Epilogue::Bias);
-    prelu_inplace(&mut out, self.out_prelu);
+    self.out_proj.forward(&concat, total, &mut out);
+    for (ov, &xv) in out.iter_mut().zip(x) {
+      *ov += xv;
+    }
     out
   }
 }
 
 /// One recurrent path (`freq_path` or `frame_path`):
-/// `UConvBlock` -> `MultiHeadSelfAttention2D` -> `LayerNorm((D, 1), eps=1e-5)` + residual.
+/// `LayerNorm4D(Mhsa2d(UConvBlock(x))) + x`.
 pub struct SeparatorPath {
   pub uconv: UConvBlock,
   pub attn: Mhsa2d,
@@ -385,6 +438,29 @@ impl Separator {
   }
 }
 
+/// Accumulates `F.adaptive_avg_pool1d(src, dst_len)` into `dst` (both `[len, c]`).
+fn adaptive_avg_pool1d_add(src: &[f32], src_len: usize, c: usize, dst: &mut [f32], dst_len: usize) {
+  if src_len == 0 || dst_len == 0 {
+    return;
+  }
+  for o in 0..dst_len {
+    let start = (o * src_len) / dst_len;
+    let end = ((o + 1) * src_len).div_ceil(dst_len).min(src_len);
+    let count = end - start;
+    if count == 0 {
+      continue;
+    }
+    let inv = 1.0 / count as f32;
+    let dst_row = &mut dst[o * c..][..c];
+    for i in start..end {
+      let src_row = &src[i * c..][..c];
+      for (dv, &sv) in dst_row.iter_mut().zip(src_row) {
+        *dv += sv * inv;
+      }
+    }
+  }
+}
+
 #[inline]
 fn nearest_index(dst_i: usize, dst_len: usize, src_len: usize) -> usize {
   if src_len <= 1 || dst_len == 0 {
@@ -448,11 +524,11 @@ mod tests {
     }
   }
 
-  fn dummy_ims(c: usize, w_val: f32) -> InjectionMultiSum {
+  fn dummy_ims(c: usize, k: usize, w_val: f32) -> InjectionMultiSum {
     InjectionMultiSum {
-      local: dummy_dw(c, 1, w_val),
-      gate: dummy_dw(c, 1, w_val),
-      val: dummy_dw(c, 1, w_val),
+      local: dummy_dw(c, k, w_val),
+      gate: dummy_dw(c, k, w_val),
+      val: dummy_dw(c, k, w_val),
     }
   }
 
@@ -468,10 +544,23 @@ mod tests {
       in_norm: GlobLn { weight: vec![1.0; c], bias: vec![0.0; c] },
       in_prelu: 0.25,
       spp: (0..depth).map(|_| dummy_dw(c, 5, 0.2)).collect(),
-      fuse: (0..depth).map(|_| dummy_ims(c, 0.5)).collect(),
-      last: (0..depth - 1).map(|_| dummy_ims(c, 0.7)).collect(),
+      globalatt: GlobalAttMlp {
+        fc1: dummy_linear(c, c, 0.1),
+        fc1_norm: GlobLn { weight: vec![1.0; c], bias: vec![0.0; c] },
+        dw: DwConv1d {
+          channels: c,
+          kernel: 5,
+          stride: 1,
+          pad: 2,
+          weight: vec![0.1; c * 5],
+          bias: vec![0.0; c],
+        },
+        fc2: dummy_linear(c, c, 0.1),
+        fc2_norm: GlobLn { weight: vec![1.0; c], bias: vec![0.0; c] },
+      },
+      fuse: (0..depth).map(|_| dummy_ims(c, 1, 0.5)).collect(),
+      last: (0..depth - 1).map(|_| dummy_ims(c, 5, 0.7)).collect(),
       proj_out: dummy_linear(c, c, 0.1),
-      out_norm: GlobLn { weight: vec![1.0; c], bias: vec![0.0; c] },
     };
 
     let base_fused: Vec<(Vec<f32>, usize)> = (0..depth)

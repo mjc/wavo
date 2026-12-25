@@ -1,13 +1,16 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
-//! DBS-TIGER-DnR dechunker:
-//! 1. Recursive EMA smoothing along each region's tokens (`32` chunks).
-//! 2. Gather from chunk tokens `[n_chunks, T, D]` to `[T, F_r, D]`.
-//! 3. One `freq_refine_block`: depthwise `k=(3, 1)` conv along frequency + `PReLU(1)` + pointwise
-//!    `1x1` + residual + `GlobLN(D)`.
+//! DBS-TIGER-DnR dechunker (`JusperLee/DBS-TIGER-DnR`):
+//! For each coarse region:
+//! 1. Probability-guided recursive smoothing along the region's tokens using `token_probs` and
+//!    `token_mask`.
+//! 2. Gather from chunk tokens `[n_chunks, T, D]` to `[T, F_r, D]` (confidence path is identity
+//!    in forward).
+//! 3. One `freq_refine_block`: depthwise `k=(3, 1)` conv along frequency (no bias) + `PReLU(1)` +
+//!    pointwise `1x1` + residual + `GlobLN(D)`.
 //! 4. Tiled `mask_net` (`TILE_F = 64` bins): `PReLU(1) -> Conv1d(D -> 2*D, 1) -> PReLU(1) ->
 //!    Conv1d(2*D -> 4*S, 1, groups=S)`.
-//! 5. Gated cIRM mask (`tanh(raw) * sigmoid(gate)`) with exact mixture consistency (`sum_s m_s = 1
-//!    + 0j`).
+//! 5. Gated complex mask (`raw * sigmoid(gate)`) with exact mixture consistency (`sum_s m_s = 1 +
+//!    0j`).
 
 use super::router::{RegionPartition, sigmoid};
 use super::separator::{GlobLn, prelu_inplace};
@@ -20,11 +23,11 @@ pub const MASK_TILE_F: usize = 64;
 /// Number of output stems (`[music, sfx, speech]`).
 pub const NUM_SOURCES: usize = 3;
 
-/// `freq_refine_block` parameters (depthwise `k=(3, 1)` + `PReLU` + pointwise `1x1` + `GlobLN`).
+/// `freq_refine_block` parameters (depthwise `k=(3, 1)`, no bias + `PReLU` + pointwise `1x1` +
+/// `GlobLN`).
 pub struct FreqRefineBlock {
   pub dim: usize,
   pub dw_weight: Vec<f32>, // [D, 3]
-  pub dw_bias: Vec<f32>,   // [D]
   pub prelu: f32,
   pub pw: Linear, // D -> D
   pub norm: GlobLn,
@@ -41,7 +44,6 @@ impl FreqRefineBlock {
     for t in 0..t_len {
       for f in 0..f_r {
         let dst = &mut dw[(t * f_r + f) * d..][..d];
-        dst.copy_from_slice(&self.dw_bias);
         for k in 0..3usize {
           let fi = f as isize + k as isize - 1;
           if fi < 0 || fi >= f_r as isize {
@@ -66,17 +68,21 @@ impl FreqRefineBlock {
   }
 }
 
-/// Complete dechunker + mask head.
-pub struct Dechunker {
-  pub dim: usize,
-  pub num_sources: usize,
-  pub ema_logit: Vec<f32>, // [D]
+/// Per-region `FreqDechunker` + mask head.
+pub struct RegionDechunker {
   pub refine: FreqRefineBlock,
   pub mask_prelu1: f32,
   pub mask_conv1: Linear, // D -> 2*D
   pub mask_prelu2: f32,
   /// Grouped `Conv1d(2*D -> 4*S, 1, groups=S)`, stored as `S` separate `(2*D/S) -> 4` linears.
   pub mask_conv2: Vec<Linear>,
+}
+
+/// All per-region dechunkers.
+pub struct Dechunker {
+  pub dim: usize,
+  pub num_sources: usize,
+  pub regions: Vec<RegionDechunker>,
 }
 
 impl Dechunker {
@@ -89,10 +95,10 @@ impl Dechunker {
     mix_spec: &Spectrogram,
   ) -> [Spectrogram; NUM_SOURCES] {
     assert_eq!(self.num_sources, NUM_SOURCES);
+    assert_eq!(self.regions.len(), partitions.len());
     let t_len = mix_spec.n_frames;
     let n_bins = mix_spec.n_bins;
     let d = self.dim;
-    let alpha: Vec<f32> = self.ema_logit.iter().map(|&v| sigmoid(v)).collect();
 
     let mut stems = [
       Spectrogram::zeros(t_len, n_bins),
@@ -106,25 +112,28 @@ impl Dechunker {
     let mut chunk_off = 0usize;
     let group_in = (2 * d) / NUM_SOURCES;
 
-    for part in partitions {
+    for (dechunk, part) in self.regions.iter().zip(partitions) {
       let n_chunks = part.n_chunks;
       let f_r = part.f_end - part.f_start;
       let region_toks = &tokens[chunk_off * t_len * d..][..n_chunks * t_len * d];
       chunk_off += n_chunks;
 
-      // 1. Recursive EMA smooth along the region's chunks.
+      // 1. Probability-guided recursive smoothing along the region's chunks.
       let mut smoothed = vec![0.0f32; n_chunks * t_len * d];
-      for t in 0..t_len {
-        let first_src = &region_toks[t * d..][..d];
-        smoothed[t * d..][..d].copy_from_slice(first_src);
-        for s in 1..n_chunks {
-          let prev_off = ((s - 1) * t_len + t) * d;
-          let cur_off = (s * t_len + t) * d;
-          for c in 0..d {
-            let a = alpha[c];
-            smoothed[cur_off + c] =
-              a * smoothed[prev_off + c] + (1.0 - a) * region_toks[cur_off + c];
-          }
+      if n_chunks > 0 {
+        smoothed[..t_len * d].copy_from_slice(&region_toks[..t_len * d]);
+      }
+      for s in 1..n_chunks {
+        if !part.token_mask[s] {
+          continue;
+        }
+        let p = part.token_probs[s];
+        let one_minus_p = 1.0 - p;
+        let prev_off = (s - 1) * t_len * d;
+        let cur_off = s * t_len * d;
+        for i in 0..t_len * d {
+          smoothed[cur_off + i] =
+            p * region_toks[cur_off + i] + one_minus_p * smoothed[prev_off + i];
         }
       }
 
@@ -139,7 +148,7 @@ impl Dechunker {
       }
 
       // 3. One freq_refine_block over [t_len, f_r, d].
-      let refined = self.refine.forward(&gathered, t_len, f_r);
+      let refined = dechunk.refine.forward(&gathered, t_len, f_r);
 
       // 4. Tiled mask_net (64 frequency bins per tile).
       let mut f0 = 0usize;
@@ -156,11 +165,11 @@ impl Dechunker {
           let src = &refined[(t * f_r + f0) * d..][..f_len * d];
           tile_in[t * f_len * d..][..f_len * d].copy_from_slice(src);
         }
-        prelu_inplace(&mut tile_in, self.mask_prelu1);
+        prelu_inplace(&mut tile_in, dechunk.mask_prelu1);
 
         tile_h.resize(rows * 2 * d, 0.0);
-        gemm(&tile_in, &self.mask_conv1, &mut tile_h, rows, Epilogue::Bias);
-        prelu_inplace(&mut tile_h, self.mask_prelu2);
+        gemm(&tile_in, &dechunk.mask_conv1, &mut tile_h, rows, Epilogue::Bias);
+        prelu_inplace(&mut tile_h, dechunk.mask_prelu2);
 
         // Grouped Conv1d(2*D -> 12, 1, groups=3): evaluate each stem's group linear.
         group_in_buf.resize(rows * group_in, 0.0);
@@ -174,12 +183,13 @@ impl Dechunker {
             group_in_buf[r * group_in..][..group_in]
               .copy_from_slice(&tile_h[r * 2 * d + g_off..][..group_in]);
           }
-          gemm(&group_in_buf, &self.mask_conv2[s], &mut group_out_buf, rows, Epilogue::Bias);
+          gemm(&group_in_buf, &dechunk.mask_conv2[s], &mut group_out_buf, rows, Epilogue::Bias);
           for r in 0..rows {
             let g = &group_out_buf[r * 4..][..4];
-            // Gated cIRM: tanh(raw) * sigmoid(gate).
-            let m_re = g[0].tanh() * sigmoid(g[2]);
-            let m_im = g[1].tanh() * sigmoid(g[3]);
+            // Gated complex mask matching upstream FreqDechunker:
+            // params[..., source, re/im, raw/gate] -> raw * sigmoid(gate).
+            let m_re = g[0] * sigmoid(g[1]);
+            let m_im = g[2] * sigmoid(g[3]);
             all_stem_masks[r * NUM_SOURCES + s] = [m_re, m_im];
           }
         }
