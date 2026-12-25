@@ -1,0 +1,568 @@
+// Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
+
+use super::*;
+
+#[test]
+fn gelu_exact_matches_known_values() {
+  assert!((gelu_exact(0.0) - 0.0).abs() < 1e-6);
+  assert!((gelu_exact(1.0) - 0.841_344_7).abs() < 1e-5);
+  assert!((gelu_exact(-1.0) - (-0.158_655_3)).abs() < 1e-5);
+  assert!((gelu_exact(3.0) - 2.995_95).abs() < 1e-4);
+}
+
+#[test]
+fn to1d_and_to2d_round_trip() {
+  let orig: Vec<f32> = (0..2 * 3 * 4).map(|i| i as f32).collect();
+  let flat = to1d(&orig, 2, 3, 4);
+  assert_eq!(to2d(&flat, 2, 3, 4), orig);
+}
+
+#[test]
+fn cluster_embeddings_merges_only_matching_voices() {
+  let a1 = Some(vec![1.0, 0.0, 0.0]);
+  let b1 = Some(vec![0.0, 1.0, 0.0]);
+  let a2 = Some(vec![0.96, 0.28, 0.0]); // cos = 0.96 with a1
+  let missing = None;
+  let map = cluster_embeddings(&[a1, b1, a2, missing], 0.65);
+  assert_eq!(map, vec![0, 1, 0, 3]);
+}
+
+#[test]
+fn collect_clean_spans_drops_cross_speaker_overlaps() {
+  let utterances = [
+    Utterance { speaker: Some(0), start_ms: 0, end_ms: 2000, ..Default::default() },
+    Utterance { speaker: Some(1), start_ms: 1500, end_ms: 3000, ..Default::default() },
+    Utterance { speaker: Some(0), start_ms: 3000, end_ms: 5000, ..Default::default() },
+    Utterance { speaker: Some(0), start_ms: 4000, end_ms: 6000, ..Default::default() },
+  ];
+  let events = [AcousticEvent { speaker: Some(2), start_ms: 0, end_ms: 500, label: "x".into() }];
+  let table = SpeakerTable::from_slices(&utterances, &events);
+  let spans = collect_clean_spans(&utterances, &table);
+  assert_eq!(table.len(), 3);
+  assert_eq!(spans[table.slot(0)], vec![(3000, 5000), (4000, 6000)]);
+  assert!(spans[table.slot(1)].is_empty());
+  assert!(spans[table.slot(2)].is_empty());
+}
+
+#[test]
+fn unit_vec_rejects_empty_zero_and_non_finite() {
+  for bad in [
+    vec![],
+    vec![0.0, 0.0],
+    vec![1e-15, 0.0],
+    vec![f32::NAN, 0.0],
+    vec![f32::INFINITY, 0.0],
+    vec![f32::NEG_INFINITY, 1.0],
+  ] {
+    assert!(UnitVec::from_raw(bad.clone(), "raw").is_err(), "expected raw reject for {bad:?}");
+    assert!(UnitVec::from_normalized(&bad, "norm").is_err(), "expected norm reject for {bad:?}");
+  }
+  assert!(UnitVec::from_normalized(&[2.0, 0.0], "norm").is_err());
+
+  let huge = UnitVec::from_raw(vec![f32::MAX, f32::MAX], "huge").unwrap();
+  assert!((huge.cosine(&huge) - 1.0).abs() < 1e-6);
+  assert!(huge.into_vec().iter().all(|x| x.is_finite()));
+}
+
+#[test]
+fn relink_handles_sparse_and_huge_speaker_ids() {
+  let model = synthetic_embedder();
+  let pcm = vec![0.0f32; 16_000 * 2];
+  let mut utterances = vec![
+    Utterance { speaker: Some(u32::MAX - 1), start_ms: 0, end_ms: 500, ..Default::default() },
+    Utterance { speaker: Some(1_000_000), start_ms: 600, end_ms: 1_100, ..Default::default() },
+  ];
+  let mut events = vec![AcousticEvent {
+    speaker: Some(u32::MAX),
+    start_ms: 1_200,
+    end_ms: 1_500,
+    label: "x".into(),
+  }];
+  let ((before, after), profiles) =
+    relink_speakers(&model, &pcm, &mut utterances, &mut events, DEFAULT_CLUSTER_COS, true).unwrap();
+  assert_eq!((before, after), (2, 2));
+  assert_eq!(profiles.len(), 3);
+  assert_eq!(utterances[0].speaker, Some(0));
+  assert_eq!(utterances[1].speaker, Some(1));
+  assert_eq!(events[0].speaker, Some(2));
+
+  let mut reservoir = SpanReservoir::new();
+  reservoir.push(u32::MAX - 1, 0, 500, &pcm[..8_000]);
+  reservoir.push(u32::MAX, 1_200, 1_500, &pcm[..4_800]);
+  let mut u2 = vec![
+    Utterance { speaker: Some(u32::MAX - 1), start_ms: 0, end_ms: 500, ..Default::default() },
+    Utterance { speaker: Some(1_000_000), start_ms: 600, end_ms: 1_100, ..Default::default() },
+  ];
+  let mut e2 = vec![AcousticEvent {
+    speaker: Some(u32::MAX),
+    start_ms: 1_200,
+    end_ms: 1_500,
+    label: "x".into(),
+  }];
+  let ((b2, a2), p2) =
+    relink_from_reservoir(&model, &reservoir, &mut u2, &mut e2, DEFAULT_CLUSTER_COS, true).unwrap();
+  assert_eq!((b2, a2), (2, 2));
+  assert_eq!(p2.len(), 3);
+  assert_eq!(u2[0].speaker, Some(0));
+  assert_eq!(u2[1].speaker, Some(1));
+  assert_eq!(e2[0].speaker, Some(2));
+}
+
+#[test]
+fn fold_depthwise_affine_preserves_output() {
+  let mut dw = vec![1.0, -2.0, 0.5, 3.0];
+  let mut dwb = vec![0.25, -0.5];
+  let scale = [2.0, -3.0];
+  let shift = [1.0, 0.5];
+  let (x0, x1) = ([4.0, 1.0], [-1.0, 2.0]);
+  let want0 = (x0[0] * dw[0] + x1[0] * dw[2] + dwb[0]) * scale[0] + shift[0];
+  let want1 = (x0[1] * dw[1] + x1[1] * dw[3] + dwb[1]) * scale[1] + shift[1];
+  fold_depthwise_affine(&mut dw, &mut dwb, &scale, &shift);
+  let got0 = x0[0] * dw[0] + x1[0] * dw[2] + dwb[0];
+  let got1 = x0[1] * dw[1] + x1[1] * dw[3] + dwb[1];
+  assert!((got0 - want0).abs() < 1e-6);
+  assert!((got1 - want1).abs() < 1e-6);
+}
+
+#[test]
+fn weighted_profiles_merge_and_track_min_pair_cos() {
+  // Post-remap utterances: raw 0 and 1 merged into canonical 0; raw 2 compacted to canonical 1.
+  let utterances = vec![
+    Utterance { speaker: Some(0), start_ms: 0, end_ms: 3000, ..Default::default() },
+    Utterance { speaker: Some(0), start_ms: 3000, end_ms: 4000, ..Default::default() },
+    Utterance { speaker: Some(0), start_ms: 4000, end_ms: 5000, ..Default::default() },
+    Utterance { speaker: Some(1), start_ms: 5000, end_ms: 5500, ..Default::default() },
+  ];
+  let table = SpeakerTable::from_slices(
+    &[
+      Utterance { speaker: Some(0), ..Default::default() },
+      Utterance { speaker: Some(1), ..Default::default() },
+      Utterance { speaker: Some(2), ..Default::default() },
+    ],
+    &[],
+  );
+  let raw_speech_ms = [3000, 2000, 500];
+  let raw_embs = [Some(vec![1.0, 0.0, 0.0]), Some(vec![0.6, 0.8, 0.0]), None];
+  let raw_clean_ms = [3000, 1000, 0];
+  let raw_spans = [vec![(0, 3000)], vec![(3000, 4000)], Vec::new()];
+  let remap = [0u32, 0, 2];
+  let dense = HashMap::from([(0u32, 0u32), (2u32, 1u32)]);
+  let profiles = build_speaker_profiles(
+    &utterances,
+    SpeakerObservations {
+      table: &table,
+      raw_speech_ms: &raw_speech_ms,
+      raw_embs: raw_embs.to_vec(),
+      raw_clean_ms: &raw_clean_ms,
+      raw_spans: raw_spans.to_vec(),
+    },
+    &remap,
+    &dense,
+  );
+  assert_eq!(profiles.len(), 2);
+  assert_eq!(profiles[0].id, 0);
+  assert_eq!(profiles[0].speech_ms, 5000);
+  assert_eq!(profiles[0].clean_ms, 4000);
+  assert_eq!(profiles[0].merged_from, 2);
+  assert!((profiles[0].min_pair_cos.unwrap() - 0.6).abs() < 1e-6);
+  assert_eq!(profiles[0].members.len(), 2);
+  assert_eq!(profiles[0].members[0].spans, vec![(0, 3000)]);
+  assert_eq!(profiles[0].members[0].speech_ms, 3000);
+  assert_eq!(profiles[0].members[1].spans, vec![(3000, 4000)]);
+  assert_eq!(profiles[0].members[1].speech_ms, 2000);
+  let e = profiles[0].embedding.as_ref().unwrap();
+  // Weighted mean: 3000*[1,0,0] + 1000*[0.6,0.8,0] = [3.6, 0.8, 0], L2-normalized.
+  let norm = (3.6f32 * 3.6 + 0.8 * 0.8).sqrt();
+  assert!((e[0] - 3.6 / norm).abs() < 1e-5);
+  assert!((e[1] - 0.8 / norm).abs() < 1e-5);
+  assert_eq!(profiles[1].id, 1);
+  assert_eq!(profiles[1].speech_ms, 500);
+  assert_eq!(profiles[1].clean_ms, 0);
+  assert_eq!(profiles[1].merged_from, 1);
+  assert_eq!(profiles[1].min_pair_cos, None);
+  assert!(profiles[1].embedding.is_none());
+}
+
+#[test]
+fn build_speaker_profiles_moves_members_and_preserves_order() {
+  // Raw slots 0, 1, 2 merge into canonical 0; slot 3 maps to canonical 1 (no embedding).
+  // Slot 2 has no embedding and out-of-order spans on slot 1 exercise span sorting and
+  // deterministic member ordering `(first_span_start, Reverse(speech_ms))`.
+  let utterances = vec![
+    Utterance { speaker: Some(0), start_ms: 0, end_ms: 6000, ..Default::default() },
+    Utterance { speaker: Some(1), start_ms: 6000, end_ms: 7000, ..Default::default() },
+  ];
+  let table = SpeakerTable::from_slices(
+    &[
+      Utterance { speaker: Some(10), ..Default::default() },
+      Utterance { speaker: Some(20), ..Default::default() },
+      Utterance { speaker: Some(30), ..Default::default() },
+      Utterance { speaker: Some(40), ..Default::default() },
+    ],
+    &[],
+  );
+  let e0 = vec![1.0f32, 0.0, 0.0];
+  let e1 = vec![0.0f32, 1.0, 0.0];
+  let raw_speech_ms = [1500, 2500, 2000, 1000];
+  let raw_clean_ms = [1000, 3000, 0, 0];
+  let raw_embs = vec![Some(e0.clone()), Some(e1.clone()), None, None];
+  let raw_spans = vec![vec![(500, 1500)], vec![(4000, 5000), (500, 2500)], Vec::new(), Vec::new()];
+  let remap = [0u32, 0, 0, 3];
+  let dense = HashMap::from([(0u32, 0u32), (3u32, 1u32)]);
+
+  let profiles = build_speaker_profiles(
+    &utterances,
+    SpeakerObservations {
+      table: &table,
+      raw_speech_ms: &raw_speech_ms,
+      raw_embs,
+      raw_clean_ms: &raw_clean_ms,
+      raw_spans,
+    },
+    &remap,
+    &dense,
+  );
+  assert_eq!(profiles.len(), 2);
+  let p0 = &profiles[0];
+  assert_eq!(p0.id, 0);
+  assert_eq!(p0.speech_ms, 6000);
+  assert_eq!(p0.clean_ms, 4000);
+  assert_eq!(p0.merged_from, 3);
+  assert!((p0.min_pair_cos.unwrap() - 0.0).abs() < 1e-6);
+  // Weighted mean: 1000*[1,0,0] + 3000*[0,1,0] -> normalized [1,3,0]/sqrt(10).
+  let norm = 10.0f32.sqrt();
+  let merged = p0.embedding.as_ref().unwrap();
+  assert!((merged[0] - 1.0 / norm).abs() < 1e-6);
+  assert!((merged[1] - 3.0 / norm).abs() < 1e-6);
+  assert_eq!(merged[2], 0.0);
+
+  // Slot 1 and slot 0 both start at 500 ms; slot 1 has more speech_ms (2500 > 1500), slot 2 last.
+  assert_eq!(p0.members.len(), 3);
+  assert_eq!(p0.members[0].spans, vec![(500, 2500), (4000, 5000)]);
+  assert_eq!(p0.members[0].embedding.as_deref(), Some(e1.as_slice()));
+  assert_eq!(p0.members[1].spans, vec![(500, 1500)]);
+  assert_eq!(p0.members[1].embedding.as_deref(), Some(e0.as_slice()));
+  assert!(p0.members[2].spans.is_empty());
+  assert_eq!(p0.members[2].speech_ms, 2000);
+  assert!(p0.members[2].embedding.is_none());
+
+  let p1 = &profiles[1];
+  assert_eq!(p1.id, 1);
+  assert_eq!(p1.speech_ms, 1000);
+  assert_eq!(p1.clean_ms, 0);
+  assert_eq!(p1.merged_from, 1);
+  assert_eq!(p1.min_pair_cos, None);
+  assert!(p1.embedding.is_none());
+}
+
+fn det_vec(seed: &mut u64, len: usize, scale: f32) -> Vec<f32> {
+  (0..len)
+    .map(|_| {
+      *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+      let v = ((*seed >> 33) as f32) / (u32::MAX as f32 / 2.0) - 0.5;
+      v * scale
+    })
+    .collect()
+}
+
+fn det_linear(seed: &mut u64, in_dim: usize, out_dim: usize) -> Linear {
+  let raw = det_vec(seed, in_dim * out_dim, 0.05);
+  let w = cpu::gemm::panels(&raw, in_dim, out_dim, in_dim, in_dim, false);
+  let b = det_vec(seed, out_dim, 0.05);
+  Linear { in_dim, out_dim, w, b }
+}
+
+fn det_ln(seed: &mut u64, dim: usize) -> LayerNorm {
+  LayerNorm {
+    w: det_vec(seed, dim, 0.1).into_iter().map(|v| 1.0 + v).collect(),
+    b: det_vec(seed, dim, 0.02),
+  }
+}
+
+fn det_tc(seed: &mut u64, cf: usize, tc_h: usize) -> TimeContext {
+  TimeContext {
+    red: det_linear(seed, cf, tc_h),
+    ln: det_ln(seed, tc_h),
+    cx: std::array::from_fn(|i| {
+      let k = CX_KERNELS[i];
+      ConvNeXt1d {
+        k,
+        dw: det_vec(seed, k * tc_h, 0.05),
+        dwb: det_vec(seed, tc_h, 0.05),
+        pw: det_linear(seed, tc_h, tc_h),
+      }
+    }),
+    att: AttnBlock {
+      q: det_linear(seed, tc_h, tc_h),
+      k: det_linear(seed, tc_h, tc_h),
+      v: det_linear(seed, tc_h, tc_h),
+      o: det_linear(seed, tc_h, tc_h),
+      ln1: det_ln(seed, tc_h),
+      ff1: det_linear(seed, tc_h, tc_h),
+      ff2: det_linear(seed, tc_h, tc_h),
+      ln2: det_ln(seed, tc_h),
+    },
+    exp: det_linear(seed, tc_h, cf),
+  }
+}
+
+fn synthetic_embedder() -> SpeakerEmbedder {
+  let mut seed = 0x5eed_cafe_1234_5678u64;
+  let base_c = 1;
+  let base_f = N_MELS;
+  let cf = base_c * base_f;
+  let stem = Stem {
+    w: det_vec(&mut seed, 9 * base_c, 0.05),
+    b: det_vec(&mut seed, base_c, 0.05),
+    ln: det_ln(&mut seed, base_c),
+  };
+  // Stage 0: kt=2, proj=Some, 1 ResBlock; exercises downsampling, projection, and upsampling.
+  let s0_hc = 4;
+  let s0_kf = base_f;
+  let s0_kt = 2;
+  let s0 = Stage {
+    agg: det_vec(&mut seed, cf, 0.5),
+    in_c: base_c,
+    in_f: base_f,
+    out_f: 1,
+    hc: s0_hc,
+    kf: s0_kf,
+    kt: s0_kt,
+    down_w: pack_down_w(
+      &det_vec(&mut seed, s0_kf * s0_kt * base_c * s0_hc, 0.05),
+      base_c,
+      s0_hc,
+      s0_kf * s0_kt,
+    ),
+    down_b: det_vec(&mut seed, s0_hc, 0.05),
+    blocks: vec![ResBlock {
+      hc: s0_hc,
+      dw1: det_vec(&mut seed, 9 * s0_hc, 0.05),
+      pw1: det_linear(&mut seed, s0_hc, s0_hc),
+      bn1_scale: det_vec(&mut seed, s0_hc, 0.1).into_iter().map(|v| 1.0 + v).collect(),
+      bn1_shift: det_vec(&mut seed, s0_hc, 0.05),
+      dw2: det_vec(&mut seed, 9 * s0_hc, 0.05),
+      pw2: det_linear(&mut seed, s0_hc, s0_hc),
+    }],
+    proj: Some(det_linear(&mut seed, s0_hc, cf)),
+    tc: det_tc(&mut seed, cf, 4),
+  };
+  // Stage 1: kt=1, proj=None, 0 ResBlocks; exercises zero-copy swaps for both proj and upsample.
+  let s1_hc = cf;
+  let s1 = Stage {
+    agg: det_vec(&mut seed, 2 * cf, 0.5),
+    in_c: cf,
+    in_f: 1,
+    out_f: 1,
+    hc: s1_hc,
+    kf: 1,
+    kt: 1,
+    down_w: pack_down_w(&det_vec(&mut seed, cf * s1_hc, 0.05), cf, s1_hc, 1),
+    down_b: det_vec(&mut seed, s1_hc, 0.05),
+    blocks: Vec::new(),
+    proj: None,
+    tc: det_tc(&mut seed, cf, 4),
+  };
+  let final_f = 1;
+  let pool_dim = HEAD_OUT * final_f;
+  SpeakerEmbedder {
+    preemph: 0.97,
+    base_c,
+    base_f,
+    cf,
+    mel_dft: det_vec(&mut seed, N_FREQ * 2 * WIN_LEN, 0.02),
+    mel_bank: det_vec(&mut seed, N_MELS * N_FREQ, 0.05).into_iter().map(f32::abs).collect(),
+    stem,
+    stages: vec![s0, s1],
+    fin_agg: det_vec(&mut seed, 3 * cf, 0.5),
+    head: det_linear(&mut seed, cf, HEAD_OUT),
+    pool_l1: det_linear(&mut seed, pool_dim * 3, 128),
+    pool_l2: det_linear(&mut seed, 128, pool_dim),
+    emb_bn_scale: det_vec(&mut seed, pool_dim * 2, 0.1).into_iter().map(|v| 1.0 + v).collect(),
+    emb_bn_shift: det_vec(&mut seed, pool_dim * 2, 0.05),
+    emb: det_linear(&mut seed, pool_dim * 2, EMB_DIM),
+    final_f,
+    pool_dim,
+  }
+}
+
+#[test]
+fn embed_with_scratch_matches_embed_and_jobs_preserve_order() {
+  let model = synthetic_embedder();
+  let mut seed = 0x1234_5678_9abc_def0u64;
+  // Varying lengths (long -> short -> medium) exercise buffer reuse and stale-data resets.
+  let clips = [
+    det_vec(&mut seed, 6_400, 0.5),
+    det_vec(&mut seed, 2_000, 0.5),
+    det_vec(&mut seed, 4_800, 0.5),
+    det_vec(&mut seed, 3_200, 0.5),
+  ];
+  let want: Vec<Vec<f32>> = clips.iter().map(|c| model.embed(c).unwrap()).collect();
+
+  let mut sc = EmbedScratch::default();
+  for (clip, w) in clips.iter().zip(&want) {
+    let got = model.embed_with_scratch(clip, &mut sc).unwrap();
+    assert_eq!(
+      got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+      w.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+    );
+  }
+
+  // Sparse raw speaker indices verify deterministic slot placement with >= 2 parallel jobs.
+  let jobs = vec![
+    (0usize, clips[0].clone()),
+    (2, clips[1].clone()),
+    (3, clips[2].clone()),
+    (5, clips[3].clone()),
+  ];
+  let mut embs: Vec<Option<Vec<f32>>> = vec![None; 6];
+  embed_jobs(&model, &jobs, &mut embs).unwrap();
+  assert!(embs[1].is_none());
+  assert!(embs[4].is_none());
+  for (slot, w) in [0usize, 2, 3, 5].into_iter().zip(&want) {
+    let got = embs[slot].as_ref().unwrap();
+    assert_eq!(
+      got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+      w.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+    );
+  }
+
+  // Single-job path also preserves exact parity.
+  let mut single: Vec<Option<Vec<f32>>> = vec![None; 2];
+  embed_jobs(&model, &[(1, clips[1].clone())], &mut single).unwrap();
+  assert!(single[0].is_none());
+  assert_eq!(
+    single[1].as_ref().unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+    want[1].iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+  );
+}
+
+#[test]
+#[ignore]
+fn real_model_separates_speakers() {
+  fn load_wav(path: &str) -> Vec<f32> {
+    let bytes = std::fs::read(path).expect("read wav");
+    let mut off = 12usize;
+    while off + 8 <= bytes.len() {
+      let id = &bytes[off..off + 4];
+      let sz = u32::from_le_bytes(bytes[off + 4..off + 8].try_into().unwrap()) as usize;
+      off += 8;
+      if id == b"data" {
+        return bytes[off..off + sz]
+          .as_chunks::<2>()
+          .0
+          .iter()
+          .map(|&c| i16::from_le_bytes(c) as f32 / 32768.0)
+          .collect();
+      }
+      off += sz + (sz & 1);
+    }
+    panic!("no data chunk in {path}");
+  }
+  let home = std::env::var("HOME").unwrap();
+  let model_path = format!(
+    "{home}/.cache/huggingface/hub/models--Soothsayer-CK--redimnet2-plus/snapshots/387b035792d573e32a44a0666f059bdf888d6b0c/redimnet2-plus-F32.gguf"
+  );
+  let t0 = std::time::Instant::now();
+  let model = SpeakerEmbedder::load(&model_path).expect("load redimnet");
+  eprintln!("load: {:.1} ms", t0.elapsed().as_secs_f64() * 1e3);
+  let local_samples = format!("{}/3rd/transcribe.cpp/samples", env!("CARGO_MANIFEST_DIR"));
+  let samples_dir = if Path::new(&local_samples).exists() {
+    local_samples
+  } else {
+    format!("{home}/projects/wavo/3rd/transcribe.cpp/samples")
+  };
+  let samples: Vec<(&str, Vec<f32>)> = [
+    ("jfk", "jfk.wav"),
+    ("ru", "ru-long.wav"),
+    ("de", "german.wav"),
+    ("en", "fleurs-en.wav"),
+    ("fr", "fleurs-fr.wav"),
+  ]
+  .into_iter()
+  .map(|(k, f)| (k, load_wav(&format!("{samples_dir}/{f}"))))
+  .collect();
+  let t1 = std::time::Instant::now();
+  let e_jfk1 = model.embed(&samples[0].1[..16_000 * 4]).expect("jfk1");
+  let dt1 = t1.elapsed().as_secs_f64() * 1e3;
+  let e_jfk2 = model.embed(&samples[0].1[16_000 * 5..16_000 * 9]).expect("jfk2");
+  let e_ru1 = model.embed(&samples[1].1[16_000 * 5..16_000 * 9]).expect("ru1");
+  let e_ru2 = model.embed(&samples[1].1[16_000 * 12..16_000 * 16]).expect("ru2");
+  let e_de1 = model.embed(&samples[2].1[..16_000 * 4]).expect("de1");
+  let e_de2 = model.embed(&samples[2].1[16_000 * 8..16_000 * 12]).expect("de2");
+  let e_en = model.embed(&samples[3].1[..16_000 * 4]).expect("en");
+  let e_fr = model.embed(&samples[4].1[..16_000 * 4]).expect("fr");
+  let same_jfk = cosine(&e_jfk1, &e_jfk2);
+  let same_ru = cosine(&e_ru1, &e_ru2);
+  let same_de = cosine(&e_de1, &e_de2);
+  let diffs = [
+    ("jfk-ru", cosine(&e_jfk1, &e_ru1)),
+    ("jfk-de", cosine(&e_jfk1, &e_de1)),
+    ("jfk-en", cosine(&e_jfk1, &e_en)),
+    ("jfk-fr", cosine(&e_jfk1, &e_fr)),
+    ("ru-de", cosine(&e_ru1, &e_de1)),
+    ("ru-en", cosine(&e_ru1, &e_en)),
+    ("ru-fr", cosine(&e_ru1, &e_fr)),
+    ("de-en", cosine(&e_de1, &e_en)),
+    ("de-fr", cosine(&e_de1, &e_fr)),
+    ("en-fr", cosine(&e_en, &e_fr)),
+  ];
+  let min_same = same_jfk.min(same_ru).min(same_de);
+  let max_diff = diffs.iter().map(|d| d.1).fold(f64::NEG_INFINITY, f64::max);
+  eprintln!(
+    "embed(4s): {dt1:.1} ms | same_jfk={same_jfk:.4} same_ru={same_ru:.4} same_de={same_de:.4} | max_diff={max_diff:.4}"
+  );
+  for (pair, c) in diffs {
+    eprintln!("  {pair:8} = {c:.4}");
+  }
+  assert!(min_same > 0.60, "same speaker cosine too low: {min_same}");
+  assert!(max_diff < 0.20, "different speaker cosine too high: {max_diff}");
+
+  // End-to-end relink_speakers test: scrambled IDs [0, 1, 2, 3] for [jfk1, ru1, jfk2, ru2]
+  // must collapse cleanly back to [0, 1, 0, 1].
+  let mut mix = Vec::with_capacity(16_000 * 16);
+  mix.extend_from_slice(&samples[0].1[..16_000 * 4]);
+  mix.extend_from_slice(&samples[1].1[16_000 * 5..16_000 * 9]);
+  mix.extend_from_slice(&samples[0].1[16_000 * 5..16_000 * 9]);
+  mix.extend_from_slice(&samples[1].1[16_000 * 12..16_000 * 16]);
+  let mut t = Transcript {
+    utterances: vec![
+      crate::Utterance {
+        speaker: Some(0),
+        start_ms: 0,
+        end_ms: 4_000,
+        text: "jfk1".into(),
+        tokens: 0..0,
+      },
+      crate::Utterance {
+        speaker: Some(1),
+        start_ms: 4_000,
+        end_ms: 8_000,
+        text: "ru1".into(),
+        tokens: 0..0,
+      },
+      crate::Utterance {
+        speaker: Some(2),
+        start_ms: 8_000,
+        end_ms: 12_000,
+        text: "jfk2".into(),
+        tokens: 0..0,
+      },
+      crate::Utterance {
+        speaker: Some(3),
+        start_ms: 12_000,
+        end_ms: 16_000,
+        text: "ru2".into(),
+        tokens: 0..0,
+      },
+    ],
+    ..Default::default()
+  };
+  let (before, after) = model.relink(&mix, &mut t).unwrap();
+  eprintln!("relink: {before} -> {after} speakers");
+  assert_eq!((before, after), (4, 2));
+  assert_eq!(
+    t.utterances.iter().map(|u| u.speaker).collect::<Vec<_>>(),
+    [Some(0), Some(1), Some(0), Some(1)]
+  );
+}
