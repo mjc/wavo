@@ -10,6 +10,8 @@ mod cpu;
 mod decoder;
 mod encoder;
 pub(crate) mod frontend;
+#[cfg(test)]
+mod multitalker;
 
 use decoder::Decoder;
 use encoder::Encoder;

@@ -1228,4 +1228,129 @@ impl<'a> Pass<'a> {
       [ch.div_ceil(256), t, 1],
     );
   }
+
+  /// Causal 3×3 stride-2 Conv2D (left pad 2, right pad 1) over `[in_t][in_f][ch]` (or
+  /// `[in_t][in_f]` when `is_conv0`), writing `[out_t][out_f][ch]`.
+  #[cfg(test)]
+  pub(crate) fn causal_conv2d(
+    &mut self,
+    x: &Buffer,
+    dw: &Channels,
+    y: &Buffer,
+    [in_t, in_f, ch]: [usize; 3],
+    is_conv0: bool,
+    relu: bool,
+  ) {
+    let (out_t, out_f) = (in_t / 2 + 1, in_f / 2 + 1);
+    if out_t == 0 || out_f == 0 || ch == 0 {
+      return;
+    }
+    let params = [
+      in_t as u32,
+      ch as u32,
+      in_f as u32,
+      0,
+      is_conv0 as u32,
+      relu as u32,
+      out_t as u32,
+      out_f as u32,
+    ];
+    self.run(&self.gpu.kernels.causal_conv2d, &[x, &dw.w, &dw.b, y], &params, [out_f, out_t, 1]);
+  }
+
+  /// Scales each row of `x` `[t][ch]` by `mask[t]` into `y`.
+  #[cfg(test)]
+  pub(crate) fn scale_rows(&mut self, x: &Buffer, mask: &Buffer, y: &Buffer, t: usize, ch: usize) {
+    if t == 0 || ch == 0 {
+      return;
+    }
+    self.run(
+      &self.gpu.kernels.scale_rows,
+      &[x, mask, y],
+      &[t as u32, ch as u32],
+      [ch.div_ceil(256), t, 1],
+    );
+  }
+
+  /// Streaming causal Conformer conv module (GLU -> causal depthwise 1D conv with prior cache ->
+  /// LayerNorm -> SiLU), writing the trailing `kernel - 1` GLU frames into `cache_out`.
+  #[cfg(test)]
+  pub(crate) fn causal_conv_glu(
+    &mut self,
+    h: &Buffer,
+    [cache_in, cache_out]: [&Buffer; 2],
+    dw: &Buffer,
+    norm: &Channels,
+    y: &Buffer,
+    [t, ch, kernel]: [usize; 3],
+  ) {
+    if t == 0 || ch == 0 {
+      return;
+    }
+    let params = [t as u32, ch as u32, 0, 1e-5f32.to_bits(), kernel as u32];
+    self.run(
+      &self.gpu.kernels.causal_conv_glu,
+      &[h, cache_in, dw, &norm.w, &norm.b, y, cache_out],
+      &params,
+      [t, 1, 1],
+    );
+  }
+
+  /// Streaming Transformer-XL relative-position attention over `[cache | new]` keys/values.
+  #[cfg(test)]
+  pub(crate) fn rel_attn_stream(
+    &mut self,
+    qkv: &Buffer,
+    k_cache: &Buffer,
+    v_cache: &Buffer,
+    pos: &Buffer,
+    out: &Buffer,
+    [t_q, t_cache, valid_cache, heads, head_dim]: [usize; 5],
+  ) {
+    if t_q == 0 || heads == 0 || head_dim == 0 {
+      return;
+    }
+    let ch = heads * head_dim;
+    let scale = (head_dim as f32).sqrt().recip();
+    let params = [
+      t_q as u32,
+      ch as u32,
+      head_dim as u32,
+      scale.to_bits(),
+      0,
+      0,
+      t_cache as u32,
+      valid_cache as u32,
+    ];
+    self.run(
+      &self.gpu.kernels.rel_attn_stream,
+      &[qkv, k_cache, v_cache, pos, out],
+      &params,
+      [t_q, heads, 1],
+    );
+  }
+
+  /// Shifts `k_cache`/`v_cache` `[t_cache][ch]` left by `min(t_q, t_cache)` and appends K/V from
+  /// `qkv` `[t_q][4*ch]` into distinct output buffers `k_out`/`v_out`.
+  #[cfg(test)]
+  pub(crate) fn shift_kv_cache(
+    &mut self,
+    qkv: &Buffer,
+    k_cache: &Buffer,
+    v_cache: &Buffer,
+    k_out: &Buffer,
+    v_out: &Buffer,
+    [t_q, t_cache, ch]: [usize; 3],
+  ) {
+    if t_cache == 0 || ch == 0 {
+      return;
+    }
+    let params = [t_q as u32, ch as u32, 0, 0, 0, 0, t_cache as u32, 0];
+    self.run(
+      &self.gpu.kernels.shift_kv_cache,
+      &[qkv, k_cache, v_cache, k_out, v_out],
+      &params,
+      [ch.div_ceil(256), t_cache, 1],
+    );
+  }
 }

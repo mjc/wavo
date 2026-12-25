@@ -277,6 +277,16 @@ pub(super) struct Portable {
   pub(super) fddt: Pipeline,
   #[cfg(test)]
   pub(super) add_inplace: Pipeline,
+  #[cfg(test)]
+  pub(super) causal_conv2d: Pipeline,
+  #[cfg(test)]
+  pub(super) scale_rows: Pipeline,
+  #[cfg(test)]
+  pub(super) causal_conv_glu: Pipeline,
+  #[cfg(test)]
+  pub(super) rel_attn_stream: Pipeline,
+  #[cfg(test)]
+  pub(super) shift_kv_cache: Pipeline,
   /// Retained when `gemm.wgsl` was compiled eagerly; `None` on `PortableGemm::F16` so encoder-only
   /// models skip compiling `gemm.wgsl`.
   pub(super) gemm_module: Option<wgpu::ShaderModule>,
@@ -481,6 +491,16 @@ impl Portable {
       fddt: pipeline(device, &ops, "fddt", &[]),
       #[cfg(test)]
       add_inplace: pipeline(device, &ops, "add_inplace", &[]),
+      #[cfg(test)]
+      causal_conv2d: pipeline(device, &ops, "causal_conv2d", &[]),
+      #[cfg(test)]
+      scale_rows: pipeline(device, &ops, "scale_rows", &[]),
+      #[cfg(test)]
+      causal_conv_glu: pipeline(device, &ops, "causal_conv_glu", &[]),
+      #[cfg(test)]
+      rel_attn_stream: pipeline(device, &ops, "rel_attn_stream", &[]),
+      #[cfg(test)]
+      shift_kv_cache: pipeline(device, &ops, "shift_kv_cache", &[]),
       gemm_module,
       gemm_wide: OnceLock::new(),
       decoder: OnceLock::new(),
