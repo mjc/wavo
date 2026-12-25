@@ -489,6 +489,8 @@ pub struct Gpu {
   spare: Buffer,
   /// Partial (value_bits, index) pairs for two-stage `Pass::argmax`.
   argmax_part: Buffer,
+  /// Overflow indirect-args + workgroup bitmask for compact `gemm_f16_16k.wgsl`.
+  compact_ovf: Option<CompactOvf>,
   /// One slot per submission of a call, set to the call's number when its work is done. A driver
   /// may cancel a long submission and report success (i915 does after 20 s), which would read
   /// back the previous call's output; a slot without the number makes the call an error instead.
@@ -561,8 +563,8 @@ fn armed_weights() -> Option<Arc<Mutex<Vec<WeightBytes>>>> {
 
 mod tiers;
 use tiers::{
-  AttentionTier, ByWeight, Decoder, Fast, FastPipelines, FastTier, GemmWeight, MatrixSize,
-  MetalGemm, Portable, PortableGemm, PortableTile, ProbeSpec, TensorGemm, compile_fast,
+  AttentionTier, ByWeight, CompactOvf, Decoder, Fast, FastPipelines, FastTier, GemmWeight,
+  MatrixSize, MetalGemm, Portable, PortableGemm, PortableTile, ProbeSpec, TensorGemm, compile_fast,
   compile_pipeline, try_compile,
 };
 
@@ -825,6 +827,8 @@ impl Gpu {
     let marks = buffer(MARKS * 4, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
     let marks_read = buffer(MARKS * 4, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
     let argmax_part = buffer(64 * 2 * 4, wgpu::BufferUsages::STORAGE);
+    let compact_ovf = matches!(kernels.gemm, PortableGemm::F16 { exact: Some(_), .. })
+      .then(|| CompactOvf::new(&device));
     let vram_bytes = detect_vram_bytes(&adapter.get_info());
     let mut gpu = Self {
       info,
@@ -835,6 +839,7 @@ impl Gpu {
       fast: Fast::default(),
       spare,
       argmax_part,
+      compact_ovf,
       marks,
       marks_read,
       calls: AtomicU32::new(0),
@@ -939,9 +944,10 @@ impl Gpu {
     relative: Option<Pipeline>,
     flash: Option<Pipeline>,
   ) -> (bool, Option<Pipeline>, Option<Pipeline>) {
-    let f16_pipe = match &self.kernels.gemm {
-      PortableGemm::F16 { rows32, .. } => rows32.probe_pipe(),
-      PortableGemm::F32 { .. } => None,
+    let (f16_pipe, f16_exact) = match &self.kernels.gemm {
+      PortableGemm::F16 { rows64, exact: Some(ex), .. } => (rows64.probe_pipe(), Some(ex)),
+      PortableGemm::F16 { rows32, exact: None, .. } => (rows32.probe_pipe(), None),
+      PortableGemm::F32 { .. } => (None, None),
     };
     let read = self.readback(6);
     let mut groups = Groups::new();
@@ -969,7 +975,21 @@ impl Gpu {
       };
       let bias = self.buffer(64);
       let c = self.buffer(64);
-      p.run(pipe, &[&a, &bias, &c, &w], &[1, 64, 32, 0, 0, 0], [1, 1, 1]);
+      if let (Some(ex), Some(ovf)) = (f16_exact, &self.compact_ovf)
+        && let Some(ex_pipe) = ex.probe_pipe()
+      {
+        p.compact_gemm(
+          pipe,
+          ex_pipe,
+          &ex.reset,
+          &[&a, &bias, &c, &w, &bias],
+          ovf,
+          &[1, 64, 32, 0, 0, 0],
+          [1, 1, 1],
+        );
+      } else {
+        p.run(pipe, &[&a, &bias, &c, &w], &[1, 64, 32, 0, 0, 0], [1, 1, 1]);
+      }
       Some(c)
     } else {
       None

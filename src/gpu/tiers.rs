@@ -54,8 +54,88 @@ pub(super) enum PortableGemm {
   /// `gemm.wgsl` (`gemm` or `gemm64`), all 5 bindings.
   F32 { module: wgpu::ShaderModule, pipes: LazyByWeight, tile: PortableTile },
   /// `gemm_f16.wgsl` (64-column tiles, 4 bindings for F32/F16 and 5 for `Q8_0`), specialized for
-  /// 64- and 32-row tiles. Only `rows32`'s `F16` pipeline compiles upfront for the overflow probe.
-  F16 { module: wgpu::ShaderModule, rows64: F16GemmTile, rows32: F16GemmTile },
+  /// 64- and 32-row tiles (or compact `gemm_f16_16k.wgsl` 64×64 with a separate indirect exact
+  /// overflow module when `exact` is `Some` on adapters with `< 24 KiB` workgroup storage). Only
+  /// the probe pipeline (`rows64` when compact, `rows32` otherwise) compiles upfront.
+  F16 {
+    module: wgpu::ShaderModule,
+    rows64: F16GemmTile,
+    rows32: F16GemmTile,
+    exact: Option<CompactExact>,
+  },
+}
+
+/// Separate exact F32 fallback pipelines for compact `gemm_f16_16k.wgsl`.
+pub(super) struct CompactExact {
+  module: wgpu::ShaderModule,
+  f32: OnceLock<Pipeline>,
+  f16: OnceLock<Pipeline>,
+  q8: OnceLock<Pipeline>,
+  pub(super) reset: Pipeline,
+}
+
+impl CompactExact {
+  /// Exact F32 fallback pipelines for compact `gemm_f16_16k.wgsl`.
+  fn new(device: &wgpu::Device) -> Self {
+    let module = super::module(device, include_str!("gemm_f16_16k_exact.wgsl"));
+    let reset_mod = super::module(
+      device,
+      "@group(0) @binding(0) var<storage, read_write> ind: array<u32>;\n\
+       @compute @workgroup_size(1) fn reset_ovf() {\n\
+         if (ind[2] != 0u) { ind[0] = 0u; ind[1] = 0u; ind[2] = 0u; }\n\
+       }\n",
+    );
+    let reset = pipeline(device, &reset_mod, "reset_ovf", &[]);
+    Self { module, f32: OnceLock::new(), f16: OnceLock::new(), q8: OnceLock::new(), reset }
+  }
+
+  pub(super) fn get_or_init(&self, device: &wgpu::Device, w: GemmWeight) -> Option<&Pipeline> {
+    let (slot, entry) = match w {
+      GemmWeight::F32 => (&self.f32, "exact_f32"),
+      GemmWeight::F16 => (&self.f16, "exact_f16"),
+      GemmWeight::Q8_0 => (&self.q8, "exact_q8"),
+      _ => return None,
+    };
+    Some(slot.get_or_init(|| pipeline(device, &self.module, entry, &[])))
+  }
+
+  pub(super) fn probe_pipe(&self) -> Option<&Pipeline> {
+    self.f16.get()
+  }
+}
+
+/// Max workgroups tracked by `CompactOvf`'s bitmask (`4096 * 32 = 131,072`).
+pub(super) const COMPACT_OVF_WORDS: usize = 4096;
+pub(super) const COMPACT_OVF_MAX_WGS: usize = COMPACT_OVF_WORDS * 32;
+
+/// Indirect dispatch args + per-workgroup bitmask used by compact `gemm_f16_16k.wgsl`.
+pub(super) struct CompactOvf {
+  pub(super) ind: Buffer,
+  pub(super) bits: Buffer,
+}
+
+impl CompactOvf {
+  pub(super) fn new(device: &wgpu::Device) -> Self {
+    let make = |size, usage| {
+      let b = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size,
+        usage,
+        mapped_at_creation: true,
+      });
+      let zeros = vec![0u8; size as usize];
+      b.get_mapped_range_mut(..)
+        .expect("freshly created buffer is mapped")
+        .slice(..)
+        .copy_from_slice(&zeros);
+      b.unmap();
+      b
+    };
+    Self {
+      ind: make(16, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT),
+      bits: make((COMPACT_OVF_WORDS * 4) as u64, wgpu::BufferUsages::STORAGE),
+    }
+  }
 }
 
 /// `gemm_f16.wgsl` pipelines for one tile geometry: one lazy slot per weight type it reads.
@@ -112,19 +192,23 @@ impl PortableGemm {
   ) -> Option<(&'a Pipeline, &'a [&'a Buffer], [usize; 3], usize)> {
     let ty = l.weight.kind();
     match self {
-      Self::F16 { module, rows64, rows32 } => {
+      Self::F16 { module, rows64, rows32, exact } => {
         let cols = l.n.div_ceil(64);
-        let (m4, m8) = (m.div_ceil(32), m.div_ceil(64));
-        // Prefer 32-row tiles when 64-row tiles leave too few workgroups or pad more rows.
-        let use_32 = m8 * cols < 64 || (m <= 224 && m4 * 32 < m8 * 64);
-        let (tile, rows) = if use_32 { (rows32, 32) } else { (rows64, 64) };
+        let (tile, rows) = if exact.is_some() {
+          (rows64, 64)
+        } else {
+          let (m4, m8) = (m.div_ceil(32), m.div_ceil(64));
+          // Prefer 32-row tiles when 64-row tiles leave too few workgroups or pad more rows.
+          let use_32 = m8 * cols < 64 || (m <= 224 && m4 * 32 < m8 * 64);
+          if use_32 { (rows32, 32) } else { (rows64, 64) }
+        };
         let pipe = tile.get_or_init(device, module, ty)?;
         // `gemm_w_f32` and `gemm_w_f16` bind 4 slots; `gemm_q8` binds all 5 (including scales).
         let bind = match ty {
           GemmWeight::Q8_0 => &buffers[..],
           _ => &buffers[..4],
         };
-        // `gemm_f16.wgsl`'s `Params` is 6 words (no `offset` or `src_k`).
+        // `gemm_f16*.wgsl`'s `Params` is 6 words (no `offset` or `src_k`).
         Some((pipe, bind, [cols, m.div_ceil(rows), 1], 6))
       }
       Self::F32 { module, pipes, tile } => {
@@ -151,6 +235,7 @@ pub(super) struct Portable {
   /// keeps the scores in memory, as it already does for wider heads.
   pub(super) flash: Option<Pipeline>,
   pub(super) relative: Option<Pipeline>,
+  pub(super) relative_queries: usize,
   pub(super) scores: Pipeline,
   pub(super) softmax: Pipeline,
   pub(super) values: Pipeline,
@@ -198,6 +283,10 @@ const WIDE_FULL_LDS: u32 = (576 + 1024) * 16;
 /// 1 KiB) and `relative` (`rq` 8 KiB + `rk` 4 KiB + `rr` 8 KiB + `fp` 4 KiB + `fx` 1 KiB).
 const FLASH_LDS: u32 = 1024 * 8 + 512 * 16 + 512 * 8 + 256 * 4;
 const RELATIVE_LDS: u32 = 512 * 16 + 512 * 8 + 1024 * 8 + 512 * 8 + 256 * 4;
+/// Compact `relative_16k.wgsl` (`rr` 1 KiB + `fx` 512 B + `fp` 512 B).
+const RELATIVE_16K_LDS: u32 = 128 * 8 + 128 * 4 + 256 * 2;
+/// Adapters below this workgroup storage limit run compact 2 KiB `gemm_f16_16k.wgsl` (64×64 only).
+const F16_COMPACT_LDS: u32 = 24 * 1024;
 
 /// Tile geometry `(cols, rows)` for `gemm_wide` given the adapter's workgroup storage limit.
 /// Adapters below [`WIDE_FULL_LDS`] (e.g. mobile 16 KiB Vulkan parts) drop to `64×32`
@@ -208,12 +297,23 @@ pub(super) const fn wide_tile(tile: PortableTile, max_lds: u32) -> (u16, u16) {
 
 impl Portable {
   pub(super) fn compile_f16_gemm(device: &wgpu::Device) -> Option<PortableGemm> {
+    let compact = device.limits().max_compute_workgroup_storage_size < F16_COMPACT_LDS;
     try_compile(device, || {
-      let m = module(device, include_str!("gemm_f16.wgsl"));
+      let src =
+        if compact { include_str!("gemm_f16_16k.wgsl") } else { include_str!("gemm_f16.wgsl") };
+      let m = module(device, src);
+      let rows64 = F16GemmTile::new(64);
       let rows32 = F16GemmTile::new(32);
       // Compile only the pipeline `probe_non_coop` dispatches; the others compile on first use.
-      rows32.get_or_init(device, &m, GemmWeight::F16);
-      PortableGemm::F16 { module: m, rows64: F16GemmTile::new(64), rows32 }
+      if compact {
+        rows64.get_or_init(device, &m, GemmWeight::F16);
+        let ex = CompactExact::new(device);
+        ex.get_or_init(device, GemmWeight::F16);
+        PortableGemm::F16 { module: m, rows64, rows32, exact: Some(ex) }
+      } else {
+        rows32.get_or_init(device, &m, GemmWeight::F16);
+        PortableGemm::F16 { module: m, rows64, rows32, exact: None }
+      }
     })
   }
 
@@ -320,13 +420,26 @@ impl Portable {
         (Some(m), gemm)
       }
     };
+    let (relative, relative_queries) = if max_lds >= RELATIVE_LDS {
+      (Some(pipeline(device, &attention, "relative", &[])), 32)
+    } else if max_lds >= RELATIVE_16K_LDS
+      && matches!(gemm, PortableGemm::F16 { exact: Some(_), .. })
+    {
+      match compile_pipeline(device, include_str!("relative_16k.wgsl"), "relative") {
+        Some(p) => (Some(p), 16),
+        None => (None, 32),
+      }
+    } else {
+      (None, 32)
+    };
     Self {
       gemm,
       layer_norm: pipeline(device, &ops, "layer_norm", &[]),
       im2col: pipeline(device, &ops, "im2col", &[]),
       conv_glu: pipeline(device, &ops, "conv_glu", &[]),
       flash: (max_lds >= FLASH_LDS).then(|| pipeline(device, &attention, "flash", &[])),
-      relative: (max_lds >= RELATIVE_LDS).then(|| pipeline(device, &attention, "relative", &[])),
+      relative,
+      relative_queries,
       scores: pipeline(device, &attention, "scores", &[]),
       softmax: pipeline(device, &ops, "softmax", &[]),
       values: pipeline(device, &attention, "values", &[]),
