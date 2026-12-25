@@ -108,37 +108,104 @@ impl Sortformer {
   /// Per 10 ms frame, `pcm.len() / 160` of them, each speaker's probability.
   fn probabilities(&self, pcm: &[f32]) -> Result<Vec<f32>> {
     let (frames, n, d) = (pcm.len() / HOP, self.speakers, self.silence.len());
+    if frames == 0 {
+      return Ok(Vec::new());
+    }
+    let step = PARAMS.chunk * STACK;
+    let multi = frames > step;
+    let x_cap =
+      if multi { (PARAMS.cache + PARAMS.fifo + PARAMS.chunk + PARAMS.right) * d } else { 0 };
+    let preds_cap = if multi { (PARAMS.cache + PARAMS.fifo + PARAMS.chunk) * n } else { 0 };
     let mut state = State::new(n, self.silence.clone());
     let mut probs = Vec::with_capacity(frames * n);
-    for start in (0..frames).step_by(PARAMS.chunk * STACK) {
-      let end = (start + PARAMS.chunk * STACK).min(frames);
+    let mut x = Vec::with_capacity(x_cap);
+    let mut preds = Vec::with_capacity(preds_cap);
+    let mut cpu_scratch = cpu::Scratch::default();
+    let mut embs = Vec::new();
+    let mut out = Vec::new();
+    let mut next_mel: Option<Vec<f32>> = None;
+
+    for start in (0..frames).step_by(step) {
+      let end = (start + step).min(frames);
       let ahead = (end + PARAMS.right * STACK).min(frames);
-      let mel = self.frontend.log_mel(pcm, start..ahead);
-      let embs = match &self.backend {
-        Compute::Gpu(b) => b.1.embed(&b.0, &mel)?,
-        Compute::Cpu(encoder) => encoder.embed(&mel),
-      };
-      let x: Vec<f32> = state.context().chain(&embs).copied().collect();
-      let out = match &self.backend {
-        Compute::Gpu(b) => b.1.predict(&b.0, &x)?,
-        Compute::Cpu(encoder) => encoder.predict(&x),
+      let next_range = next_mel_range(end, frames);
+      let mel = next_mel.take().unwrap_or_else(|| self.frontend.log_mel(pcm, start..ahead));
+      let context = match &self.backend {
+        Compute::Gpu(b) => {
+          embs = b.1.embed(&b.0, &mel)?;
+          let context = state.copy_context(&mut x);
+          x.extend_from_slice(&embs);
+          let (res, prefetched) = match next_range {
+            Some(range) => std::thread::scope(|s| {
+              let handle = s.spawn(|| self.frontend.log_mel(pcm, range));
+              let res = b.1.predict(&b.0, &x);
+              let mel = match handle.join() {
+                Ok(mel) => mel,
+                Err(payload) => std::panic::resume_unwind(payload),
+              };
+              (res, Some(mel))
+            }),
+            None => (b.1.predict(&b.0, &x), None),
+          };
+          next_mel = prefetched;
+          out = res?;
+          context
+        }
+        Compute::Cpu(encoder) => {
+          encoder.embed_into(&mel, &mut cpu_scratch, &mut embs);
+          let context = state.copy_context(&mut x);
+          x.extend_from_slice(&embs);
+          encoder.predict_into(&x, &mut cpu_scratch, &mut out);
+          context
+        }
       };
       // The chunk's frames follow the context's, and those ahead the chunk's; past the last mel
       // frame are the padding's.
-      let context = (x.len() - embs.len()) / d;
       probs.extend_from_slice(&out[context * STACK * n..][..(end - start) * n]);
       if end < frames {
         // Per embedding, the mean of its 8 frames.
-        let mean = |f: &[f32], s: usize| f.iter().skip(s).step_by(n).sum::<f32>() / STACK as f32;
-        let rows = context + PARAMS.chunk;
-        let preds: Vec<f32> = (out.chunks(STACK * n).take(rows))
-          .flat_map(|f| (0..n).map(move |s| mean(f, s)))
-          .collect();
+        fill_chunk_preds(&out, context + PARAMS.chunk, n, &mut preds);
         state.update(&PARAMS, &embs[..PARAMS.chunk * d], &preds);
       }
     }
 
     Ok(probs)
+  }
+}
+
+/// Applies the logistic sigmoid in place.
+pub(super) fn sigmoid_inplace(xs: &mut [f32]) {
+  for x in xs {
+    *x = 1.0 / (1.0 + (-*x).exp());
+  }
+}
+
+/// Frame range for the chunk starting at `end`, including its right context, or `None` when
+/// `end` is already at the end of the recording.
+fn next_mel_range(end: usize, frames: usize) -> Option<std::ops::Range<usize>> {
+  (end < frames).then(|| {
+    let next_end = (end + PARAMS.chunk * STACK).min(frames);
+    end..(next_end + PARAMS.right * STACK).min(frames)
+  })
+}
+
+/// Writes per-embedding speaker probabilities into `preds` as the mean of each embedding's
+/// `STACK` consecutive 10 ms frames.
+fn fill_chunk_preds(out: &[f32], rows: usize, speakers: usize, preds: &mut Vec<f32>) {
+  preds.clear();
+  preds.reserve(rows * speakers);
+  for block in out.chunks_exact(STACK * speakers).take(rows) {
+    let base = preds.len();
+    preds.resize(base + speakers, 0.0);
+    let dst = &mut preds[base..];
+    for frame in block.chunks_exact(speakers) {
+      for (acc, &p) in dst.iter_mut().zip(frame) {
+        *acc += p;
+      }
+    }
+    for acc in dst {
+      *acc /= STACK as f32;
+    }
   }
 }
 
@@ -280,6 +347,43 @@ fn nearest(probs: &[f32], active: &[bool], n: usize, run: std::ops::Range<usize>
 mod tests {
   use super::*;
   use crate::gguf::TestValue;
+
+  #[test]
+  fn sigmoid_inplace_matches_scalar() {
+    let mut got: Vec<f32> = vec![-10.0, -1.0, 0.0, 0.5, 1.0, 10.0];
+    let want: Vec<f32> = got.iter().map(|&z| 1.0 / (1.0 + (-z).exp())).collect();
+    sigmoid_inplace(&mut got);
+    assert_eq!(got, want);
+  }
+
+  #[test]
+  fn fill_chunk_preds_matches_strided_mean_and_reuses_buffer() {
+    let n = 3;
+    let total_rows = 4;
+    let out: Vec<f32> = (0..total_rows * STACK * n).map(|i| (i as f32) * 0.03 + 0.01).collect();
+    let mut preds = Vec::new();
+    for rows in [4, 2, 3] {
+      let mean = |f: &[f32], s: usize| f.iter().skip(s).step_by(n).sum::<f32>() / STACK as f32;
+      let want: Vec<f32> =
+        out.chunks(STACK * n).take(rows).flat_map(|f| (0..n).map(move |s| mean(f, s))).collect();
+      let cap = preds.capacity();
+      fill_chunk_preds(&out, rows, n, &mut preds);
+      assert_eq!(preds, want);
+      if cap > 0 {
+        assert_eq!(preds.capacity(), cap);
+      }
+    }
+  }
+
+  #[test]
+  fn next_mel_range_bounds() {
+    let step = PARAMS.chunk * STACK;
+    let right = PARAMS.right * STACK;
+    assert_eq!(next_mel_range(step, step), None);
+    assert_eq!(next_mel_range(step + 1, step), None);
+    assert_eq!(next_mel_range(step, step + 100), Some(step..step + 100));
+    assert_eq!(next_mel_range(step, 2 * step + right + 50), Some(step..2 * step + right));
+  }
 
   #[test]
   fn rope_matches_a_frequency_per_angle() {

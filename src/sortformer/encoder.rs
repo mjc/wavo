@@ -71,17 +71,17 @@ impl Encoder {
     let conv_bias = g.tensor(&m("subpixel_upsample.bias"), &[STACK * width])?.to_f32()?;
     let conv = g.tensor(&m("subpixel_upsample.weight"), &[3, width, STACK * width])?;
 
+    let head = linear(&m("single_hidden_to_spks"), &[width, speakers], true)?;
     let bufs = Buffers {
       x: gpu.buffer(frames * d),
       y: gpu.buffer(frames * d),
       // Also the conv's columns [t][3·width] and the hidden layer's output [8t][width].
       qkv: gpu.buffer(frames * (3 * d).max(STACK * width)),
-      // Also the conv's output [t][8·width].
-      h: gpu.buffer(frames * f.max(STACK * width)),
+      // Also the conv's output [t][8·width] and the head's padded logits [8t][head.width()].
+      h: gpu.buffer(frames * f.max(STACK * width.max(head.width()))),
       s: gpu.buffer(gpu.scores_len(frames, cfg.heads, cfg.head_dim(), false)),
     };
-    let head = linear(&m("single_hidden_to_spks"), &[width, speakers], true)?;
-    let out = frames * (STACK * head.width()).max(d);
+    let out = frames * (STACK * speakers).max(d);
     let arena = Arena {
       bufs,
       rope: gpu.upload(table)?,
@@ -112,10 +112,15 @@ impl Encoder {
   /// The embeddings `[⌈m / 8⌉][d]` of `m` mel frames `[m][MELS]`, the last 8 padded with zeros.
   pub fn embed(&self, gpu: &Gpu, mel: &[f32]) -> Result<Vec<f32>> {
     let t = (mel.len() / MELS).div_ceil(STACK);
-    let mut padded = mel.to_vec();
-    padded.resize(t * STACK * MELS, 0.0);
+    let pad = t * STACK * MELS - mel.len();
     let mut a = self.arena.lock().unwrap_or_else(PoisonError::into_inner);
-    gpu.write(&a.mel, &padded);
+    if !mel.is_empty() {
+      gpu.write(&a.mel, mel);
+    }
+    if pad > 0 {
+      static ZEROS: [f32; STACK * MELS] = [0.0; STACK * MELS];
+      gpu.write_at(&a.mel, mel.len(), &ZEROS[..pad]);
+    }
     let Arena { mel, out, read, embed, .. } = &mut *a;
     let len = t * self.blocks.cfg.d;
     gpu.run(embed, out, read, len, |p| p.gemm(mel, &self.stack, out, t, Epilogue::Bias))
@@ -125,23 +130,19 @@ impl Encoder {
   /// `[8t][speakers]`.
   pub fn predict(&self, gpu: &Gpu, x: &[f32]) -> Result<Vec<f32>> {
     let t = x.len() / self.blocks.cfg.d;
-    let width = self.head.width();
     let mut a = self.arena.lock().unwrap_or_else(PoisonError::into_inner);
     gpu.write(&a.bufs.y, x);
     let Arena { bufs, rope, out, read, predict, .. } = &mut *a;
-    let logits =
-      gpu.run(predict, out, read, STACK * t * width, |p| self.record(p, bufs, rope, out, t))?;
-    let sigmoid = |z: f32| 1.0 / (1.0 + (-z).exp());
-    Ok(
-      logits
-        .chunks(width)
-        .flat_map(|row| row[..self.speakers].iter().map(|&z| sigmoid(z)))
-        .collect(),
-    )
+    let mut probs = gpu.run(predict, out, read, STACK * t * self.speakers, |p| {
+      self.record(p, bufs, rope, out, t);
+    })?;
+    super::sigmoid_inplace(&mut probs);
+    Ok(probs)
   }
 
   fn record(&self, p: &mut Pass, b: &Buffers, rope: &Buffer, out: &Buffer, t: usize) {
     let (d, width) = (self.blocks.cfg.d, self.proj.width());
+    let head_width = self.head.width();
     p.layer_norm(&b.y, &self.embed_norm, &b.x, t, d, None);
     self.blocks.record(p, b, t, Some(rope));
     p.gemm(&b.y, &self.proj, &b.x, t, Epilogue::Bias);
@@ -150,6 +151,12 @@ impl Encoder {
     p.gemm(&b.qkv, &self.conv, &b.h, t, Epilogue::Bias);
     p.relu(&b.h, t * STACK * width);
     p.gemm(&b.h, &self.hidden, &b.qkv, STACK * t, Epilogue::Relu);
-    p.gemm(&b.qkv, &self.head, out, STACK * t, Epilogue::Bias);
+    if self.speakers < head_width {
+      // Slice active speaker columns on GPU before readback to skip GEMM row padding.
+      p.gemm(&b.qkv, &self.head, &b.h, STACK * t, Epilogue::Bias);
+      p.copy_cols(&b.h, head_width, out, self.speakers, 0, self.speakers, STACK * t);
+    } else {
+      p.gemm(&b.qkv, &self.head, out, STACK * t, Epilogue::Bias);
+    }
   }
 }
