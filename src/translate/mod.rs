@@ -11,6 +11,7 @@ pub(crate) mod lanes;
 pub(crate) mod prefix;
 pub(crate) mod qwen35;
 pub(crate) mod tekken;
+pub(crate) mod unicode;
 
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -901,17 +902,7 @@ fn is_unicode_punct(c: char) -> bool {
     )
 }
 
-fn is_mark(c: char) -> bool {
-  matches!(
-    c,
-    '\u{0300}'..='\u{036f}'
-      | '\u{0483}'..='\u{0489}'
-      | '\u{0591}'..='\u{05bd}'
-      | '\u{064b}'..='\u{065f}'
-      | '\u{0900}'..='\u{0903}'
-      | '\u{093a}'..='\u{094f}'
-  )
-}
+use unicode::is_mark;
 
 fn is_letter_or_mark(c: char) -> bool {
   c.is_alphabetic() || is_mark(c)
