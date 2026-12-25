@@ -318,6 +318,7 @@ mod hotwords;
 #[cfg(feature = "hub")]
 #[cfg_attr(docsrs, doc(cfg(feature = "hub")))]
 pub mod hub;
+mod meta;
 mod moonshine;
 mod moss;
 mod parakeet;
@@ -350,6 +351,10 @@ pub use error::{Error, Result};
 #[doc(hidden)]
 pub use gguf::{ModelHeader, model_header};
 pub use gpu::{Api, Device, DeviceKind, Kernels};
+#[doc(hidden)]
+pub use meta::{
+  Arch, FamilyMeta, LanguageHint, ModelRole, Timing, by_arch as arch_meta, by_family as family_meta,
+};
 #[doc(hidden)]
 pub use redimnet::SpanReservoir;
 pub use redimnet::{SpeakerEmbedder, SpeakerMember, SpeakerProfile};
@@ -456,6 +461,22 @@ enum Family {
   Moss(Box<moss::Moss>),
   Canary(Box<canary::Canary>),
   CanaryQwen(Box<canary_qwen::CanaryQwen>),
+}
+
+impl Family {
+  fn arch(&self) -> Arch {
+    match self {
+      Self::Gigaam(_) => Arch::Gigaam,
+      Self::Parakeet(_) => Arch::Parakeet,
+      Self::Whisper(_) => Arch::Whisper,
+      Self::Moonshine(_) => Arch::Moonshine,
+      Self::Cohere(_) => Arch::Cohere,
+      Self::Qwen3(_) => Arch::Qwen3,
+      Self::Moss(_) => Arch::Moss,
+      Self::Canary(_) => Arch::Canary,
+      Self::CanaryQwen(_) => Arch::CanaryQwen,
+    }
+  }
 }
 
 /// A piece of the audio that [`Model::transcribe_long`] has transcribed, passed to its callback.
@@ -890,11 +911,11 @@ pub enum Backend {
 /// faster than the GPU (Whisper's and Moonshine's slower), and an hour through Cohere Transcribe 2
 /// nano 1.3× faster with 40% less energy, though nano loads slower (see [Neural
 /// Engine](crate#neural-engine)).
-const NEURAL_ENGINE: &[(&str, ane::Build)] = &[
-  ("parakeet", parakeet::ane::build),
-  ("gigaam", gigaam::ane::build),
-  ("cohere_v2", cohere::ane::build),
-  ("moss_transcribe_diarize", moss::ane::build),
+const NEURAL_ENGINE: &[(Arch, ane::Build)] = &[
+  (Arch::Parakeet, parakeet::ane::build),
+  (Arch::Gigaam, gigaam::ane::build),
+  (Arch::Cohere, cohere::ane::build),
+  (Arch::Moss, moss::ane::build),
 ];
 
 /// Whether the GPU wavo picks first is a hardware one.
@@ -902,8 +923,8 @@ fn hardware_gpu() -> bool {
   gpu::devices(0).is_ok_and(|d| d.first().is_some_and(|d| d.kind != DeviceKind::SoftwareGpu))
 }
 
-/// The Neural Engine program of a `general.architecture`, if it has one.
-fn program(arch: &str) -> Option<ane::Build> {
+/// The Neural Engine program of a speech architecture, if it has one.
+fn program(arch: Arch) -> Option<ane::Build> {
   NEURAL_ENGINE.iter().find(|(a, _)| *a == arch).map(|&(_, build)| build)
 }
 
@@ -912,9 +933,11 @@ fn program(arch: &str) -> Option<ane::Build> {
 /// (`gigaam`), nor for Cohere Transcribe 2's 2B ([`cohere::neural_engine`]), nor for MOSS variants
 /// that exceed the Neural Engine's encoder budget ([`moss::ane::neural_engine`]).
 fn program_of(g: &gguf::Gguf) -> Result<Option<ane::Build>> {
-  let arch = g.get::<&str>("general.architecture")?;
-  let cohere = arch != "cohere_v2" || cohere::neural_engine(g);
-  let moss = arch != moss::ARCH || moss::ane::neural_engine(g);
+  let Some(arch) = Arch::from_name(g.get::<&str>("general.architecture")?) else {
+    return Ok(None);
+  };
+  let cohere = arch != Arch::Cohere || cohere::neural_engine(g);
+  let moss = arch != Arch::Moss || moss::ane::neural_engine(g);
   Ok(program(arch).filter(|_| !diarization(g) && !detector(g) && cohere && moss))
 }
 
@@ -1500,7 +1523,7 @@ impl Model {
   /// # Ok::<(), wavo::Error>(())
   /// ```
   pub fn has_speakers(&self) -> bool {
-    matches!(self.family, Family::Moss(_))
+    self.family.arch().meta().speakers
   }
 
   /// Transcribes a short language-detection probe window, piggybacking on an open lane of an
@@ -1556,10 +1579,10 @@ impl Model {
 
   /// Whether the model has a token or prompt hint per language to be told one with.
   fn language_tokens(&self) -> bool {
-    match &self.family {
-      Family::Whisper(m) => m.multilingual(),
-      Family::Cohere(_) | Family::Qwen3(_) | Family::Moss(_) | Family::Canary(_) => true,
-      _ => false,
+    match (self.family.arch().meta().language_hint, &self.family) {
+      (LanguageHint::Always, _) => true,
+      (LanguageHint::Multilingual, Family::Whisper(m)) => m.multilingual(),
+      (LanguageHint::Multilingual | LanguageHint::None, _) => false,
     }
   }
 
@@ -1854,64 +1877,6 @@ impl Diarizer {
   }
 }
 
-/// The `general.architecture` of each family [`Model::load`] takes.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Arch {
-  Gigaam,
-  Parakeet,
-  Whisper,
-  Moonshine,
-  Cohere,
-  Qwen3,
-  Moss,
-  Canary,
-  CanaryQwen,
-}
-
-impl Arch {
-  /// The architecture `name` is, or None for one wavo doesn't run.
-  fn from_name(name: &str) -> Option<Self> {
-    Some(match name {
-      "gigaam" => Self::Gigaam,
-      "parakeet" => Self::Parakeet,
-      "whisper" => Self::Whisper,
-      "moonshine" => Self::Moonshine,
-      "cohere_v2" => Self::Cohere,
-      "qwen3_asr" => Self::Qwen3,
-      "moss_transcribe_diarize" => Self::Moss,
-      "canary" => Self::Canary,
-      "canary_qwen" => Self::CanaryQwen,
-      _ => return None,
-    })
-  }
-
-  /// `name`'s architecture, or the error naming the architectures wavo runs.
-  fn parse(name: &str) -> Result<Self> {
-    Self::from_name(name).ok_or_else(|| {
-      Error::Model(format!(
-        "general.architecture is {name:?}, only gigaam, parakeet, whisper, moonshine, cohere_v2, \
-         qwen3_asr, moss_transcribe_diarize, canary and canary_qwen are supported"
-      ))
-    })
-  }
-
-  /// Its `general.architecture`.
-  #[cfg(feature = "hub")]
-  fn name(self) -> &'static str {
-    match self {
-      Self::Gigaam => "gigaam",
-      Self::Parakeet => "parakeet",
-      Self::Whisper => "whisper",
-      Self::Moonshine => "moonshine",
-      Self::Cohere => "cohere_v2",
-      Self::Qwen3 => "qwen3_asr",
-      Self::Moss => "moss_transcribe_diarize",
-      Self::Canary => "canary",
-      Self::CanaryQwen => "canary_qwen",
-    }
-  }
-}
-
 /// The architecture of `g`; an error naming the loader of a diarization model or a voice activity
 /// detector, or the architectures wavo runs.
 fn speech_to_text(g: &gguf::Gguf) -> Result<Arch> {
@@ -1982,7 +1947,7 @@ pub(crate) fn check(g: gguf::Gguf) -> Result<Facts> {
       | Family::Canary(_)
       | Family::CanaryQwen(_) => false,
     },
-    word_times: matches!(model.family, Family::Gigaam(_) | Family::Parakeet(_)),
+    word_times: model.family.arch().meta().timing == Timing::Word,
     neural_engine: program_of(&g)?.is_some(),
     speakers: model.has_speakers(),
     languages: model.languages,

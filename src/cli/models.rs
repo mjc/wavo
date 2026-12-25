@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 use wavo::hub::ModelInfo;
+pub use wavo::{Arch, LanguageHint, ModelRole, Timing, arch_meta, family_meta};
 use wavo::{ModelHeader, model_header};
 
 pub const DEFAULT: &str = "parakeet-ultra";
@@ -13,25 +14,17 @@ pub const DEFAULT_TRANSLATOR: &str = "index-translate-2b";
 
 /// The model's line in the help: its languages, then what sets it apart.
 pub fn about(m: &ModelInfo) -> String {
-  if m.diarization() {
-    return "who speaks when, up to 8 speakers".into();
+  match m._role() {
+    ModelRole::Diarization => "who speaks when, up to 8 speakers".into(),
+    ModelRole::Vad => "speech or not, for --vad".into(),
+    ModelRole::SpeakerEmbedding => "clusters matching speakers across scenes".into(),
+    ModelRole::Translation => "text translation (wavo translate, --translate-to)".into(),
+    ModelRole::Speech => {
+      let lower = if m.punctuated { "" } else { ", lowercase without punctuation" };
+      let ctc = if m.full_name.ends_with("-ctc") { ", CTC head" } else { "" };
+      format!("{}{lower}{ctc}", m.languages)
+    }
   }
-
-  if m.vad() {
-    return "speech or not, for --vad".into();
-  }
-
-  if m.speaker_embedding() {
-    return "clusters matching speakers across scenes".into();
-  }
-
-  if m.translation() {
-    return "text translation (wavo translate, --translate-to)".into();
-  }
-
-  let lower = if m.punctuated { "" } else { ", lowercase without punctuation" };
-  let ctc = if m.full_name.ends_with("-ctc") { ", CTC head" } else { "" };
-  format!("{}{lower}{ctc}", m.languages)
 }
 
 /// What a custom model is, for `wavo pull`: its family and base model or variant, languages,
@@ -55,33 +48,14 @@ pub fn architecture(path: &Path) -> Option<String> {
   header(path).architecture
 }
 
-/// Whether the model file is a speaker diarization model: `parakeet.arch` is `diarization`.
-pub fn diarization(path: &Path) -> bool {
-  header(path).diarization
-}
-
-/// Whether the model file is a voice activity detector: `stt.gigaam.head_kind` is `vad`.
-pub fn detector(path: &Path) -> bool {
-  header(path).detector
-}
-
-/// Whether the model file is a speaker-embedding model: `general.architecture` is `redimnet`.
-pub fn speaker_embedding(path: &Path) -> bool {
-  architecture(path).as_deref() == Some("redimnet")
+/// The role of the model file at `path`, from its GGUF header.
+pub fn role(path: &Path) -> ModelRole {
+  ModelRole::from_header(&header(path))
 }
 
 /// Whether the model file emits speaker-attributed utterances directly (MOSS).
 pub fn speakers(path: &Path) -> bool {
-  architecture(path).as_deref() == Some("moss_transcribe_diarize")
-}
-
-/// Whether the model file is a text translation GGUF (`qwen35`, `hunyuan-dense`, `qwen3`,
-/// `gemma3` or `gemma4`).
-pub fn translation(path: &Path) -> bool {
-  matches!(
-    architecture(path).as_deref(),
-    Some("qwen35" | "hunyuan-dense" | "qwen3" | "gemma3" | "gemma4")
-  )
+  architecture(path).as_deref().and_then(arch_meta).is_some_and(|f| f.speakers)
 }
 
 /// The headers read so far: per file.
@@ -101,42 +75,20 @@ fn header(path: &Path) -> ModelHeader {
   header
 }
 
-/// How a model times its output.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Timing {
-  /// Each token has its own time.
-  Word,
-  /// Only segments have times.
-  Segment,
-  /// Neither: pieces of audio, no times.
-  None,
+/// Whether `m` provides word or segment timings usable for diarization.
+pub fn supports_diarize(m: &ModelInfo) -> bool {
+  Timing::of_family(m.family) != Timing::None
 }
 
-impl Timing {
-  /// The timing of `arch`: Whisper and MOSS time segments; Moonshine, Cohere Transcribe,
-  /// Qwen3-ASR, Canary and Canary-Qwen time none; the rest, and an unknown file, time words.
-  pub fn of(arch: Option<&str>) -> Self {
-    match arch {
-      Some("whisper" | "moss_transcribe_diarize") => Self::Segment,
-      Some("moonshine" | "cohere_v2" | "qwen3_asr" | "canary" | "canary_qwen") => Self::None,
-      _ => Self::Word,
-    }
-  }
-
-  /// The timing of a catalog `ModelInfo::family` name.
-  pub fn of_family(family: &str) -> Self {
-    match family {
-      "Whisper" | "MOSS" => Self::Segment,
-      "Moonshine" | "Cohere" | "Qwen3-ASR" | "Canary" | "Canary-Qwen" => Self::None,
-      _ => Self::Word,
-    }
-  }
+/// Whether the model file at `path` provides word or segment timings usable for diarization.
+pub fn supports_diarize_path(path: &Path) -> bool {
+  Timing::of_arch(architecture(path).as_deref()) != Timing::None
 }
 
 /// Whether the model times its tokens: not Whisper or MOSS, which time segments, nor Moonshine,
 /// Cohere Transcribe, Qwen3-ASR, Canary and Canary-Qwen, which time none.
 pub fn timed(path: &Path) -> bool {
-  Timing::of(architecture(path).as_deref()) == Timing::Word
+  Timing::of_arch(architecture(path).as_deref()) == Timing::Word
 }
 
 /// A size as `0.27 GB`, or `2.91 MB` under 10 MB.
@@ -220,10 +172,10 @@ mod tests {
     let archs = ["gemma4", "gemma3", "qwen3", "qwen35", "hunyuan-dense", "gigaam"];
     for arch in archs {
       let path = architecture_file(arch);
-      assert_eq!(translation(&path), arch != "gigaam", "{arch}");
+      assert_eq!(role(&path) == ModelRole::Translation, arch != "gigaam", "{arch}");
       std::fs::remove_file(path).unwrap();
     }
-    assert!(!translation(Path::new("/nonexistent.gguf")));
+    assert_ne!(role(Path::new("/nonexistent.gguf")), ModelRole::Translation);
   }
 
   #[test]
