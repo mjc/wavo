@@ -232,7 +232,7 @@ pub fn cli_user_initiated_qos() {
 pub fn threads() -> usize {
   static THREADS: OnceLock<usize> = OnceLock::new();
   *THREADS.get_or_init(|| {
-    let avail = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let avail = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
     #[cfg(target_os = "linux")]
     if let Some(phys) = physical_cores(avail) {
       return phys;
@@ -247,12 +247,11 @@ fn physical_cores(avail: usize) -> Option<usize> {
   let list = status.lines().find_map(|l| l.strip_prefix("Cpus_allowed_list:"))?.trim();
   let mut cores = std::collections::HashSet::new();
   for part in list.split(',') {
-    let (lo, hi) = match part.split_once('-') {
-      Some((a, b)) => (a.trim().parse::<usize>().ok()?, b.trim().parse::<usize>().ok()?),
-      None => {
-        let c = part.trim().parse::<usize>().ok()?;
-        (c, c)
-      }
+    let (lo, hi) = if let Some((a, b)) = part.split_once('-') {
+      (a.trim().parse::<usize>().ok()?, b.trim().parse::<usize>().ok()?)
+    } else {
+      let c = part.trim().parse::<usize>().ok()?;
+      (c, c)
     };
     for cpu in lo..=hi {
       let path = format!("/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list");
@@ -359,10 +358,10 @@ impl Pool {
       run: |ctx, id| {
         // SAFETY: `ctx` points to `f` on the caller's stack, which remains live until
         // `remaining` reaches 0 below.
-        let f = unsafe { &*(ctx as *const F) };
+        let f = unsafe { &*ctx.cast::<F>() };
         f(id);
       },
-      ctx: (&f as *const F).cast(),
+      ctx: (&raw const f).cast(),
     };
     self.shared.remaining.store(bg, Ordering::Relaxed);
     for slot in &self.shared.slots[..bg] {

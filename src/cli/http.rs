@@ -181,9 +181,10 @@ impl<'a, R: BufRead> BodyReader<'a, R> {
   /// its trailers.
   fn chunk(&mut self, mut left: u64, buf: &mut [u8]) -> io::Result<usize> {
     if left == 0 {
-      let size = match httparse::parse_chunk_size(&self.next_line()?) {
-        Ok(httparse::Status::Complete((_, size))) => size,
-        _ => return Err(self.http_error(fail(400, "bad chunk size"))),
+      let Ok(httparse::Status::Complete((_, size))) =
+        httparse::parse_chunk_size(&self.next_line()?)
+      else {
+        return Err(self.http_error(fail(400, "bad chunk size")));
       };
       if size == 0 {
         self.trailers()?;
@@ -565,12 +566,14 @@ impl<'a, R: BufRead> Form<'a, R> {
     }
 
     let mut headers = [httparse::EMPTY_HEADER; 16];
-    let headers = match httparse::parse_headers(&bytes, &mut headers) {
-      Ok(httparse::Status::Complete((_, headers))) => headers,
-      _ => return Err(fail(400, "a broken multipart/form-data body")),
+    let Ok(httparse::Status::Complete((_, headers))) =
+      httparse::parse_headers(&bytes, &mut headers)
+    else {
+      return Err(fail(400, "a broken multipart/form-data body"));
     };
     let disposition = headers.iter().find(|h| h.name.eq_ignore_ascii_case("content-disposition"));
-    let disposition = disposition.map(|h| String::from_utf8_lossy(h.value)).unwrap_or_default();
+    let disposition =
+      disposition.map_or_else(Default::default, |h| String::from_utf8_lossy(h.value));
     self.state = FormState::Part;
     Ok((param(&disposition, "name").unwrap_or_default(), param(&disposition, "filename")))
   }
@@ -756,7 +759,7 @@ mod tests {
     assert!(matches!(parse(b""), Ok(None)), "closed before a request");
     assert_eq!(status(&parse(b"GET / HTTP/1.1\r\nHost")), 400);
     assert_eq!(status(&parse(b"\x16\x03\x01 TLS\r\n\r\n")), 400);
-    let long = [b"GET / HTTP/1.1\r\nX: ".as_slice(), &[b'a'; 70_000], b"\r\n\r\n"].concat();
+    let long = [b"GET / HTTP/1.1\r\nX: ".as_slice(), &vec![b'a'; 70_000], b"\r\n\r\n"].concat();
     assert_eq!(status(&parse(&long)), 431);
   }
 

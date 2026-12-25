@@ -272,7 +272,7 @@ fn marker(compiled: &Path) -> (PathBuf, &'static str) {
     let time = meta.as_ref().and_then(|m| m.modified().ok());
     let time = time.and_then(|t| t.duration_since(UNIX_EPOCH).ok());
     let stamp = format!("{:?} {time:?} {}", meta.map(|m| m.len()), coreml::os_version());
-    (exe.as_deref().map(program).unwrap_or_default(), stamp)
+    (exe.as_deref().map_or_else(String::new, program), stamp)
   });
   let marker = format!("{}.{program}.loaded", compiled.with_extension("").display());
   (PathBuf::from(marker), stamp)

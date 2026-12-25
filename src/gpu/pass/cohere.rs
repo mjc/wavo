@@ -26,7 +26,14 @@ impl Cohere {
   }
 }
 
-impl<'a> Pass<'a> {
+struct HeadNormArgs<'a> {
+  dims: [usize; 4],
+  split: usize,
+  mode: HeadNormMode,
+  rope: Option<(&'a Buffer, usize)>,
+}
+
+impl Pass<'_> {
   /// The RMS norm of each attention head in place, `x · w / √(mean(x²) + eps)` over its `hd`
   /// values with `w` from `w[offset..]`: `heads` heads from float `first` of each of `rows` rows
   /// `stride` floats apart. With `rope` (a table and the first row's position) the pairs (i, i +
@@ -42,7 +49,17 @@ impl<'a> Pass<'a> {
     eps: f32,
     rope: Option<(&Buffer, usize)>,
   ) {
-    self.head_norms(x, (w, offset), rows, [stride, first, heads, hd], usize::MAX, eps, rope);
+    self.head_norms_mode(
+      x,
+      (w, offset),
+      rows,
+      HeadNormArgs {
+        dims: [stride, first, heads, hd],
+        split: usize::MAX,
+        mode: HeadNormMode::from_rope_order(eps, false, rope.is_some()),
+        rope,
+      },
+    );
   }
 
   /// `head_norm` of q's `heads` heads from float 0 of each row with `w[..hd]`, and of k's
@@ -77,10 +94,12 @@ impl<'a> Pass<'a> {
       x,
       (w, 0),
       rows,
-      [stride, 0, heads + kv_heads, hd],
-      heads,
-      HeadNormMode::from_rope_order(eps, rope_first, rope.is_some()),
-      rope,
+      HeadNormArgs {
+        dims: [stride, 0, heads + kv_heads, hd],
+        split: heads,
+        mode: HeadNormMode::from_rope_order(eps, rope_first, rope.is_some()),
+        rope,
+      },
     );
   }
 
@@ -99,10 +118,12 @@ impl<'a> Pass<'a> {
       x,
       (table, 0),
       rows,
-      dims,
-      usize::MAX,
-      HeadNormMode::RopeOnly,
-      Some((table, pos)),
+      HeadNormArgs {
+        dims,
+        split: usize::MAX,
+        mode: HeadNormMode::RopeOnly,
+        rope: Some((table, pos)),
+      },
     );
   }
 
@@ -124,57 +145,33 @@ impl<'a> Pass<'a> {
       x,
       (w, 0),
       1,
-      [stride, row * stride, heads + kv_heads, hd],
-      heads,
-      HeadNormMode::from_rope_order(eps, rope_first, true),
-      Some(rope),
+      HeadNormArgs {
+        dims: [stride, row * stride, heads + kv_heads, hd],
+        split: heads,
+        mode: HeadNormMode::from_rope_order(eps, rope_first, true),
+        rope: Some(rope),
+      },
     );
   }
 
-  /// `head_norm` with the norm at `offset + hd` from head `split` on.
-  #[allow(clippy::too_many_arguments)]
-  fn head_norms(
-    &mut self,
-    x: &Buffer,
-    (w, offset): (&Buffer, usize),
-    rows: usize,
-    dims: [usize; 4],
-    split: usize,
-    eps: f32,
-    rope: Option<(&Buffer, usize)>,
-  ) {
-    self.head_norms_mode(
-      x,
-      (w, offset),
-      rows,
-      dims,
-      split,
-      HeadNormMode::from_rope_order(eps, false, rope.is_some()),
-      rope,
-    );
-  }
-
-  #[allow(clippy::too_many_arguments)]
   fn head_norms_mode(
     &mut self,
     x: &Buffer,
     (w, offset): (&Buffer, usize),
     rows: usize,
-    [stride, first, heads, hd]: [usize; 4],
-    split: usize,
-    mode: HeadNormMode,
-    rope: Option<(&Buffer, usize)>,
+    args: HeadNormArgs<'_>,
   ) {
-    let (table, pos) = rope.unwrap_or((w, 0));
+    let [stride, first, heads, hd] = args.dims;
+    let (table, pos) = args.rope.unwrap_or((w, 0));
     let params = [
       stride as u32,
       first as u32,
       hd as u32,
-      mode.eps_bits(),
+      args.mode.eps_bits(),
       offset as u32,
       pos as u32,
-      mode.cohere_opcode(),
-      split.min(u32::MAX as usize) as u32,
+      args.mode.cohere_opcode(),
+      args.split.min(u32::MAX as usize) as u32,
     ];
     self.run(&Cohere::get(self.gpu).head_norm, &[x, w, table], &params, [heads, rows, 1]);
   }

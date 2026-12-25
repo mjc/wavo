@@ -547,29 +547,26 @@ impl Lm {
     for (li, l) in self.layers.iter().enumerate() {
       rms_norm(&s.x, &l.norm_attn, &mut s.y, cfg.eps);
       mm(&s.y, &l.qkv, &mut s.qkv, Epilogue::Bias);
-      match (&l.q_norm, &l.k_norm) {
-        (Some(qn), Some(kn)) => {
-          head_norm_order(
-            &mut s.qkv,
-            [stride, 0, cfg.heads],
-            qn,
-            cfg.eps,
-            Some(table),
-            cfg.rope_first,
-          );
-          head_norm_order(
-            &mut s.qkv,
-            [stride, q, cfg.kv_heads],
-            kn,
-            cfg.eps,
-            Some(table),
-            cfg.rope_first,
-          );
-        }
-        _ => {
-          rope_heads(&mut s.qkv, stride, 0, cfg.heads, hd, table);
-          rope_heads(&mut s.qkv, stride, q, cfg.kv_heads, hd, table);
-        }
+      if let (Some(qn), Some(kn)) = (&l.q_norm, &l.k_norm) {
+        head_norm_order(
+          &mut s.qkv,
+          [stride, 0, cfg.heads],
+          qn,
+          cfg.eps,
+          Some(table),
+          cfg.rope_first,
+        );
+        head_norm_order(
+          &mut s.qkv,
+          [stride, q, cfg.kv_heads],
+          kn,
+          cfg.eps,
+          Some(table),
+          cfg.rope_first,
+        );
+      } else {
+        rope_heads(&mut s.qkv, stride, 0, cfg.heads, hd, table);
+        rope_heads(&mut s.qkv, stride, q, cfg.kv_heads, hd, table);
       }
       self.pack_layer(li, &s.qkv, rows, pos, c);
       if rows == 1 {
@@ -612,29 +609,26 @@ impl Lm {
     for (li, l) in self.layers.iter().enumerate() {
       rms_norm(&s.x, &l.norm_attn, &mut s.y, cfg.eps);
       gemv(&s.y, &l.qkv, &mut s.qkv, Epilogue::Bias);
-      match (&l.q_norm, &l.k_norm) {
-        (Some(qn), Some(kn)) => {
-          head_norm_order(
-            &mut s.qkv,
-            [stride, 0, cfg.heads],
-            qn,
-            cfg.eps,
-            Some(table),
-            cfg.rope_first,
-          );
-          head_norm_order(
-            &mut s.qkv,
-            [stride, q, cfg.kv_heads],
-            kn,
-            cfg.eps,
-            Some(table),
-            cfg.rope_first,
-          );
-        }
-        _ => {
-          rope_heads(&mut s.qkv, stride, 0, cfg.heads, hd, table);
-          rope_heads(&mut s.qkv, stride, q, cfg.kv_heads, hd, table);
-        }
+      if let (Some(qn), Some(kn)) = (&l.q_norm, &l.k_norm) {
+        head_norm_order(
+          &mut s.qkv,
+          [stride, 0, cfg.heads],
+          qn,
+          cfg.eps,
+          Some(table),
+          cfg.rope_first,
+        );
+        head_norm_order(
+          &mut s.qkv,
+          [stride, q, cfg.kv_heads],
+          kn,
+          cfg.eps,
+          Some(table),
+          cfg.rope_first,
+        );
+      } else {
+        rope_heads(&mut s.qkv, stride, 0, cfg.heads, hd, table);
+        rope_heads(&mut s.qkv, stride, q, cfg.kv_heads, hd, table);
       }
       self.pack_layer(li, &s.qkv, 1, pos, c);
       self.attend_step(li, &s.qkv, c, pos + 1, &mut s.att, &mut s.scores);
@@ -649,7 +643,6 @@ impl Lm {
   }
 
   /// The logits after `token` at position `pos`.
-  #[allow(dead_code)]
   pub fn step(&self, c: &mut Cache, token: u32, pos: usize, table: &[f32]) -> Vec<f32> {
     let mut s = std::mem::take(&mut c.scratch);
     s.x.clear();

@@ -157,18 +157,20 @@ fn number_diff(source: &str, hypothesis: &str) -> NumberDiff {
   let mut j = 0;
   while i < src.len() || j < hyp.len() {
     match (src.get(i), hyp.get(j)) {
-      (Some(s), Some(h)) if s == h => {
-        i += 1;
-        j += 1;
-      }
-      (Some(s), Some(h)) if s < h => {
-        missing = true;
-        i += 1;
-      }
-      (Some(_), Some(_)) => {
-        added = true;
-        j += 1;
-      }
+      (Some(s), Some(h)) => match s.cmp(h) {
+        std::cmp::Ordering::Equal => {
+          i += 1;
+          j += 1;
+        }
+        std::cmp::Ordering::Less => {
+          missing = true;
+          i += 1;
+        }
+        std::cmp::Ordering::Greater => {
+          added = true;
+          j += 1;
+        }
+      },
       (Some(_), None) => {
         missing = true;
         i += 1;
@@ -231,7 +233,7 @@ fn normalized_words(text: &str) -> Vec<String> {
     .map(|w| {
       w.chars()
         .filter(|c| c.is_alphanumeric() || *c == '\'' || *c == '’')
-        .flat_map(|c| c.to_lowercase())
+        .flat_map(char::to_lowercase)
         .collect::<String>()
     })
     .filter(|w| !w.is_empty())
@@ -344,7 +346,7 @@ pub fn bootstrap_paired_diff(work_diffs: &[f64], samples: usize, seed: u64) -> B
     means.push(sum / n_works as f64);
   }
 
-  means.sort_by(|a, b| a.total_cmp(b));
+  means.sort_by(f64::total_cmp);
   let low_95 = percentile_sorted(&means, 0.025);
   let high_95 = percentile_sorted(&means, 0.975);
   BootstrapCi { mean, low_95, high_95, n_works }

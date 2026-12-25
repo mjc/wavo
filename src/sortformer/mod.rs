@@ -260,7 +260,7 @@ fn turns(probs: &[f32], speakers: usize) -> Vec<Turn> {
   let mut order: Vec<(usize, usize)> = (0..speakers)
     .filter_map(|s| (0..frames).find(|&t| active[t * speakers + s]).map(|t| (t, s)))
     .collect();
-  order.sort();
+  order.sort_unstable();
 
   let mut out = Vec::new();
   for (number, &(_, speaker)) in order.iter().enumerate() {

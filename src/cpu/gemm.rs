@@ -68,7 +68,7 @@ impl Linear {
 
     // A header alone (`Hub::inspect`, `crate::check`) has no data to hold: the shape and type
     // checks above and the bias check below are all there is to validate, so skip the weights.
-    let any_data = ws.iter().any(|t| t.has_data());
+    let any_data = ws.iter().any(super::super::gguf::Tensor::has_data);
     let w = match ws[0].ty {
       Type::Q8_0 => {
         let q8 = Q8::new(&ws.iter().collect::<Vec<_>>())?;
@@ -89,7 +89,7 @@ impl Linear {
       }
       _ => {
         let w = if any_data {
-          ws.iter().map(|w| w.to_f32()).collect::<Result<Vec<_>>>()?.concat()
+          ws.iter().map(super::super::gguf::Tensor::to_f32).collect::<Result<Vec<_>>>()?.concat()
         } else {
           Vec::new()
         };
@@ -225,7 +225,7 @@ pub fn gemm(a: &[f32], l: &Linear, c: &mut [f32], m: usize, epilogue: Epilogue) 
       );
       let (aq, ad) = (&q[..q_need], &d[..d_need]);
       let (kq, kd) = (k * NR, d_stride * NR);
-      jobs_vnni(l, q8, aq, ad, k_stride, c, m, epilogue, kq, kd, vnni);
+      jobs_vnni(l, q8, c, VnniArgs { aq, ad, k_stride, m, epilogue, kq, kd, vnni });
     });
   }
   // Non-VNNI path (Zen 3 / Apple Silicon / portable): parallel f16 rounding with L1d-alias-free
@@ -525,20 +525,20 @@ fn to_half_slice_avx2(src: &[f32], dst: &mut [f32]) {
 }
 
 #[cfg(target_arch = "x86_64")]
-#[allow(clippy::too_many_arguments)]
-fn jobs_vnni(
-  l: &Linear,
-  q8: &Q8,
-  aq: &[i16],
-  ad: &[f32],
+struct VnniArgs<'a> {
+  aq: &'a [i16],
+  ad: &'a [f32],
   k_stride: usize,
-  c: &mut [f32],
   m: usize,
   epilogue: Epilogue,
   kq: usize,
   kd: usize,
   vnni: super::x86::Vnni,
-) {
+}
+
+#[cfg(target_arch = "x86_64")]
+fn jobs_vnni(l: &Linear, q8: &Q8, c: &mut [f32], args: VnniArgs<'_>) {
+  let VnniArgs { aq, ad, k_stride, m, epilogue, kq, kd, vnni } = args;
   let (n, k) = (l.n, l.k);
   let panels = n.div_ceil(NR);
   let bytes = 2 * kq + 4 * kd;

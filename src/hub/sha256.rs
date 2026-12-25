@@ -57,7 +57,12 @@ impl Sha256 {
       self.update(&[0]);
     }
     self.update(&bits.to_be_bytes());
-    self.state.iter().map(|w| format!("{w:08x}")).collect()
+    use std::fmt::Write as _;
+    let mut hex = String::with_capacity(64);
+    for w in self.state {
+      let _ = write!(hex, "{w:08x}");
+    }
+    hex
   }
 }
 

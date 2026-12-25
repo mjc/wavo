@@ -72,7 +72,7 @@ impl Qwen3Batch {
   }
 }
 
-impl<'a> Pass<'a> {
+impl Pass<'_> {
   /// Batched Q/K RMSNorm + NeoX RoPE (in place on `qkv`) and KV pack into `kv` (F16 or Q8_0),
   /// using per-lane `pos_buf[lane]` and compact `lane_map`. With `no_norm` (a model without learned
   /// Q/K head norms) the norms are skipped and the rope is interleaved: pairs `(2i, 2i + 1)` rotate

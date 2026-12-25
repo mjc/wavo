@@ -238,12 +238,11 @@ impl Ids {
 
   /// The token of a language code, as `general.languages` lists it.
   fn language(&self, code: &str) -> Result<usize> {
-    match self.languages.iter().find(|(c, _)| c.as_str() == code) {
-      Some((_, id)) => Ok(*id),
-      None => {
-        let list = self.languages.iter().map(|(c, _)| c.as_str()).collect::<Vec<_>>().join(", ");
-        Err(Error::Language(format!("language {code:?}: not one of the model's: {list}")))
-      }
+    if let Some((_, id)) = self.languages.iter().find(|(c, _)| c.as_str() == code) {
+      Ok(*id)
+    } else {
+      let list = self.languages.iter().map(|(c, _)| c.as_str()).collect::<Vec<_>>().join(", ");
+      Err(Error::Language(format!("language {code:?}: not one of the model's: {list}")))
     }
   }
 }
@@ -266,7 +265,7 @@ impl Default for Prompt {
 impl Prompt {
   /// `[startofcontext, startoftranscript, emo:undefined, source, target, pnc, itn, timestamp,
   /// diarize]`, each switch as its on or off token.
-  fn tokens(&self, ids: &Ids, source: usize, target: usize) -> Vec<usize> {
+  fn tokens(self, ids: &Ids, source: usize, target: usize) -> Vec<usize> {
     let pick = |on: bool, yes: usize, no: usize| if on { yes } else { no };
     vec![
       ids.context,
@@ -310,7 +309,7 @@ impl Canary {
     let cfg = Config::load(g)?;
     encoder_config(&cfg).check()?;
     let languages = g.array::<&str>("general.languages")?;
-    let languages: Vec<String> = languages.iter().map(|s| s.to_string()).collect();
+    let languages: Vec<String> = languages.iter().map(std::string::ToString::to_string).collect();
     let vocab = g.array::<&str>("tokenizer.ggml.tokens")?;
     if vocab.len() != cfg.vocab {
       bail!("vocabulary of {} tokens, decoder.vocab_size {}", vocab.len(), cfg.vocab);

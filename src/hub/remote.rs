@@ -100,7 +100,7 @@ impl Remote {
   /// Why the Hub refused `repo`: it answers 401 for a repository that doesn't exist, as for a
   /// private one, so that names don't leak.
   fn denied(&self, repo: &str, status: u16, said: Option<String>) -> String {
-    let said = said.map(|s| format!(" (the Hub: {s})")).unwrap_or_default();
+    let said = said.map_or_else(String::new, |s| format!(" (the Hub: {s})"));
     match (status, &self.token) {
       (404, _) => format!("{repo}: not found{said}"),
       (_, None) => format!(

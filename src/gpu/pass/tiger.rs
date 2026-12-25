@@ -74,7 +74,7 @@ fn grid_2d(groups: usize) -> [usize; 3] {
   [groups.clamp(1, 65535), groups.div_ceil(65535).max(1), 1]
 }
 
-impl<'a> Pass<'a> {
+impl Pass<'_> {
   /// Per-sequence `GlobLN(1, c, eps)` in place over `x` `[other, len, c]`, with optional `PReLU`.
   #[allow(clippy::too_many_arguments)]
   pub(crate) fn tiger_glob_ln(

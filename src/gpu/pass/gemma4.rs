@@ -36,7 +36,7 @@ impl Gemma4 {
   }
 }
 
-impl<'a> Pass<'a> {
+impl Pass<'_> {
   /// `o[r][i] = gelu(a[r][i]) · b[r · stride + off + i]` for `rows` rows of `n` columns.
   pub(crate) fn g4_gelu_mul(
     &mut self,

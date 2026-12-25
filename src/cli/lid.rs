@@ -113,7 +113,10 @@ pub fn should_translate(text: &str, target: &str) -> Option<&'static str> {
     Some("th") => (target_norm != "th").then_some("th"),
     Some("hi") => (target_norm != "hi").then_some("hi"),
     Some("cyr") => {
-      let allow = ["ru", "uk", "be", "bg", "mk"].iter().map(|s| s.to_string()).collect::<Vec<_>>();
+      let allow = ["ru", "uk", "be", "bg", "mk"]
+        .iter()
+        .map(std::string::ToString::to_string)
+        .collect::<Vec<_>>();
       let list: Vec<whatlang::Lang> = allow.iter().filter_map(|c| lang(c)).collect();
       let detected = whatlang::Detector::with_allowlist(list).detect(text).and_then(|info| {
         if !info.is_reliable() {
@@ -142,24 +145,27 @@ pub fn should_translate(text: &str, target: &str) -> Option<&'static str> {
       (detected != "und" && detected != target_norm).then_some(detected)
     }
     Some("ar") => {
-      let allow = ["ar", "fa", "ur"].iter().map(|s| s.to_string()).collect::<Vec<_>>();
+      let allow =
+        ["ar", "fa", "ur"].iter().map(std::string::ToString::to_string).collect::<Vec<_>>();
       let list: Vec<whatlang::Lang> = allow.iter().filter_map(|c| lang(c)).collect();
       let detected = whatlang::Detector::with_allowlist(list)
         .detect(text)
         .filter(whatlang::Info::is_reliable)
-        .map(|info| {
-          let iso3 = info.lang().code();
-          codes().find(|x| x.1 == iso3).map_or(iso3, |x| x.0)
-        })
-        .unwrap_or_else(|| {
-          if text.chars().any(|c| matches!(c, 'ٹ' | 'ڈ' | 'ڑ' | 'ے')) {
-            "ur"
-          } else if text.chars().any(|c| matches!(c, 'پ' | 'چ' | 'ژ' | 'گ' | 'ی' | 'ک')) {
-            "fa"
-          } else {
-            "und"
-          }
-        });
+        .map_or_else(
+          || {
+            if text.chars().any(|c| matches!(c, 'ٹ' | 'ڈ' | 'ڑ' | 'ے')) {
+              "ur"
+            } else if text.chars().any(|c| matches!(c, 'پ' | 'چ' | 'ژ' | 'گ' | 'ی' | 'ک')) {
+              "fa"
+            } else {
+              "und"
+            }
+          },
+          |info| {
+            let iso3 = info.lang().code();
+            codes().find(|x| x.1 == iso3).map_or(iso3, |x| x.0)
+          },
+        );
       if target_script != "ar" {
         return Some(detected);
       }
@@ -193,9 +199,10 @@ pub fn should_translate(text: &str, target: &str) -> Option<&'static str> {
 /// it), with whatlang's confidence in [0, 1]; `None` without letters to tell by.
 pub fn language(text: &str, codes: &[String]) -> Option<(&'static str, f64)> {
   let list: Vec<whatlang::Lang> = codes.iter().filter_map(|c| lang(c)).collect();
-  let detector = match list.is_empty() {
-    true => whatlang::Detector::new(),
-    false => whatlang::Detector::with_allowlist(list),
+  let detector = if list.is_empty() {
+    whatlang::Detector::new()
+  } else {
+    whatlang::Detector::with_allowlist(list)
   };
 
   let info = detector.detect(text)?;
@@ -441,7 +448,7 @@ mod tests {
 
   #[test]
   fn languages_of_text() {
-    let codes = |c: &[&str]| c.iter().map(|c| c.to_string()).collect::<Vec<_>>();
+    let codes = |c: &[&str]| c.iter().map(std::string::ToString::to_string).collect::<Vec<_>>();
     let parakeet = codes(&["en", "de", "uk", "ru", "pl", "cs", "sk"]);
     let said = |text| language(text, &parakeet).map(|l| l.0);
     assert_eq!(said("The quick brown fox jumps over the lazy dog."), Some("en"));

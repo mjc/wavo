@@ -283,13 +283,14 @@ impl Portable {
     let attention = module(device, include_str!("attention.wgsl"));
     let spatial = module(device, include_str!("spatial.wgsl"));
     let (gemm_module, gemm) = match gemm_mode {
-      PortableGemmMode::F16 => match Self::compile_f16_gemm(device) {
-        Some(gemm) => (None, gemm),
-        None => {
+      PortableGemmMode::F16 => {
+        if let Some(gemm) = Self::compile_f16_gemm(device) {
+          (None, gemm)
+        } else {
           let (m, gemm) = Self::compile_f32_gemm(device, PortableTile::Rows64);
           (Some(m), gemm)
         }
-      },
+      }
       PortableGemmMode::F32(tile) => {
         let (m, gemm) = Self::compile_f32_gemm(device, tile);
         (Some(m), gemm)

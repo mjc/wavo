@@ -127,15 +127,18 @@ impl Block {
       Some(_) => linear(&[n], &[d, out]),
       None => linear(&[n], &[1, d, out]),
     };
-    let ffn = |n: &str| match c.gated {
-      true => Ok::<_, crate::Error>([
-        linear(&[&format!("{n}.up_proj"), &format!("{n}.gate_proj")], &[d, f])?,
-        linear(&[&format!("{n}.down_proj")], &[f, d])?,
-      ]),
-      false => Ok([
-        linear(&[&format!("{n}.linear1")], &[d, f])?,
-        linear(&[&format!("{n}.linear2")], &[f, d])?,
-      ]),
+    let ffn = |n: &str| {
+      if c.gated {
+        Ok::<_, crate::Error>([
+          linear(&[&format!("{n}.up_proj"), &format!("{n}.gate_proj")], &[d, f])?,
+          linear(&[&format!("{n}.down_proj")], &[f, d])?,
+        ])
+      } else {
+        Ok([
+          linear(&[&format!("{n}.linear1")], &[d, f])?,
+          linear(&[&format!("{n}.linear2")], &[f, d])?,
+        ])
+      }
     };
     let conv_norm = match c.conv_norm {
       ConvNorm::LayerNorm => norm("conv.ln")?,

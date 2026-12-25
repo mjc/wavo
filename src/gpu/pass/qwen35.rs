@@ -54,7 +54,7 @@ impl Qwen35 {
   }
 }
 
-impl<'a> Pass<'a> {
+impl Pass<'_> {
   /// Causal depthwise conv1d + SiLU over the first `conv_dim` channels of `input`
   /// (`[rows][in_stride]`), updating `state` (`[conv_dim][conv_k - 1]`) and writing `out`
   /// (`[rows][conv_dim]`).

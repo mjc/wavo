@@ -975,6 +975,7 @@ pub(crate) mod tests {
     const BYTES: usize = 200_000;
     let data = |i: usize| -> Vec<u8> { (0..BYTES).map(|j| (i * 37 + j * 13) as u8).collect() };
     let mut f = Builder::default();
+    fn check<T: Send + Sync>() {}
     for i in 0..N {
       f = f.raw(&format!("t{i}"), &[BYTES / 4], 0, data(i));
     }
@@ -982,7 +983,6 @@ pub(crate) mod tests {
     std::fs::write(&path, f.build()).unwrap();
     let g = std::sync::Arc::new(Gguf::open(&path).unwrap());
 
-    fn check<T: Send + Sync>() {}
     check::<Gguf>();
     // The last tensor is past the header read, so its reads use the file.
     assert!(g.data + g.tensors["t7"].offset >= g.head.len());

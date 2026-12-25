@@ -43,7 +43,7 @@ impl Zap {
   }
 }
 
-impl<'a> Pass<'a> {
+impl Pass<'_> {
   /// Columns of a 3×3 conv with `stride` over `x` `[t][f][ch]` (pixels `cs` floats apart: a GEMM's
   /// output width), `pt` zero frames before and `pb` after, `pf` bands on both sides: rows
   /// `[t'][f']` of `ch · 9` (column c·9 + 3a + b, a over t and b over f; c·9 + 3b + a with

@@ -201,7 +201,7 @@ impl<T: From<f32>> MelFilterbank<T> {
   /// to `T` (`f32` or `f64`). Panics if `bins == 0`, `bins > u16::MAX`, or `filters.len()` is not
   /// a multiple of `bins`.
   pub fn new(filters: &[f32], bins: usize) -> Self {
-    assert!(bins > 0 && bins <= u16::MAX as usize, "mel filterbank bins out of range: {bins}");
+    assert!(bins > 0 && u16::try_from(bins).is_ok(), "mel filterbank bins out of range: {bins}");
     assert!(
       filters.len().is_multiple_of(bins),
       "mel filterbank length {} is not divisible by {bins} bins",
@@ -639,12 +639,13 @@ pub fn head_norm_order(
   let rows = x.len() / stride;
   let hd = w.len();
   let run = |x: &mut [f32], table: Option<&[f32]>| {
+    let p = HeadNormParams { stride, first, heads, w, eps, table, rope_first };
     #[cfg(target_arch = "x86_64")]
     if super::x86::avx2() {
       // SAFETY: the CPU has AVX2 and FMA.
-      return unsafe { head_norm_avx2(x, stride, first, heads, w, eps, table, rope_first) };
+      return unsafe { head_norm_avx2(x, p) };
     }
-    head_norm_scalar(x, stride, first, heads, w, eps, table, rope_first);
+    head_norm_scalar(x, p);
   };
   if rows < 8 {
     run(x, table);
@@ -667,18 +668,20 @@ pub fn head_norm_order(
   );
 }
 
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-fn head_norm_scalar(
-  x: &mut [f32],
+#[derive(Clone, Copy)]
+struct HeadNormParams<'a> {
   stride: usize,
   first: usize,
   heads: usize,
-  w: &[f32],
+  w: &'a [f32],
   eps: f32,
-  table: Option<&[f32]>,
+  table: Option<&'a [f32]>,
   rope_first: bool,
-) {
+}
+
+#[inline(always)]
+fn head_norm_scalar(x: &mut [f32], p: HeadNormParams<'_>) {
+  let HeadNormParams { stride, first, heads, w, eps, table, rope_first } = p;
   let (hd, half) = (w.len(), w.len() / 2);
   for (j, row) in x.chunks_exact_mut(stride).enumerate() {
     for head in row[first..][..heads * hd].chunks_exact_mut(hd) {
@@ -709,18 +712,8 @@ fn head_norm_scalar(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-#[allow(clippy::too_many_arguments)]
-fn head_norm_avx2(
-  x: &mut [f32],
-  stride: usize,
-  first: usize,
-  heads: usize,
-  w: &[f32],
-  eps: f32,
-  table: Option<&[f32]>,
-  rope_first: bool,
-) {
-  head_norm_scalar(x, stride, first, heads, w, eps, table, rope_first);
+fn head_norm_avx2(x: &mut [f32], p: HeadNormParams<'_>) {
+  head_norm_scalar(x, p);
 }
 
 /// SwiGLU over rows of `h` `[rows][2·f]` into `g` `[rows][f]`: `g = silu(gate) * x`.

@@ -71,7 +71,7 @@ impl Hub {
       .or_else(|| set("HF_HOME", |p| p.join("hub")))
       .unwrap_or_else(|| {
         let user = || PathBuf::from(var("HOME").or_else(|| var("USERPROFILE")).unwrap_or_default());
-        let xdg = var("XDG_CACHE_HOME").map(PathBuf::from).unwrap_or_else(|| user().join(".cache"));
+        let xdg = var("XDG_CACHE_HOME").map_or_else(|| user().join(".cache"), PathBuf::from);
         (xdg.join("huggingface").join("hub"), None)
       });
     Self { root, from, prepare: true }
@@ -179,7 +179,7 @@ impl Hub {
       prepared.extend(crate::ane::key(p)?);
     }
 
-    prepared.sort();
+    prepared.sort_unstable();
     prepared.dedup();
     let blobs: Vec<PathBuf> = (pointers.iter().filter_map(|(p, _)| fs::read_link(p).ok()))
       .filter_map(|target| target.file_name().map(|etag| dir.join("blobs").join(etag)))
@@ -375,9 +375,10 @@ pub(super) fn check(
     .and_then(|v| v.split(';').find_map(|p| p.trim().strip_prefix("t=")?.parse::<u64>().ok()));
   let wait = reset.map(|t| t + 1).or_else(|| header("retry-after")?.trim().parse().ok());
   let wait = wait.filter(|_| status == 429);
+  use std::fmt::Write as _;
   let mut message = format!("http status: {status}");
   if let Some(s) = wait {
-    message += &format!(", rate limited for {s} s");
+    let _ = write!(message, ", rate limited for {s} s");
   }
 
   let e = Error::Http { url: url.into(), status: Some(status), message };
@@ -721,7 +722,7 @@ mod tests {
     assert!(!content_range_matches(Some("bytes 5-11/*"), 5, 12));
 
     let mut prepared = vec!["b", "a", "b", "c", "a"];
-    prepared.sort();
+    prepared.sort_unstable();
     prepared.dedup();
     assert_eq!(prepared, ["a", "b", "c"]);
   }
@@ -1124,7 +1125,7 @@ mod tests {
     let part = std::env::temp_dir().join(format!("wavo-{}-wait.incomplete", std::process::id()));
     let (start, mut calls) = (Instant::now(), Vec::new());
     let got = fetch(&endpoint, None, &p, &part, &mut |p: Progress<'_>| {
-      calls.push((p.retrying.map(|e| e.to_string()), p.waiting, p.total));
+      calls.push((p.retrying.map(std::string::ToString::to_string), p.waiting, p.total));
       if calls.len() < 2 { ControlFlow::Continue(()) } else { ControlFlow::Break(()) }
     });
     assert!(matches!(got, Err(Error::Cancelled)), "{got:?}");

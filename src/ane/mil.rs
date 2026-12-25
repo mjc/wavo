@@ -253,7 +253,7 @@ impl Program {
       return Err(e);
     }
 
-    let mut file = self.weights.into_inner().map_err(|e| e.into_error())?;
+    let mut file = self.weights.into_inner().map_err(std::io::IntoInnerError::into_error)?;
     file.seek(SeekFrom::Start(0))?;
     file.write_all(&self.blobs.to_le_bytes())?;
     file.write_all(&2u32.to_le_bytes())?;

@@ -736,7 +736,7 @@ impl Gpu {
     let adapter_info = adapter.get_info();
     let facts = AdapterFacts::from_adapter(&adapter, &adapter_info);
     let plan = KernelPlan::resolve(fast, forced, &facts, &adapter_info.name)?;
-    let gpu = Self::from_plan(adapter, adapter_info, &facts, plan)?;
+    let gpu = Self::from_plan(&adapter, &adapter_info, &facts, plan)?;
     if let Some(forced) = forced.filter(|f| !f.kept(&gpu.fast)) {
       return Err(Error::Gpu(format!("WAVO_KERNELS: {forced:?} failed a probe")));
     }
@@ -744,12 +744,12 @@ impl Gpu {
   }
 
   fn from_plan(
-    adapter: wgpu::Adapter,
-    adapter_info: wgpu::AdapterInfo,
+    adapter: &wgpu::Adapter,
+    adapter_info: &wgpu::AdapterInfo,
     facts: &AdapterFacts,
     plan: KernelPlan,
   ) -> Result<Self> {
-    let info = Device::new(&adapter_info, Kernels::Portable);
+    let info = Device::new(adapter_info, Kernels::Portable);
     let mappable = facts.mappable();
     let mut features = plan.required_features();
     if mappable {
@@ -1377,19 +1377,19 @@ impl Gpu {
     // Q4 and Q5 conv rows stay in file order. `src_k` is that width; the GEMM's `k` stays `kp`.
     let class = formats::classify(w0.ty);
     let packed = matches!(class, WeightClass::Packed(spec) if spec.elems == 32);
+    // The file is streamed in pieces of 8192 Q8_0 blocks straight into the mapped buffers.
+    const PIECE: usize = 34 << 13;
     let src_k = if kp != k && packed { k } else { 0 };
     if src_k != 0 && !(rows * k).is_multiple_of(32) {
       bail!("quantized conv {k}×{rows} is not a whole number of blocks");
     }
     // One spare block so a scalar lane can read the 4-wide word that holds the last codes.
     let tail = usize::from(src_k != 0);
-    // The file is streamed in pieces of 8192 Q8_0 blocks straight into the mapped buffers.
-    const PIECE: usize = 34 << 13;
     let mut fits_f16 = true;
     let weight = match class {
       _ if kp != k && src_k == 0 => {
         let mut padded = vec![0f32; rows * kp];
-        let w = weights.iter().map(|w| w.to_f32()).collect::<Result<Vec<_>>>()?;
+        let w = weights.iter().map(super::gguf::Tensor::to_f32).collect::<Result<Vec<_>>>()?;
         for (row, w) in padded.chunks_mut(kp).zip(w.iter().flat_map(|w| w.chunks(k))) {
           fits_f16 &= w.iter().all(|&x| f32_fits_f16(x));
           row[..k].copy_from_slice(w);
@@ -1518,7 +1518,7 @@ impl Gpu {
       k,
       ty,
       weight: weight.size(),
-      scales: scales.map(Buffer::size).unwrap_or(0),
+      scales: scales.map_or(0, Buffer::size),
     });
   }
 
@@ -1617,17 +1617,20 @@ impl Gpu {
   /// Floats of attention scratch for `t` frames: the portable path without flash attention keeps
   /// all scores.
   pub fn scores_len(&self, t: usize, heads: usize, head_dim: usize, relative: bool) -> usize {
-    match self.flash(head_dim, relative).is_some()
+    if self.flash(head_dim, relative).is_some()
       || self.kernels.portable_flash(head_dim, relative).is_some()
     {
-      true => 1,
-      false => heads * t * t,
+      1
+    } else {
+      heads * t * t
     }
   }
 
   fn begin(&self) -> (wgpu::CommandEncoder, wgpu::ComputePass<'static>) {
-    let mut encoder = self.device.create_command_encoder(&Default::default());
-    let pass = encoder.begin_compute_pass(&Default::default()).forget_lifetime();
+    let mut encoder =
+      self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    let pass =
+      encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default()).forget_lifetime();
     (encoder, pass)
   }
 
@@ -1859,15 +1862,17 @@ enum CompiledFast {
 
 /// Compiles `gemm_tensor.metal` from source; `None` if it fails.
 fn compile_tensor(device: &wgpu::Device) -> Option<TensorGemm> {
+  use std::fmt::Write as _;
   // One instantiation per weight type, generated from the registry.
   let source = GemmWeight::ALL.iter().copied().fold(
     include_str!("gemm_tensor.metal").to_owned(),
     |mut source, w| {
-      source.push_str(&format!(
-        "template [[host_name(\"{}\")]] kernel void gemm<{}>(constant Params &, device half *, device const float *, device float *, device const char *, device const half *, uint3, ushort);\n",
+      let _ = writeln!(
+        source,
+        "template [[host_name(\"{}\")]] kernel void gemm<{}>(constant Params &, device half *, device const float *, device float *, device const char *, device const half *, uint3, ushort);",
         w.tensor_entry(),
         w as u8,
-      ));
+      );
       source
     },
   );
@@ -1918,7 +1923,7 @@ fn compile_msl(
         layout: Some(&layout),
         module: &module,
         entry_point: Some(entry),
-        compilation_options: Default::default(),
+        compilation_options: wgpu::PipelineCompilationOptions::default(),
         cache: None,
       })
     };

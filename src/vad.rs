@@ -218,7 +218,7 @@ fn segments(probs: &[f32], total: f64, limit: f64) -> Vec<(f64, f64)> {
       // The longest pause whose middle is within the limit, the last of equal ones.
       let mut best: Option<(f64, f64, usize)> = None;
       for m in k..j {
-        let mid = (segs[m].1 + segs[m + 1].0) / 2.0;
+        let mid = f64::midpoint(segs[m].1, segs[m + 1].0);
         if mid - start > limit + 1e-9 {
           break;
         }
