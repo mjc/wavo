@@ -15,7 +15,8 @@ use dechunker::{Dechunker, FreqRefineBlock, NUM_SOURCES, RegionDechunker};
 use router::{Conv2d, ENERGY_HIDDEN, LstmDir, RegionChunker, RegionSpec, Router};
 use separator::{
   AttConvActNorm, AttentionHead2d, ConcatBlock, DwConv1d, DwConvNorm, GlobLn, GlobalAttMlp,
-  InjectionMultiSum, Mhsa2d, Separator, SeparatorPath, UConvBlock,
+  InjectionMultiSum, Mhsa2d, PackedLinear, Separator, SeparatorPath, UConvBlock,
+  transpose_dw_weight,
 };
 use stft::{StftConfig, StftPlan};
 
@@ -84,12 +85,10 @@ impl DbsTiger {
     let spec = self.stft.stft(pcm);
     let routed = self.router.forward(&spec);
     let separated = self.separator.forward(&routed.tokens, routed.total_chunks, spec.n_frames);
+    drop(routed.tokens);
     let stem_specs = self.dechunker.forward(&separated, &routed.partitions, &spec);
-    [
-      self.stft.istft(&stem_specs[0], len),
-      self.stft.istft(&stem_specs[1], len),
-      self.stft.istft(&stem_specs[2], len),
-    ]
+    drop(separated);
+    self.stft.istft_many(&stem_specs, len)
   }
 
   /// Separates mono PCM of arbitrary length using uniform rectangular overlap-add
@@ -255,15 +254,23 @@ fn load_scalar(g: &Gguf, name: &str) -> Result<f32> {
   Ok(load_f32(g, name, &[1])?[0])
 }
 
-fn load_linear(g: &Gguf, w_name: &str, b_name: &str, k: usize, n: usize) -> Result<Linear> {
+fn load_packed_linear(
+  g: &Gguf,
+  w_name: &str,
+  b_name: &str,
+  k: usize,
+  n: usize,
+) -> Result<PackedLinear> {
   let bias = load_f32(g, b_name, &[n])?;
   let w = g.tensor(w_name, &[k, n])?;
-  Linear::new(&[w], bias)
+  let lin = Linear::new(&[w], bias.clone())?;
+  Ok(PackedLinear::from_linear_with_bias(lin, bias))
 }
 
-fn load_linear_nobias(g: &Gguf, w_name: &str, k: usize, n: usize) -> Result<Linear> {
+fn load_packed_linear_nobias(g: &Gguf, w_name: &str, k: usize, n: usize) -> Result<PackedLinear> {
   let w = g.tensor(w_name, &[k, n])?;
-  Linear::new(&[w], Vec::new())
+  let lin = Linear::new(&[w], Vec::new())?;
+  Ok(PackedLinear::from_linear_with_bias(lin, Vec::new()))
 }
 
 fn load_glob_ln(g: &Gguf, prefix: &str, c: usize) -> Result<GlobLn> {
@@ -280,11 +287,12 @@ fn load_dw_conv_norm(
   stride: usize,
   has_bias: bool,
 ) -> Result<DwConvNorm> {
-  let weight = load_f32(g, &format!("{prefix}.weight"), &[kernel, c])?;
+  let weight_raw = load_f32(g, &format!("{prefix}.weight"), &[kernel, c])?;
+  let weight = transpose_dw_weight(&weight_raw, c, kernel);
   let bias = if has_bias { load_f32(g, &format!("{prefix}.bias"), &[c])? } else { vec![0.0; c] };
   let norm = load_glob_ln(g, &format!("{prefix}.norm"), c)?;
   Ok(DwConvNorm {
-    conv: DwConv1d { channels: c, kernel, stride, pad: kernel / 2, weight, bias },
+    conv: DwConv1d { channels: c, kernel, stride, pad: kernel / 2, weight, bias, has_bias },
     norm,
   })
 }
@@ -299,7 +307,7 @@ fn load_ims(g: &Gguf, prefix: &str, c: usize, kernel: usize) -> Result<Injection
 
 fn load_att_block(g: &Gguf, prefix: &str, k: usize, n: usize) -> Result<AttConvActNorm> {
   Ok(AttConvActNorm {
-    linear: load_linear(g, &format!("{prefix}.weight"), &format!("{prefix}.bias"), k, n)?,
+    linear: load_packed_linear(g, &format!("{prefix}.weight"), &format!("{prefix}.bias"), k, n)?,
     norm_w: load_f32(g, &format!("{prefix}.norm.weight"), &[n])?,
     norm_b: load_f32(g, &format!("{prefix}.norm.bias"), &[n])?,
     prelu: load_scalar(g, &format!("{prefix}.prelu"))?,
@@ -316,6 +324,8 @@ fn load_router(g: &Gguf, cfg: &Config) -> Result<Router> {
     bail!("router.conv1.weight shape {c1_dims:?}, expected [3, 3, 2, out_ch]");
   }
   let c1_out = c1_dims[3];
+  let c1_w = load_f32(g, "router.conv1.weight", &[3, 3, 2, c1_out])?;
+  let c1_b = load_f32(g, "router.conv1.bias", &[c1_out])?;
   let conv1 = Conv2d {
     out_ch: c1_out,
     in_ch: 2,
@@ -325,8 +335,7 @@ fn load_router(g: &Gguf, cfg: &Config) -> Result<Router> {
     stride_t: 2,
     pad_f: 1,
     pad_t: 1,
-    weight: load_f32(g, "router.conv1.weight", &[3, 3, 2, c1_out])?,
-    bias: load_f32(g, "router.conv1.bias", &[c1_out])?,
+    linear: PackedLinear::from_row_major(&c1_w, 3 * 3 * 2, c1_out, c1_b),
   };
 
   let c2_dims = g.dims("router.conv2.weight")?;
@@ -334,6 +343,8 @@ fn load_router(g: &Gguf, cfg: &Config) -> Result<Router> {
     bail!("router.conv2.weight shape {c2_dims:?}, expected [3, 3, {c1_out}, out_ch]");
   }
   let c2_out = c2_dims[3];
+  let c2_w = load_f32(g, "router.conv2.weight", &[3, 3, c1_out, c2_out])?;
+  let c2_b = load_f32(g, "router.conv2.bias", &[c2_out])?;
   let conv2 = Conv2d {
     out_ch: c2_out,
     in_ch: c1_out,
@@ -343,22 +354,32 @@ fn load_router(g: &Gguf, cfg: &Config) -> Result<Router> {
     stride_t: 2,
     pad_f: 1,
     pad_t: 1,
-    weight: load_f32(g, "router.conv2.weight", &[3, 3, c1_out, c2_out])?,
-    bias: load_f32(g, "router.conv2.bias", &[c2_out])?,
+    linear: PackedLinear::from_row_major(&c2_w, 3 * 3 * c1_out, c2_out, c2_b),
   };
 
-  let conv3 = load_linear(g, "router.conv3.weight", "router.conv3.bias", c2_out, d)?;
-  let energy_proj = load_linear(g, "router.energy.weight", "router.energy.bias", 3, ENERGY_HIDDEN)?;
+  let conv3 = load_packed_linear(g, "router.conv3.weight", "router.conv3.bias", c2_out, d)?;
+  let energy_proj =
+    load_packed_linear(g, "router.energy.weight", "router.energy.bias", 3, ENERGY_HIDDEN)?;
 
   let load_dir = |tag: &str| -> Result<LstmDir> {
-    let bias = load_f32(g, &format!("router.lstm.{tag}.bias"), &[4 * lstm_h])?;
-    let w_ih_t = g.tensor(&format!("router.lstm.{tag}.w_ih"), &[lstm_in, 4 * lstm_h])?;
-    let w_hh_t = g.tensor(&format!("router.lstm.{tag}.w_hh"), &[lstm_h, 4 * lstm_h])?;
+    let gates = 4 * lstm_h;
+    let bias = load_f32(g, &format!("router.lstm.{tag}.bias"), &[gates])?;
+    let w_ih_t = g.tensor(&format!("router.lstm.{tag}.w_ih"), &[lstm_in, gates])?;
+    let w_ih_raw = w_ih_t.to_f32()?;
+    let mut w_c = vec![0.0f32; gates * d];
+    let mut w_e = vec![0.0f32; gates * ENERGY_HIDDEN];
+    for r in 0..gates {
+      let row = &w_ih_raw[r * lstm_in..][..lstm_in];
+      w_c[r * d..][..d].copy_from_slice(&row[..d]);
+      w_e[r * ENERGY_HIDDEN..][..ENERGY_HIDDEN].copy_from_slice(&row[d..]);
+    }
+    let w_hh_t = g.tensor(&format!("router.lstm.{tag}.w_hh"), &[lstm_h, gates])?;
+    let w_hh_lin = Linear::new(&[w_hh_t], Vec::new())?;
     Ok(LstmDir {
-      input_size: lstm_in,
       hidden_size: lstm_h,
-      w_ih: Linear::new(&[w_ih_t], bias)?,
-      w_hh: Linear::new(&[w_hh_t], Vec::new())?,
+      w_ih_c: PackedLinear::from_row_major(&w_c, d, gates, bias),
+      w_ih_e: PackedLinear::from_row_major(&w_e, ENERGY_HIDDEN, gates, Vec::new()),
+      w_hh: PackedLinear::from_linear_with_bias(w_hh_lin, Vec::new()),
     })
   };
 
@@ -379,9 +400,21 @@ fn load_router(g: &Gguf, cfg: &Config) -> Result<Router> {
         bias: load_f32(g, &format!("{p}.bias"), &[reg.width()])?,
         gn_w: load_f32(g, &format!("{p}.gn.weight"), &[2])?,
         gn_b: load_f32(g, &format!("{p}.gn.bias"), &[2])?,
-        proj: load_linear(g, &format!("{p}.proj.weight"), &format!("{p}.proj.bias"), 2, d)?,
-        attn0: load_linear(g, &format!("{p}.attn0.weight"), &format!("{p}.attn0.bias"), d, attn_h)?,
-        attn2: load_linear(g, &format!("{p}.attn2.weight"), &format!("{p}.attn2.bias"), attn_h, 1)?,
+        proj: load_packed_linear(g, &format!("{p}.proj.weight"), &format!("{p}.proj.bias"), 2, d)?,
+        attn0: load_packed_linear(
+          g,
+          &format!("{p}.attn0.weight"),
+          &format!("{p}.attn0.bias"),
+          d,
+          attn_h,
+        )?,
+        attn2: load_packed_linear(
+          g,
+          &format!("{p}.attn2.weight"),
+          &format!("{p}.attn2.bias"),
+          attn_h,
+          1,
+        )?,
       })
     })
     .collect::<Result<Vec<_>>>()?;
@@ -397,8 +430,8 @@ fn load_router(g: &Gguf, cfg: &Config) -> Result<Router> {
     lstm_fwd: load_dir("fwd")?,
     lstm_bwd: load_dir("bwd")?,
     band_emb: load_f32(g, "router.sim.band_emb", &[d, cfg.regions.len()])?,
-    sim_q: load_linear_nobias(g, "router.sim.w_q", d, d)?,
-    sim_k: load_linear_nobias(g, "router.sim.w_k", d, d)?,
+    sim_q: load_packed_linear_nobias(g, "router.sim.w_q", d, d)?,
+    sim_k: load_packed_linear_nobias(g, "router.sim.w_k", d, d)?,
     energy_strength: load_scalar(g, "router.sim.energy_strength")?,
     chunkers,
   })
@@ -421,18 +454,20 @@ fn load_path(g: &Gguf, cfg: &Config, name: &str) -> Result<SeparatorPath> {
     .collect::<Result<Vec<_>>>()?;
 
   let gp = format!("{up}.global");
+  let g_dw_raw = load_f32(g, &format!("{gp}.dw.weight"), &[5, h])?;
   let globalatt = GlobalAttMlp {
-    fc1: load_linear_nobias(g, &format!("{gp}.fc1.weight"), h, h)?,
+    fc1: load_packed_linear_nobias(g, &format!("{gp}.fc1.weight"), h, h)?,
     fc1_norm: load_glob_ln(g, &format!("{gp}.fc1.norm"), h)?,
     dw: DwConv1d {
       channels: h,
       kernel: 5,
       stride: 1,
       pad: 2,
-      weight: load_f32(g, &format!("{gp}.dw.weight"), &[5, h])?,
+      weight: transpose_dw_weight(&g_dw_raw, h, 5),
       bias: load_f32(g, &format!("{gp}.dw.bias"), &[h])?,
+      has_bias: true,
     },
-    fc2: load_linear_nobias(g, &format!("{gp}.fc2.weight"), h, h)?,
+    fc2: load_packed_linear_nobias(g, &format!("{gp}.fc2.weight"), h, h)?,
     fc2_norm: load_glob_ln(g, &format!("{gp}.fc2.norm"), h)?,
   };
 
@@ -440,24 +475,40 @@ fn load_path(g: &Gguf, cfg: &Config, name: &str) -> Result<SeparatorPath> {
     dim: d,
     hidden: h,
     depth: cfg.depth,
-    proj_in: load_linear(g, &format!("{up}.in.weight"), &format!("{up}.in.bias"), d, h)?,
+    proj_in: load_packed_linear(g, &format!("{up}.in.weight"), &format!("{up}.in.bias"), d, h)?,
     in_norm: load_glob_ln(g, &format!("{up}.in.norm"), h)?,
     in_prelu: load_scalar(g, &format!("{up}.in.prelu"))?,
     spp,
     globalatt,
     fuse,
     last,
-    proj_out: load_linear(g, &format!("{up}.out.weight"), &format!("{up}.out.bias"), h, d)?,
+    proj_out: load_packed_linear(g, &format!("{up}.out.weight"), &format!("{up}.out.bias"), h, d)?,
   };
 
   let ap = format!("{p}.attn");
   let heads = (0..cfg.n_head)
     .map(|hi| {
       let hp = format!("{ap}.h{hi}");
+      let q_b = load_f32(g, &format!("{hp}.q.bias"), &[cfg.hid_chan])?;
+      let q_l =
+        Linear::new(&[g.tensor(&format!("{hp}.q.weight"), &[d, cfg.hid_chan])?], q_b.clone())?;
+      let k_b = load_f32(g, &format!("{hp}.k.bias"), &[cfg.hid_chan])?;
+      let k_l =
+        Linear::new(&[g.tensor(&format!("{hp}.k.weight"), &[d, cfg.hid_chan])?], k_b.clone())?;
+      let v_b = load_f32(g, &format!("{hp}.v.bias"), &[cfg.v_head])?;
+      let v_l =
+        Linear::new(&[g.tensor(&format!("{hp}.v.weight"), &[d, cfg.v_head])?], v_b.clone())?;
       Ok(AttentionHead2d {
-        q: load_att_block(g, &format!("{hp}.q"), d, cfg.hid_chan)?,
-        k: load_att_block(g, &format!("{hp}.k"), d, cfg.hid_chan)?,
-        v: load_att_block(g, &format!("{hp}.v"), d, cfg.v_head)?,
+        qkv: PackedLinear::concat(&[(&q_l, &q_b), (&k_l, &k_b), (&v_l, &v_b)]),
+        q_norm_w: load_f32(g, &format!("{hp}.q.norm.weight"), &[cfg.hid_chan])?,
+        q_norm_b: load_f32(g, &format!("{hp}.q.norm.bias"), &[cfg.hid_chan])?,
+        q_prelu: load_scalar(g, &format!("{hp}.q.prelu"))?,
+        k_norm_w: load_f32(g, &format!("{hp}.k.norm.weight"), &[cfg.hid_chan])?,
+        k_norm_b: load_f32(g, &format!("{hp}.k.norm.bias"), &[cfg.hid_chan])?,
+        k_prelu: load_scalar(g, &format!("{hp}.k.prelu"))?,
+        v_norm_w: load_f32(g, &format!("{hp}.v.norm.weight"), &[cfg.v_head])?,
+        v_norm_b: load_f32(g, &format!("{hp}.v.norm.bias"), &[cfg.v_head])?,
+        v_prelu: load_scalar(g, &format!("{hp}.v.prelu"))?,
       })
     })
     .collect::<Result<Vec<_>>>()?;
@@ -502,11 +553,12 @@ fn load_dechunker(g: &Gguf, cfg: &Config) -> Result<Dechunker> {
   let regions = (0..cfg.regions.len())
     .map(|r| {
       let dp = format!("dechunk.{r}");
+      let dw_raw = load_f32(g, &format!("{dp}.refine.dw.weight"), &[3, d])?;
       let refine = FreqRefineBlock {
         dim: d,
-        dw_weight: load_f32(g, &format!("{dp}.refine.dw.weight"), &[3, d])?,
+        dw_weight: transpose_dw_weight(&dw_raw, d, 3),
         prelu: load_scalar(g, &format!("{dp}.refine.prelu"))?,
-        pw: load_linear(
+        pw: load_packed_linear(
           g,
           &format!("{dp}.refine.pw.weight"),
           &format!("{dp}.refine.pw.bias"),
@@ -517,7 +569,7 @@ fn load_dechunker(g: &Gguf, cfg: &Config) -> Result<Dechunker> {
       };
       let mask_conv2 = (0..cfg.num_sources)
         .map(|s| {
-          load_linear(
+          load_packed_linear(
             g,
             &format!("{dp}.mask.conv2.g{s}.weight"),
             &format!("{dp}.mask.conv2.g{s}.bias"),
@@ -529,7 +581,7 @@ fn load_dechunker(g: &Gguf, cfg: &Config) -> Result<Dechunker> {
       Ok(RegionDechunker {
         refine,
         mask_prelu1: load_scalar(g, &format!("{dp}.mask.prelu1"))?,
-        mask_conv1: load_linear(
+        mask_conv1: load_packed_linear(
           g,
           &format!("{dp}.mask.conv1.weight"),
           &format!("{dp}.mask.conv1.bias"),
