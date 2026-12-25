@@ -87,6 +87,7 @@ struct GpuArena {
   global_ctx: Buffer,
   tmp_g1: Buffer,
   tmp_g2: Buffer,
+  tmp_gv: Buffer,
   q_pack: Buffer,
   k_pack: Buffer,
   v_t: Buffer,
@@ -317,10 +318,10 @@ impl GpuSeparator {
       let t_lens = spp_lens(n_frames, self.depth);
       let max_level_elems = |l: usize| (n_frames * b_lens[l]).max(n_bands * t_lens[l]) * h;
 
-      let spp = (0..self.depth).map(|l| self.gpu.buffer(max_level_elems(l))).collect();
-      let fused = (1..self.depth - 1).map(|l| self.gpu.buffer(max_level_elems(l))).collect();
+      let spp = (0..self.depth).map(|l| self.gpu.buffer(max_level_elems(l) / 2)).collect();
+      let fused = (1..self.depth - 1).map(|l| self.gpu.buffer(max_level_elems(l) / 2)).collect();
       let global_sz = max_level_elems(self.depth - 1);
-      let tmp_g_sz = max_level_elems(1);
+      let tmp_gv_sz = max_level_elems(1);
 
       let b_ld = gemm_out_stride(n_bands);
       let t_ld = gemm_out_stride(n_frames);
@@ -336,7 +337,7 @@ impl GpuSeparator {
       let ctx_sz = (n_bands * v_b_n).max(n_frames * v_t_n);
       let zero_len = b_ld.max(t_ld).max(v_b_n).max(v_t_n);
 
-      let d_n_stride = self.d_n.max(self.qkv_all_n);
+      let d_n_stride = self.d_n.max(self.qkv_all_n).max(h / 2);
       self.arena = Some(GpuArena {
         n_bands,
         n_frames,
@@ -350,8 +351,9 @@ impl GpuSeparator {
         fused,
         global_f: self.gpu.buffer(global_sz),
         global_ctx: self.gpu.buffer(global_sz),
-        tmp_g1: self.gpu.buffer(tmp_g_sz),
-        tmp_g2: self.gpu.buffer(tmp_g_sz),
+        tmp_g1: self.gpu.buffer(global_sz),
+        tmp_g2: self.gpu.buffer(global_sz),
+        tmp_gv: self.gpu.buffer(tmp_gv_sz),
         q_pack: self.gpu.buffer(q_sz),
         k_pack: self.gpu.buffer(k_sz),
         v_t: self.gpu.buffer(vt_sz),
@@ -405,13 +407,17 @@ impl GpuSeparator {
                         global_f: &Buffer,
                         global_ctx: &Buffer,
                         tmp_g1: &Buffer,
-                        tmp_g2: &Buffer| {
+                        tmp_g2: &Buffer,
+                        tmp_gv: &Buffer| {
       let h = uconv.hidden;
+      // 1. proj_in -> buf_proj (F32), then GlobLN+PReLU packed into buf_d_n (F16x2, dead until
+      //    proj_out).
       pass.gemm(inp, &uconv.proj_in, buf_proj, total, Epilogue::Bias);
-      pass.tiger_glob_ln(
+      pass.tiger_glob_ln_to_h(
         buf_proj,
         &uconv.in_norm.w,
         &uconv.in_norm.b,
+        buf_d_n,
         TigerGlobLnArgs {
           other: other_len,
           len: seq_len,
@@ -421,14 +427,14 @@ impl GpuSeparator {
         },
       );
       for l in 0..uconv.spp.len() {
-        let src = if l == 0 { buf_proj } else { &spp[l - 1] };
+        let src = if l == 0 { buf_d_n } else { &spp[l - 1] };
         let in_l = if l == 0 { seq_len } else { lens[l - 1] };
         let s = &uconv.spp[l];
-        pass.tiger_dw_conv_norm(
+        pass.tiger_dw_conv_norm_h(
           src,
           &s.dw_w,
           s.dw_b.as_ref(),
-          Some((&s.norm.w, &s.norm.b)),
+          (&s.norm.w, &s.norm.b),
           &spp[l],
           TigerDwConvArgs {
             other: other_len,
@@ -443,7 +449,7 @@ impl GpuSeparator {
       }
       let g_len = lens[lens.len() - 1];
       if spp.len() == 5 {
-        pass.tiger_avg_pool5(
+        pass.tiger_avg_pool5_h(
           [&spp[0], &spp[1], &spp[2], &spp[3], &spp[4]],
           [lens[0], lens[1], lens[2], lens[3], lens[4]],
           global_f,
@@ -453,7 +459,7 @@ impl GpuSeparator {
         );
       } else {
         for l in 0..spp.len() {
-          pass.tiger_avg_pool_add(
+          pass.tiger_avg_pool_add_h(
             &spp[l],
             global_f,
             TigerAvgPoolArgs {
@@ -499,22 +505,22 @@ impl GpuSeparator {
         TigerGlobLnArgs { other: other_len, len: g_len, c: h, eps: 1e-8, prelu: None },
       );
 
-      // Fuse levels 0..depth-1 (fused[0] aliases buf_proj; fused[depth-1] is never read).
+      // Fuse levels 0..depth-1 in packed F16x2 (fused[0] aliases buf_d_n; fused[depth-1] is never
+      // read).
       for l in 0..uconv.fuse.len() {
         let ims = &uconv.fuse[l];
-        let dst = if l == 0 { buf_proj } else { &fused[l - 1] };
+        let dst = if l == 0 { buf_d_n } else { &fused[l - 1] };
         pass.tiger_dw_conv_norm_pair(
           global_ctx,
           &ims.gv_params,
-          tmp_g1,
-          tmp_g2,
+          tmp_gv,
           TigerConvDims { other: other_len, in_len: g_len, c: h, kernel: ims.gv_kernel },
         );
-        pass.tiger_dw_conv_norm_ims(
+        pass.tiger_dw_conv_norm_ims_h(
           &spp[l],
           &ims.local_w,
           (&ims.local_nw, &ims.local_nb),
-          (tmp_g1, tmp_g2),
+          tmp_gv,
           dst,
           TigerImsArgs {
             other: other_len,
@@ -523,33 +529,35 @@ impl GpuSeparator {
             c: h,
             kernel: ims.local_kernel,
           },
+          false,
         );
       }
 
-      // Decode last_layer from depth-2 down to 0, writing outputs into spp[i] (output = spp[0]).
+      // Decode last_layer from depth-2 down to 0 into spp[i] (F16x2), except i == 0 writes F32
+      // straight into buf_proj for proj_out.
       for i in (0..uconv.last.len()).rev() {
         let ims = &uconv.last[i];
-        let loc = if i == 0 { buf_proj } else { &fused[i - 1] };
+        let loc = if i == 0 { buf_d_n } else { &fused[i - 1] };
         let (glo, g_l) = if i == uconv.last.len() - 1 {
           // Upstream quirk: i == depth - 2 reads fused[i - 1], not fused[depth - 1].
-          let src = if i - 1 == 0 { buf_proj } else { &fused[i - 2] };
+          let src = if i - 1 == 0 { buf_d_n } else { &fused[i - 2] };
           (src, lens[i - 1])
         } else {
           (&spp[i + 1], lens[i + 1])
         };
-        pass.tiger_dw_conv_norm_pair(
+        pass.tiger_dw_conv_norm_pair_h(
           glo,
           &ims.gv_params,
-          tmp_g1,
-          tmp_g2,
+          tmp_gv,
           TigerConvDims { other: other_len, in_len: g_l, c: h, kernel: ims.gv_kernel },
         );
-        pass.tiger_dw_conv_norm_ims(
+        let (dst, out_f32) = if i == 0 { (buf_proj, true) } else { (&spp[i], false) };
+        pass.tiger_dw_conv_norm_ims_h(
           loc,
           &ims.local_w,
           (&ims.local_nw, &ims.local_nb),
-          (tmp_g1, tmp_g2),
-          &spp[i],
+          tmp_gv,
+          dst,
           TigerImsArgs {
             other: other_len,
             local_len: lens[i],
@@ -557,10 +565,11 @@ impl GpuSeparator {
             c: h,
             kernel: ims.local_kernel,
           },
+          out_f32,
         );
       }
 
-      pass.gemm(&spp[0], &uconv.proj_out, buf_d_n, total, Epilogue::Bias);
+      pass.gemm(buf_proj, &uconv.proj_out, buf_d_n, total, Epilogue::Bias);
       pass.tiger_add_pack_res(buf_d_n, inp, out_res, TigerPackDims { rows: total, d, d_n, d_k });
     };
 
@@ -666,6 +675,7 @@ impl GpuSeparator {
           &arena.global_ctx,
           &arena.tmp_g1,
           &arena.tmp_g2,
+          &arena.tmp_gv,
         );
         record_mhsa(
           pass,
@@ -708,6 +718,7 @@ impl GpuSeparator {
           &arena.global_ctx,
           &arena.tmp_g1,
           &arena.tmp_g2,
+          &arena.tmp_gv,
         );
         record_mhsa(
           pass,

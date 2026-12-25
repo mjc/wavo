@@ -166,6 +166,7 @@ enum DechunkOut<'a> {
 fn compute_frame_masks(
   dechunk: &RegionDechunker,
   sm_t: &[f32],
+  cached_refined: Option<&[f32]>,
   triples: &[(i32, i32, i32)],
   mean: f32,
   rstd: f32,
@@ -183,17 +184,25 @@ fn compute_frame_masks(
     sc.group_out.resize(n_tri * 4, 0.0);
     sc.masks.resize(n_tri, [[0.0; 2]; NUM_SOURCES]);
   }
-  compute_refine_frame(&dechunk.refine, sm_t, triples, &mut sc.dw, &mut sc.refined);
-
-  // Fuse GlobLN + mask_prelu1.
   let refined = &mut sc.refined[..tri_d];
   let p1 = dechunk.mask_prelu1;
-  for row in refined.chunks_exact_mut(d) {
-    for ((v, &nw), &nb) in
-      row.iter_mut().zip(&dechunk.refine.norm.weight).zip(&dechunk.refine.norm.bias)
-    {
-      let x = (*v - mean) * rstd * nw + nb;
-      *v = if x >= 0.0 { x } else { p1 * x };
+  let nw = &dechunk.refine.norm.weight;
+  let nb = &dechunk.refine.norm.bias;
+  // Fuse GlobLN + mask_prelu1 from the Pass 1 cache when present (bit-exact).
+  if let Some(src) = cached_refined {
+    for (dst_row, src_row) in refined.chunks_exact_mut(d).zip(src.chunks_exact(d)) {
+      for (((dv, &sv), &w), &b) in dst_row.iter_mut().zip(src_row).zip(nw).zip(nb) {
+        let x = (sv - mean) * rstd * w + b;
+        *dv = if x >= 0.0 { x } else { p1 * x };
+      }
+    }
+  } else {
+    compute_refine_frame(&dechunk.refine, sm_t, triples, &mut sc.dw, refined);
+    for dst_row in refined.chunks_exact_mut(d) {
+      for ((dv, &w), &b) in dst_row.iter_mut().zip(nw).zip(nb) {
+        let x = (*dv - mean) * rstd * w + b;
+        *dv = if x >= 0.0 { x } else { p1 * x };
+      }
     }
   }
 
@@ -275,6 +284,8 @@ impl Dechunker {
 
     let mut chunk_off = 0usize;
     let mut smoothed = Vec::new();
+    let mut refined_cache = Vec::new();
+    const MAX_CACHE_ELEMS: usize = 16 * 1024 * 1024; // 64 MiB cap
 
     for (dechunk, part) in self.regions.iter().zip(partitions) {
       let n_chunks = part.n_chunks;
@@ -315,52 +326,72 @@ impl Dechunker {
       let UniqueTriples { triples, triple_of_bin, counts: triple_counts } =
         build_unique_triples(&part.segment_of_bin);
       let n_tri = triples.len();
+      let tri_d = n_tri * d;
       let sm_ref = &smoothed[..sm_len];
+      let cache_len = t_len.checked_mul(tri_d).filter(|&n| n > 0 && n <= MAX_CACHE_ELEMS);
 
       // 3. Pass 1: exact weighted `f64` GlobLN moments over `[t_len, f_r, d]` using unique triples.
+      // Cache pre-norm `refine` outputs across Pass 1 -> Pass 2 when bounded (bit-exact).
       let stats = Mutex::new((0.0f64, 0.0f64, 0.0f64));
-      par_each(
-        sm_ref.chunks_exact(n_chunks * d),
-        || (vec![0.0f32; n_tri * d], vec![0.0f32; n_tri * d]),
-        |(dw_buf, out_buf), sm_t| {
-          compute_refine_frame(&dechunk.refine, sm_t, &triples, dw_buf, out_buf);
-          let mut n_f = 0.0f64;
-          let mut sum_f = 0.0f64;
-          for (u, &cnt) in triple_counts.iter().enumerate() {
-            let w = cnt as f64;
-            let mut s = 0.0f64;
-            for &v in &out_buf[u * d..][..d] {
-              s += v as f64;
-            }
-            n_f += w * d as f64;
-            sum_f += w * s;
+      let frame_moments = |out_buf: &[f32]| {
+        let mut n_f = 0.0f64;
+        let mut sum_f = 0.0f64;
+        for (u, &cnt) in triple_counts.iter().enumerate() {
+          let w = cnt as f64;
+          let mut s = 0.0f64;
+          for &v in &out_buf[u * d..][..d] {
+            s += v as f64;
           }
-          let mean_f = sum_f / n_f;
-          let mut m2_f = 0.0f64;
-          for (u, &cnt) in triple_counts.iter().enumerate() {
-            let w = cnt as f64;
-            let mut s2 = 0.0f64;
-            for &v in &out_buf[u * d..][..d] {
-              let diff = v as f64 - mean_f;
-              s2 += diff * diff;
-            }
-            m2_f += w * s2;
+          n_f += w * d as f64;
+          sum_f += w * s;
+        }
+        let mean_f = sum_f / n_f;
+        let mut m2_f = 0.0f64;
+        for (u, &cnt) in triple_counts.iter().enumerate() {
+          let w = cnt as f64;
+          let mut s2 = 0.0f64;
+          for &v in &out_buf[u * d..][..d] {
+            let diff = v as f64 - mean_f;
+            s2 += diff * diff;
           }
-          let mut guard = stats.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-          merge_welford(&mut guard, n_f, mean_f, m2_f);
-        },
-      );
+          m2_f += w * s2;
+        }
+        let mut guard = stats.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        merge_welford(&mut guard, n_f, mean_f, m2_f);
+      };
+      if let Some(clen) = cache_len {
+        refined_cache.resize(clen, 0.0);
+        par_each(
+          sm_ref.chunks_exact(n_chunks * d).zip(refined_cache[..clen].chunks_exact_mut(tri_d)),
+          || vec![0.0f32; tri_d],
+          |dw_buf, (sm_t, out_buf)| {
+            compute_refine_frame(&dechunk.refine, sm_t, &triples, dw_buf, out_buf);
+            frame_moments(out_buf);
+          },
+        );
+      } else {
+        par_each(
+          sm_ref.chunks_exact(n_chunks * d),
+          || (vec![0.0f32; tri_d], vec![0.0f32; tri_d]),
+          |(dw_buf, out_buf), sm_t| {
+            compute_refine_frame(&dechunk.refine, sm_t, &triples, dw_buf, out_buf);
+            frame_moments(out_buf);
+          },
+        );
+      }
       let (total_n, mean_d, m2_d) =
         stats.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
       let mean = mean_d as f32;
       let rstd = 1.0 / ((m2_d / total_n) as f32 + 1e-8).sqrt();
 
-      // 4. Pass 2: refine -> GlobLN -> mask_net on unique triples, then apply masks to all bins.
+      // 4. Pass 2: GlobLN -> mask_net on unique triples, then apply masks to all bins.
       let f_start = part.f_start;
+      let cache_slice = cache_len.map(|clen| &refined_cache[..clen]);
       match &mut out {
         DechunkOut::All([s0, s1, s2]) => {
           let iter = sm_ref
             .chunks_exact(n_chunks * d)
+            .enumerate()
             .zip(mix_spec.re.chunks_exact(n_bins))
             .zip(mix_spec.im.chunks_exact(n_bins))
             .zip(s0.re.chunks_exact_mut(n_bins).zip(s0.im.chunks_exact_mut(n_bins)))
@@ -370,8 +401,13 @@ impl Dechunker {
           par_each(
             iter,
             FrameScratch::default,
-            |sc, (((((sm_t, mix_re), mix_im), (s0_re, s0_im)), (s1_re, s1_im)), (s2_re, s2_im))| {
-              compute_frame_masks(dechunk, sm_t, &triples, mean, rstd, sc);
+            |sc,
+             (
+              (((((t, sm_t), mix_re), mix_im), (s0_re, s0_im)), (s1_re, s1_im)),
+              (s2_re, s2_im),
+            )| {
+              let cached = cache_slice.map(|buf| &buf[t * tri_d..][..tri_d]);
+              compute_frame_masks(dechunk, sm_t, cached, &triples, mean, rstd, sc);
               let masks = &sc.masks[..n_tri];
               for (lf, &u) in triple_of_bin.iter().enumerate() {
                 let bin = f_start + lf;
@@ -391,6 +427,7 @@ impl Dechunker {
         DechunkOut::Speech(s2) => {
           let iter = sm_ref
             .chunks_exact(n_chunks * d)
+            .enumerate()
             .zip(mix_spec.re.chunks_exact(n_bins))
             .zip(mix_spec.im.chunks_exact(n_bins))
             .zip(s2.re.chunks_exact_mut(n_bins).zip(s2.im.chunks_exact_mut(n_bins)));
@@ -398,8 +435,9 @@ impl Dechunker {
           par_each(
             iter,
             FrameScratch::default,
-            |sc, (((sm_t, mix_re), mix_im), (s2_re, s2_im))| {
-              compute_frame_masks(dechunk, sm_t, &triples, mean, rstd, sc);
+            |sc, ((((t, sm_t), mix_re), mix_im), (s2_re, s2_im))| {
+              let cached = cache_slice.map(|buf| &buf[t * tri_d..][..tri_d]);
+              compute_frame_masks(dechunk, sm_t, cached, &triples, mean, rstd, sc);
               let masks = &sc.masks[..n_tri];
               for (lf, &u) in triple_of_bin.iter().enumerate() {
                 let bin = f_start + lf;
