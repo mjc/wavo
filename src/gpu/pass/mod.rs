@@ -1191,4 +1191,41 @@ impl<'a> Pass<'a> {
     let k = &self.gpu.kernels.flatten;
     self.run(k, &[x, y], &[t, f, ch, row].map(|v| v as u32), [t, 1, 1]);
   }
+
+  /// Diagonal FDDT in place over `x` `[t][ch]`, using `w` `[4][ch]`, `b` `[4][ch]`, and
+  /// `mask` `[4][t]` (`[silence, target, non-target, overlap]`).
+  #[cfg(test)]
+  pub(crate) fn fddt(
+    &mut self,
+    x: &Buffer,
+    w: &Buffer,
+    b: &Buffer,
+    mask: &Buffer,
+    t: usize,
+    ch: usize,
+  ) {
+    if t == 0 || ch == 0 {
+      return;
+    }
+    self.run(
+      &self.gpu.kernels.fddt,
+      &[x, w, b, mask],
+      &[t as u32, ch as u32],
+      [ch.div_ceil(256), t, 1],
+    );
+  }
+
+  /// Elementwise `dst[i] += src[i]` over `[t][ch]` rows.
+  #[cfg(test)]
+  pub(crate) fn add_inplace(&mut self, dst: &Buffer, src: &Buffer, t: usize, ch: usize) {
+    if t == 0 || ch == 0 {
+      return;
+    }
+    self.run(
+      &self.gpu.kernels.add_inplace,
+      &[dst, src],
+      &[t as u32, ch as u32],
+      [ch.div_ceil(256), t, 1],
+    );
+  }
 }
