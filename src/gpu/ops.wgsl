@@ -1,38 +1,13 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
 // Row-wise and convolution kernels over time-major [t][ch] F32 activations.
 
-// One immediate struct for all kernels: naga sizes a module's immediates from its first one.
-struct Params {
-  t: u32,
-  ch: u32,
-  head_dim: u32,
-  scale: f32,
-  // conv_glu: the depthwise kernel size, and 1 for LayerNorm or 0 for the affine x·g + b.
-  kernel: u32,
-  layer_norm: u32,
-  // im2col: the conv's stride and padding (and `kernel`).
-  stride: u32,
-  pad: u32,
-}
-
-var<immediate> p: Params;
-
 var<workgroup> red: array<f32, 256>;
 // One row of up to 1024 channels.
 var<workgroup> row: array<f32, 1024>;
 
-// Sum (or max) over a 256-thread workgroup.
-
 // LayerNorm (eps in p.scale) of row t, one workgroup per row. With head_dim > 0 it also writes the
 // normalized row with rotary embedding: NEOX split-half rotation inside each head, using a
 // [t][cos | sin] table of head_dim / 2 frequencies each.
-
-@group(0) @binding(0) var<storage, read> norm_x: array<f32>;
-@group(0) @binding(1) var<storage, read> norm_g: array<f32>;
-@group(0) @binding(2) var<storage, read> norm_b: array<f32>;
-@group(0) @binding(3) var<storage, read_write> norm_y: array<f32>;
-@group(0) @binding(4) var<storage, read> rope: array<f32>;
-@group(0) @binding(5) var<storage, read_write> norm_yr: array<f32>;
 
 @compute @workgroup_size(256)
 fn layer_norm(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
@@ -48,9 +23,9 @@ fn layer_norm(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_in
     let d = norm_x[base + i] - mean;
     q += d * d;
   }
-  let rstd = inverseSqrt(reduce(q, lid, false) / f32(p.ch) + p.scale);
+  let st = vec2(mean, inverseSqrt(reduce(q, lid, false) / f32(p.ch) + p.scale));
   for (var i = lid; i < p.ch; i += 256u) {
-    let v = (norm_x[base + i] - mean) * rstd * norm_g[i] + norm_b[i];
+    let v = normalized(t, i, st);
     norm_y[base + i] = v;
     if (p.head_dim != 0u) {
       row[i] = v;
@@ -104,32 +79,16 @@ fn im2col(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index)
 // sigmoid(second half)) of h [t][2·ch], depthwise conv (odd kernel, centred, weight [ch][kernel])
 // plus bias, LayerNorm over channels or a per-channel affine, SiLU.
 
-@group(0) @binding(0) var<storage, read> conv_h: array<f32>;
-@group(0) @binding(1) var<storage, read> conv_w: array<f32>;
-@group(0) @binding(2) var<storage, read> conv_b: array<f32>;
-@group(0) @binding(3) var<storage, read> conv_g: array<f32>;
-@group(0) @binding(4) var<storage, read> conv_beta: array<f32>;
-@group(0) @binding(5) var<storage, read_write> conv_y: array<f32>;
-
 @compute @workgroup_size(256)
 fn conv_glu(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
   let t = wg.x;
   let pad = p.kernel / 2u;
   var s = 0.0;
   for (var i = lid; i < p.ch; i += 256u) {
-    var acc = conv_b[i];
-    for (var k = 0u; k < p.kernel; k++) {
-      // Source frame plus the padding.
-      let src = t + k;
-      if (src >= pad && src - pad < p.t) {
-        let base = (src - pad) * 2u * p.ch;
-        acc += conv_w[i * p.kernel + k] * conv_h[base + i] / (1.0 + exp(-conv_h[base + p.ch + i]));
-      }
-    }
+    let acc = conv_glu_acc(t, i, pad);
     // Without a LayerNorm the row needs no statistics, so it may be past 1024 channels.
     if (p.layer_norm == 0u) {
-      let y = acc * conv_g[i] + conv_beta[i];
-      conv_y[t * p.ch + i] = y / (1.0 + exp(-y));
+      conv_y[t * p.ch + i] = silu(acc * conv_g[i] + conv_beta[i]);
     } else {
       row[i] = acc;
       s += acc;
@@ -146,8 +105,7 @@ fn conv_glu(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
   }
   let rstd = inverseSqrt(reduce(q, lid, false) / f32(p.ch) + 1e-5);
   for (var i = lid; i < p.ch; i += 256u) {
-    let y = (row[i] - mean) * rstd * conv_g[i] + conv_beta[i];
-    conv_y[t * p.ch + i] = y / (1.0 + exp(-y));
+    conv_y[t * p.ch + i] = silu((row[i] - mean) * rstd * conv_g[i] + conv_beta[i]);
   }
 }
 
@@ -196,10 +154,9 @@ fn rotary(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index)
   let o = wg.y * p.ch + e / half * p.head_dim + select(2u * i, i, neox);
   let o2 = o + select(1u, half, neox);
   let row = (p.pad + wg.y) * p.kernel;
-  let cs = vec2(rp_table[row + i], rp_table[row + half + i]);
-  let x = vec2(rp_x[o], rp_x[o2]);
-  rp_x[o] = x.x * cs.x - x.y * cs.y;
-  rp_x[o2] = x.x * cs.y + x.y * cs.x;
+  let r = rope_rot(rp_x[o], rp_x[o2], rp_table[row + i], rp_table[row + half + i]);
+  rp_x[o] = r.x;
+  rp_x[o2] = r.y;
 }
 
 // GroupNorm with one group, in place over x [t][ch] as one workgroup: the mean and variance of all
@@ -236,8 +193,7 @@ fn group_norm(@builtin(local_invocation_index) lid: u32) {
 fn swiglu(@builtin(global_invocation_id) id: vec3<u32>) {
   let c = id.x;
   if (c < p.ch) {
-    let g = sw_h[p.ch + c];
-    sw_h[c] = g / (1.0 + exp(-g)) * sw_h[c];
+    sw_h[c] = silu(sw_h[p.ch + c]) * sw_h[c];
   }
 }
 
@@ -295,6 +251,19 @@ fn argmax(@builtin(local_invocation_index) lid: u32) {
 var<workgroup> am_v: array<f32, 256>;
 var<workgroup> am_i: array<u32, 256>;
 
+fn argmax_step(lid: u32, h: u32) {
+  if (lid < h) {
+    let rv = am_v[lid + h];
+    let ri = am_i[lid + h];
+    let lv = am_v[lid];
+    let li = am_i[lid];
+    if (rv > lv || (rv == lv && ri < li)) {
+      am_v[lid] = rv;
+      am_i[lid] = ri;
+    }
+  }
+}
+
 @compute @workgroup_size(256)
 fn argmax_part(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
   var best_v = -3.0e38;
@@ -311,16 +280,7 @@ fn argmax_part(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_i
   am_i[lid] = best_i;
   workgroupBarrier();
   for (var h = 128u; h > 0u; h >>= 1u) {
-    if (lid < h) {
-      let rv = am_v[lid + h];
-      let ri = am_i[lid + h];
-      let lv = am_v[lid];
-      let li = am_i[lid];
-      if (rv > lv || (rv == lv && ri < li)) {
-        am_v[lid] = rv;
-        am_i[lid] = ri;
-      }
-    }
+    argmax_step(lid, h);
     workgroupBarrier();
   }
   if (lid == 0u) {
@@ -337,16 +297,7 @@ fn argmax_merge(@builtin(local_invocation_index) lid: u32) {
   am_i[lid] = amm_part[2u * lid + 1u];
   workgroupBarrier();
   for (var h = 32u; h > 0u; h >>= 1u) {
-    if (lid < h) {
-      let rv = am_v[lid + h];
-      let ri = am_i[lid + h];
-      let lv = am_v[lid];
-      let li = am_i[lid];
-      if (rv > lv || (rv == lv && ri < li)) {
-        am_v[lid] = rv;
-        am_i[lid] = ri;
-      }
-    }
+    argmax_step(lid, h);
     workgroupBarrier();
   }
   if (lid == 0u) {

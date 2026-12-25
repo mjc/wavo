@@ -5,46 +5,9 @@
 // subgroup reductions. A dispatch with t == 0 is a probe: it writes the subgroup size and count to
 // the first two floats of o.
 
-struct Params {
-  t: u32,
-  ch: u32,
-  head_dim: u32,
-  scale: f32,
-  stride: u32,
-  v_stride: u32,
-  v_offset: u32,
-}
-
-var<immediate> p: Params;
-
 @group(0) @binding(0) var<storage, read> fl_qk: array<vec4<f32>>;
 @group(0) @binding(1) var<storage, read> fl_v: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read_write> fl_o: array<vec4<f32>>;
-
-// k as [column][key quad] (all 64 dims), later v as [key][column quad], packed as 4×f16.
-var<workgroup> fk: array<vec2<u32>, 512>;
-// Exponentiated block probabilities P[32 keys][16 query pairs].
-var<workgroup> fp: array<vec2<f32>, 512>;
-
-fn pack4(v: vec4<f32>) -> vec2<u32> {
-  return vec2(pack2x16float(v.xy), pack2x16float(v.zw));
-}
-
-fn unpack4(u: vec2<u32>) -> vec4<f32> {
-  return vec4(unpack2x16float(u.x), unpack2x16float(u.y));
-}
-
-fn max_lanes(v: vec2<f32>) -> vec2<f32> {
-  var r = max(v, subgroupShuffleXor(v, 1u));
-  r = max(r, subgroupShuffleXor(r, 2u));
-  return max(r, subgroupShuffleXor(r, 4u));
-}
-
-fn sum_lanes(v: vec2<f32>) -> vec2<f32> {
-  var r = v + subgroupShuffleXor(v, 1u);
-  r += subgroupShuffleXor(r, 2u);
-  return r + subgroupShuffleXor(r, 4u);
-}
 
 fn load_q_chunk(
   c0: u32,
@@ -66,12 +29,7 @@ fn load_q_chunk(
       y = fl_qk[(base_r + r + 1u) * s4 + head4 + c];
     }
   }
-  return vec4(
-    pack2x16float(vec2(x.x, y.x)),
-    pack2x16float(vec2(x.y, y.y)),
-    pack2x16float(vec2(x.z, y.z)),
-    pack2x16float(vec2(x.w, y.w)),
-  );
+  return pack_q_pair(x, y);
 }
 
 @compute @workgroup_size(128)
@@ -132,41 +90,13 @@ fn flash(
     fk[ko + 16u] = pack4(vec4(k0.z, k1.z, k2.z, k3.z));
     fk[ko + 24u] = pack4(vec4(k0.w, k1.w, k2.w, k3.w));
     workgroupBarrier();
-    var s0 = vec4(0.0);
-    var s1 = vec4(0.0);
-    for (var col = 0u; col < 8u; col++) {
-      let src = row_base + col;
-      let qv = array(
-        subgroupShuffle(qc0.x, src),
-        subgroupShuffle(qc0.y, src),
-        subgroupShuffle(qc0.z, src),
-        subgroupShuffle(qc0.w, src),
-      );
-      for (var i = 0u; i < 4u; i++) {
-        let c = col * 4u + i;
-        let q = unpack2x16float(qv[i]);
-        let k = unpack4(fk[c * 8u + l.x]);
-        s0 += q.x * k;
-        s1 += q.y * k;
-      }
-    }
+    let p0 = score_chunk(qc0, 0u, row_base, l.x);
+    var s0 = p0[0];
+    var s1 = p0[1];
     if (h4 > 8u) {
-      for (var col = 0u; col < 8u; col++) {
-        let src = row_base + col;
-        let qv = array(
-          subgroupShuffle(qc1.x, src),
-          subgroupShuffle(qc1.y, src),
-          subgroupShuffle(qc1.z, src),
-          subgroupShuffle(qc1.w, src),
-        );
-        for (var i = 0u; i < 4u; i++) {
-          let c = 32u + col * 4u + i;
-          let q = unpack2x16float(qv[i]);
-          let k = unpack4(fk[c * 8u + l.x]);
-          s0 += q.x * k;
-          s1 += q.y * k;
-        }
-      }
+      let p1 = score_chunk(qc1, 32u, row_base, l.x);
+      s0 += p1[0];
+      s1 += p1[1];
     }
     let valid = keys < vec4(p.t - j0);
     let x0 = select(vec4(-3.0e38), s0 * ls, valid);
@@ -185,10 +115,7 @@ fn flash(
     ob0 *= alpha.x;
     oa1 *= alpha.y;
     ob1 *= alpha.y;
-    fp[4u * l.x * 16u + l.y] = vec2(e0.x, e1.x);
-    fp[(4u * l.x + 1u) * 16u + l.y] = vec2(e0.y, e1.y);
-    fp[(4u * l.x + 2u) * 16u + l.y] = vec2(e0.z, e1.z);
-    fp[(4u * l.x + 3u) * 16u + l.y] = vec2(e0.w, e1.w);
+    store_fp(l.x, l.y, e0, e1);
     workgroupBarrier();
     for (var e = lid; e < 512u; e += 128u) {
       let vr = e / 16u;
@@ -200,15 +127,11 @@ fn flash(
       fk[e] = pack4(x);
     }
     workgroupBarrier();
-    for (var j = 0u; j < 32u; j++) {
-      let pj = fp[j * 16u + l.y];
-      let va = unpack4(fk[j * 16u + l.x]);
-      let vb = unpack4(fk[j * 16u + 8u + l.x]);
-      oa0 += pj.x * va;
-      ob0 += pj.x * vb;
-      oa1 += pj.y * va;
-      ob1 += pj.y * vb;
-    }
+    let dv = pv_acc_fk(l.x, l.y);
+    oa0 += dv.a0;
+    ob0 += dv.b0;
+    oa1 += dv.a1;
+    ob1 += dv.b1;
     if (j0 + 32u < p.t) {
       workgroupBarrier();
     }

@@ -6,9 +6,6 @@
 // from threadgroup memory. Buffers sit in wgpu-hal's Metal slots for a passthrough module: the
 // immediates at buffer(0), then group 0's bindings in order.
 
-#include <metal_stdlib>
-using namespace metal;
-
 struct Params {
   uint m;
   uint n;
@@ -22,25 +19,6 @@ struct Params {
 constant constexpr int NR0 = 64;
 constant constexpr int NR1 = 32;
 constant constexpr int NK = 32;
-
-// GELU as gemm.wgsl's.
-static float gelu(float x) {
-  float z = abs(0.70710678118654752440f * x);
-  float t = 1.0f / (1.0f + 0.3275911f * z);
-  float e = 1.0f - (((((1.061405429f * t - 1.453152027f) * t) + 1.421413741f) * t - 0.284496736f) * t + 0.254829592f) * t * exp(-z * z);
-  return 0.5f * x * (1.0f + sign(x) * e);
-}
-
-// GigaAM Zapformer's SwishR and SwishL as gemm.wgsl's.
-static float swish_r(float v) {
-  const float u = 0.683202862739563f * v - 0.31602001190185547f;
-  return u / (1.0f + exp(-u)) - 0.012898006476461887f * v + 0.133248575988922f;
-}
-
-static float swish_l(float v) {
-  const float u = 0.639521598815918f * v - 2.087040662765503f;
-  return u / (1.0f + exp(-u)) - 0.021007252857089043f * v + 0.2303316444158554f;
-}
 
 // WTYPE 0: F32, 1: F16, 2: Q8_0 (int8 values and an f16 scale per 32). Grid: (m / 32, W's rows /
 // 64): neighbouring workgroups share a tile of W.
@@ -75,13 +53,7 @@ kernel void gemm(constant Params &p [[buffer(0)]], device const float *a [[buffe
     half4 wv[4];
     const int x = wx + k0;
     _Pragma("clang loop unroll(full)") for (short j = 0; j < 4; j++) {
-      if (WTYPE == 0) {
-        wv[j] = half4(((device const float4 *)w)[x / 4 + j]);
-      } else if (WTYPE == 1) {
-        wv[j] = ((device const half4 *)w)[x / 4 + j];
-      } else {
-        wv[j] = half4(float4(((device const char4 *)(w + x))[j]) * float(scales[x / 32]));
-      }
+      wv[j] = load_dense_w4<WTYPE>(w, scales, x, j);
     }
     const half4 av0 = half4(((device const float4 *)(ap + k0))[0]);
     const half4 av1 = half4(((device const float4 *)(ap + k0))[1]);
@@ -128,23 +100,7 @@ kernel void gemm(constant Params &p [[buffer(0)]], device const float *a [[buffe
     if (m >= p.m || n >= p.n) {
       continue;
     }
-    const float acc = shmem[e];
-    const float v = acc + bias[n];
-    device float &o = c[m * (p.n + p.dual) + n];
-    switch (p.mode) {
-      case 1: o = v / (1.0f + exp(-v)); break;
-      case 2: o = max(v, 0.0f); break;
-      case 3: o += p.alpha * v; break;
-      case 4: o = gelu(v); break;
-      case 5: o += gelu(v); break;
-      case 6: o = tanh(clamp(v, -10.0f, 10.0f)); break;
-      case 7: o = swish_r(v); break;
-      case 8: o = swish_l(v); break;
-      default: o = v;
-    }
-    if (n < p.dual) {
-      (&o)[p.n] = acc + bias[p.n + n];
-    }
+    epilogue(bias, c, m, n, p.n, p.dual, p.mode, p.alpha, shmem[e]);
   }
 }
 

@@ -6,12 +6,6 @@
 // 128 threads compute 128 rows × 64 columns of c. Buffers sit in wgpu-hal's Metal slots for a
 // passthrough module: the immediates at buffer(0), then group 0's bindings in order.
 
-#include <metal_stdlib>
-#include <metal_tensor>
-#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
-using namespace metal;
-using namespace mpp::tensor_ops;
-
 struct Params {
   uint m;
   uint n;
@@ -36,25 +30,6 @@ kernel void cast(constant uint &n4 [[buffer(0)]], device const float4 *a [[buffe
   for (; i < n4; i += grid) {
     h[i] = half4(a[i]);
   }
-}
-
-// GELU as gemm.wgsl's.
-static float gelu(float x) {
-  float z = abs(0.70710678118654752440f * x);
-  float t = 1.0f / (1.0f + 0.3275911f * z);
-  float e = 1.0f - (((((1.061405429f * t - 1.453152027f) * t) + 1.421413741f) * t - 0.284496736f) * t + 0.254829592f) * t * exp(-z * z);
-  return 0.5f * x * (1.0f + sign(x) * e);
-}
-
-// GigaAM Zapformer's SwishR and SwishL as gemm.wgsl's.
-static float swish_r(float v) {
-  const float u = 0.683202862739563f * v - 0.31602001190185547f;
-  return u / (1.0f + exp(-u)) - 0.012898006476461887f * v + 0.133248575988922f;
-}
-
-static float swish_l(float v) {
-  const float u = 0.639521598815918f * v - 2.087040662765503f;
-  return u / (1.0f + exp(-u)) - 0.021007252857089043f * v + 0.2303316444158554f;
 }
 
 // Four Q5 codes at index x (a multiple of 4). Same packing as gemm.wgsl's q5_word.
@@ -199,12 +174,8 @@ kernel void gemm(constant Params &p [[buffer(0)]], device half *a [[buffer(1)]],
           }
         }
         dst[j] = half4(v);
-      } else if (WTYPE == 0) {
-        dst[j] = half4(((device const float4 *)w)[x / 4 + j]);
-      } else if (WTYPE == 1) {
-        dst[j] = ((device const half4 *)w)[x / 4 + j];
-      } else if (WTYPE == 2) {
-        dst[j] = half4(float4(((device const char4 *)(w + x))[j]) * float(scales[x / 32]));
+      } else if (WTYPE < 3) {
+        dst[j] = load_dense_w4<WTYPE>(w, scales, x, j);
       } else {
         dst[j] = half4(packed4<WTYPE>((device const uchar *)w, scales, x + 4 * j));
       }
@@ -221,22 +192,7 @@ kernel void gemm(constant Params &p [[buffer(0)]], device half *a [[buffer(1)]],
     if (!ct.is_valid_element(i) || m >= p.m || n >= p.n) {
       continue;
     }
-    const float v = ct[i] + bias[n];
-    device float &o = c[m * (p.n + p.dual) + n];
-    switch (p.mode) {
-      case 1: o = v / (1.0f + exp(-v)); break;
-      case 2: o = max(v, 0.0f); break;
-      case 3: o += p.alpha * v; break;
-      case 4: o = gelu(v); break;
-      case 5: o += gelu(v); break;
-      case 6: o = tanh(clamp(v, -10.0f, 10.0f)); break;
-      case 7: o = swish_r(v); break;
-      case 8: o = swish_l(v); break;
-      default: o = v;
-    }
-    if (n < p.dual) {
-      (&o)[p.n] = ct[i] + bias[p.n + n];
-    }
+    epilogue(bias, c, m, n, p.n, p.dual, p.mode, p.alpha, ct[i]);
   }
 }
 

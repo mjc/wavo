@@ -12,28 +12,20 @@ var<workgroup> a_ovf: atomic<u32>;
 // Exact for normals already passed through `to_half`, whose low 13 mantissa bits are zero (so
 // truncation and round-to-even agree). Subnormals (< 2^-14) rely on hardware f16 denorms; HLSL's
 // `f32tof16` flushes them if the driver does not preserve denorms.
-fn pack_q16(v: vec4<f32>) -> vec2<u32> {
-  return vec2(pack2x16float(vec2(v.x, v.y)), pack2x16float(vec2(v.z, v.w)));
-}
-
-fn unpack_q16(p: vec2<u32>) -> vec4<f32> {
-  return vec4(unpack2x16float(p.x), unpack2x16float(p.y));
-}
-
 fn store_at(i: u32, v: vec4<f32>) {
-  at16[i] = pack_q16(v);
+  at16[i] = pack4(v);
 }
 
 fn load_at(i: u32) -> vec4<f32> {
-  return unpack_q16(at16[i]);
+  return unpack4(at16[i]);
 }
 
 fn store_wt(i: u32, v: vec4<f32>) {
-  wt16[i] = pack_q16(v);
+  wt16[i] = pack4(v);
 }
 
 fn load_wt(i: u32) -> vec4<f32> {
-  return unpack_q16(wt16[i]);
+  return unpack4(wt16[i]);
 }
 
 fn reset_a_ovf(lid: u32) {

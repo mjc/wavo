@@ -10,10 +10,11 @@ var<workgroup> wt64: array<f32, 2112>;
 
 fn store16(m: u32, n0: u32, acc: vec4<f32>) {
   if (m < p.m) {
-    epilogue(m, n0, acc.x);
-    epilogue(m, n0 + 16u, acc.y);
-    epilogue(m, n0 + 32u, acc.z);
-    epilogue(m, n0 + 48u, acc.w);
+    let row_offset = m * (p.n + p.dual);
+    epilogue(row_offset, n0, acc.x);
+    epilogue(row_offset, n0 + 16u, acc.y);
+    epilogue(row_offset, n0 + 32u, acc.z);
+    epilogue(row_offset, n0 + 48u, acc.w);
   }
 }
 
@@ -42,19 +43,12 @@ fn gemm64(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index)
       let e = (lid + i * 256u) * 4u;
       let row = n0 + e / 32u;
       let col = k0 + e % 32u;
-      let x = row * p.k + col;
-      var v: vec4<f32>;
-      switch WTYPE {
-        case 0u: { v = bitcast<vec4<f32>>(vec4(w[x], w[x + 1u], w[x + 2u], w[x + 3u])); }
-        case 1u: { v = vec4(unpack2x16float(w[x / 2u]), unpack2x16float(w[x / 2u + 1u])); }
-        case 2u: { v = vec4<f32>(unpack4xI8(w[x / 4u])) * scale(x / 32u); }
-        default: { v = packed_at(row, col, p.src_k); }
-      }
+      let v = w_floats(w_words(row, col));
       let o = e / 32u * S + e % 32u;
-      wt64[o] = to_half(v.x);
-      wt64[o + 1u] = to_half(v.y);
-      wt64[o + 2u] = to_half(v.z);
-      wt64[o + 3u] = to_half(v.w);
+      wt64[o] = v.x;
+      wt64[o + 1u] = v.y;
+      wt64[o + 2u] = v.z;
+      wt64[o + 3u] = v.w;
     }
     workgroupBarrier();
     for (var kk = 0u; kk < 32u; kk++) {

@@ -3,31 +3,8 @@
 // row. Workgroups have 128 threads (four subgroups). A dispatch with t == 0 is a probe: it writes
 // the subgroup size and count to the first two floats of the output.
 
-struct Params {
-  t: u32,
-  ch: u32,
-  head_dim: u32,
-  scale: f32,
-  // conv_glu: the depthwise kernel size, and 1 for LayerNorm or 0 for the affine x·g + b.
-  kernel: u32,
-  layer_norm: u32,
-}
-
-var<immediate> p: Params;
-
 // LayerNorm, four rows per workgroup. The rotary output recomputes the normalized partner element
 // instead of exchanging it.
-
-@group(0) @binding(0) var<storage, read> norm_x: array<f32>;
-@group(0) @binding(1) var<storage, read> norm_g: array<f32>;
-@group(0) @binding(2) var<storage, read> norm_b: array<f32>;
-@group(0) @binding(3) var<storage, read_write> norm_y: array<f32>;
-@group(0) @binding(4) var<storage, read> rope: array<f32>;
-@group(0) @binding(5) var<storage, read_write> norm_yr: array<f32>;
-
-fn normalized(t: u32, i: u32, st: vec2<f32>) -> f32 {
-  return (norm_x[t * p.ch + i] - st.x) * st.y * norm_g[i] + norm_b[i];
-}
 
 @compute @workgroup_size(128)
 fn layer_norm(
@@ -85,13 +62,6 @@ fn layer_norm(
 
 // Conformer conv module middle (see ops.wgsl), four frames per workgroup.
 
-@group(0) @binding(0) var<storage, read> conv_h: array<f32>;
-@group(0) @binding(1) var<storage, read> conv_w: array<f32>;
-@group(0) @binding(2) var<storage, read> conv_b: array<f32>;
-@group(0) @binding(3) var<storage, read> conv_g: array<f32>;
-@group(0) @binding(4) var<storage, read> conv_beta: array<f32>;
-@group(0) @binding(5) var<storage, read_write> conv_y: array<f32>;
-
 // Each lane keeps its own channels of its subgroup's row.
 var<workgroup> rows: array<f32, 4096>;
 
@@ -117,19 +87,11 @@ fn conv_glu(
   let pad = p.kernel / 2u;
   var s = 0.0;
   for (var i = sl; i < p.ch; i += 32u) {
-    var acc = conv_b[i];
-    for (var k = 0u; k < p.kernel; k++) {
-      let src = t + k;
-      if (src >= pad && src - pad < p.t) {
-        let base = (src - pad) * 2u * p.ch;
-        acc += conv_w[i * p.kernel + k] * conv_h[base + i] / (1.0 + exp(-conv_h[base + p.ch + i]));
-      }
-    }
+    let acc = conv_glu_acc(t, i, pad);
     // Without a LayerNorm the row needs no statistics, so it may be past 1024 channels.
     if (p.layer_norm == 0u) {
       if (r < p.t) {
-        let y = acc * conv_g[i] + conv_beta[i];
-        conv_y[t * p.ch + i] = y / (1.0 + exp(-y));
+        conv_y[t * p.ch + i] = silu(acc * conv_g[i] + conv_beta[i]);
       }
     } else {
       rows[row + i] = acc;
@@ -148,8 +110,7 @@ fn conv_glu(
   let rstd = inverseSqrt(subgroupAdd(q) / f32(p.ch) + 1e-5);
   if (r < p.t) {
     for (var i = sl; i < p.ch; i += 32u) {
-      let y = (rows[row + i] - mean) * rstd * conv_g[i] + conv_beta[i];
-      conv_y[t * p.ch + i] = y / (1.0 + exp(-y));
+      conv_y[t * p.ch + i] = silu((rows[row + i] - mean) * rstd * conv_g[i] + conv_beta[i]);
     }
   }
 }
