@@ -111,6 +111,8 @@ struct Arena {
   /// it, then the ones it chooses.
   ids: Buffer,
   read: Buffer,
+  /// Prompt tokens as float bits, reused across calls.
+  bits: Vec<f32>,
   first: Groups,
   steps: Groups,
 }
@@ -363,38 +365,34 @@ impl Cohere {
         for (pos, &token) in prompt[..last].iter().enumerate() {
           on.decoder.step(&mut cache, token as usize, pos, table, false);
         }
-        self.greedy(prompt[last] as usize, last, |token, pos, _| {
-          Ok(vec![argmax(&on.decoder.step(&mut cache, token, pos, table, true))])
+        self.greedy(prompt[last] as usize, last, |token, pos, _, buf| {
+          buf[0] = argmax(&on.decoder.step(&mut cache, token as usize, pos, table, true)) as u32;
+          Ok(1)
         })
       }
     }
   }
 
-  /// As the reference's loop: `step(token, pos, room)` gives the token after `token` at `pos`, and
-  /// may go on with the ones after it, each from the one before, up to `room` in all (the steps
-  /// the context has room for); from the prompt's last token at `pos`, until `<|endoftext|>` or the
-  /// context is full.
+  /// As the reference's loop: `step(token, pos, room, buf)` writes up to `room.min(AHEAD)` tokens
+  /// after `token` at `pos` into `buf` and returns how many it wrote; from the prompt's last token
+  /// at `pos`, until `<|endoftext|>` or the context is full.
   fn greedy(
     &self,
     last: usize,
     pos: usize,
-    mut step: impl FnMut(usize, usize, usize) -> Result<Vec<usize>>,
+    step: impl FnMut(u32, usize, usize, &mut [u32; AHEAD]) -> Result<usize>,
   ) -> Result<Vec<usize>> {
     let mut ids = Vec::new();
-    let mut token = last;
-    loop {
-      let at = pos + ids.len();
-      for next in step(token, at, self.context - 1 - at)? {
-        if next == self.eos {
-          return Ok(ids);
-        }
-        ids.push(next);
-        if pos + 1 + ids.len() >= self.context {
-          return Ok(ids);
-        }
+    let budget = self.context.saturating_sub(pos + 1);
+    crate::lanes::greedy_spec::<AHEAD, crate::Error>(last as u32, pos, budget, step, |next| {
+      let next = next as usize;
+      if next == self.eos {
+        return false;
       }
-      token = ids[ids.len() - 1];
-    }
+      ids.push(next);
+      ids.len() < budget
+    })?;
+    Ok(ids)
   }
 
   fn on_gpu(
@@ -425,8 +423,9 @@ impl Cohere {
         gpu.write(&a.out, &x);
       }
     }
-    let bits: Vec<f32> = prompt.iter().map(|&id| f32::from_bits(id)).collect();
-    gpu.write(&a.ids, &bits);
+    a.bits.clear();
+    a.bits.extend(prompt.iter().map(|&id| f32::from_bits(id)));
+    gpu.write(&a.ids, &a.bits);
     let Arena { enc, out, cross, dec, rope, ids, read, first, steps, .. } = a;
     let (enc, out, cross, dec, rope, ids) = (&*enc, &*out, &*cross, &*dec, &*rope, &*ids);
     let frames = [mel_frames, valid];
@@ -434,10 +433,10 @@ impl Cohere {
     let last = prompt.len() - 1;
     // The encoder, the cross K/V, the prompt and its first steps in one pass, the steps after in
     // passes of their own. A step reads its token from `ids` and leaves the next in the slot after.
-    self.greedy(prompt[last] as usize, last, |token, pos, room| {
+    self.greedy(prompt[last] as usize, last, |token, pos, room, buf| {
       let (n, at) = (AHEAD.min(room), if pos == last { last } else { 0 });
       if pos != last {
-        gpu.write(ids, &[f32::from_bits(token as u32)]);
+        gpu.write(ids, &[f32::from_bits(token)]);
       }
       let groups = if pos == last { &mut *first } else { &mut *steps };
       let got = gpu.run(groups, ids, read, at + n + 1, |p| {
@@ -457,7 +456,10 @@ impl Cohere {
           p.argmax(&dec.logits, (ids, at + i + 1), vocab);
         }
       })?;
-      Ok(got[at + 1..].iter().map(|x| x.to_bits() as usize).collect())
+      for (dst, &x) in buf[..n].iter_mut().zip(&got[at + 1..]) {
+        *dst = x.to_bits();
+      }
+      Ok(n)
     })
   }
 
@@ -484,6 +486,7 @@ impl Cohere {
       rope,
       ids: gpu.buffer(self.prefix.len() + 2 + AHEAD),
       read: gpu.readback(self.prefix.len() + 2 + AHEAD),
+      bits: Vec::new(),
       first: Groups::new(),
       steps: Groups::new(),
     }

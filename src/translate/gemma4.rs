@@ -1032,6 +1032,9 @@ struct BatchCache {
   read: Buffer,
   /// CPU scratch: the PLE rows of the batch, `lanes * layers * ple_dim`.
   ple: Vec<f32>,
+  /// CPU scratch: token id bits and position bits uploaded on refill and step passes.
+  bits: Vec<f32>,
+  pos_bits: Vec<f32>,
   pre_groups: Groups,
   step_groups: Groups,
 }
@@ -1506,6 +1509,8 @@ impl GpuModel {
       out_ids: gpu.buffer(lanes),
       read: gpu.readback(lanes),
       ple: Vec::new(),
+      bits: Vec::new(),
+      pos_bits: Vec::new(),
       pre_groups: Groups::new(),
       step_groups: Groups::new(),
     }
@@ -1574,12 +1579,17 @@ impl GpuModel {
     let mut pre_groups = std::mem::take(&mut bc.pre_groups);
     let mut step_groups = std::mem::take(&mut bc.step_groups);
     let mut ple = std::mem::take(&mut bc.ple);
+    let mut bits = std::mem::take(&mut bc.bits);
+    let mut pos_bits = std::mem::take(&mut bc.pos_bits);
+    let mut ps: Vec<&[u32]> = Vec::with_capacity(lanes);
 
     self.refill_slots(
       gpu,
       bc,
       &mut pre_groups,
       &mut ple,
+      &mut bits,
+      &mut ps,
       &mut sched,
       prompts,
       max_new_per_prompt,
@@ -1587,8 +1597,6 @@ impl GpuModel {
     )?;
 
     let total = c.layers * c.ple_dim;
-    let mut bits = vec![0f32; lanes];
-    let mut positions = vec![0f32; lanes];
     loop {
       if sched.active_mask().is_empty() {
         let filled = self.refill_slots(
@@ -1596,6 +1604,8 @@ impl GpuModel {
           bc,
           &mut pre_groups,
           &mut ple,
+          &mut bits,
+          &mut ps,
           &mut sched,
           prompts,
           max_new_per_prompt,
@@ -1606,18 +1616,20 @@ impl GpuModel {
         }
       }
       ple.resize(lanes * total, 0.0);
+      bits.resize(lanes, 0.0);
+      pos_bits.resize(lanes, 0.0);
       for (lane, slot) in sched.slots().iter().enumerate() {
         let Some(run) = slot else {
           bits[lane] = 0.0;
-          positions[lane] = 0.0;
+          pos_bits[lane] = 0.0;
           continue;
         };
         bits[lane] = f32::from_bits(run.cur);
-        positions[lane] = f32::from_bits(run.pos as u32);
+        pos_bits[lane] = f32::from_bits(run.pos as u32);
         self.ple_tok.row_into(run.cur as usize, &mut ple[lane * total..(lane + 1) * total]);
       }
-      gpu.write(&bc.ids, &bits);
-      gpu.write(&bc.pos, &positions);
+      gpu.write(&bc.ids, &bits[..lanes]);
+      gpu.write(&bc.pos, &pos_bits[..lanes]);
       gpu.write(&bc.scratch.ple_tok, &ple[..lanes * total]);
       let got = gpu.run(&mut step_groups, &bc.out_ids, &bc.read, lanes, |pass| {
         self.record_step_batch(pass, bc, lanes);
@@ -1635,6 +1647,8 @@ impl GpuModel {
         bc,
         &mut pre_groups,
         &mut ple,
+        &mut bits,
+        &mut ps,
         &mut sched,
         prompts,
         max_new_per_prompt,
@@ -1644,6 +1658,8 @@ impl GpuModel {
     bc.pre_groups = pre_groups;
     bc.step_groups = step_groups;
     bc.ple = ple;
+    bc.bits = bits;
+    bc.pos_bits = pos_bits;
     Ok(out)
   }
 
@@ -1651,14 +1667,16 @@ impl GpuModel {
   /// Prompts that share a prefix run it once into the first filled lane and copy its K/V rows to
   /// the others. Returns whether any slot was filled.
   #[allow(clippy::too_many_arguments)]
-  fn refill_slots(
+  fn refill_slots<'a>(
     &self,
     gpu: &Gpu,
     bc: &mut BatchCache,
     pre_groups: &mut Groups,
     scratch: &mut Vec<f32>,
+    bits: &mut Vec<f32>,
+    ps: &mut Vec<&'a [u32]>,
     sched: &mut LaneScheduler<LaneRun>,
-    prompts: &[&[u32]],
+    prompts: &[&'a [u32]],
     caps: &[usize],
     cols: usize,
   ) -> Result<bool> {
@@ -1666,13 +1684,15 @@ impl GpuModel {
     if filled.is_empty() {
       return Ok(false);
     }
-    let ps: Vec<&[u32]> = filled.iter().map(|&l| prompts[sched.get(l).unwrap().item]).collect();
-    let prefix = common_prefix_len(&ps);
+    ps.clear();
+    ps.extend(filled.iter().map(|&l| prompts[sched.get(l).unwrap().item]));
+    let prefix = common_prefix_len(ps);
     let src = filled[0];
     if prefix > 0 {
       let shared = &ps[0][..prefix];
-      let bits: Vec<f32> = shared.iter().map(|&t| f32::from_bits(t)).collect();
-      gpu.write(&bc.ids, &bits);
+      bits.clear();
+      bits.extend(shared.iter().map(|&t| f32::from_bits(t)));
+      gpu.write(&bc.ids, bits);
       self.fill_ple_tok_into(gpu, &bc.scratch.ple_tok, shared, scratch);
       gpu.run(pre_groups, &bc.scratch.x, &bc.read, 1, |pass| {
         let base = src * bc.cols;
@@ -1715,8 +1735,9 @@ impl GpuModel {
       if rows == 0 {
         continue;
       }
-      let bits: Vec<f32> = prompt[..last].iter().map(|&t| f32::from_bits(t)).collect();
-      gpu.write(&bc.ids, &bits);
+      bits.clear();
+      bits.extend(prompt[..last].iter().map(|&t| f32::from_bits(t)));
+      gpu.write(&bc.ids, bits);
       self.fill_ple_tok_into(gpu, &bc.scratch.ple_tok, &prompt[prefix..last], scratch);
       gpu.run(pre_groups, &bc.scratch.x, &bc.read, 1, |pass| {
         let base = lane * bc.cols;

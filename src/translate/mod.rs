@@ -307,7 +307,7 @@ impl<'a> TryFrom<&'a TranslateOptions> for ValidatedOptions<'a> {
   }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Arch {
   HunyuanDense,
   Qwen3,
@@ -1313,16 +1313,48 @@ enum OnCpu {
   Gemma4(gemma4::CpuModel),
 }
 
-/// Prefix KV reuse state paired with its own reusable buffer type, kept behind a mutex so
-/// `Translator` stays `Sync` and the session and KV cache are always locked together.
+struct RunIo {
+  cap: usize,
+  id_buf: Buffer,
+  read_buf: Buffer,
+}
+
+/// Reusable prompt token buffer, readback buffer, and host staging slice for `run_gpu`.
+#[derive(Default)]
+struct RunIoSlot {
+  bufs: Option<RunIo>,
+  bits: Vec<f32>,
+}
+
+impl RunIoSlot {
+  fn prepare(&mut self, gpu: &Gpu, prompt: &[u32], cap: usize) -> (&Buffer, &Buffer) {
+    let io = match self.bufs.take() {
+      Some(io) if io.cap >= cap => io,
+      _ => {
+        let fit = cap.next_multiple_of(64);
+        RunIo { cap: fit, id_buf: gpu.buffer(fit), read_buf: gpu.readback(fit) }
+      }
+    };
+    let io = self.bufs.insert(io);
+    self.bits.clear();
+    self.bits.extend(prompt.iter().map(|&id| f32::from_bits(id)));
+    self.bits.resize(cap, 0.0);
+    gpu.write(&io.id_buf, &self.bits);
+    (&io.id_buf, &io.read_buf)
+  }
+}
+
+/// Prefix KV reuse state paired with its own reusable buffer type and run I/O scratch, kept behind
+/// a mutex so `Translator` stays `Sync` and the session and KV cache are always locked together.
 struct PrefixSlot<B> {
   session: prefix::SessionPrefix,
   bufs: Option<B>,
+  io: RunIoSlot,
 }
 
 impl<B> PrefixSlot<B> {
   fn new(budget: prefix::KvBudget) -> Self {
-    Self { session: prefix::SessionPrefix::new(budget), bufs: None }
+    Self { session: prefix::SessionPrefix::new(budget), bufs: None, io: RunIoSlot::default() }
   }
 }
 
@@ -1486,13 +1518,13 @@ impl Engine {
     self.backend.device()
   }
 
-  /// The identity of the KV prefix a translation may share with the previous one. An empty
-  /// `client_scope` disables reuse (see [`prefix::SessionPrefix::plan`]).
+  /// The identity of the KV prefix a translation may share with the previous one. A `client_scope`
+  /// of `0` disables reuse (see [`prefix::SessionPrefix::plan`]).
   pub(crate) fn prefix_key(
     &self,
     source_lang: Option<&str>,
     target_lang: &str,
-    client_scope: &str,
+    client_scope: u64,
   ) -> prefix::PrefixKey {
     prefix_key_for(
       &self.geom,
@@ -1540,7 +1572,7 @@ impl Engine {
     prompt: &FormattedPrompt,
     max_new: usize,
   ) -> Result<String> {
-    let key = self.prefix_key(source, target, &client_scope());
+    let key = self.prefix_key(source, target, client_scope());
     self.translate_prompt_with_prefix(Some(&key), prompt, max_new)
   }
 
@@ -1781,132 +1813,92 @@ impl Engine {
       return Ok(Vec::new());
     }
     let cap = prefill + limit + 1;
-    let id_buf: Buffer = gpu.buffer(cap);
-    let read_buf: Buffer = gpu.readback(cap);
-    let mut bits: Vec<f32> = prompt.iter().map(|&id| f32::from_bits(id)).collect();
-    bits.resize(cap, 0.0);
-    gpu.write(&id_buf, &bits);
-
     let last_slot = prefill - 1;
     let vocab = self.geom.vocab_size;
-    let mut pre_groups = Groups::new();
-    let mut step_groups = Groups::new();
-    let mut out = Vec::with_capacity(limit);
-    let push_batch = |out: &mut Vec<u32>, vals: &[f32]| -> bool {
-      for &val in vals {
-        let id = val.to_bits();
-        if self.family.is_stop(id) {
-          return true;
-        }
-        out.push(id);
-      }
-      false
-    };
-
-    let decode = |record_pre: &dyn Fn(&mut Pass),
-                  record_step: &dyn Fn(&mut Pass, usize)|
-     -> Result<Vec<u32>> {
-      let n0 = AHEAD.min(limit);
-      let got = gpu.run(&mut pre_groups, &id_buf, &read_buf, last_slot + n0 + 1, |pass| {
-        if last_slot > 0 {
-          record_pre(pass);
-        }
-        for i in 0..n0 {
-          record_step(pass, last_slot + i);
-        }
-      })?;
-      if push_batch(&mut out, &got[last_slot + 1..]) || out.len() >= limit {
-        return Ok(out);
-      }
-
-      let step_batch = |off: usize| AHEAD.min(limit - off);
-      let mut cur_off = out.len();
-      let mut cur_n = step_batch(cur_off);
-      let mut rec =
-        gpu.record(&mut step_groups, &id_buf, &read_buf, last_slot + cur_off + cur_n + 1, |pass| {
-          for i in 0..cur_n {
-            record_step(pass, last_slot + cur_off + i);
-          }
-        });
-      loop {
-        let next_off = cur_off + cur_n;
-        let next_n = step_batch(next_off);
-        let mut next_rec = None;
-        let got = gpu.finish(rec, || {
-          if next_n > 0 {
-            next_rec = Some(gpu.record(
-              &mut step_groups,
-              &id_buf,
-              &read_buf,
-              last_slot + next_off + next_n + 1,
-              |pass| {
-                for i in 0..next_n {
-                  record_step(pass, last_slot + next_off + i);
-                }
-              },
-            ));
-          }
-        })?;
-        if push_batch(&mut out, &got[last_slot + cur_off + 1..]) {
-          return Ok(out);
-        }
-        let Some(nr) = next_rec else {
-          break;
-        };
-        cur_off = next_off;
-        cur_n = next_n;
-        rec = nr;
-      }
-      Ok(out)
-    };
+    let is_stop = |id: u32| self.family.is_stop(id);
 
     match on {
-      OnGpu::Dense { lm, rope, prefix } => {
-        // Without a key the run is independent: leave the session's buffers untouched.
-        let mut run = key.map(|k| PrefixRun::begin(prefix, Some(k), prompt));
-        // `Buffers` are reusable only while they still cover this call: `x`, `y`, `qkv`, ... are
-        // sized from the `rows` given at creation and the KV cache from `cols`, so reusing a
-        // smaller one would write out of bounds. Dropping it also drops its KV, so no prefix is
-        // reused then: the run starts at token 0.
-        let (reuse, bufs): (usize, GpuBuffers) = match run.as_mut() {
-          Some(r) => r.take_or_build(
+      OnGpu::Dense { lm, rope, prefix } => match key {
+        Some(k) => {
+          let mut run = PrefixRun::begin(prefix, Some(k), prompt);
+          // `Buffers` are reusable only while they still cover this call: `x`, `y`, `qkv`, ... are
+          // sized from the `rows` given at creation and the KV cache from `cols`, so reusing a
+          // smaller one would write out of bounds. Dropping it also drops its KV, so no prefix is
+          // reused then: the run starts at token 0.
+          let (reuse, bufs): (usize, GpuBuffers) = run.take_or_build(
             last_slot,
             |b, reuse| b.rows >= (last_slot - reuse).max(1) && b.cols >= prefill + limit,
             || lm.buffers(gpu, prefill.max(1), cols, rope),
-          ),
-          None => (0, lm.buffers(gpu, prefill.max(1), cols, rope)),
-        };
-        let prefill_rows = last_slot - reuse;
-        let out = decode(
-          &|pass| {
-            if prefill_rows > 0 {
-              lm.record_embed(pass, &bufs, (&id_buf, reuse), prefill_rows, 0);
-              lm.record_rows(pass, &bufs, prefill_rows, reuse);
-            }
-          },
-          &|pass, slot| {
-            lm.record_step(pass, &bufs, (&id_buf, slot), slot);
-            pass.argmax(&bufs.logits, (&id_buf, slot + 1), vocab);
-          },
-        )?;
-        if let Some(mut r) = run {
+          );
+          let prefill_rows = last_slot - reuse;
+          let out = {
+            let (id_buf, read_buf) = run.slot.io.prepare(gpu, prompt, cap);
+            decode_gpu_steps(
+              gpu,
+              id_buf,
+              read_buf,
+              last_slot,
+              limit,
+              is_stop,
+              |pass| {
+                if prefill_rows > 0 {
+                  lm.record_embed(pass, &bufs, (id_buf, reuse), prefill_rows, 0);
+                  lm.record_rows(pass, &bufs, prefill_rows, reuse);
+                }
+              },
+              |pass, slot| {
+                lm.record_step(pass, &bufs, (id_buf, slot), slot);
+                pass.argmax(&bufs.logits, (id_buf, slot + 1), vocab);
+              },
+            )
+          }?;
           // A failed run may leave partial rows in the cache, so keep it only on success.
-          r.restore(bufs);
-          r.commit();
+          run.restore(bufs);
+          run.commit();
+          Ok(out)
         }
-        Ok(out)
-      }
+        // Without a key the run is independent: leave the session's buffers untouched.
+        None => {
+          let mut local_io = RunIoSlot::default();
+          let (id_buf, read_buf) = local_io.prepare(gpu, prompt, cap);
+          let bufs = lm.buffers(gpu, prefill.max(1), cols, rope);
+          decode_gpu_steps(
+            gpu,
+            id_buf,
+            read_buf,
+            last_slot,
+            limit,
+            is_stop,
+            |pass| {
+              lm.record_embed(pass, &bufs, (id_buf, 0), last_slot, 0);
+              lm.record_rows(pass, &bufs, last_slot, 0);
+            },
+            |pass, slot| {
+              lm.record_step(pass, &bufs, (id_buf, slot), slot);
+              pass.argmax(&bufs.logits, (id_buf, slot + 1), vocab);
+            },
+          )
+        }
+      },
       // Gated DeltaNet keeps recurrent state, not an append-only KV cache: no prefix reuse.
       OnGpu::Qwen35 { lm, rope } => {
+        let mut local_io = RunIoSlot::default();
+        let (id_buf, read_buf) = local_io.prepare(gpu, prompt, cap);
         let bufs = lm.buffers(gpu, prefill.max(1), cols, rope);
-        decode(
-          &|pass| {
-            lm.record_embed(pass, &bufs, (&id_buf, 0), last_slot, 0);
+        decode_gpu_steps(
+          gpu,
+          id_buf,
+          read_buf,
+          last_slot,
+          limit,
+          is_stop,
+          |pass| {
+            lm.record_embed(pass, &bufs, (id_buf, 0), last_slot, 0);
             lm.record_rows(pass, &bufs, last_slot, 0);
           },
-          &|pass, slot| {
-            lm.record_step(pass, &bufs, (&id_buf, slot), slot);
-            pass.argmax(&bufs.logits, (&id_buf, slot + 1), vocab);
+          |pass, slot| {
+            lm.record_step(pass, &bufs, (id_buf, slot), slot);
+            pass.argmax(&bufs.logits, (id_buf, slot + 1), vocab);
           },
         )
       }
@@ -1921,18 +1913,27 @@ impl Engine {
           || lm.buffers(gpu, prefill.max(1), cols, rope),
         );
         let prefill_rows = last_slot - reuse;
-        let out = decode(
-          &|pass| {
-            if prefill_rows > 0 {
-              lm.record_embed(pass, &bufs, (&id_buf, reuse), prefill_rows, 0);
-              lm.record_rows(pass, &bufs, prefill_rows, reuse);
-            }
-          },
-          &|pass, slot| {
-            lm.record_step(pass, &bufs, (&id_buf, slot), slot);
-            pass.argmax(&bufs.logits, (&id_buf, slot + 1), vocab);
-          },
-        );
+        let out = {
+          let (id_buf, read_buf) = run.slot.io.prepare(gpu, prompt, cap);
+          decode_gpu_steps(
+            gpu,
+            id_buf,
+            read_buf,
+            last_slot,
+            limit,
+            is_stop,
+            |pass| {
+              if prefill_rows > 0 {
+                lm.record_embed(pass, &bufs, (id_buf, reuse), prefill_rows, 0);
+                lm.record_rows(pass, &bufs, prefill_rows, reuse);
+              }
+            },
+            |pass, slot| {
+              lm.record_step(pass, &bufs, (id_buf, slot), slot);
+              pass.argmax(&bufs.logits, (id_buf, slot + 1), vocab);
+            },
+          )
+        };
         // A failed run may leave partial rows in the cache, but dropping `run` clears the session:
         // keep the buffers either way.
         run.restore(bufs);
@@ -1949,36 +1950,119 @@ impl Engine {
           lm.cache_reused(gpu, (last_slot - requested_reuse).max(1), prefill.max(1), cols);
         let reuse = if reused { requested_reuse } else { 0 };
         run.rollback(reuse);
-        let gemma4::GpuCache { buffers, pre_groups, step_groups, ple } = guard.as_mut().unwrap();
-        let bufs: &gemma4::GpuBuffers = buffers;
-        let mut tokens = Vec::with_capacity(limit);
-        let prefill_rows = last_slot - reuse;
-        if prefill_rows > 0 {
-          lm.fill_ple_tok(gpu, bufs, &prompt[reuse..last_slot], ple);
-          let _ = gpu.run(pre_groups, &id_buf, &read_buf, 1, |pass| {
-            lm.record_rows(pass, bufs, (&id_buf, reuse), prefill_rows, reuse);
-          })?;
-        }
-        let mut cur = prompt[last_slot];
-        for i in 0..limit {
-          let slot = last_slot + i;
-          lm.fill_ple_tok(gpu, bufs, &[cur], ple);
-          let got = gpu.run(step_groups, &id_buf, &read_buf, slot + 2, |pass| {
-            lm.record_step(pass, bufs, (&id_buf, slot), slot);
-            pass.argmax(&bufs.logits, (&id_buf, slot + 1), vocab);
-          })?;
-          let next = got[slot + 1].to_bits();
-          if self.family.is_stop(next) {
-            break;
+        let tokens = {
+          let (id_buf, read_buf) = run.slot.io.prepare(gpu, prompt, cap);
+          let gemma4::GpuCache { buffers, pre_groups, step_groups, ple } = guard.as_mut().unwrap();
+          let bufs: &gemma4::GpuBuffers = buffers;
+          let mut tokens = Vec::with_capacity(limit);
+          let prefill_rows = last_slot - reuse;
+          if prefill_rows > 0 {
+            lm.fill_ple_tok(gpu, bufs, &prompt[reuse..last_slot], ple);
+            let _ = gpu.run(pre_groups, id_buf, read_buf, 1, |pass| {
+              lm.record_rows(pass, bufs, (id_buf, reuse), prefill_rows, reuse);
+            })?;
           }
-          tokens.push(next);
-          cur = next;
-        }
+          let mut cur = prompt[last_slot];
+          for i in 0..limit {
+            let slot = last_slot + i;
+            lm.fill_ple_tok(gpu, bufs, &[cur], ple);
+            let got = gpu.run(step_groups, id_buf, read_buf, slot + 2, |pass| {
+              lm.record_step(pass, bufs, (id_buf, slot), slot);
+              pass.argmax(&bufs.logits, (id_buf, slot + 1), vocab);
+            })?;
+            let next = got[slot + 1].to_bits();
+            if is_stop(next) {
+              break;
+            }
+            tokens.push(next);
+            cur = next;
+          }
+          Ok::<_, crate::Error>(tokens)
+        }?;
         run.commit();
         Ok(tokens)
       }
     }
   }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_gpu_steps(
+  gpu: &Gpu,
+  id_buf: &Buffer,
+  read_buf: &Buffer,
+  last_slot: usize,
+  limit: usize,
+  is_stop: impl Fn(u32) -> bool,
+  record_pre: impl Fn(&mut Pass),
+  record_step: impl Fn(&mut Pass, usize),
+) -> Result<Vec<u32>> {
+  let mut pre_groups = Groups::new();
+  let mut step_groups = Groups::new();
+  let mut out = Vec::with_capacity(limit);
+  let push_batch = |out: &mut Vec<u32>, vals: &[f32]| -> bool {
+    for &val in vals {
+      let id = val.to_bits();
+      if is_stop(id) {
+        return true;
+      }
+      out.push(id);
+    }
+    false
+  };
+
+  let n0 = AHEAD.min(limit);
+  let got = gpu.run(&mut pre_groups, id_buf, read_buf, last_slot + n0 + 1, |pass| {
+    if last_slot > 0 {
+      record_pre(pass);
+    }
+    for i in 0..n0 {
+      record_step(pass, last_slot + i);
+    }
+  })?;
+  if push_batch(&mut out, &got[last_slot + 1..]) || out.len() >= limit {
+    return Ok(out);
+  }
+
+  let step_batch = |off: usize| AHEAD.min(limit - off);
+  let mut cur_off = out.len();
+  let mut cur_n = step_batch(cur_off);
+  let mut rec =
+    gpu.record(&mut step_groups, id_buf, read_buf, last_slot + cur_off + cur_n + 1, |pass| {
+      for i in 0..cur_n {
+        record_step(pass, last_slot + cur_off + i);
+      }
+    });
+  loop {
+    let next_off = cur_off + cur_n;
+    let next_n = step_batch(next_off);
+    let mut next_rec = None;
+    let got = gpu.finish(rec, || {
+      if next_n > 0 {
+        next_rec = Some(gpu.record(
+          &mut step_groups,
+          id_buf,
+          read_buf,
+          last_slot + next_off + next_n + 1,
+          |pass| {
+            for i in 0..next_n {
+              record_step(pass, last_slot + next_off + i);
+            }
+          },
+        ));
+      }
+    })?;
+    if push_batch(&mut out, &got[last_slot + cur_off + 1..]) {
+      return Ok(out);
+    }
+    let Some(nr) = next_rec else {
+      break;
+    };
+    cur_off = next_off;
+    cur_n = next_n;
+    rec = nr;
+  }
+  Ok(out)
 }
 
 const DENSE_AHEAD: usize = 4;
@@ -2182,11 +2266,15 @@ fn template_id(arch: Arch) -> &'static str {
 
 /// The model's identity in a [`prefix::PrefixKey`]: the family and the geometry that shapes its
 /// KV, so a differently sized model never shares a prefix.
-fn model_id(geom: &ModelGeom, arch: Arch) -> String {
-  format!(
-    "wavo-translate/{arch:?}/{}L/{}H/{}KV/{}D/{}V",
-    geom.layers, geom.heads, geom.kv_heads, geom.head_dim, geom.vocab_size
-  )
+fn model_id(geom: &ModelGeom, arch: Arch) -> prefix::ModelId {
+  prefix::ModelId {
+    arch,
+    layers: geom.layers,
+    heads: geom.heads,
+    kv_heads: geom.kv_heads,
+    head_dim: geom.head_dim,
+    vocab_size: geom.vocab_size,
+  }
 }
 
 /// A per-cue generation cap that keeps short subtitle lines from stalling a batch.
@@ -2228,18 +2316,14 @@ thread_local! {
   ///
   /// One thread is one client here: `serve` handles each connection on its own thread, so two
   /// clients never share a cached prefix, while a CLI's consecutive cues run on one thread and
-  /// reuse theirs. Ids come from a counter and are never reused, so a later thread can never
-  /// read an earlier client's KV; an empty scope would disable reuse entirely.
-  static CLIENT_SCOPE: String = {
-    let n = NEXT_CLIENT_SCOPE.fetch_add(1, Ordering::Relaxed);
-    format!("thread-{n}")
-  };
+  /// reuse theirs. Ids come from a counter starting at 1 and are never reused, so a later thread
+  /// can never read an earlier client's KV; `0` disables reuse entirely.
+  static CLIENT_SCOPE: u64 = NEXT_CLIENT_SCOPE.fetch_add(1, Ordering::Relaxed);
 }
 
-fn client_scope() -> String {
-  // During thread teardown the scope is already gone; an empty scope disables reuse, never
-  // panics.
-  CLIENT_SCOPE.try_with(Clone::clone).unwrap_or_default()
+fn client_scope() -> u64 {
+  // During thread teardown the scope is already gone; `0` disables reuse, never panics.
+  CLIENT_SCOPE.try_with(|&id| id).unwrap_or(0)
 }
 
 fn prefix_key_for(
@@ -2248,17 +2332,17 @@ fn prefix_key_for(
   device: &Device,
   source_lang: Option<&str>,
   target_lang: &str,
-  client_scope: &str,
+  client_scope: u64,
 ) -> prefix::PrefixKey {
   prefix::PrefixKey {
     model_id: model_id(geom, arch),
     adapter_digest: None, // `Engine` holds no adapter.
-    template_id: template_id(arch).into(),
+    template_id: template_id(arch),
     source_lang: source_lang.map(str::to_owned),
     target_lang: target_lang.to_owned(),
-    backend: format!("{:?}", device.api),
-    precision: "f16".into(), // The KV cache is F16 on the GPU and the CPU.
-    client_scope: client_scope.to_owned(),
+    backend: device.api,
+    precision: "f16", // The KV cache is F16 on the GPU and the CPU.
+    client_scope,
   }
 }
 
@@ -2273,7 +2357,7 @@ mod client_scope_tests {
   fn client_scope_is_stable_per_thread_and_distinct_across_threads() {
     let here = client_scope();
     assert_eq!(here, client_scope());
-    assert!(!here.is_empty());
+    assert_ne!(here, 0);
     let other = std::thread::spawn(client_scope).join().unwrap();
     assert_ne!(here, other);
   }
@@ -2283,18 +2367,25 @@ mod client_scope_tests {
 mod refactor_invariant_tests {
   use std::sync::Mutex;
 
-  use super::{PrefixRun, PrefixSlot, greedy, prefix};
+  use super::{Arch, PrefixRun, PrefixSlot, greedy, prefix};
 
   fn test_key() -> prefix::PrefixKey {
     prefix::PrefixKey {
-      model_id: "m".into(),
+      model_id: prefix::ModelId {
+        arch: Arch::Qwen3,
+        layers: 1,
+        heads: 1,
+        kv_heads: 1,
+        head_dim: 4,
+        vocab_size: 16,
+      },
       adapter_digest: None,
-      template_id: "t".into(),
+      template_id: "t",
       source_lang: Some("en".into()),
       target_lang: "de".into(),
-      backend: "Cpu".into(),
-      precision: "f16".into(),
-      client_scope: "scope-1".into(),
+      backend: crate::gpu::Api::Cpu,
+      precision: "f16",
+      client_scope: 1,
     }
   }
 
