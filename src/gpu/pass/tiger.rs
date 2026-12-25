@@ -6,11 +6,15 @@ use super::Pass;
 /// `tiger.wgsl` portable FXC-safe kernels for DBS-TIGER-DnR separator.
 pub(in crate::gpu) struct Tiger {
   pub(super) glob_ln: Pipeline,
+  pub(super) glob_ln_to_h: Pipeline,
   pub(super) dw_conv_norm: Pipeline,
+  pub(super) dw_conv_norm_h: Pipeline,
   pub(super) dw_conv_norm_pair: Pipeline,
-  pub(super) dw_conv_norm_ims: Pipeline,
-  pub(super) avg_pool5: Pipeline,
-  pub(super) avg_pool_add: Pipeline,
+  pub(super) dw_conv_norm_pair_h: Pipeline,
+  pub(super) dw_conv_norm_ims_h: Pipeline,
+  pub(super) dw_conv_norm_ims_h_f32: Pipeline,
+  pub(super) avg_pool5_h: Pipeline,
+  pub(super) avg_pool_add_h: Pipeline,
   pub(super) concat_transpose: Pipeline,
   pub(super) add_pack_res: Pipeline,
   pub(super) qkv_post: Pipeline,
@@ -29,11 +33,15 @@ impl Tiger {
     let k = |entry: &str| pipeline(&gpu.device, &m, entry, &[]);
     Self {
       glob_ln: k("glob_ln"),
+      glob_ln_to_h: k("glob_ln_to_h"),
       dw_conv_norm: k("dw_conv_norm"),
+      dw_conv_norm_h: k("dw_conv_norm_h"),
       dw_conv_norm_pair: k("dw_conv_norm_pair"),
-      dw_conv_norm_ims: k("dw_conv_norm_ims"),
-      avg_pool5: k("avg_pool5"),
-      avg_pool_add: k("avg_pool_add"),
+      dw_conv_norm_pair_h: k("dw_conv_norm_pair_h"),
+      dw_conv_norm_ims_h: k("dw_conv_norm_ims_h"),
+      dw_conv_norm_ims_h_f32: k("dw_conv_norm_ims_h_f32"),
+      avg_pool5_h: k("avg_pool5_h"),
+      avg_pool_add_h: k("avg_pool_add_h"),
       concat_transpose: k("concat_transpose"),
       add_pack_res: k("add_pack_res"),
       qkv_post: k("qkv_post"),
@@ -178,6 +186,37 @@ pub(crate) struct TigerScatterCtxArgs {
   pub is_last: bool,
 }
 
+fn glob_ln_params(args: TigerGlobLnArgs) -> [u32; 8] {
+  let (do_prelu, alpha) = match args.prelu {
+    Some(a) => (1u32, a.to_bits()),
+    None => (0u32, 0u32),
+  };
+  [args.len as u32, args.c as u32, args.eps.to_bits(), do_prelu, alpha, args.other as u32, 0, 0]
+}
+
+fn dw_conv_params(args: TigerDwConvArgs, has_bias: bool, has_norm: bool) -> [u32; 8] {
+  let flags = (args.stride as u32)
+    | ((args.kernel as u32) << 4)
+    | ((has_bias as u32) << 8)
+    | ((args.sigmoid as u32) << 9)
+    | ((args.relu as u32) << 10)
+    | ((!has_norm as u32) << 11);
+  [args.in_len as u32, args.c as u32, flags, args.other as u32, 1e-8f32.to_bits(), 0, 0, 0]
+}
+
+fn pair_conv_params(args: TigerConvDims) -> [u32; 8] {
+  [
+    args.in_len as u32,
+    args.c as u32,
+    args.kernel as u32,
+    args.other as u32,
+    1e-8f32.to_bits(),
+    0,
+    0,
+    0,
+  ]
+}
+
 impl Pass<'_> {
   /// Per-sequence `GlobLN(1, c, eps)` in place over `x` `[other, len, c]`, with optional `PReLU`.
   pub(crate) fn tiger_glob_ln(
@@ -187,25 +226,34 @@ impl Pass<'_> {
     nb: &Buffer,
     args: TigerGlobLnArgs,
   ) {
-    let (do_prelu, alpha) = match args.prelu {
-      Some(a) => (1u32, a.to_bits()),
-      None => (0u32, 0u32),
-    };
-    let params = [
-      args.len as u32,
-      args.c as u32,
-      args.eps.to_bits(),
-      do_prelu,
-      alpha,
-      args.other as u32,
-      0,
-      0,
-    ];
-    self.run(&Tiger::get(self.gpu).glob_ln, &[x, nw, nb], &params, grid_2d(args.other));
+    self.run(
+      &Tiger::get(self.gpu).glob_ln,
+      &[x, nw, nb],
+      &glob_ln_params(args),
+      grid_2d(args.other),
+    );
   }
 
-  /// Depthwise `Conv1d` (`k=1|5`, `stride=1|2`, `pad=k/2`) + optional `GlobLN` + optional
-  /// `sigmoid` / `ReLU` over `[other, in_len, c]`.
+  /// Per-sequence `GlobLN(1, c, eps)` + optional `PReLU` reading F32 `x` and writing packed
+  /// F16x2 `u32` pairs to `out_h`.
+  pub(crate) fn tiger_glob_ln_to_h(
+    &mut self,
+    x: &Buffer,
+    nw: &Buffer,
+    nb: &Buffer,
+    out_h: &Buffer,
+    args: TigerGlobLnArgs,
+  ) {
+    self.run(
+      &Tiger::get(self.gpu).glob_ln_to_h,
+      &[x, nw, nb, out_h],
+      &glob_ln_params(args),
+      grid_2d(args.other),
+    );
+  }
+
+  /// Depthwise `Conv1d` (`k=1|5`, `stride=1|2`, `pad=k/2`) + optional `ReLU` over F32
+  /// `[other, in_len, c]` (`skip_norm` path used by `globalatt.dw`).
   pub(crate) fn tiger_dw_conv_norm(
     &mut self,
     x: &Buffer,
@@ -215,16 +263,9 @@ impl Pass<'_> {
     out: &Buffer,
     args: TigerDwConvArgs,
   ) {
-    let flags = (args.stride as u32)
-      | ((args.kernel as u32) << 4)
-      | ((dw_b.is_some() as u32) << 8)
-      | ((args.sigmoid as u32) << 9)
-      | ((args.relu as u32) << 10)
-      | ((norm.is_none() as u32) << 11);
     let b_buf = dw_b.unwrap_or(&self.gpu.spare);
     let (nw, nb) = norm.unwrap_or((&self.gpu.spare, &self.gpu.spare));
-    let params =
-      [args.in_len as u32, args.c as u32, flags, args.other as u32, 1e-8f32.to_bits(), 0, 0, 0];
+    let params = dw_conv_params(args, dw_b.is_some(), norm.is_some());
     self.run(
       &Tiger::get(self.gpu).dw_conv_norm,
       &[x, dw_w, b_buf, nw, nb, out],
@@ -233,44 +274,73 @@ impl Pass<'_> {
     );
   }
 
-  /// Fused IMS `gate` + `val` depthwise conv (no bias, `stride=1`, `k=1|5`) + `GlobLN` +
-  /// `sigmoid(gate)`, sharing one read pass over `x`.
-  pub(crate) fn tiger_dw_conv_norm_pair(
+  /// Depthwise `Conv1d` + `GlobLN` over packed F16x2 `u32` input and output buffers.
+  pub(crate) fn tiger_dw_conv_norm_h(
     &mut self,
-    x: &Buffer,
-    params_buf: &Buffer,
-    out_g: &Buffer,
-    out_v: &Buffer,
-    args: TigerConvDims,
+    x_h: &Buffer,
+    dw_w: &Buffer,
+    dw_b: Option<&Buffer>,
+    (nw, nb): (&Buffer, &Buffer),
+    out_h: &Buffer,
+    args: TigerDwConvArgs,
   ) {
-    let params = [
-      args.in_len as u32,
-      args.c as u32,
-      args.kernel as u32,
-      args.other as u32,
-      1e-8f32.to_bits(),
-      0,
-      0,
-      0,
-    ];
+    let b_buf = dw_b.unwrap_or(&self.gpu.spare);
+    let params = dw_conv_params(args, dw_b.is_some(), true);
     self.run(
-      &Tiger::get(self.gpu).dw_conv_norm_pair,
-      &[x, params_buf, out_g, out_v],
+      &Tiger::get(self.gpu).dw_conv_norm_h,
+      &[x_h, dw_w, b_buf, nw, nb, out_h],
       &params,
       grid_2d(args.other),
     );
   }
 
-  /// Fused `InjectionMultiSum`: local depthwise conv (`k=1|5`, no bias, `stride=1`) + `GlobLN` +
-  /// nearest-upsampled `normed * gate + val`.
-  pub(crate) fn tiger_dw_conv_norm_ims(
+  /// Fused IMS `gate` + `val` depthwise conv reading F32 `x` and packing `(gate, val)` as F16x2
+  /// `u32` pairs into `out_gv`.
+  pub(crate) fn tiger_dw_conv_norm_pair(
     &mut self,
-    local: &Buffer,
+    x: &Buffer,
+    params_buf: &Buffer,
+    out_gv: &Buffer,
+    args: TigerConvDims,
+  ) {
+    self.run(
+      &Tiger::get(self.gpu).dw_conv_norm_pair,
+      &[x, params_buf, out_gv],
+      &pair_conv_params(args),
+      grid_2d(args.other),
+    );
+  }
+
+  /// Fused IMS `gate` + `val` depthwise conv reading packed F16x2 `x_h` and packing `(gate, val)`
+  /// as F16x2 `u32` pairs into `out_gv`.
+  pub(crate) fn tiger_dw_conv_norm_pair_h(
+    &mut self,
+    x_h: &Buffer,
+    params_buf: &Buffer,
+    out_gv: &Buffer,
+    args: TigerConvDims,
+  ) {
+    self.run(
+      &Tiger::get(self.gpu).dw_conv_norm_pair_h,
+      &[x_h, params_buf, out_gv],
+      &pair_conv_params(args),
+      grid_2d(args.other),
+    );
+  }
+
+  /// Fused `InjectionMultiSum` reading packed F16x2 `local_h` and `g_gv`, writing packed F16x2
+  /// `out_h` (or F32 `out_h` when `out_f32` is true for the final `last[0]` level before
+  /// `proj_out`).
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn tiger_dw_conv_norm_ims_h(
+    &mut self,
+    local_h: &Buffer,
     dw_w: &Buffer,
     (nw, nb): (&Buffer, &Buffer),
-    (g_gate, g_val): (&Buffer, &Buffer),
+    g_gv: &Buffer,
     out: &Buffer,
     args: TigerImsArgs,
+    out_f32: bool,
   ) {
     let params = [
       args.local_len as u32,
@@ -282,16 +352,13 @@ impl Pass<'_> {
       0,
       0,
     ];
-    self.run(
-      &Tiger::get(self.gpu).dw_conv_norm_ims,
-      &[local, dw_w, nw, nb, g_gate, g_val, out],
-      &params,
-      grid_2d(args.other),
-    );
+    let t = Tiger::get(self.gpu);
+    let pipe = if out_f32 { &t.dw_conv_norm_ims_h_f32 } else { &t.dw_conv_norm_ims_h };
+    self.run(pipe, &[local_h, dw_w, nw, nb, g_gv, out], &params, grid_2d(args.other));
   }
 
-  /// Sums 5 `adaptive_avg_pool1d` pyramid levels into `out` `[other, dst_len, c]`.
-  pub(crate) fn tiger_avg_pool5(
+  /// Sums 5 packed F16x2 `adaptive_avg_pool1d` pyramid levels into F32 `out` `[other, dst_len, c]`.
+  pub(crate) fn tiger_avg_pool5_h(
     &mut self,
     levels: [&Buffer; 5],
     lens: [usize; 5],
@@ -311,15 +378,20 @@ impl Pass<'_> {
       lens[4] as u32,
     ];
     self.run(
-      &Tiger::get(self.gpu).avg_pool5,
+      &Tiger::get(self.gpu).avg_pool5_h,
       &[levels[0], levels[1], levels[2], levels[3], levels[4], out],
       &params,
-      [c.div_ceil(256), dst_len, other],
+      [(c / 2).div_ceil(128), dst_len, other],
     );
   }
 
-  /// Accumulates one `adaptive_avg_pool1d` level into `out` (`overwrite = true` for level 0).
-  pub(crate) fn tiger_avg_pool_add(&mut self, src: &Buffer, out: &Buffer, args: TigerAvgPoolArgs) {
+  /// Accumulates one packed F16x2 `adaptive_avg_pool1d` level into F32 `out`.
+  pub(crate) fn tiger_avg_pool_add_h(
+    &mut self,
+    src_h: &Buffer,
+    out: &Buffer,
+    args: TigerAvgPoolArgs,
+  ) {
     let params = [
       args.other as u32,
       args.c as u32,
@@ -331,10 +403,10 @@ impl Pass<'_> {
       0,
     ];
     self.run(
-      &Tiger::get(self.gpu).avg_pool_add,
-      &[src, out],
+      &Tiger::get(self.gpu).avg_pool_add_h,
+      &[src_h, out],
       &params,
-      [args.c.div_ceil(256), args.dst_len, args.other],
+      [(args.c / 2).div_ceil(128), args.dst_len, args.other],
     );
   }
 
@@ -365,7 +437,7 @@ impl Pass<'_> {
       &Tiger::get(self.gpu).concat_transpose,
       &[mixture, x, w, b, dst],
       &params,
-      [dims.d1, dims.d0, 1],
+      [dims.d1.div_ceil(4), dims.d0, 1],
     );
   }
 
@@ -460,7 +532,7 @@ impl Pass<'_> {
       &Tiger::get(self.gpu).scatter_ctx,
       &[ctx, concat],
       &params,
-      [args.seq_len, args.other_len, 1],
+      [args.seq_len.div_ceil(4), args.other_len, 1],
     );
   }
 

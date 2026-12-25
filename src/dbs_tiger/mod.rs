@@ -66,55 +66,124 @@ pub struct DbsTiger {
   dechunker: Dechunker,
 }
 
-/// Visits maximal contiguous intervals `[start, end)` of `0..total` covered by a constant `count`
-/// of uniform rectangular overlap-add windows `[w * hop, min(w * hop + chunk, total))`, matching
-/// the stepping loop in [`DbsTiger::separate`].
-fn for_each_ola_interval(
-  total: usize,
+/// Raised-cosine overlap-add accumulator state. For `hop < chunk <= 2 * hop` (including default
+/// 6 s / 3 s), `w_in[k] + (1.0 - w_in[k]) == 1.0`, so no weight array is allocated.
+struct OlaPlan {
   chunk: usize,
   hop: usize,
-  mut f: impl FnMut(usize, usize, usize),
-) {
-  debug_assert!(chunk > 0 && hop > 0 && hop <= chunk);
-  if total == 0 {
-    return;
-  }
-  if total <= chunk {
-    f(0, total, 1);
-    return;
+  fade: Vec<f32>,
+  w_sum: Option<Vec<f32>>,
+}
+
+impl OlaPlan {
+  fn new(total: usize, chunk: usize, hop: usize) -> Self {
+    let needs_wsum = chunk > 2 * hop;
+    let fade_len = if hop == chunk {
+      0
+    } else if needs_wsum {
+      chunk / 2
+    } else {
+      chunk - hop
+    };
+    let fade = if fade_len == 0 {
+      Vec::new()
+    } else {
+      let inv = std::f64::consts::PI / fade_len as f64;
+      (0..fade_len).map(|k| (0.5 * (1.0 - ((k as f64 + 0.5) * inv).cos())) as f32).collect()
+    };
+    Self { chunk, hop, fade, w_sum: needs_wsum.then(|| vec![0.0f32; total]) }
   }
 
-  let w_last = (total - chunk).div_ceil(hop);
-  // Windows are [w * hop, min(w * hop + chunk, total)) for w in 0..=w_last.
-  // Because hop <= chunk and total > chunk:
-  // - every start w * hop (w <= w_last) satisfies w * hop < total;
-  // - every interior end w * hop + chunk (w < w_last) satisfies w * hop + chunk < total.
-  let mut cur = 0usize;
-  let mut count = 1usize;
-  let mut next_start_w = 1usize;
-  let mut next_end_w = 0usize;
+  fn fade_bounds(&self, w_idx: usize, n_win: usize, valid: usize) -> (usize, usize) {
+    let f_len = self.fade.len();
+    let fade_in_end = if w_idx > 0 { f_len } else { 0 };
+    let fade_out_start = if w_idx + 1 < n_win { self.chunk - f_len } else { valid };
+    (fade_in_end, fade_out_start)
+  }
 
-  while next_start_w <= w_last || next_end_w < w_last {
-    let next_start = if next_start_w <= w_last { next_start_w * hop } else { total };
-    let next_end = if next_end_w < w_last { next_end_w * hop + chunk } else { total };
-    let next_pos = next_start.min(next_end);
-    if next_pos > cur {
-      f(cur, next_pos, count);
-      cur = next_pos;
+  fn accumulate(
+    &self,
+    dst: &mut [f32],
+    src: &[f32],
+    pos: usize,
+    valid: usize,
+    w_idx: usize,
+    n_win: usize,
+  ) {
+    let out = &mut dst[pos..pos + valid];
+    if self.hop == self.chunk {
+      for (d, &v) in out.iter_mut().zip(&src[..valid]) {
+        *d += v;
+      }
+      return;
     }
-    if next_start == next_pos && next_start_w <= w_last {
-      count += 1;
-      next_start_w += 1;
+    let (fade_in_end, fade_out_start) = self.fade_bounds(w_idx, n_win, valid);
+    // For `hop < chunk <= 2 * hop`, `fade.len() = chunk - hop <= hop`, so `fade_in_end <=
+    // fade_out_start` and the trailing window always has `valid > fade.len()`.
+    for (d, (&v, &w)) in
+      out[..fade_in_end].iter_mut().zip(src[..fade_in_end].iter().zip(&self.fade))
+    {
+      *d += v * w;
     }
-    if next_end == next_pos && next_end_w < w_last {
-      count -= 1;
-      next_end_w += 1;
+    for (d, &v) in
+      out[fade_in_end..fade_out_start].iter_mut().zip(&src[fade_in_end..fade_out_start])
+    {
+      *d += v;
+    }
+    if w_idx + 1 < n_win {
+      for (k, (d, &v)) in
+        out[fade_out_start..valid].iter_mut().zip(&src[fade_out_start..valid]).enumerate()
+      {
+        *d += v * (1.0 - self.fade[k]);
+      }
     }
   }
 
-  if cur < total {
-    f(cur, total, count);
+  fn accumulate_weight(&mut self, pos: usize, valid: usize, w_idx: usize, n_win: usize) {
+    let (fade_in_end, fade_out_start) = self.fade_bounds(w_idx, n_win, valid);
+    let Some(ws) = self.w_sum.as_mut() else {
+      return;
+    };
+    let out = &mut ws[pos..pos + valid];
+    for (d, &w) in out[..fade_in_end].iter_mut().zip(&self.fade) {
+      *d += w;
+    }
+    for d in &mut out[fade_in_end..fade_out_start] {
+      *d += 1.0;
+    }
+    if w_idx + 1 < n_win {
+      for (k, d) in out[fade_out_start..valid].iter_mut().enumerate() {
+        *d += 1.0 - self.fade[k];
+      }
+    }
   }
+
+  fn normalize<const N: usize>(self, acc: &mut [Vec<f32>; N]) {
+    let Some(ws) = self.w_sum else {
+      return;
+    };
+    for stem in acc {
+      for (v, &w) in stem.iter_mut().zip(&ws) {
+        if w > 0.0 {
+          *v /= w;
+        }
+      }
+    }
+  }
+}
+
+/// Computes window start positions `[0, hop, 2*hop, ...]` until `pos + chunk >= total`.
+fn ola_starts(total: usize, chunk: usize, hop: usize) -> Vec<usize> {
+  let mut starts = Vec::new();
+  let mut pos = 0usize;
+  loop {
+    starts.push(pos);
+    if pos + chunk >= total {
+      break;
+    }
+    pos += hop;
+  }
+  starts
 }
 
 impl DbsTiger {
@@ -184,6 +253,26 @@ impl DbsTiger {
     (separated, routed.partitions)
   }
 
+  fn prepare_chunk<'a>(
+    &self,
+    pcm: &'a [f32],
+    pos: usize,
+    valid: usize,
+    pad_buf: &'a mut Vec<f32>,
+  ) -> &'a [f32] {
+    let chunk = self.config.chunk_samples;
+    if valid == chunk {
+      &pcm[pos..pos + chunk]
+    } else {
+      // Match upstream inference.py: zero-pad partial trailing windows to `chunk` samples.
+      pad_buf.clear();
+      pad_buf.reserve(chunk);
+      pad_buf.extend_from_slice(&pcm[pos..pos + valid]);
+      pad_buf.resize(chunk, 0.0);
+      pad_buf.as_slice()
+    }
+  }
+
   /// Separates a single chunk of mono PCM samples into `[music, sfx, speech]`, each matching
   /// `pcm.len()`. Uses the GPU separator when loaded via [`load_gpu`](Self::load_gpu).
   pub fn separate_chunk(&self, pcm: &[f32]) -> [Vec<f32>; NUM_SOURCES] {
@@ -212,9 +301,115 @@ impl DbsTiger {
     self.stft.istft(&speech_spec, len)
   }
 
-  /// Separates mono PCM of arbitrary length using uniform rectangular overlap-add
-  /// (`chunk_samples = 264_600` / 6.0 s, `hop_samples = 132_300` / 3.0 s by default, no
-  /// crossfade). Returns `[music, sfx, speech]`, each strictly matching `pcm.len()`.
+  /// Runs chunked separation, overlapping GPU separator chunk `k` with CPU `dechunk+istft+OLA`
+  /// of chunk `k-1` and `stft+router` of chunk `k+1` via `std::thread::scope`.
+  #[allow(clippy::too_many_arguments)]
+  fn run_chunked(
+    &self,
+    pcm: &[f32],
+    mut finish_chunk: impl FnMut(
+      usize,
+      usize,
+      usize,
+      usize,
+      usize,
+      &[f32],
+      &[router::RegionPartition],
+      &stft::Spectrogram,
+    ),
+  ) {
+    let total = pcm.len();
+    let chunk = self.config.chunk_samples;
+    let hop = self.config.hop_samples;
+    let starts = ola_starts(total, chunk, hop);
+    let n_win = starts.len();
+    let mut pad_buf = Vec::new();
+    let SepBackend::Gpu(gpu) = &self.separator else {
+      for (w_idx, &pos) in starts.iter().enumerate() {
+        let valid = (total - pos).min(chunk);
+        let input = self.prepare_chunk(pcm, pos, valid, &mut pad_buf);
+        let spec = self.stft.stft(input);
+        let (separated, partitions) = self.run_separator(&spec);
+        finish_chunk(w_idx, n_win, pos, valid, chunk, &separated, &partitions, &spec);
+      }
+      return;
+    };
+    if n_win <= 1 {
+      let valid = (total - starts[0]).min(chunk);
+      let input = self.prepare_chunk(pcm, starts[0], valid, &mut pad_buf);
+      let spec = self.stft.stft(input);
+      let (separated, partitions) = self.run_separator(&spec);
+      finish_chunk(0, n_win, starts[0], valid, chunk, &separated, &partitions, &spec);
+      return;
+    }
+
+    struct PendingChunk {
+      idx: usize,
+      pos: usize,
+      valid: usize,
+      sep: Vec<f32>,
+      parts: Vec<router::RegionPartition>,
+      spec: stft::Spectrogram,
+    }
+
+    let first_valid = (total - starts[0]).min(chunk);
+    let first_in = self.prepare_chunk(pcm, starts[0], first_valid, &mut pad_buf);
+    let mut cur_spec = self.stft.stft(first_in);
+    let mut cur_routed = self.router.forward(&cur_spec);
+    let mut prev: Option<PendingChunk> = None;
+
+    for (k, &pos_k) in starts.iter().enumerate() {
+      let valid_k = (total - pos_k).min(chunk);
+      let next_info = (k + 1 < n_win).then(|| {
+        let pos_n = starts[k + 1];
+        (pos_n, (total - pos_n).min(chunk))
+      });
+      let (sep_k, next_prep) = std::thread::scope(|s| {
+        let gpu_job = s.spawn(|| {
+          gpu
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .forward(&cur_routed.tokens, cur_routed.total_chunks, cur_spec.n_frames)
+            .expect("GPU separator failed")
+        });
+        if let Some(p) = prev.take() {
+          finish_chunk(p.idx, n_win, p.pos, p.valid, chunk, &p.sep, &p.parts, &p.spec);
+          drop(p);
+        }
+        let next_prep = next_info.map(|(pos_n, valid_n)| {
+          let inp = self.prepare_chunk(pcm, pos_n, valid_n, &mut pad_buf);
+          let sp = self.stft.stft(inp);
+          let rt = self.router.forward(&sp);
+          (sp, rt)
+        });
+        (gpu_job.join().expect("GPU separator thread panicked"), next_prep)
+      });
+      prev = Some(PendingChunk {
+        idx: k,
+        pos: pos_k,
+        valid: valid_k,
+        sep: sep_k,
+        parts: cur_routed.partitions,
+        spec: cur_spec,
+      });
+      if let Some((sp, rt)) = next_prep {
+        cur_spec = sp;
+        cur_routed = rt;
+      } else {
+        cur_routed.partitions = Vec::new();
+        cur_routed.tokens = Vec::new();
+        cur_spec = stft::Spectrogram::zeros(0, 0);
+      }
+    }
+
+    if let Some(p) = prev.take() {
+      finish_chunk(p.idx, n_win, p.pos, p.valid, chunk, &p.sep, &p.parts, &p.spec);
+    }
+  }
+
+  /// Separates mono PCM of arbitrary length using raised-cosine crossfaded overlap-add
+  /// (`chunk_samples = 264_600` / 6.0 s, `hop_samples = 132_300` / 3.0 s by default), preserving
+  /// exact sample length and mixture consistency across every seam.
   pub fn separate(&self, pcm: &[f32]) -> [Vec<f32>; NUM_SOURCES] {
     let total = pcm.len();
     let chunk = self.config.chunk_samples;
@@ -226,38 +421,24 @@ impl DbsTiger {
       return self.separate_chunk(pcm);
     }
 
+    let mut plan = OlaPlan::new(total, chunk, hop);
     let mut acc = [vec![0.0f32; total], vec![0.0f32; total], vec![0.0f32; total]];
 
-    let mut pos = 0usize;
-    loop {
-      let end = (pos + chunk).min(total);
-      let stems = self.separate_chunk(&pcm[pos..end]);
+    self.run_chunked(pcm, |w_idx, n_win, pos, valid, chunk, sep, parts, spec| {
+      let stem_specs = self.dechunker.forward(sep, parts, spec);
+      let stems = self.stft.istft_many(&stem_specs, chunk);
       for s in 0..NUM_SOURCES {
-        for (dst, &v) in acc[s][pos..end].iter_mut().zip(&stems[s]) {
-          *dst += v;
-        }
+        plan.accumulate(&mut acc[s], &stems[s], pos, valid, w_idx, n_win);
       }
-      if end == total {
-        break;
-      }
-      pos += hop;
-    }
-
-    for_each_ola_interval(total, chunk, hop, |start, end, count| {
-      if count > 1 {
-        let w = count as f32;
-        for stem in &mut acc {
-          for v in &mut stem[start..end] {
-            *v /= w;
-          }
-        }
-      }
+      plan.accumulate_weight(pos, valid, w_idx, n_win);
     });
+
+    plan.normalize(&mut acc);
     acc
   }
 
-  /// Separates mono PCM of arbitrary length using uniform rectangular overlap-add and returns only
-  /// the `speech` stem (`separate(pcm)[2]`), allocating only one stem buffer and no weight array.
+  /// Separates mono PCM of arbitrary length using raised-cosine crossfaded overlap-add and returns
+  /// only the `speech` stem (`separate(pcm)[2]`), allocating only one stem buffer.
   pub fn separate_speech(&self, pcm: &[f32]) -> Vec<f32> {
     let total = pcm.len();
     let chunk = self.config.chunk_samples;
@@ -269,30 +450,18 @@ impl DbsTiger {
       return self.separate_chunk_speech(pcm);
     }
 
-    let mut acc = vec![0.0f32; total];
+    let mut plan = OlaPlan::new(total, chunk, hop);
+    let mut acc = [vec![0.0f32; total]];
 
-    let mut pos = 0usize;
-    loop {
-      let end = (pos + chunk).min(total);
-      let speech = self.separate_chunk_speech(&pcm[pos..end]);
-      for (dst, &v) in acc[pos..end].iter_mut().zip(&speech) {
-        *dst += v;
-      }
-      if end == total {
-        break;
-      }
-      pos += hop;
-    }
-
-    for_each_ola_interval(total, chunk, hop, |start, end, count| {
-      if count > 1 {
-        let w = count as f32;
-        for v in &mut acc[start..end] {
-          *v /= w;
-        }
-      }
+    self.run_chunked(pcm, |w_idx, n_win, pos, valid, chunk, sep, parts, spec| {
+      let speech_spec = self.dechunker.forward_speech(sep, parts, spec);
+      let speech = self.stft.istft(&speech_spec, chunk);
+      plan.accumulate(&mut acc[0], &speech, pos, valid, w_idx, n_win);
+      plan.accumulate_weight(pos, valid, w_idx, n_win);
     });
-    acc
+
+    plan.normalize(&mut acc);
+    acc.into_iter().next().unwrap()
   }
 }
 
@@ -1032,27 +1201,36 @@ mod tests {
       .fold(0.0f32, f32::max);
     assert!(max_err < 1e-4, "mixture consistency error {max_err} too large");
 
-    // Multi-chunk OLA boundary stitching across hop=512, chunk=1024.
+    // Multi-chunk crossfaded OLA consistency across single-chunk, exact-multiple, and ragged
+    // lengths.
+    for &len in &[777usize, 1024, 1800, 2048, 2500] {
+      let sig: Vec<f32> =
+        (0..len).map(|i| 0.3 * (i as f32 * 0.07).sin() + 0.25 * (i as f32 * 0.29).cos()).collect();
+      let ola = model.separate(&sig);
+      for stem in &ola {
+        assert_eq!(stem.len(), len);
+        assert!(stem.iter().all(|&v| v.is_finite()));
+      }
+      let ola_err = sig
+        .iter()
+        .enumerate()
+        .map(|(i, &x)| (ola[0][i] + ola[1][i] + ola[2][i] - x).abs())
+        .fold(0.0f32, f32::max);
+      assert!(ola_err < 1e-4, "OLA mixture consistency error for len={len}: {ola_err}");
+    }
+
+    // Verify exact raised-cosine blending inside overlap [512, 1024) of a ragged clip.
     let long_sig: Vec<f32> =
       (0..1800).map(|i| 0.3 * (i as f32 * 0.07).sin() + 0.25 * (i as f32 * 0.29).cos()).collect();
     let ola = model.separate(&long_sig);
-    for stem in &ola {
-      assert_eq!(stem.len(), long_sig.len());
-      assert!(stem.iter().all(|&v| v.is_finite()));
-    }
-    let ola_err = long_sig
-      .iter()
-      .enumerate()
-      .map(|(i, &x)| (ola[0][i] + ola[1][i] + ola[2][i] - x).abs())
-      .fold(0.0f32, f32::max);
-    assert!(ola_err < 1e-4, "OLA mixture consistency error {ola_err} too large");
-
-    // Verify exact uniform rectangular averaging inside overlap [512, 1024).
     let w0 = model.separate_chunk(&long_sig[0..1024]);
     let w1 = model.separate_chunk(&long_sig[512..1536]);
+    let plan = OlaPlan::new(long_sig.len(), 1024, 512);
     for i in 512..1024 {
+      let w_in = plan.fade[i - 512];
+      let w_out = 1.0 - w_in;
       for s in 0..3 {
-        let want = 0.5 * (w0[s][i] + w1[s][i - 512]);
+        let want = w_out * w0[s][i] + w_in * w1[s][i - 512];
         assert!(
           (ola[s][i] - want).abs() < 1e-6,
           "OLA mismatch at stem={s} sample={i}: got {}, want {want}",
@@ -1063,40 +1241,52 @@ mod tests {
   }
 
   #[test]
-  fn ola_intervals_match_weight_array_across_lengths() {
+  fn ola_plan_reconstructs_and_smooths_across_lengths() {
     let cases: &[(usize, usize, &[usize])] = &[
-      (264_600, 132_300, &[1, 600, 132_300, 264_600, 264_601, 400_000, 700_000]),
-      (100, 30, &[1, 29, 30, 31, 99, 100, 101, 130, 200, 350]),
-      (100, 100, &[1, 100, 101, 250]),
+      (264_600, 132_300, &[264_601, 396_900, 529_200, 529_217]),
+      (100, 75, &[101, 175, 200, 263]),
+      (100, 30, &[101, 130, 200, 350]),
+      (101, 50, &[102, 151, 202, 277]),
+      (100, 100, &[101, 200, 250]),
     ];
     for &(chunk, hop, lengths) in cases {
       for &total in lengths {
-        let mut expected = vec![0.0f32; total];
-        let mut pos = 0usize;
-        loop {
-          let end = (pos + chunk).min(total);
-          for w in &mut expected[pos..end] {
-            *w += 1.0;
-          }
-          if end == total {
-            break;
-          }
-          pos += hop;
+        let starts = ola_starts(total, chunk, hop);
+        let n_win = starts.len();
+        let mut plan = OlaPlan::new(total, chunk, hop);
+        let ones = vec![1.0f32; chunk];
+        let mut acc = [vec![0.0f32; total]];
+        for (w_idx, &pos) in starts.iter().enumerate() {
+          let valid = (total - pos).min(chunk);
+          plan.accumulate(&mut acc[0], &ones, pos, valid, w_idx, n_win);
+          plan.accumulate_weight(pos, valid, w_idx, n_win);
         }
-
-        let mut got = vec![0.0f32; total];
-        let mut covered = 0usize;
-        for_each_ola_interval(total, chunk, hop, |start, end, count| {
-          assert_eq!(start, covered, "gap or overlap for total={total} chunk={chunk} hop={hop}");
-          assert!(end > start && end <= total);
-          assert!(count >= 1);
-          got[start..end].fill(count as f32);
-          covered = end;
-        });
-        assert_eq!(covered, total, "uncovered tail for total={total} chunk={chunk} hop={hop}");
-        assert_eq!(got, expected, "mismatch for total={total} chunk={chunk} hop={hop}");
+        plan.normalize(&mut acc);
+        let max_err = acc[0].iter().map(|&v| (v - 1.0).abs()).fold(0.0f32, f32::max);
+        assert!(
+          max_err < 1e-6,
+          "unity failed for total={total} chunk={chunk} hop={hop}: {max_err}"
+        );
       }
     }
+
+    // Seam smoothness: a step from 0.0 (chunk 0) to 1.0 (chunk 1) must transition smoothly.
+    let (chunk, hop, total) = (1024usize, 512usize, 1800usize);
+    let starts = ola_starts(total, chunk, hop);
+    let n_win = starts.len();
+    let mut plan = OlaPlan::new(total, chunk, hop);
+    let mut acc = [vec![0.0f32; total]];
+    for (w_idx, &pos) in starts.iter().enumerate() {
+      let valid = (total - pos).min(chunk);
+      let src = vec![if w_idx == 0 { 0.0f32 } else { 1.0f32 }; chunk];
+      plan.accumulate(&mut acc[0], &src, pos, valid, w_idx, n_win);
+      plan.accumulate_weight(pos, valid, w_idx, n_win);
+    }
+    plan.normalize(&mut acc);
+    let max_step = acc[0].windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max);
+    assert!(max_step < 0.004, "crossfaded seam step too large: {max_step}");
+    assert_eq!(acc[0][0], 0.0);
+    assert!((acc[0][total - 1] - 1.0).abs() < 1e-6);
   }
 
   #[test]
