@@ -400,11 +400,16 @@ impl Canary {
       ids.iter().copied().filter(|&id| self.special.get(id) == Some(&false)).collect();
     let pieces = self.tok.pieces(&kept);
     let text = sentencepiece::text(&pieces);
-    let tokens = kept
-      .iter()
-      .zip(pieces)
-      .map(|(&id, piece)| Token { id: id as u32, piece, start_ms: 0 })
-      .collect();
+    // A piece of silence can be a lone `▁`: no text, no tokens.
+    let tokens = if text.is_empty() {
+      Vec::new()
+    } else {
+      kept
+        .iter()
+        .zip(pieces)
+        .map(|(&id, piece)| Token { id: id as u32, piece, start_ms: 0 })
+        .collect()
+    };
     Transcript {
       text,
       tokens,
