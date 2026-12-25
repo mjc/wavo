@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::{ControlFlow, Range};
 
 use super::Moss;
-use super::parse::{Segment, SpeakerId, to_transcript};
+use super::parse::{GlobalSpeaker, LocalSpeaker, Segment, to_transcript};
 use crate::error::{Error, Result};
 use crate::redimnet::SpanReservoir;
 use crate::speakers::{apply_speaker_map, apply_speaker_map_slice};
@@ -56,15 +56,42 @@ struct WindowPlan {
   cut_right_ms: Option<u32>,
 }
 
+/// Derived overlap and base-piece geometry for one outer window length.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WindowGeometry {
+  window_ms: u32,
+  /// Maximum base piece duration before adding overlaps, in ms.
+  base_ms: u32,
+  /// Maximum base piece length before adding overlaps, in 16 kHz samples.
+  base_max: usize,
+  /// Overlap kept on each side of a cut, in 16 kHz samples (`HOP`-aligned).
+  half: usize,
+}
+
+impl WindowGeometry {
+  /// Computes overlap and base-piece bounds for `window_ms`, clamping the base duration to at
+  /// least `min_base_ms` (`plan_windows` keeps `1_000`; `Stream` uses [`MIN_MS`]).
+  fn new(window_ms: u32, min_base_ms: u32) -> Self {
+    let overlap_ms = OVERLAP_MS.min(window_ms / 4);
+    let base_ms = window_ms.saturating_sub(overlap_ms).max(min_base_ms);
+    let half = ((overlap_ms as usize / 2) * 16 / HOP) * HOP;
+    Self { window_ms, base_ms, base_max: base_ms as usize * 16, half }
+  }
+
+  fn window_samples(self) -> usize {
+    self.window_ms as usize * 16
+  }
+}
+
 /// Plans overlapping windows around the quiet cuts produced by [`crate::split`], keeping every
 /// padded window within `window_ms` so encoder chunk counts stay aligned (4 at 120 s, 2 at 60 s,
 /// 1 at 30 s).
 fn plan_windows(pcm: &[f32], window_ms: u32) -> Vec<WindowPlan> {
-  if pcm.len() <= window_ms as usize * 16 {
+  let geom = WindowGeometry::new(window_ms, 1_000);
+  if pcm.len() <= geom.window_samples() {
     return vec![WindowPlan { samples: 0..pcm.len(), cut_left_ms: None, cut_right_ms: None }];
   }
-  let overlap_ms = OVERLAP_MS.min(window_ms / 4);
-  let base = crate::split(pcm, window_ms.saturating_sub(overlap_ms).max(1_000));
+  let base = crate::split(pcm, geom.base_ms);
   if base.len() <= 1 {
     return base
       .into_iter()
@@ -72,7 +99,7 @@ fn plan_windows(pcm: &[f32], window_ms: u32) -> Vec<WindowPlan> {
       .collect();
   }
 
-  let half = ((overlap_ms as usize / 2) * 16 / HOP) * HOP;
+  let half = geom.half;
   let last = base.len() - 1;
   base
     .iter()
@@ -262,10 +289,10 @@ impl MelProfile {
 /// Matches the frame-level overlap predicate `other.start_ms <= f * 10 && f * 10 < other.end_ms`,
 /// which holds for `f` in `other.start_ms.div_ceil(10)..other.end_ms.div_ceil(10)`.
 fn speaker_frame_runs(
-  segments: &[Segment],
+  segments: &[Segment<LocalSpeaker>],
   total_frames: usize,
-) -> Vec<(usize, usize, Option<SpeakerId>)> {
-  let mut events: Vec<(usize, bool, SpeakerId)> = Vec::with_capacity(segments.len() * 2);
+) -> Vec<(usize, usize, Option<LocalSpeaker>)> {
+  let mut events: Vec<(usize, bool, LocalSpeaker)> = Vec::with_capacity(segments.len() * 2);
   for seg in segments {
     if seg.end_ms <= seg.start_ms {
       continue;
@@ -279,8 +306,8 @@ fn speaker_frame_runs(
   }
   events.sort_unstable_by_key(|&(f, is_start, _)| (f, is_start));
 
-  let mut runs: Vec<(usize, usize, Option<SpeakerId>)> = Vec::new();
-  let mut active: HashMap<SpeakerId, usize> = HashMap::new();
+  let mut runs: Vec<(usize, usize, Option<LocalSpeaker>)> = Vec::new();
+  let mut active: HashMap<LocalSpeaker, usize> = HashMap::new();
   let mut i = 0;
   let mut prev_f = 0;
   while i < events.len() {
@@ -316,12 +343,12 @@ fn speaker_frame_runs(
 /// Builds per-local-speaker mel profiles over non-overlapping frames of one window, plus the
 /// overall speech mean mel vector of the window.
 fn window_mel_profiles(
-  segments: &[Segment],
+  segments: &[Segment<LocalSpeaker>],
   mel_all: &[f32],
   mel_frames_per_chunk: usize,
   mels: usize,
-) -> (HashMap<SpeakerId, MelProfile>, MelProfile) {
-  let mut profiles: HashMap<SpeakerId, MelProfile> = HashMap::new();
+) -> (HashMap<LocalSpeaker, MelProfile>, MelProfile) {
+  let mut profiles: HashMap<LocalSpeaker, MelProfile> = HashMap::new();
   let mut speech_mean = MelProfile::new(mels);
   if mels == 0 || mel_all.is_empty() || segments.is_empty() {
     return (profiles, speech_mean);
@@ -381,7 +408,7 @@ fn window_mel_profiles(
 /// One window's compact mel profiles (per-local-speaker and overall speech mean) for cross-window
 /// speaker stitching, computed before its mel frames are dropped.
 pub(super) struct WindowProfiles {
-  local: HashMap<SpeakerId, MelProfile>,
+  local: HashMap<LocalSpeaker, MelProfile>,
   speech: MelProfile,
 }
 
@@ -394,7 +421,7 @@ impl WindowProfiles {
   /// Computes per-local-speaker profiles and the overall speech mean of `segments` from a
   /// window's chunk-stacked log-mel frames (`mel_frames_per_chunk` frames of `mels` bins each).
   pub(super) fn compute(
-    segments: &[Segment],
+    segments: &[Segment<LocalSpeaker>],
     mel_all: &[f32],
     mel_frames_per_chunk: usize,
     mels: usize,
@@ -403,7 +430,7 @@ impl WindowProfiles {
     Self { local, speech }
   }
 
-  fn into_parts(self) -> (HashMap<SpeakerId, MelProfile>, MelProfile) {
+  fn into_parts(self) -> (HashMap<LocalSpeaker, MelProfile>, MelProfile) {
     (self.local, self.speech)
   }
 }
@@ -615,29 +642,29 @@ impl SpeakerTracker {
     Self { mels, profiles: Vec::new(), global_speech: MelProfile::new(mels) }
   }
 
-  /// Reconciles local speaker IDs of a window into global 1-based [`SpeakerId`]s and updates
+  /// Reconciles local speaker IDs of a window into global 1-based [`GlobalSpeaker`]s and updates
   /// running mel centroids.
   fn reconcile(
     &mut self,
-    prev_global: &[Segment],
-    cur_local: &[Segment],
-    local_profiles: &HashMap<SpeakerId, MelProfile>,
+    prev_global: &[Segment<GlobalSpeaker>],
+    cur_local: &[Segment<LocalSpeaker>],
+    local_profiles: &HashMap<LocalSpeaker, MelProfile>,
     window_speech: &MelProfile,
     overlap_range: Option<(u32, u32)>,
-  ) -> HashMap<SpeakerId, SpeakerId> {
-    let mut local_speakers: Vec<SpeakerId> = Vec::new();
+  ) -> HashMap<LocalSpeaker, GlobalSpeaker> {
+    let mut local_speakers: Vec<LocalSpeaker> = Vec::new();
     for seg in cur_local {
       if !local_speakers.contains(&seg.speaker) {
         local_speakers.push(seg.speaker);
       }
     }
 
-    let mut mapping: HashMap<SpeakerId, SpeakerId> = HashMap::new();
-    let mut used_globals: HashSet<SpeakerId> = HashSet::new();
+    let mut mapping: HashMap<LocalSpeaker, GlobalSpeaker> = HashMap::new();
+    let mut used_globals: HashSet<GlobalSpeaker> = HashSet::new();
 
     // Pass 1: overlap temporal + text similarity alignment.
     if let Some((ov_start, ov_end)) = overlap_range {
-      let mut pair_scores: HashMap<(SpeakerId, SpeakerId), f64> = HashMap::new();
+      let mut pair_scores: HashMap<(GlobalSpeaker, LocalSpeaker), f64> = HashMap::new();
       let mut sim_scratch = TextSimScratch::default();
       for a in prev_global {
         if a.end_ms <= ov_start || a.start_ms >= ov_end {
@@ -656,7 +683,7 @@ impl SpeakerTracker {
           *pair_scores.entry((a.speaker, b.speaker)).or_insert(0.0) += weight;
         }
       }
-      let mut ranked: Vec<((SpeakerId, SpeakerId), f64)> = pair_scores.into_iter().collect();
+      let mut ranked: Vec<((GlobalSpeaker, LocalSpeaker), f64)> = pair_scores.into_iter().collect();
       ranked.sort_by(|a, b| {
         b.1.total_cmp(&a.1).then_with(|| (a.0.0.0, a.0.1.0).cmp(&(b.0.0.0, b.0.1.0)))
       });
@@ -693,7 +720,7 @@ impl SpeakerTracker {
         }),
       };
       let min_cos = if single_degenerate { MIN_SINGLE_COS } else { MIN_PROFILE_COS };
-      let mut candidates: Vec<(f64, SpeakerId, SpeakerId)> = Vec::new();
+      let mut candidates: Vec<(f64, GlobalSpeaker, LocalSpeaker)> = Vec::new();
       for &l_spk in &local_speakers {
         if mapping.contains_key(&l_spk) {
           continue;
@@ -707,7 +734,7 @@ impl SpeakerTracker {
         let lm = lp.mean();
         let mut scored: Vec<(usize, f64)> = Vec::new();
         for &(idx, gm) in &active {
-          let g_spk = SpeakerId(idx as u32 + 1);
+          let g_spk = GlobalSpeaker::from_index(idx);
           if used_globals.contains(&g_spk) {
             continue;
           }
@@ -752,7 +779,7 @@ impl SpeakerTracker {
         let margin_ok = second_distinct == f64::NEG_INFINITY
           || chosen_cos - second_distinct >= MIN_PROFILE_MARGIN;
         if chosen_cos >= min_cos && margin_ok {
-          candidates.push((chosen_cos, SpeakerId(chosen_idx as u32 + 1), l_spk));
+          candidates.push((chosen_cos, GlobalSpeaker::from_index(chosen_idx), l_spk));
         }
       }
       candidates
@@ -768,7 +795,7 @@ impl SpeakerTracker {
     // Pass 3: assign fresh global IDs to remaining local speakers.
     for l_spk in local_speakers {
       if let std::collections::hash_map::Entry::Vacant(e) = mapping.entry(l_spk) {
-        let next = SpeakerId(self.profiles.len() as u32 + 1);
+        let next = GlobalSpeaker::from_index(self.profiles.len());
         self.profiles.push(MelProfile::new(self.mels));
         e.insert(next);
       }
@@ -778,7 +805,8 @@ impl SpeakerTracker {
     self.global_speech.merge(window_speech);
     for (l_spk, &g_spk) in &mapping {
       if let Some(lp) = local_profiles.get(l_spk)
-        && let Some(gp) = self.profiles.get_mut((g_spk.0 - 1) as usize)
+        && let Some(idx) = g_spk.index()
+        && let Some(gp) = self.profiles.get_mut(idx)
       {
         gp.merge(lp);
       }
@@ -841,12 +869,12 @@ impl SpeakerTracker {
 ///
 /// Returns `(kept, deferred_for_next)`.
 fn select_kept_segments(
-  cur_global: &[Segment],
-  emitted_prev: &[Segment],
-  deferred_prev: &[Segment],
+  cur_global: &[Segment<GlobalSpeaker>],
+  emitted_prev: &[Segment<GlobalSpeaker>],
+  deferred_prev: &[Segment<GlobalSpeaker>],
   cut_left_ms: Option<u32>,
   cut_right_ms: Option<u32>,
-) -> (Vec<Segment>, Vec<Segment>) {
+) -> (Vec<Segment<GlobalSpeaker>>, Vec<Segment<GlobalSpeaker>>) {
   let mut kept = Vec::new();
   let mut deferred = Vec::new();
 
@@ -883,7 +911,7 @@ fn select_kept_segments(
   (kept, deferred)
 }
 
-fn is_same_occurrence(a: &Segment, b: &Segment) -> bool {
+fn is_same_occurrence(a: &Segment<GlobalSpeaker>, b: &Segment<GlobalSpeaker>) -> bool {
   if a.speaker != b.speaker {
     return false;
   }
@@ -898,7 +926,10 @@ fn is_same_occurrence(a: &Segment, b: &Segment) -> bool {
   }
 }
 
-fn is_boundary_duplicate(seg: &Segment, emitted_prev: &[Segment]) -> bool {
+fn is_boundary_duplicate(
+  seg: &Segment<GlobalSpeaker>,
+  emitted_prev: &[Segment<GlobalSpeaker>],
+) -> bool {
   emitted_prev.iter().any(|prev| is_same_occurrence(seg, prev))
 }
 
@@ -941,7 +972,7 @@ pub(super) fn append_fallback(piece: &mut Transcript, text: &str, start_ms: u32,
 /// Builds a window's [`Transcript`] from its retained segments, falling back to `raw` over
 /// `start_ms..end_ms` when parsing yielded zero segments.
 fn finish_window_transcript(
-  kept: &[Segment],
+  kept: &[Segment<GlobalSpeaker>],
   global_segs_empty: bool,
   raw: &str,
   last_fallback: &mut Option<String>,
@@ -1010,13 +1041,30 @@ fn sort_transcript(t: &mut Transcript) {
   *t = rebuilt;
 }
 
-/// Cross-window state of MOSS long transcription, shared by the batch and streaming paths:
-/// speaker tracking, boundary selection and the transcript built so far.
+/// How a window's segments are placed onto the whole-audio timeline and reconciled with prior
+/// windows inside [`Stitcher`].
+enum Placement<'a> {
+  /// Consecutive overlapping window spanning `win_start_ms..win_end_ms`, deduplicated around
+  /// optional ownership cuts.
+  Overlap {
+    win_start_ms: u32,
+    win_end_ms: u32,
+    cut_left_ms: Option<u32>,
+    cut_right_ms: Option<u32>,
+    audio: Option<(&'a [f32], usize)>,
+  },
+  /// Disjoint VAD speech ranges mapped back into the original audio without overlap dedup or
+  /// cross-piece fallback trimming.
+  Pieces { ranges: &'a [Range<usize>] },
+}
+
+/// Cross-window state of MOSS long transcription, shared by overlapping batch/streaming windows
+/// and disjoint VAD pieces: speaker tracking, boundary selection and the transcript built so far.
 struct Stitcher {
   tracker: SpeakerTracker,
-  prev_all_global: Vec<Segment>,
-  prev_emitted: Vec<Segment>,
-  prev_deferred: Vec<Segment>,
+  prev_all_global: Vec<Segment<GlobalSpeaker>>,
+  prev_emitted: Vec<Segment<GlobalSpeaker>>,
+  prev_deferred: Vec<Segment<GlobalSpeaker>>,
   prev_win_end_ms: u32,
   last_fallback: Option<String>,
   out: Transcript,
@@ -1043,98 +1091,85 @@ impl Stitcher {
     }
   }
 
-  /// Reconciles one window's raw output into the running transcript, returning the piece's
-  /// transcript. `win_start_ms` and `win_end_ms` are the window's span of the whole audio.
-  #[allow(clippy::too_many_arguments)]
+  /// Reconciles one window's raw output into the running transcript according to `placement`,
+  /// returning the piece's transcript.
   fn window(
     &mut self,
-    win_start_ms: u32,
-    win_end_ms: u32,
-    cut_left_ms: Option<u32>,
-    cut_right_ms: Option<u32>,
+    placement: Placement<'_>,
     raw: String,
-    raw_segs: Vec<Segment>,
+    raw_segs: Vec<Segment<LocalSpeaker>>,
     profiles: WindowProfiles,
-  ) -> Transcript {
-    self.window_with_audio(
-      win_start_ms,
-      win_end_ms,
-      cut_left_ms,
-      cut_right_ms,
-      raw,
-      raw_segs,
-      profiles,
-      None,
-    )
-  }
-
-  #[allow(clippy::too_many_arguments)]
-  fn window_with_audio(
-    &mut self,
-    win_start_ms: u32,
-    win_end_ms: u32,
-    cut_left_ms: Option<u32>,
-    cut_right_ms: Option<u32>,
-    raw: String,
-    raw_segs: Vec<Segment>,
-    profiles: WindowProfiles,
-    audio: Option<(&[f32], usize)>,
   ) -> Transcript {
     let (local_profiles, win_speech) = profiles.into_parts();
-
-    // Shift segment timestamps into global audio time.
-    let mut shifted = raw_segs;
-    for seg in &mut shifted {
-      seg.start_ms = seg.start_ms.saturating_add(win_start_ms);
-      seg.end_ms = seg.end_ms.saturating_add(win_start_ms);
-    }
-
-    let overlap_range =
-      (self.prev_win_end_ms > win_start_ms).then_some((win_start_ms, self.prev_win_end_ms));
-    let mapping = self.tracker.reconcile(
-      &self.prev_all_global,
-      &shifted,
-      &local_profiles,
-      &win_speech,
-      overlap_range,
-    );
-
-    let global_segs: Vec<Segment> = shifted
-      .into_iter()
-      .map(|mut seg| {
-        if let Some(&g_spk) = mapping.get(&seg.speaker) {
-          seg.speaker = g_spk;
+    let (kept, global_empty, piece_start_ms, piece_end_ms, use_last_fallback) = match placement {
+      Placement::Overlap { win_start_ms, win_end_ms, cut_left_ms, cut_right_ms, audio } => {
+        let mut shifted = raw_segs;
+        for seg in &mut shifted {
+          seg.start_ms = seg.start_ms.saturating_add(win_start_ms);
+          seg.end_ms = seg.end_ms.saturating_add(win_start_ms);
         }
-        seg
-      })
-      .collect();
-
-    let (kept, next_deferred) = select_kept_segments(
-      &global_segs,
-      &self.prev_emitted,
-      &self.prev_deferred,
-      cut_left_ms,
-      cut_right_ms,
-    );
-    if let (Some(reservoir), Some((buf, buf_start))) = (self.reservoir.as_mut(), audio) {
-      capture_clean_window_spans(reservoir, &global_segs, &kept, buf, buf_start);
-    }
-    let piece_start_ms = cut_left_ms.unwrap_or(0);
+        let overlap_range =
+          (self.prev_win_end_ms > win_start_ms).then_some((win_start_ms, self.prev_win_end_ms));
+        let mapping = self.tracker.reconcile(
+          &self.prev_all_global,
+          &shifted,
+          &local_profiles,
+          &win_speech,
+          overlap_range,
+        );
+        let global_segs: Vec<Segment<GlobalSpeaker>> = shifted
+          .into_iter()
+          .map(|seg| {
+            let g_spk = mapping[&seg.speaker];
+            seg.map_speaker(|_| g_spk)
+          })
+          .collect();
+        let (kept, next_deferred) = select_kept_segments(
+          &global_segs,
+          &self.prev_emitted,
+          &self.prev_deferred,
+          cut_left_ms,
+          cut_right_ms,
+        );
+        if let (Some(reservoir), Some((buf, buf_start))) = (self.reservoir.as_mut(), audio) {
+          capture_clean_window_spans(reservoir, &global_segs, &kept, buf, buf_start);
+        }
+        let global_empty = global_segs.is_empty();
+        self.prev_all_global = global_segs;
+        self.prev_emitted = kept.clone();
+        self.prev_deferred = next_deferred;
+        self.prev_win_end_ms = win_end_ms;
+        (kept, global_empty, cut_left_ms.unwrap_or(0), win_end_ms, true)
+      }
+      Placement::Pieces { ranges } => {
+        let start_ms = ranges.first().map_or(0, |r| (r.start / 16) as u32);
+        let end_ms = ranges.last().map_or(start_ms, |r| (r.end / 16) as u32);
+        let mapping = self.tracker.reconcile(&[], &raw_segs, &local_profiles, &win_speech, None);
+        let global_segs: Vec<Segment<GlobalSpeaker>> = raw_segs
+          .into_iter()
+          .map(|seg| {
+            let g_spk = mapping[&seg.speaker];
+            let mut g = seg.map_speaker(|_| g_spk);
+            (g.start_ms, g.end_ms) = crate::shift_span(g.start_ms, g.end_ms, ranges);
+            g
+          })
+          .collect();
+        let global_empty = global_segs.is_empty();
+        (global_segs, global_empty, start_ms, end_ms, false)
+      }
+    };
+    let mut no_prev = None;
+    let last_fallback = if use_last_fallback { &mut self.last_fallback } else { &mut no_prev };
     let piece_transcript = finish_window_transcript(
       &kept,
-      global_segs.is_empty(),
+      global_empty,
       &raw,
-      &mut self.last_fallback,
+      last_fallback,
       self.language.clone(),
       piece_start_ms,
-      win_end_ms,
+      piece_end_ms,
     );
-
     crate::split::append(&mut self.out, piece_transcript.clone(), true);
-    self.prev_all_global = global_segs;
-    self.prev_emitted = kept;
-    self.prev_deferred = next_deferred;
-    self.prev_win_end_ms = win_end_ms;
     piece_transcript
   }
 
@@ -1145,9 +1180,12 @@ impl Stitcher {
   fn finish_with_reservoir(mut self) -> (Transcript, Option<SpanReservoir>) {
     sort_transcript(&mut self.out);
     let remap = self.tracker.episode_merge_map();
-    let dense = apply_speaker_map_slice(&mut self.out.utterances, &mut self.out.events, &remap);
-    if let Some(reservoir) = self.reservoir.as_mut() {
-      reservoir.remap_and_merge(&remap, &dense);
+    match self.reservoir.as_mut() {
+      Some(reservoir) => {
+        let dense = apply_speaker_map_slice(&mut self.out.utterances, &mut self.out.events, &remap);
+        reservoir.remap_and_merge(&remap, &dense);
+      }
+      None => apply_speaker_map(&mut self.out, &remap),
     }
     (self.out, self.reservoir)
   }
@@ -1157,14 +1195,17 @@ impl Stitcher {
 /// overlaps against the full window's `global_segs` (including segments past `cut_right_ms`).
 fn capture_clean_window_spans(
   reservoir: &mut SpanReservoir,
-  global_segs: &[Segment],
-  kept: &[Segment],
+  global_segs: &[Segment<GlobalSpeaker>],
+  kept: &[Segment<GlobalSpeaker>],
   buf: &[f32],
   buf_start: usize,
 ) {
   let buf_end = buf_start.saturating_add(buf.len());
   for seg in kept {
-    if seg.end_ms <= seg.start_ms || seg.speaker.0 == 0 {
+    let Some(spk) = seg.speaker.zero_based() else {
+      continue;
+    };
+    if seg.end_ms <= seg.start_ms {
       continue;
     }
     let overlaps = global_segs
@@ -1176,12 +1217,7 @@ fn capture_clean_window_spans(
     let a = (seg.start_ms as usize).saturating_mul(16);
     let b = (seg.end_ms as usize).saturating_mul(16);
     if a >= buf_start && b <= buf_end && b > a {
-      reservoir.push(
-        seg.speaker.0 - 1,
-        seg.start_ms,
-        seg.end_ms,
-        &buf[a - buf_start..b - buf_start],
-      );
+      reservoir.push(spk, seg.start_ms, seg.end_ms, &buf[a - buf_start..b - buf_start]);
     }
   }
 }
@@ -1227,10 +1263,13 @@ pub(super) fn transcribe_long(
       let win_start_ms = (win.samples.start / 16) as u32;
       let win_end_ms = (win.samples.end / 16) as u32;
       let piece_transcript = stitch.window(
-        win_start_ms,
-        win_end_ms,
-        win.cut_left_ms,
-        win.cut_right_ms,
+        Placement::Overlap {
+          win_start_ms,
+          win_end_ms,
+          cut_left_ms: win.cut_left_ms,
+          cut_right_ms: win.cut_right_ms,
+          audio: None,
+        },
         raw,
         raw_segs,
         profiles,
@@ -1248,14 +1287,49 @@ pub(super) fn transcribe_long(
   Ok(stitch.finish())
 }
 
+/// Window-length resolution state for a rolling [`Stream`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StreamWindow {
+  /// On a batched GPU with no window asked for: hold the model's window until the audio passes
+  /// [`super::WINDOW_MS`], then switch to [`super::GPU_LONG_WINDOW_MS`], as `transcribe_long`
+  /// does.
+  Undecided(WindowGeometry),
+  /// Window length is fixed (explicitly requested or already switched to long-audio mode).
+  Fixed(WindowGeometry),
+}
+
+impl StreamWindow {
+  fn new(window_ms: u32, auto: bool) -> Self {
+    let geom = WindowGeometry::new(window_ms, MIN_MS);
+    if auto { Self::Undecided(geom) } else { Self::Fixed(geom) }
+  }
+
+  fn geom(self) -> WindowGeometry {
+    match self {
+      Self::Undecided(g) | Self::Fixed(g) => g,
+    }
+  }
+
+  /// Advances `Undecided` once `buf_len` passes [`super::WINDOW_MS`].
+  /// Returns `(hold, switched)`: `hold` is `true` while still waiting for more audio; `switched`
+  /// is `true` on the transition from `Undecided` to `Fixed`.
+  fn resolve(&mut self, buf_len: usize) -> (bool, bool) {
+    match *self {
+      Self::Undecided(_) if buf_len <= super::WINDOW_MS as usize * 16 => (true, false),
+      Self::Undecided(_) => {
+        *self = Self::Fixed(WindowGeometry::new(super::GPU_LONG_WINDOW_MS, MIN_MS));
+        (false, true)
+      }
+      Self::Fixed(_) => (false, false),
+    }
+  }
+}
+
 /// A rolling long-audio MOSS transcription: samples are pushed as they arrive, and overlapping
 /// windows are cut at pauses and stitched as [`transcribe_long`] does, keeping a bounded buffer
 /// of a few waves of audio in memory. Created by `Model::_stream`.
 pub struct Stream {
-  /// The longest base piece between overlaps, in samples.
-  base_max: usize,
-  /// Overlap kept on each side of a cut, in samples.
-  half: usize,
+  window: StreamWindow,
   /// The whole-audio sample of `buf[0]`.
   buf_start: usize,
   /// The whole-audio sample where the next uncut base piece starts.
@@ -1266,10 +1340,6 @@ pub struct Stream {
   stitcher: Stitcher,
   language: Option<String>,
   hotwords: Vec<String>,
-  window_ms: u32,
-  /// On a batched GPU with no window asked for: hold the model's window until the audio passes
-  /// it, then use the shorter long-audio window, as `transcribe_long` does.
-  auto: bool,
   /// Cached `batch_limit` target lanes for the resolved `window_ms`, so `flush_ready` does not
   /// re-encode the prompt suffix on every decoded audio chunk.
   target_lanes: Option<usize>,
@@ -1288,16 +1358,12 @@ impl Stream {
     auto: bool,
     capture_spans: bool,
   ) -> Self {
-    let overlap_ms = OVERLAP_MS.min(window_ms / 4);
-    let half = ((overlap_ms as usize / 2) * 16 / HOP) * HOP;
-    let base_max = (window_ms.saturating_sub(overlap_ms).max(MIN_MS) as usize) * 16;
     let lang = language.map(str::to_string);
     // Start empty so the first owned handoff moves its buffer in; `reserve_stream_buf` sizes a
     // multi-wave buffer once the stream reaches one wave.
     let buf = Vec::new();
     Self {
-      base_max,
-      half,
+      window: StreamWindow::new(window_ms, auto),
       buf_start: 0,
       base_start: 0,
       ready: Vec::new(),
@@ -1305,8 +1371,6 @@ impl Stream {
       stitcher: Stitcher::with_reservoir(moss.cfg.audio.mel_bins, lang.clone(), capture_spans),
       language: lang,
       hotwords: hotwords.to_vec(),
-      window_ms,
-      auto,
       target_lanes: None,
       starts: Vec::new(),
       tokens: 0,
@@ -1320,7 +1384,7 @@ impl Stream {
   }
 
   fn window_samples(&self) -> usize {
-    self.window_ms as usize * 16
+    self.window.geom().window_samples()
   }
 
   /// Appends samples, running ready windows in batches once enough audio or lanes accumulate.
@@ -1336,20 +1400,18 @@ impl Stream {
   }
 
   fn flush_ready(&mut self, moss: &Moss) -> Result<()> {
-    if self.auto {
-      if self.buf.len() <= super::WINDOW_MS as usize * 16 {
-        return Ok(());
-      }
-      self.window_ms = super::GPU_LONG_WINDOW_MS;
-      let overlap_ms = OVERLAP_MS.min(self.window_ms / 4);
-      self.base_max = (self.window_ms.saturating_sub(overlap_ms).max(MIN_MS) as usize) * 16;
-      self.auto = false;
+    let (hold, switched) = self.window.resolve(self.buf.len());
+    if hold {
+      return Ok(());
+    }
+    if switched {
       self.target_lanes = None;
     }
+    let geom = self.window.geom();
 
     // Hold the first cut until the audio exceeds the effective outer window, matching
     // `plan_windows` (so a 57 s upload with `window_ms=60000` runs in one pass).
-    if self.windows == 0 && self.ready.is_empty() && self.buf.len() <= self.window_samples() {
+    if self.windows == 0 && self.ready.is_empty() && self.buf.len() <= geom.window_samples() {
       return Ok(());
     }
 
@@ -1366,7 +1428,7 @@ impl Stream {
       None => {
         let n = match moss.gpu_batched() {
           true => {
-            moss.batch_limit(self.window_samples(), self.language.as_deref(), &self.hotwords).max(2)
+            moss.batch_limit(geom.window_samples(), self.language.as_deref(), &self.hotwords).max(2)
           }
           false => 1,
         };
@@ -1377,15 +1439,15 @@ impl Stream {
     // Queue several waves so the GPU's lane refill has windows to pull as lanes finish, and
     // reserve their buffer up front: near one wave the Vec would otherwise double right before
     // the wave drains it.
-    let window_samples = self.window_samples();
-    let batch_cap = stream_batch_cap(target_lanes, self.base_max, window_samples);
-    let one_wave = target_lanes.saturating_mul(self.base_max).saturating_add(window_samples);
+    let window_samples = geom.window_samples();
+    let batch_cap = stream_batch_cap(target_lanes, geom.base_max, window_samples);
+    let one_wave = target_lanes.saturating_mul(geom.base_max).saturating_add(window_samples);
     reserve_stream_buf(&mut self.buf, one_wave, batch_cap, window_samples);
-    let refill_lanes = target_lanes.saturating_mul(refill_waves(target_lanes, self.base_max));
+    let refill_lanes = target_lanes.saturating_mul(refill_waves(target_lanes, geom.base_max));
     if !stream_ready_to_run(self.ready.len(), self.buf.len(), refill_lanes, batch_cap) {
       return Ok(());
     }
-    let drain = last.samples.end - 2 * self.half;
+    let drain = last.samples.end - 2 * geom.half;
     let plans = std::mem::take(&mut self.ready);
     if let Err(e) = self.run(moss, &plans) {
       self.ready = plans;
@@ -1398,12 +1460,13 @@ impl Stream {
 
   /// The windows the buffer holds enough audio for, in buffer coordinates.
   fn ready_plans(&self) -> Vec<WindowPlan> {
+    let geom = self.window.geom();
     cut_ready(
       &self.buf,
       self.lead(),
-      self.base_max,
-      self.half,
-      self.window_samples(),
+      geom.base_max,
+      geom.half,
+      geom.window_samples(),
       self.base_start,
       self.windows == 0 && self.ready.is_empty(),
     )
@@ -1411,11 +1474,12 @@ impl Stream {
 
   /// The windows left when the audio ends, planned as [`plan_windows`] would from here on.
   fn remaining_plans(&self) -> Vec<WindowPlan> {
+    let geom = self.window.geom();
     cut_rest(
       &self.buf,
       self.lead(),
-      self.base_max,
-      self.half,
+      geom.base_max,
+      geom.half,
       self.base_start,
       self.windows == 0 && self.ready.is_empty(),
     )
@@ -1428,15 +1492,17 @@ impl Stream {
     for (plan, (raw, segs, profiles)) in plans.iter().zip(results) {
       let start = (self.buf_start + plan.samples.start) / 16;
       let end = (self.buf_start + plan.samples.end) / 16;
-      let piece = self.stitcher.window_with_audio(
-        start as u32,
-        end as u32,
-        plan.cut_left_ms,
-        plan.cut_right_ms,
+      let piece = self.stitcher.window(
+        Placement::Overlap {
+          win_start_ms: start as u32,
+          win_end_ms: end as u32,
+          cut_left_ms: plan.cut_left_ms,
+          cut_right_ms: plan.cut_right_ms,
+          audio: Some((&self.buf, self.buf_start)),
+        },
         raw,
         segs,
         profiles,
-        Some((&self.buf, self.buf_start)),
       );
       self.starts.push(self.tokens);
       self.tokens += piece.tokens.len();
@@ -1517,8 +1583,7 @@ pub(super) fn transcribe_pieces(
   let count = split_pieces.len();
   let lang_owned = language.map(str::to_string);
   let mels = moss.cfg.audio.mel_bins;
-  let mut tracker = SpeakerTracker::new(mels);
-  let mut out = Transcript { language: lang_owned.clone(), ..Default::default() };
+  let mut stitch = Stitcher::new(mels, lang_owned);
 
   let mut index = 0;
   while index < count {
@@ -1537,41 +1602,15 @@ pub(super) fn transcribe_pieces(
     for (offset, (raw, raw_segs, profiles)) in results.into_iter().enumerate() {
       let index = index + offset;
       let ranges = &split_pieces[index];
-      let start_ms = (ranges[0].start / 16) as u32;
-      let (local_profiles, win_speech) = profiles.into_parts();
-      let mapping = tracker.reconcile(&[], &raw_segs, &local_profiles, &win_speech, None);
-      let global_segs: Vec<Segment> = raw_segs
-        .into_iter()
-        .map(|mut seg| {
-          if let Some(&g_spk) = mapping.get(&seg.speaker) {
-            seg.speaker = g_spk;
-          }
-          (seg.start_ms, seg.end_ms) = crate::shift_span(seg.start_ms, seg.end_ms, ranges);
-          seg
-        })
-        .collect();
-      let end_ms = ranges.last().map_or(start_ms, |r| (r.end / 16) as u32);
-      let mut no_prev = None;
-      let piece_transcript = finish_window_transcript(
-        &global_segs,
-        global_segs.is_empty(),
-        &raw,
-        &mut no_prev,
-        lang_owned.clone(),
-        start_ms,
-        end_ms,
-      );
+      let start_ms = ranges.first().map_or(0, |r| (r.start / 16) as u32);
+      let piece_transcript = stitch.window(Placement::Pieces { ranges }, raw, raw_segs, profiles);
       if on_piece(Piece { index, count, start_ms, transcript: &piece_transcript }).is_break() {
         return Err(Error::Cancelled);
       }
-      crate::split::append(&mut out, piece_transcript, true);
     }
     index = end;
   }
-  sort_transcript(&mut out);
-  let remap = tracker.episode_merge_map();
-  apply_speaker_map(&mut out, &remap);
-  Ok(out)
+  Ok(stitch.finish())
 }
 
 #[cfg(test)]
@@ -1581,10 +1620,9 @@ mod tests {
   #[test]
   fn capture_clean_window_spans_skips_cross_speaker_and_out_of_buf_overlaps() {
     let seg = |spk, start_ms, end_ms| Segment {
-      speaker: SpeakerId(spk),
+      speaker: GlobalSpeaker(spk),
       start_ms,
       end_ms,
-      granularity: crate::moss::parse::Granularity::Segment,
       text: String::new(),
       events: Vec::new(),
     };
@@ -1599,14 +1637,22 @@ mod tests {
     assert_eq!(clips[1].clean_ms, 2000);
     assert_eq!(clips[1].spans, vec![(6000, 8000)]);
   }
-  use crate::moss::parse::Granularity;
 
-  fn seg(start_ms: u32, end_ms: u32, speaker: u32, text: &str) -> Segment {
+  fn seg(start_ms: u32, end_ms: u32, speaker: u32, text: &str) -> Segment<LocalSpeaker> {
     Segment {
       start_ms,
       end_ms,
-      speaker: SpeakerId(speaker),
-      granularity: Granularity::Segment,
+      speaker: LocalSpeaker(speaker),
+      text: text.to_string(),
+      events: Vec::new(),
+    }
+  }
+
+  fn gseg(start_ms: u32, end_ms: u32, speaker: u32, text: &str) -> Segment<GlobalSpeaker> {
+    Segment {
+      start_ms,
+      end_ms,
+      speaker: GlobalSpeaker(speaker),
       text: text.to_string(),
       events: Vec::new(),
     }
@@ -1844,15 +1890,23 @@ mod tests {
     let empty_bg = MelProfile::new(4);
 
     // Window 0: S01 -> global 1, S02 -> global 2.
-    let w0 = [
+    let w0_local = [
       seg(1_000, 5_000, 1, "Welcome to the show."),
       seg(42_000, 44_500, 1, "Let us hand it over."),
       seg(44_800, 48_000, 2, "Thanks for having me."),
     ];
-    let map0 = tracker.reconcile(&[], &w0, &empty_prof, &empty_bg, None);
-    assert_eq!(map0[&SpeakerId(1)], SpeakerId(1));
-    assert_eq!(map0[&SpeakerId(2)], SpeakerId(2));
-    let (kept0, def0) = select_kept_segments(&w0, &[], &[], None, Some(45_000));
+    let map0 = tracker.reconcile(&[], &w0_local, &empty_prof, &empty_bg, None);
+    assert_eq!(map0[&LocalSpeaker(1)], GlobalSpeaker(1));
+    assert_eq!(map0[&LocalSpeaker(2)], GlobalSpeaker(2));
+    let w0_global: Vec<Segment<GlobalSpeaker>> = w0_local
+      .iter()
+      .cloned()
+      .map(|s| {
+        let g = map0[&s.speaker];
+        s.map_speaker(|_| g)
+      })
+      .collect();
+    let (kept0, def0) = select_kept_segments(&w0_global, &[], &[], None, Some(45_000));
     assert_eq!(kept0.len(), 2); // 44.8-48.0 midpoint is 46.4 >= 45.0 -> owned by window 1.
 
     // Window 1 swaps speaker numbering: local S01 is global 2, local S02 is global 1, plus new S03.
@@ -1861,24 +1915,25 @@ mod tests {
       seg(44_700, 48_100, 1, "Thanks for having me."),
       seg(50_000, 54_000, 3, "I am speaker three."),
     ];
-    let map1 = tracker.reconcile(&w0, &w1_local, &empty_prof, &empty_bg, Some((40_000, 50_000)));
-    assert_eq!(map1[&SpeakerId(2)], SpeakerId(1));
-    assert_eq!(map1[&SpeakerId(1)], SpeakerId(2));
-    assert_eq!(map1[&SpeakerId(3)], SpeakerId(3));
+    let map1 =
+      tracker.reconcile(&w0_global, &w1_local, &empty_prof, &empty_bg, Some((40_000, 50_000)));
+    assert_eq!(map1[&LocalSpeaker(2)], GlobalSpeaker(1));
+    assert_eq!(map1[&LocalSpeaker(1)], GlobalSpeaker(2));
+    assert_eq!(map1[&LocalSpeaker(3)], GlobalSpeaker(3));
 
-    let w1_global: Vec<Segment> = w1_local
+    let w1_global: Vec<Segment<GlobalSpeaker>> = w1_local
       .iter()
       .cloned()
-      .map(|mut s| {
-        s.speaker = map1[&s.speaker];
-        s
+      .map(|s| {
+        let g = map1[&s.speaker];
+        s.map_speaker(|_| g)
       })
       .collect();
     let (kept1, _) = select_kept_segments(&w1_global, &kept0, &def0, Some(45_000), None);
     assert_eq!(kept1.len(), 2);
-    assert_eq!(kept1[0].speaker, SpeakerId(2));
+    assert_eq!(kept1[0].speaker, GlobalSpeaker(2));
     assert_eq!(kept1[0].text, "Thanks for having me.");
-    assert_eq!(kept1[1].speaker, SpeakerId(3));
+    assert_eq!(kept1[1].speaker, GlobalSpeaker(3));
     assert_eq!(kept1[1].text, "I am speaker three.");
   }
 
@@ -1890,31 +1945,32 @@ mod tests {
     let bg_frame = [0.15f32, 0.15, 0.05, 0.15];
 
     let mut prof0 = HashMap::new();
-    prof0.insert(SpeakerId(1), constant_profile(&voice_a, 80));
-    prof0.insert(SpeakerId(2), constant_profile(&voice_b, 80));
+    prof0.insert(LocalSpeaker(1), constant_profile(&voice_a, 80));
+    prof0.insert(LocalSpeaker(2), constant_profile(&voice_b, 80));
     let bg0 = constant_profile(&bg_frame, 160);
-    let w0 = [seg(0, 4_000, 1, "Host opening"), seg(5_000, 9_000, 2, "Guest reply")];
-    let map0 = tracker.reconcile(&[], &w0, &prof0, &bg0, None);
-    assert_eq!(map0[&SpeakerId(1)], SpeakerId(1));
-    assert_eq!(map0[&SpeakerId(2)], SpeakerId(2));
+    let w0_local = [seg(0, 4_000, 1, "Host opening"), seg(5_000, 9_000, 2, "Guest reply")];
+    let w0_global = [gseg(0, 4_000, 1, "Host opening"), gseg(5_000, 9_000, 2, "Guest reply")];
+    let map0 = tracker.reconcile(&[], &w0_local, &prof0, &bg0, None);
+    assert_eq!(map0[&LocalSpeaker(1)], GlobalSpeaker(1));
+    assert_eq!(map0[&LocalSpeaker(2)], GlobalSpeaker(2));
 
     // Window 1 has no overlap speech, and voice_a returns as local S01 with slight perturbation.
     let voice_a_return = [0.88f32, -0.48, 0.42, -0.19];
     let mut prof1 = HashMap::new();
-    prof1.insert(SpeakerId(1), constant_profile(&voice_a_return, 70));
+    prof1.insert(LocalSpeaker(1), constant_profile(&voice_a_return, 70));
     let bg1 = constant_profile(&bg_frame, 70);
     let w1 = [seg(60_000, 64_000, 1, "Host returning")];
-    let map1 = tracker.reconcile(&w0, &w1, &prof1, &bg1, Some((50_000, 60_000)));
-    assert_eq!(map1[&SpeakerId(1)], SpeakerId(1));
+    let map1 = tracker.reconcile(&w0_global, &w1, &prof1, &bg1, Some((50_000, 60_000)));
+    assert_eq!(map1[&LocalSpeaker(1)], GlobalSpeaker(1));
   }
 
   #[test]
   fn boundary_jitter_duplicate_is_dropped() {
-    let prev = [seg(43_800, 45_600, 1, "This line landed near the cut.")];
+    let prev = [gseg(43_800, 45_600, 1, "This line landed near the cut.")];
     // Window 1 jitters the same line slightly later so its midpoint crosses 45_000.
     let cur = [
-      seg(44_200, 46_000, 1, "This line landed near the cut."),
-      seg(47_000, 49_500, 2, "Completely different next line."),
+      gseg(44_200, 46_000, 1, "This line landed near the cut."),
+      gseg(47_000, 49_500, 2, "Completely different next line."),
     ];
     let (kept, _) = select_kept_segments(&cur, &prev, &[], Some(45_000), None);
     assert_eq!(kept.len(), 1);
@@ -1924,30 +1980,30 @@ mod tests {
   #[test]
   fn opposite_jitter_preserves_one_copy_and_distinct_yes_kept() {
     // Window 0 mid = 45_100 >= 45_000 (deferred), window 1 mid = 44_900 < 45_000 (would drop).
-    let w0 = [seg(43_800, 46_400, 1, "Straddling utterance.")];
+    let w0 = [gseg(43_800, 46_400, 1, "Straddling utterance.")];
     let (kept0, def0) = select_kept_segments(&w0, &[], &[], None, Some(45_000));
     assert!(kept0.is_empty());
     assert_eq!(def0.len(), 1);
 
-    let w1 = [seg(43_600, 46_200, 1, "Straddling utterance.")];
+    let w1 = [gseg(43_600, 46_200, 1, "Straddling utterance.")];
     let (kept1, _) = select_kept_segments(&w1, &kept0, &def0, Some(45_000), None);
     assert_eq!(kept1.len(), 1);
     assert_eq!(kept1[0].text, "Straddling utterance.");
 
     // Distinct adjacent "Yes" from a different speaker with disjoint interval must be kept.
-    let prev = [seg(44_500, 44_900, 1, "Yes")];
-    let cur = [seg(45_100, 45_400, 2, "Yes")];
+    let prev = [gseg(44_500, 44_900, 1, "Yes")];
+    let cur = [gseg(45_100, 45_400, 2, "Yes")];
     let (kept, _) = select_kept_segments(&cur, &prev, &[], Some(45_000), None);
     assert_eq!(kept.len(), 1);
-    assert_eq!(kept[0].speaker, SpeakerId(2));
+    assert_eq!(kept[0].speaker, GlobalSpeaker(2));
 
     // A segment starting exactly at `cut_right_ms` must be deferred so backward jitter or a miss
     // in the next window rescues it instead of dropping it from both windows.
-    let at_cut = [seg(45_000, 46_200, 1, "Starts on the cut.")];
+    let at_cut = [gseg(45_000, 46_200, 1, "Starts on the cut.")];
     let (kept_c0, def_c0) = select_kept_segments(&at_cut, &[], &[], None, Some(45_000));
     assert!(kept_c0.is_empty());
     assert_eq!(def_c0.len(), 1);
-    let jitter_back = [seg(43_600, 44_800, 1, "Starts on the cut.")];
+    let jitter_back = [gseg(43_600, 44_800, 1, "Starts on the cut.")];
     let (kept_c1, _) = select_kept_segments(&jitter_back, &kept_c0, &def_c0, Some(45_000), None);
     assert_eq!(kept_c1.len(), 1);
     assert_eq!(kept_c1[0].text, "Starts on the cut.");
@@ -1965,27 +2021,27 @@ mod tests {
 
     // Window 0 has a single speaker, so `global_speech` equals speaker 1's centroid.
     let mut prof0 = HashMap::new();
-    prof0.insert(SpeakerId(1), constant_profile(&voice_a, 80));
+    prof0.insert(LocalSpeaker(1), constant_profile(&voice_a, 80));
     let bg0 = constant_profile(&voice_a, 80);
     let w0 = [seg(0, 4_000, 1, "Solo speaker")];
     tracker.reconcile(&[], &w0, &prof0, &bg0, None);
 
     // Same voice returning after a gap must still map to S1.
     let mut prof1 = HashMap::new();
-    prof1.insert(SpeakerId(1), constant_profile(&[0.88f32, -0.48, 0.42, -0.19], 70));
+    prof1.insert(LocalSpeaker(1), constant_profile(&[0.88f32, -0.48, 0.42, -0.19], 70));
     let bg1 = constant_profile(&[0.88f32, -0.48, 0.42, -0.19], 70);
     let map_same = tracker.reconcile(&[], &[seg(60_000, 64_000, 1, "Again")], &prof1, &bg1, None);
-    assert_eq!(map_same[&SpeakerId(1)], SpeakerId(1));
+    assert_eq!(map_same[&LocalSpeaker(1)], GlobalSpeaker(1));
 
     // A genuinely different voice must still get a fresh ID (S2).
     let mut tracker2 = SpeakerTracker::new(4);
     tracker2.reconcile(&[], &w0, &prof0, &bg0, None);
     let mut prof_other = HashMap::new();
-    prof_other.insert(SpeakerId(1), constant_profile(&voice_b, 70));
+    prof_other.insert(LocalSpeaker(1), constant_profile(&voice_b, 70));
     let bg_other = constant_profile(&voice_b, 70);
     let map_other =
       tracker2.reconcile(&[], &[seg(60_000, 64_000, 1, "Other")], &prof_other, &bg_other, None);
-    assert_eq!(map_other[&SpeakerId(1)], SpeakerId(2));
+    assert_eq!(map_other[&LocalSpeaker(1)], GlobalSpeaker(2));
   }
 
   #[test]
@@ -1997,11 +2053,12 @@ mod tests {
 
     // Window 0 establishes global S1 (voice_a) and S2 (voice_b).
     let mut prof0 = HashMap::new();
-    prof0.insert(SpeakerId(1), constant_profile(&voice_a, 80));
-    prof0.insert(SpeakerId(2), constant_profile(&voice_b, 80));
+    prof0.insert(LocalSpeaker(1), constant_profile(&voice_a, 80));
+    prof0.insert(LocalSpeaker(2), constant_profile(&voice_b, 80));
     let bg0 = constant_profile(&bg_frame, 160);
-    let w0 = [seg(0, 4_000, 1, "Speaker A"), seg(5_000, 9_000, 2, "Speaker B")];
-    tracker.reconcile(&[], &w0, &prof0, &bg0, None);
+    let w0_local = [seg(0, 4_000, 1, "Speaker A"), seg(5_000, 9_000, 2, "Speaker B")];
+    let w0_global = [gseg(0, 4_000, 1, "Speaker A"), gseg(5_000, 9_000, 2, "Speaker B")];
+    tracker.reconcile(&[], &w0_local, &prof0, &bg0, None);
 
     // Simulate a prior false split that left a near-duplicate centroid S3 for voice_b.
     tracker.profiles.push(constant_profile(&[-0.58f32, 0.82, -0.28, 0.48], 80));
@@ -2009,11 +2066,11 @@ mod tests {
 
     // Window 1 sees voice_b return after a gap: should consolidate onto canonical S2, not spawn S4.
     let mut prof1 = HashMap::new();
-    prof1.insert(SpeakerId(1), constant_profile(&[-0.59f32, 0.81, -0.29, 0.49], 70));
+    prof1.insert(LocalSpeaker(1), constant_profile(&[-0.59f32, 0.81, -0.29, 0.49], 70));
     let bg1 = constant_profile(&bg_frame, 70);
     let w1 = [seg(60_000, 64_000, 1, "Speaker B returns")];
-    let map1 = tracker.reconcile(&w0, &w1, &prof1, &bg1, Some((50_000, 60_000)));
-    assert_eq!(map1[&SpeakerId(1)], SpeakerId(2));
+    let map1 = tracker.reconcile(&w0_global, &w1, &prof1, &bg1, Some((50_000, 60_000)));
+    assert_eq!(map1[&LocalSpeaker(1)], GlobalSpeaker(2));
     assert_eq!(tracker.profiles.len(), 3);
   }
 
@@ -2119,7 +2176,7 @@ mod tests {
 
   #[test]
   fn mixed_window_preserves_rescued_segment_and_fallback_utterance() {
-    let rescued = [seg(43_800, 46_400, 1, "Straddling utterance.")];
+    let rescued = [gseg(43_800, 46_400, 1, "Straddling utterance.")];
     let mut last_fallback = Some("previous words".to_string());
     let piece = finish_window_transcript(
       &rescued,
@@ -2148,7 +2205,7 @@ mod tests {
     );
 
     // Appending after an earlier window keeps every utterance's token range valid.
-    let mut out = to_transcript(&[seg(1_000, 3_000, 2, "Opening.")], Some("en".into()));
+    let mut out = to_transcript(&[gseg(1_000, 3_000, 2, "Opening.")], Some("en".into()));
     crate::split::append(&mut out, piece, true);
     assert_eq!(out.tokens.len(), 2);
     assert_eq!(out.utterances.len(), 3);
@@ -2159,9 +2216,9 @@ mod tests {
 
   #[test]
   fn sort_transcript_reorders_cross_window_utterances_and_tokens() {
-    let mut out = to_transcript(&[seg(59_200, 60_600, 1, "Tail of win 0.")], Some("en".into()));
+    let mut out = to_transcript(&[gseg(59_200, 60_600, 1, "Tail of win 0.")], Some("en".into()));
     let next = to_transcript(
-      &[seg(58_900, 61_300, 2, "Start of win 1."), seg(61_500, 62_000, 1, "After cut.")],
+      &[gseg(58_900, 61_300, 2, "Start of win 1."), gseg(61_500, 62_000, 1, "After cut.")],
       Some("en".into()),
     );
     crate::split::append(&mut out, next, true);
@@ -2181,12 +2238,12 @@ mod tests {
   }
 
   fn naive_window_mel_profiles(
-    segments: &[Segment],
+    segments: &[Segment<LocalSpeaker>],
     mel_all: &[f32],
     mel_frames_per_chunk: usize,
     mels: usize,
-  ) -> (HashMap<SpeakerId, MelProfile>, MelProfile) {
-    let mut profiles: HashMap<SpeakerId, MelProfile> = HashMap::new();
+  ) -> (HashMap<LocalSpeaker, MelProfile>, MelProfile) {
+    let mut profiles: HashMap<LocalSpeaker, MelProfile> = HashMap::new();
     let mut speech_mean = MelProfile::new(mels);
     if mels == 0 || mel_all.is_empty() || segments.is_empty() {
       return (profiles, speech_mean);
@@ -2221,8 +2278,8 @@ mod tests {
   }
 
   fn assert_profiles_eq(
-    got: &(HashMap<SpeakerId, MelProfile>, MelProfile),
-    want: &(HashMap<SpeakerId, MelProfile>, MelProfile),
+    got: &(HashMap<LocalSpeaker, MelProfile>, MelProfile),
+    want: &(HashMap<LocalSpeaker, MelProfile>, MelProfile),
   ) {
     assert_eq!(got.0.len(), want.0.len());
     for (spk, wp) in &want.0 {
@@ -2388,5 +2445,195 @@ mod tests {
         "reused scratch {a:?} vs {b:?}: got {reused}, expected {expected}"
       );
     }
+  }
+
+  #[test]
+  fn window_geometry_preserves_path_minimums() {
+    // `plan_windows` keeps a 1_000 ms floor while `Stream` keeps `MIN_MS` (5_000 ms).
+    let plan_tiny = WindowGeometry::new(2_000, 1_000);
+    assert_eq!(plan_tiny.window_ms, 2_000);
+    assert_eq!(plan_tiny.base_ms, 1_500); // overlap = min(10_000, 500) = 500
+    assert_eq!(plan_tiny.base_max, 1_500 * 16);
+    assert_eq!(plan_tiny.half, (250 * 16 / HOP) * HOP);
+    assert_eq!(plan_tiny.window_samples(), 2_000 * 16);
+
+    let plan_floor = WindowGeometry::new(500, 1_000);
+    assert_eq!(plan_floor.base_ms, 1_000);
+    assert_eq!(plan_floor.base_max, 1_000 * 16);
+
+    let stream_floor = WindowGeometry::new(2_000, MIN_MS);
+    assert_eq!(stream_floor.base_ms, MIN_MS);
+    assert_eq!(stream_floor.base_max, MIN_MS as usize * 16);
+    assert_eq!(stream_floor.half, (250 * 16 / HOP) * HOP);
+
+    let stream_60s = WindowGeometry::new(60_000, MIN_MS);
+    assert_eq!(stream_60s.base_ms, 50_000);
+    assert_eq!(stream_60s.base_max, 50_000 * 16);
+    assert_eq!(stream_60s.half, (5_000 * 16 / HOP) * HOP);
+  }
+
+  #[test]
+  fn stream_window_resolves_once_past_default_window() {
+    let default_samples = super::super::WINDOW_MS as usize * 16;
+    let mut undecided = StreamWindow::new(super::super::WINDOW_MS, true);
+    assert_eq!(undecided.geom().window_ms, super::super::WINDOW_MS);
+    assert_eq!(undecided.resolve(default_samples), (true, false));
+    assert!(matches!(undecided, StreamWindow::Undecided(_)));
+
+    assert_eq!(undecided.resolve(default_samples + 1), (false, true));
+    assert_eq!(
+      undecided,
+      StreamWindow::Fixed(WindowGeometry::new(super::super::GPU_LONG_WINDOW_MS, MIN_MS))
+    );
+    assert_eq!(undecided.resolve(default_samples * 2), (false, false));
+
+    let mut fixed = StreamWindow::new(60_000, false);
+    assert_eq!(fixed.geom().window_ms, 60_000);
+    assert_eq!(fixed.resolve(1_000), (false, false));
+    assert_eq!(fixed.geom().window_ms, 60_000);
+  }
+
+  #[test]
+  fn stitcher_overlap_reconciles_dedups_and_captures_clean_reservoir_spans() {
+    let voice_a = [0.9f32, -0.5, 0.4, -0.2];
+    let voice_b = [-0.6f32, 0.8, -0.3, 0.5];
+    let bg = [0.15f32, 0.15, 0.05, 0.15];
+    let buf: Vec<f32> = (0..(60_000 * 16)).map(|i| i as f32 * 0.0001).collect();
+
+    let mut stitch = Stitcher::with_reservoir(4, Some("en".into()), true);
+    let p0 = WindowProfiles {
+      local: HashMap::from([
+        (LocalSpeaker(1), constant_profile(&voice_a, 80)),
+        (LocalSpeaker(2), constant_profile(&voice_b, 80)),
+      ]),
+      speech: constant_profile(&bg, 160),
+    };
+    let piece0 = stitch.window(
+      Placement::Overlap {
+        win_start_ms: 0,
+        win_end_ms: 50_000,
+        cut_left_ms: None,
+        cut_right_ms: Some(45_000),
+        audio: Some((&buf, 0)),
+      },
+      String::new(),
+      vec![
+        seg(1_000, 4_000, 1, "Opening line."),
+        seg(42_000, 44_500, 1, "Handing over now."),
+        seg(44_700, 48_000, 2, "Taking the floor."),
+      ],
+      p0,
+    );
+    assert_eq!(piece0.utterances.len(), 2);
+
+    // Window 1 starts at 40_000 ms (overlap 40_000..50_000) with permuted local speaker IDs.
+    let p1 = WindowProfiles {
+      local: HashMap::from([
+        (LocalSpeaker(2), constant_profile(&voice_a, 80)),
+        (LocalSpeaker(1), constant_profile(&voice_b, 80)),
+      ]),
+      speech: constant_profile(&bg, 160),
+    };
+    let piece1 = stitch.window(
+      Placement::Overlap {
+        win_start_ms: 40_000,
+        win_end_ms: 60_000,
+        cut_left_ms: Some(45_000),
+        cut_right_ms: None,
+        audio: Some((&buf, 0)),
+      },
+      String::new(),
+      vec![
+        seg(2_100, 4_600, 2, "Handing over now."),
+        seg(4_650, 8_100, 1, "Taking the floor."),
+        seg(10_000, 13_000, 1, "Second turn."),
+      ],
+      p1,
+    );
+    assert_eq!(piece1.utterances.len(), 2);
+    assert_eq!(piece1.utterances[0].speaker, Some(1));
+    assert_eq!(piece1.utterances[1].speaker, Some(1));
+
+    let (transcript, reservoir) = stitch.finish_with_reservoir();
+    assert_eq!(transcript.utterances.len(), 4);
+    assert_eq!(
+      transcript.utterances.iter().map(|u| u.speaker).collect::<Vec<_>>(),
+      [Some(0), Some(0), Some(1), Some(1)]
+    );
+    let reservoir = reservoir.expect("reservoir enabled");
+    let clips = reservoir.build_clips(2);
+    assert_eq!(clips[0].clean_ms, 5_500);
+    assert_eq!(clips[1].clean_ms, 6_000);
+  }
+
+  #[test]
+  fn stitcher_pieces_maps_spans_without_overlap_dedup_or_fallback_trim() {
+    let voice_a = [0.9f32, -0.5, 0.4, -0.2];
+    let voice_b = [-0.6f32, 0.8, -0.3, 0.5];
+    let bg = [0.15f32, 0.15, 0.05, 0.15];
+
+    let mut stitch = Stitcher::new(4, Some("en".into()));
+
+    // Piece 0 has two disjoint speech ranges (0..2s and 10..12s). Local span 1..3s maps to
+    // 1..2s + 10..11s => global 1_000..11_000.
+    let r0 = [0..32_000, 160_000..192_000];
+    let p0 = WindowProfiles {
+      local: HashMap::from([(LocalSpeaker(1), constant_profile(&voice_a, 80))]),
+      speech: constant_profile(&bg, 80),
+    };
+    let piece0 = stitch.window(
+      Placement::Pieces { ranges: &r0 },
+      String::new(),
+      vec![seg(1_000, 3_000, 1, "Across gap.")],
+      p0,
+    );
+    assert_eq!(piece0.utterances.len(), 1);
+    assert_eq!(piece0.utterances[0].start_ms, 1_000);
+    assert_eq!(piece0.utterances[0].end_ms, 11_000);
+    assert_eq!(piece0.utterances[0].speaker, Some(0));
+
+    // Piece 1 has fallback text, followed by Piece 2 with matching leading words: disjoint VAD
+    // pieces must NOT trim words from each other's fallback text.
+    let r1 = 320_000..352_000;
+    let fb1 = stitch.window(
+      Placement::Pieces { ranges: std::slice::from_ref(&r1) },
+      "hello world".into(),
+      Vec::new(),
+      WindowProfiles::empty(4),
+    );
+    assert_eq!(fb1.text, "hello world");
+
+    let r2 = 480_000..512_000;
+    let fb2 = stitch.window(
+      Placement::Pieces { ranges: std::slice::from_ref(&r2) },
+      "world again".into(),
+      Vec::new(),
+      WindowProfiles::empty(4),
+    );
+    assert_eq!(fb2.text, "world again");
+
+    // Piece 3 contains a distinct speaker returning as local S01; must get global S2 (index 1).
+    let r3 = 640_000..688_000;
+    let p3 = WindowProfiles {
+      local: HashMap::from([(LocalSpeaker(1), constant_profile(&voice_b, 80))]),
+      speech: constant_profile(&bg, 80),
+    };
+    let piece3 = stitch.window(
+      Placement::Pieces { ranges: std::slice::from_ref(&r3) },
+      String::new(),
+      vec![seg(0, 2_000, 1, "New speaker.")],
+      p3,
+    );
+    assert_eq!(piece3.utterances[0].speaker, Some(1));
+    assert_eq!(piece3.utterances[0].start_ms, 40_000);
+    assert_eq!(piece3.utterances[0].end_ms, 42_000);
+
+    let out = stitch.finish();
+    assert_eq!(out.utterances.len(), 4);
+    assert_eq!(out.utterances[0].text, "Across gap.");
+    assert_eq!(out.utterances[1].text, "hello world");
+    assert_eq!(out.utterances[2].text, "world again");
+    assert_eq!(out.utterances[3].text, "New speaker.");
+    assert_eq!(out.utterances[3].speaker, Some(1));
   }
 }

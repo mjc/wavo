@@ -6,11 +6,11 @@
 //! (Apache-2.0). Accepts both decimal-second timestamps (`[0.48]`, `[12.26]`) emitted by the
 //! official model and colon timestamps (`[00:00:00.320]`, `[01:05.5]`).
 //!
-//! All times are stored in integer milliseconds from the start of the audio at
-//! [`Granularity::Segment`] precision; word-level times are never synthesized. Speaker labels
-//! (`[S01]`, `[S02]`, ...) are tentative anonymous indices valid only within one recording.
-//! Acoustic event annotations (`[laughter]`, `(applause)`, `<|music|>`, ...) are extracted into
-//! [`Segment::events`] separately from spoken [`Segment::text`].
+//! All times are stored in integer milliseconds from the start of the audio at segment
+//! precision; word-level times are never synthesized. Speaker labels (`[S01]`, `[S02]`, ...) are
+//! tentative anonymous indices valid only within one recording. Acoustic event annotations
+//! (`[laughter]`, `(applause)`, `<|music|>`, ...) are extracted into [`Segment::events`]
+//! separately from spoken [`Segment::text`].
 
 use std::collections::HashMap;
 
@@ -19,20 +19,15 @@ use crate::{AcousticEvent, Token, Transcript, Turn, Utterance};
 const MAX_TIMESTAMP_CHARS: usize = 32;
 const MAX_SPEAKER_CHARS: usize = 16;
 
-/// Resolution of the timestamps carried by a [`Segment`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Granularity {
-  /// Only segment start and end times exist; no word-level alignment.
-  Segment,
-}
-
-/// Tentative anonymous speaker label emitted by MOSS (for example `[S01]` -> `SpeakerId(1)`).
+/// Window-local anonymous speaker label emitted by MOSS (for example `[S01]` ->
+/// `LocalSpeaker(1)`).
 ///
-/// Relative to a single audio input; not a character name or cross-recording identity.
+/// Valid only within a single decoded window; reconcile into [`GlobalSpeaker`] before stitching
+/// across windows or emitting whole-audio speaker IDs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) struct SpeakerId(pub u32);
+pub(crate) struct LocalSpeaker(pub u32);
 
-impl SpeakerId {
+impl LocalSpeaker {
   /// Parses a label such as `"S01"` or `"S2"` (no surrounding brackets).
   pub fn parse(label: &str) -> Option<Self> {
     let digits = label.strip_prefix('S')?;
@@ -40,6 +35,43 @@ impl SpeakerId {
       return None;
     }
     digits.parse::<u32>().ok().map(Self)
+  }
+}
+
+/// Whole-audio 1-based speaker ID produced by reconciling [`LocalSpeaker`]s across windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct GlobalSpeaker(pub u32);
+
+impl GlobalSpeaker {
+  /// Creates a 1-based global speaker ID from a 0-based tracker slot index.
+  pub(crate) fn from_index(idx: usize) -> Self {
+    Self(idx as u32 + 1)
+  }
+
+  /// Unwraps a 1-based global speaker ID to a 0-based public/reservoir index (`None` for `0`).
+  pub(crate) fn zero_based(self) -> Option<u32> {
+    self.0.checked_sub(1)
+  }
+
+  /// Unwraps a 1-based global speaker ID to a 0-based tracker slot index (`None` for `0`).
+  pub(crate) fn index(self) -> Option<usize> {
+    self.zero_based().map(|i| i as usize)
+  }
+}
+
+trait SpeakerNumber: Copy + Eq + std::hash::Hash {
+  fn raw(self) -> u32;
+}
+
+impl SpeakerNumber for LocalSpeaker {
+  fn raw(self) -> u32 {
+    self.0
+  }
+}
+
+impl SpeakerNumber for GlobalSpeaker {
+  fn raw(self) -> u32 {
+    self.0
   }
 }
 
@@ -64,19 +96,30 @@ pub(crate) struct Event {
 
 /// One completed speaker-attributed transcript segment.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Segment {
+pub(crate) struct Segment<S = LocalSpeaker> {
   /// Segment start time in milliseconds from the start of the audio.
   pub start_ms: u32,
   /// Segment end time in milliseconds from the start of the audio (`>= start_ms`).
   pub end_ms: u32,
-  /// Tentative anonymous speaker label from `[Sxx]`.
-  pub speaker: SpeakerId,
-  /// Timestamp granularity (always [`Granularity::Segment`]).
-  pub granularity: Granularity,
+  /// Window-local (`[Sxx]`) or reconciled whole-audio speaker ID.
+  pub speaker: S,
   /// Spoken dialogue text with acoustic event tags removed.
   pub text: String,
   /// Acoustic event annotations found inside the segment body, in order.
   pub events: Vec<Event>,
+}
+
+impl<S> Segment<S> {
+  /// Replaces this segment's speaker label without copying its text or events.
+  pub(crate) fn map_speaker<T>(self, f: impl FnOnce(S) -> T) -> Segment<T> {
+    Segment {
+      start_ms: self.start_ms,
+      end_ms: self.end_ms,
+      speaker: f(self.speaker),
+      text: self.text,
+      events: self.events,
+    }
+  }
 }
 
 /// Options controlling [`StreamParser`] and [`parse_with`].
@@ -136,8 +179,8 @@ pub(crate) struct StreamParser {
   start_ms: Option<u32>,
   end_ms: Option<u32>,
   end_token: String,
-  speaker: Option<SpeakerId>,
-  last_sig: Option<(SpeakerId, String, Vec<String>)>,
+  speaker: Option<LocalSpeaker>,
+  last_sig: Option<(LocalSpeaker, String, Vec<String>)>,
   last_end_ms: Option<u32>,
   repeat_run: usize,
   rapid_run: bool,
@@ -259,7 +302,7 @@ impl StreamParser {
 
   fn read_speaker(&mut self, ch: char) {
     if ch == ']' {
-      match SpeakerId::parse(&self.token) {
+      match LocalSpeaker::parse(&self.token) {
         Some(speaker) => {
           self.speaker = Some(speaker);
           self.text.clear();
@@ -393,14 +436,7 @@ impl StreamParser {
         self.last_end_ms = Some(end_ms);
       }
     }
-    out.push(Segment {
-      start_ms,
-      end_ms,
-      speaker,
-      granularity: Granularity::Segment,
-      text,
-      events,
-    });
+    out.push(Segment { start_ms, end_ms, speaker, text, events });
   }
 }
 
@@ -421,12 +457,12 @@ pub(crate) fn parse_with(text: &str, opts: ParseOptions) -> Vec<Segment> {
 
 /// Maps parsed speaker IDs to 0-based indices (`S01` -> `0`, `S02` -> `1`, or dense first-seen
 /// indices when `S00` appears).
-fn resolve_speaker(speaker: SpeakerId, has_zero: bool, map: &mut HashMap<SpeakerId, u32>) -> u32 {
+fn resolve_speaker<S: SpeakerNumber>(speaker: S, has_zero: bool, map: &mut HashMap<S, u32>) -> u32 {
   if has_zero {
     let next = map.len() as u32;
     *map.entry(speaker).or_insert(next)
   } else {
-    speaker.0 - 1
+    speaker.raw() - 1
   }
 }
 
@@ -436,9 +472,9 @@ fn resolve_speaker(speaker: SpeakerId, has_zero: bool, map: &mut HashMap<Speaker
 /// (`S01`, `S02`, ...), `S01` maps to `0`, `S02` to `1`, and so on; if `S00` appears, speakers are
 /// assigned dense 0-based indices in order of first appearance so `S00` and `S01` do not collide.
 #[allow(dead_code)]
-pub(crate) fn to_turns(segments: &[Segment]) -> Vec<Turn> {
+pub(crate) fn to_turns(segments: &[Segment<LocalSpeaker>]) -> Vec<Turn> {
   let has_zero = segments.iter().any(|s| s.speaker.0 == 0);
-  let mut map: HashMap<SpeakerId, u32> = HashMap::new();
+  let mut map: HashMap<LocalSpeaker, u32> = HashMap::new();
   let mut out = Vec::new();
   for seg in segments {
     if seg.end_ms <= seg.start_ms {
@@ -450,25 +486,12 @@ pub(crate) fn to_turns(segments: &[Segment]) -> Vec<Turn> {
   out
 }
 
-/// Converts parsed segments into a [`Transcript`] using segment-level tokens, native
-/// [`Utterance`]s, and separated [`AcousticEvent`]s.
-///
-/// Spoken dialogue text is joined with spaces while acoustic events stay out of
-/// [`Transcript::text`] and are returned in [`Transcript::events`]. Each non-empty dialogue
-/// segment becomes one [`Token`] (at segment `start_ms`, with a leading space after the first
-/// segment so [`Transcript::words`] preserves segment boundaries) and one [`Utterance`] carrying
-/// the segment's exact `[start_ms, end_ms]` and 0-based speaker index; word-level timestamps are
-/// never invented.
-///
-/// When `renumber_first_seen` is `true`, speakers are assigned dense 0-based indices in order of
-/// first appearance (single-window output). Pass `false` when speaker IDs have already been
-/// reconciled across windows.
-pub(crate) fn to_transcript_with(
-  segments: &[Segment],
+fn to_transcript_inner<S: SpeakerNumber>(
+  segments: &[Segment<S>],
   language: Option<String>,
   renumber_first_seen: bool,
 ) -> Transcript {
-  let sorted_buf: Vec<Segment>;
+  let sorted_buf: Vec<Segment<S>>;
   let segments =
     if segments.windows(2).any(|w| (w[0].start_ms, w[0].end_ms) > (w[1].start_ms, w[1].end_ms)) {
       let mut v = segments.to_vec();
@@ -478,8 +501,8 @@ pub(crate) fn to_transcript_with(
     } else {
       segments
     };
-  let has_zero = renumber_first_seen || segments.iter().any(|s| s.speaker.0 == 0);
-  let mut map: HashMap<SpeakerId, u32> = HashMap::new();
+  let has_zero = renumber_first_seen || segments.iter().any(|s| s.speaker.raw() == 0);
+  let mut map: HashMap<S, u32> = HashMap::new();
   let mut text = String::new();
   let mut tokens = Vec::new();
   let mut utterances = Vec::new();
@@ -517,10 +540,34 @@ pub(crate) fn to_transcript_with(
   Transcript { text, tokens, language, utterances, events }
 }
 
-/// Converts parsed segments into a [`Transcript`], keeping reconciled 1-based global speaker IDs
-/// (`S01` -> `0`, `S02` -> `1`, or dense first-seen indices when `S00` appears).
-pub(crate) fn to_transcript(segments: &[Segment], language: Option<String>) -> Transcript {
-  to_transcript_with(segments, language, false)
+/// Converts parsed window-local segments into a [`Transcript`] using segment-level tokens, native
+/// [`Utterance`]s, and separated [`AcousticEvent`]s.
+///
+/// Spoken dialogue text is joined with spaces while acoustic events stay out of
+/// [`Transcript::text`] and are returned in [`Transcript::events`]. Each non-empty dialogue
+/// segment becomes one [`Token`] (at segment `start_ms`, with a leading space after the first
+/// segment so [`Transcript::words`] preserves segment boundaries) and one [`Utterance`] carrying
+/// the segment's exact `[start_ms, end_ms]` and 0-based speaker index; word-level timestamps are
+/// never invented.
+///
+/// When `renumber_first_seen` is `true`, speakers are assigned dense 0-based indices in order of
+/// first appearance (single-window output).
+pub(crate) fn to_transcript_with(
+  segments: &[Segment<LocalSpeaker>],
+  language: Option<String>,
+  renumber_first_seen: bool,
+) -> Transcript {
+  to_transcript_inner(segments, language, renumber_first_seen)
+}
+
+/// Converts reconciled global segments into a [`Transcript`], keeping 1-based global speaker IDs
+/// (`GlobalSpeaker(1)` -> `0`, `GlobalSpeaker(2)` -> `1`, or dense first-seen indices if
+/// `GlobalSpeaker(0)` appears).
+pub(crate) fn to_transcript(
+  segments: &[Segment<GlobalSpeaker>],
+  language: Option<String>,
+) -> Transcript {
+  to_transcript_inner(segments, language, false)
 }
 
 fn is_timestamp_char(ch: char) -> bool {
@@ -687,7 +734,7 @@ fn is_event_label(kind: EventKind, label: &str) -> bool {
   if label.is_empty() {
     return false;
   }
-  if kind == EventKind::Bracket && SpeakerId::parse(label).is_some() {
+  if kind == EventKind::Bracket && LocalSpeaker::parse(label).is_some() {
     return false;
   }
   label.chars().any(char::is_alphabetic)
@@ -715,15 +762,18 @@ fn cleanup_spacing(text: &mut String) {
 mod tests {
   use super::*;
 
-  fn seg(start_ms: u32, end_ms: u32, speaker: u32, text: &str) -> Segment {
+  fn seg(start_ms: u32, end_ms: u32, speaker: u32, text: &str) -> Segment<LocalSpeaker> {
     Segment {
       start_ms,
       end_ms,
-      speaker: SpeakerId(speaker),
-      granularity: Granularity::Segment,
+      speaker: LocalSpeaker(speaker),
       text: text.to_string(),
       events: Vec::new(),
     }
+  }
+
+  fn to_global(segments: &[Segment<LocalSpeaker>]) -> Vec<Segment<GlobalSpeaker>> {
+    segments.iter().cloned().map(|s| s.map_speaker(|l| GlobalSpeaker(l.0))).collect()
   }
 
   #[test]
@@ -743,7 +793,6 @@ mod tests {
         seg(14_360, 18_760, 1, "Great, include the diarization results"),
       ]
     );
-    assert!(got.iter().all(|s| s.granularity == Granularity::Segment));
 
     let mmss = "[01:05.5][S03]Minute second format[01:07.25]";
     assert_eq!(parse(mmss), [seg(65_500, 67_250, 3, "Minute second format")]);
@@ -851,8 +900,7 @@ mod tests {
         Segment {
           start_ms: 0,
           end_ms: 3500,
-          speaker: SpeakerId(1),
-          granularity: Granularity::Segment,
+          speaker: LocalSpeaker(1),
           text: "Hello world, thanks!".to_string(),
           events: vec![
             Event { kind: EventKind::Bracket, label: "laughter".into() },
@@ -863,8 +911,7 @@ mod tests {
         Segment {
           start_ms: 4000,
           end_ms: 5000,
-          speaker: SpeakerId(2),
-          granularity: Granularity::Segment,
+          speaker: LocalSpeaker(2),
           text: String::new(),
           events: vec![Event { kind: EventKind::Bracket, label: "cough".into() }],
         },
@@ -874,7 +921,7 @@ mod tests {
 
     // Transcript conversion excludes acoustic events from text, exposes them in `events`, and
     // preserves speaker-attributed segment utterances with exact `[start_ms, end_ms]`.
-    let tr = to_transcript(&got, Some("en".into()));
+    let tr = to_transcript(&to_global(&got), Some("en".into()));
     assert_eq!(tr.text, "Hello world, thanks! Quoted [S02] stays");
     assert_eq!(tr.language.as_deref(), Some("en"));
     assert_eq!(
@@ -1007,10 +1054,55 @@ mod tests {
       vec!["Hello", "world"]
     );
 
-    // Reconciled global IDs stay unchanged when `renumber_first_seen` is false.
-    let global = to_transcript(&segs, None);
+    // Reconciled global IDs stay unchanged when passed to `to_transcript`.
+    let global = to_transcript(&to_global(&segs), None);
     assert_eq!(global.utterances[0].speaker, Some(1));
     assert_eq!(global.utterances[1].speaker, Some(0));
+  }
+
+  #[test]
+  fn speaker_newtypes_unwrap_cleanly_at_boundary() {
+    assert_eq!(LocalSpeaker::parse("S01"), Some(LocalSpeaker(1)));
+    assert_eq!(LocalSpeaker::parse("S2"), Some(LocalSpeaker(2)));
+    assert_eq!(LocalSpeaker::parse("S0"), Some(LocalSpeaker(0)));
+    assert_eq!(LocalSpeaker::parse("A01"), None);
+    assert_eq!(LocalSpeaker::parse("S"), None);
+
+    assert_eq!(GlobalSpeaker::from_index(0), GlobalSpeaker(1));
+    assert_eq!(GlobalSpeaker(1).zero_based(), Some(0));
+    assert_eq!(GlobalSpeaker(1).index(), Some(0));
+    assert_eq!(GlobalSpeaker(0).zero_based(), None);
+    assert_eq!(GlobalSpeaker(0).index(), None);
+
+    // GlobalSpeaker(0) falls back to dense first-seen indices instead of underflowing.
+    let segs = [
+      Segment {
+        start_ms: 0,
+        end_ms: 500,
+        speaker: GlobalSpeaker(0),
+        text: "zero".into(),
+        events: Vec::new(),
+      },
+      Segment {
+        start_ms: 600,
+        end_ms: 1000,
+        speaker: GlobalSpeaker(3),
+        text: "three".into(),
+        events: Vec::new(),
+      },
+      Segment {
+        start_ms: 1100,
+        end_ms: 1500,
+        speaker: GlobalSpeaker(0),
+        text: "zero again".into(),
+        events: Vec::new(),
+      },
+    ];
+    let tr = to_transcript(&segs, None);
+    assert_eq!(
+      tr.utterances.iter().map(|u| u.speaker).collect::<Vec<_>>(),
+      [Some(0), Some(1), Some(0)]
+    );
   }
 
   #[test]
