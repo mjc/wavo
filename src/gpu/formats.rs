@@ -5,15 +5,15 @@ use half::f16;
 
 use super::f32_fits_f16;
 use crate::gguf::{
-  Type, q4_0_packed, q4_1_packed, q4k_dm_bytes, q4k_packed, q5_1_packed, q5_packed, q5k_codes,
-  q5k_scales, q6k_packed, q6k_scales,
+  Type, q4_0_packed, q4_1_packed, q4k_packed_gpu, q4k_q5k_scales, q5_1_packed, q5_packed,
+  q5k_packed_gpu, q6k_packed_gpu, q6k_scales,
 };
 
 /// Device data bytes of the largest packed block, for callers' staging arrays.
-pub(super) const MAX_DATA_BYTES: usize = 256;
+pub(super) const MAX_DATA_BYTES: usize = 192;
 
 /// Device scale/metadata bytes of the largest packed block, for callers' staging arrays.
-pub(super) const MAX_SCALE_BYTES: usize = 64;
+pub(super) const MAX_SCALE_BYTES: usize = 20;
 
 /// Unpacks one file block into its device data and scale/metadata bytes, returning whether every
 /// dequantized weight in the block is guaranteed finite within binary16 range (`|w| <= 65504`).
@@ -90,22 +90,13 @@ fn pack_q5_1(blk: &[u8], data: &mut [u8], scale: &mut [u8]) -> bool {
   f32_fits_f16(s) && f32_fits_f16(m) && f32_fits_f16(31.0 * s + m)
 }
 
-fn pack_q4_k(blk: &[u8], data: &mut [u8], scale: &mut [u8]) -> bool {
-  let q: &[u8; 144] = blk.try_into().unwrap();
-  data.copy_from_slice(&q4k_packed(q));
-  let dm = q4k_dm_bytes(q);
-  scale.copy_from_slice(&dm);
-  dm.as_chunks::<8>().0.iter().all(|pair| {
-    let d = f32::from_le_bytes(pair[..4].try_into().unwrap());
-    let m = f32::from_le_bytes(pair[4..].try_into().unwrap());
-    f32_fits_f16(d) && f32_fits_f16(m) && f32_fits_f16(15.0 * d - m)
-  })
-}
-
-fn pack_q5_k(blk: &[u8], data: &mut [u8], scale: &mut [u8]) -> bool {
-  let q: &[u8; 176] = blk.try_into().unwrap();
-  data.copy_from_slice(&q5k_codes(q));
-  let sc = q5k_scales(q);
+fn pack_q4k_q5k_scales(
+  first16: &[u8; 16],
+  scale: &mut [u8],
+  max_code: f32,
+  check_dm: bool,
+) -> bool {
+  let sc = q4k_q5k_scales(first16);
   scale.copy_from_slice(&sc);
   let d = f16_le(sc[0], sc[1]);
   let dmin = f16_le(sc[2], sc[3]);
@@ -115,13 +106,25 @@ fn pack_q5_k(blk: &[u8], data: &mut [u8], scale: &mut [u8]) -> bool {
   (0..8).all(|j| {
     let dm = d * f32::from(sc[4 + j]);
     let mm = dmin * f32::from(sc[12 + j]);
-    f32_fits_f16(mm) && f32_fits_f16(31.0 * dm - mm)
+    (!check_dm || f32_fits_f16(dm)) && f32_fits_f16(mm) && f32_fits_f16(max_code * dm - mm)
   })
+}
+
+fn pack_q4_k(blk: &[u8], data: &mut [u8], scale: &mut [u8]) -> bool {
+  let q: &[u8; 144] = blk.try_into().unwrap();
+  data.copy_from_slice(&q4k_packed_gpu(q));
+  pack_q4k_q5k_scales(q[..16].try_into().unwrap(), scale, 15.0, true)
+}
+
+fn pack_q5_k(blk: &[u8], data: &mut [u8], scale: &mut [u8]) -> bool {
+  let q: &[u8; 176] = blk.try_into().unwrap();
+  data.copy_from_slice(&q5k_packed_gpu(q));
+  pack_q4k_q5k_scales(q[..16].try_into().unwrap(), scale, 31.0, false)
 }
 
 fn pack_q6_k(blk: &[u8], data: &mut [u8], scale: &mut [u8]) -> bool {
   let q: &[u8; 210] = blk.try_into().unwrap();
-  data.copy_from_slice(&q6k_packed(q));
+  data.copy_from_slice(&q6k_packed_gpu(q));
   let sc = q6k_scales(q);
   scale.copy_from_slice(&sc);
   let d = f16_le(sc[0], sc[1]);
@@ -180,6 +183,11 @@ macro_rules! packed_formats {
           Self::Q8_0 => "gemm_q8",
           $(Self::$variant => $entry,)*
         }
+      }
+
+      /// Whether this format is a 256-weight K-quant (`Q4_K`, `Q5_K`, or `Q6_K`).
+      pub(super) const fn is_kquant(self) -> bool {
+        matches!(self, Self::Q4_K | Self::Q5_K | Self::Q6_K)
       }
 
       /// The GGUF type this weight format comes from.
@@ -255,9 +263,9 @@ packed_formats! {
   Q4_0 = 4, Q4_0, "gemm_q4", 16, 2, pack_q4_0;
   Q4_1 = 5, Q4_1, "gemm_q4_1", 16, 4, pack_q4_1;
   Q5_1 = 6, Q5_1, "gemm_q5_1", 24, 4, pack_q5_1;
-  Q4_K = 7, Q4_K, "gemm_q4_k", 128, 64, pack_q4_k;
-  Q6_K = 8, Q6_K, "gemm_q6_k", 256, 20, pack_q6_k;
-  Q5_K = 9, Q5_K, "gemm_q5_k", 256, 20, pack_q5_k;
+  Q4_K = 7, Q4_K, "gemm_q4_k", 128, 20, pack_q4_k;
+  Q6_K = 8, Q6_K, "gemm_q6_k", 192, 20, pack_q6_k;
+  Q5_K = 9, Q5_K, "gemm_q5_k", 160, 20, pack_q5_k;
 }
 
 #[cfg(test)]
@@ -366,5 +374,75 @@ mod tests {
     assert!(!check(Q6_K, &b));
     b[208..210].copy_from_slice(&f16::NAN.to_le_bytes());
     assert!(!check(Q6_K, &b));
+  }
+
+  #[test]
+  fn kquant_packed_gpu_round_trips_every_code() {
+    // Q4_K: 128 B interleaved nibbles + 20 B scale record.
+    let q4_codes: [u8; 256] = std::array::from_fn(|i| ((i * 7 + 3) % 16) as u8);
+    let mut q4 = [0u8; 144];
+    for j in (0..256).step_by(64) {
+      for l in 0..32 {
+        q4[16 + j / 2 + l] = q4_codes[j + l] | (q4_codes[j + l + 32] << 4);
+      }
+    }
+    let p4 = q4k_packed_gpu(&q4);
+    for local in (0..256).step_by(8) {
+      let word = u32::from_le_bytes(p4[local / 2..local / 2 + 4].try_into().unwrap());
+      let lo = (word & 0x0f0f_0f0f).to_le_bytes();
+      let hi = ((word >> 4) & 0x0f0f_0f0f).to_le_bytes();
+      assert_eq!(
+        [lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]],
+        q4_codes[local..local + 8]
+      );
+    }
+
+    // Q5_K: 128 B interleaved nibbles + 32 B high bits.
+    let q5_codes: [u8; 256] = std::array::from_fn(|i| ((i * 11 + 5) % 32) as u8);
+    let q5 = crate::gguf::q5k_block(1.0, 0.5, &[1; 8], &[1; 8], &q5_codes);
+    let p5 = q5k_packed_gpu(&q5);
+    for local in (0..256).step_by(16) {
+      let bw = (local / 256) * 160;
+      let q = bw + (local / 8) * 4;
+      let w0 = u32::from_le_bytes(p5[q..q + 4].try_into().unwrap());
+      let w1 = u32::from_le_bytes(p5[q + 4..q + 8].try_into().unwrap());
+      let qh_off = bw + 128 + (local / 32) * 4;
+      let qh = u32::from_le_bytes(p5[qh_off..qh_off + 4].try_into().unwrap()) >> ((local / 4) & 4);
+      let c0 = ((w0 & 0x0f0f_0f0f) | ((qh & 0x0101_0101) << 4)).to_le_bytes();
+      let c1 = (((w0 >> 4) & 0x0f0f_0f0f) | ((qh & 0x0202_0202) << 3)).to_le_bytes();
+      let c2 = ((w1 & 0x0f0f_0f0f) | ((qh & 0x0404_0404) << 2)).to_le_bytes();
+      let c3 = (((w1 >> 4) & 0x0f0f_0f0f) | ((qh & 0x0808_0808) << 1)).to_le_bytes();
+      let got = [c0, c1, c2, c3].concat();
+      assert_eq!(got.as_slice(), &q5_codes[local..local + 16]);
+    }
+
+    // Q6_K: 128 B interleaved nibbles + 64 B high 2-bit crumbs (code + 32).
+    let q6_codes: [i8; 256] = std::array::from_fn(|i| ((i * 5 + 1) % 64) as i8 - 32);
+    let mut q6 = [0u8; 210];
+    for ip in 0..2 {
+      for il in 0..32 {
+        let at = 128 * ip + il;
+        let c = |i: usize| (q6_codes[i] as i16 + 32) as u8;
+        let (c0, c32, c64, c96) = (c(at), c(at + 32), c(at + 64), c(at + 96));
+        q6[64 * ip + il] = (c0 & 0x0f) | ((c64 & 0x0f) << 4);
+        q6[64 * ip + 32 + il] = (c32 & 0x0f) | ((c96 & 0x0f) << 4);
+        q6[128 + 32 * ip + il] =
+          (c0 >> 4) | ((c32 >> 4) << 2) | ((c64 >> 4) << 4) | ((c96 >> 4) << 6);
+      }
+    }
+    let p6 = q6k_packed_gpu(&q6);
+    for local in (0..256).step_by(16) {
+      let q = (local / 8) * 4;
+      let w0 = u32::from_le_bytes(p6[q..q + 4].try_into().unwrap());
+      let w1 = u32::from_le_bytes(p6[q + 4..q + 8].try_into().unwrap());
+      let qh_off = 128 + (local / 16) * 4;
+      let qh = u32::from_le_bytes(p6[qh_off..qh_off + 4].try_into().unwrap());
+      let c0 = ((w0 & 0x0f0f_0f0f) | ((qh << 4) & 0x3030_3030)).to_le_bytes();
+      let c1 = (((w0 >> 4) & 0x0f0f_0f0f) | ((qh << 2) & 0x3030_3030)).to_le_bytes();
+      let c2 = ((w1 & 0x0f0f_0f0f) | (qh & 0x3030_3030)).to_le_bytes();
+      let c3 = (((w1 >> 4) & 0x0f0f_0f0f) | ((qh >> 2) & 0x3030_3030)).to_le_bytes();
+      let got: Vec<i8> = [c0, c1, c2, c3].concat().into_iter().map(|b| b as i8 - 32).collect();
+      assert_eq!(got.as_slice(), &q6_codes[local..local + 16]);
+    }
   }
 }

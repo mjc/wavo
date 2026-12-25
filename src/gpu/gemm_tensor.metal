@@ -80,45 +80,57 @@ static float4 q51_4(device const uchar *bytes, device const half *scales, int x)
   return q5_codes4(bytes, x) * float(scales[block * 2]) + float(scales[block * 2 + 1]);
 }
 
-static float4 q4k_4(device const uchar *bytes, device const half *scales, int x) {
+// Q4_K and Q5_K share the packed 20-byte scale record: f16 d, f16 dmin, 8 scales, 8 minimums.
+static inline float2 q4k_q5k_dm(device const half *scales, int x) {
   const int block = x >> 8;
-  const int local = x & 255;
-  device const uint *words = (device const uint *)bytes;
-  const uint word = words[block * 32 + local / 8];
-  const uint bits = (word >> ((local % 8) * 4)) & 0xFFFFu;
-  const float4 codes = float4(float(bits & 15u), float((bits >> 4) & 15u), float((bits >> 8) & 15u),
-                              float((bits >> 12) & 15u));
-  const int g = (x >> 5) << 1;
-  device const float *dm = (device const float *)scales;
-  return codes * dm[g] - dm[g + 1];
-}
-
-// Q5_K codes are bytes 0..31 in weight order, 256 per block, with a packed 20-byte scale record.
-static float4 q5k_4(device const uchar *bytes, device const half *scales, int x) {
-  const int block = x >> 8;
-  const int local = x & 255;
-  const int sub = local >> 5;
-  device const char *codes = (device const char *)(bytes + block * 256 + (local & ~3));
-  const float4 c = float4(float(codes[0]), float(codes[1]), float(codes[2]), float(codes[3]));
+  const int sub = (x >> 5) & 7;
   device const uint *sc = (device const uint *)(scales + block * 10);
   const float d = float(scales[block * 10]);
   const float dmin = float(scales[block * 10 + 1]);
   const uint scale = (sc[1 + sub / 4] >> ((sub % 4) * 8)) & 255u;
-  const uint min = (sc[3 + sub / 4] >> ((sub % 4) * 8)) & 255u;
-  return c * (d * float(scale)) - dmin * float(min);
+  const uint mn = (sc[3 + sub / 4] >> ((sub % 4) * 8)) & 255u;
+  return float2(d * float(scale), dmin * float(mn));
 }
 
-// Q6_K codes are i8 in weight order, already minus 32, 256 bytes per 256. The scale record is an
-// f16 superblock scale, sixteen i8 scales, and two pad bytes.
+static inline float4 unpack_u8x4(uint word) {
+  return float4(float(word & 255u), float((word >> 8) & 255u),
+                float((word >> 16) & 255u), float((word >> 24) & 255u));
+}
+
+static float4 q4k_4(device const uchar *bytes, device const half *scales, int x) {
+  device const uint *words = (device const uint *)bytes;
+  const uint lo = (words[x >> 3] >> (x & 4)) & 0x0f0f0f0fu;
+  const float2 dm = q4k_q5k_dm(scales, x);
+  return unpack_u8x4(lo) * dm.x - dm.y;
+}
+
+// Q5_K is planar with interleaved 8-weight nibble words: 128 bytes of low nibbles, then 32 bytes
+// of high bits (160 bytes per 256).
+static float4 q5k_4(device const uchar *bytes, device const half *scales, int x) {
+  const int block = x >> 8;
+  const int local = x & 255;
+  device const uint *words = (device const uint *)bytes;
+  const int base_w = block * 40;
+  const uint lo = (words[base_w + (local >> 3)] >> (local & 4)) & 0x0f0f0f0fu;
+  const uint hi = ((words[base_w + 32 + (local >> 5)] >> ((local >> 2) & 7)) & 0x01010101u) << 4;
+  const float2 dm = q4k_q5k_dm(scales, x);
+  return unpack_u8x4(lo | hi) * dm.x - dm.y;
+}
+
+// Q6_K is planar with interleaved 8-weight nibble words: 128 bytes of low nibbles, then 64 bytes
+// of high 2-bit crumbs (192 bytes per 256). The scale record is an f16 superblock scale, sixteen
+// i8 scales, and two pad bytes.
 static float4 q6k_4(device const uchar *bytes, device const half *scales, int x) {
   const int block = x >> 8;
   const int local = x & 255;
-  device const char *codes = (device const char *)(bytes + block * 256 + (local & ~3));
-  const float4 c = float4(float(codes[0]), float(codes[1]), float(codes[2]), float(codes[3]));
+  device const uint *words = (device const uint *)bytes;
+  const int base_w = block * 48;
+  const uint lo = (words[base_w + (local >> 3)] >> (local & 4)) & 0x0f0f0f0fu;
+  const uint hi = ((words[base_w + 32 + (local >> 4)] >> ((local & 12) >> 1)) & 0x03030303u) << 4;
   device const uchar *rec = (device const uchar *)(scales + block * 10);
   int sc = rec[2 + local / 16];
   sc = sc >= 128 ? sc - 256 : sc;
-  return c * (float(scales[block * 10]) * float(sc));
+  return (unpack_u8x4(lo | hi) - 32.0f) * (float(scales[block * 10]) * float(sc));
 }
 
 // Four values at index x of the packed types: WTYPE 3: Q5_0, 4: Q4_0, 5: Q4_1, 6: Q5_1,

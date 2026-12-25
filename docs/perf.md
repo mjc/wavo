@@ -247,6 +247,35 @@ two numbers (A/B/A, warm median unless stated), kept or rejected and why.
 
 ### GEMM
 
+- 2026-12-25, Parakeet Ultra, GigaAM v3 RNN-T, and Whisper large-v3-turbo (`Q4_K_M`, `Q5_K_M`,
+  `Q6_K`), AMD Radeon 760M (RADV PHOENIX, Wave64): repacked K-quant weights into compact
+  interleaved planar GPU layouts (`pack_low4_interleaved`, `pack_high_plane`, `unpack4xU8`, shared
+  20-byte `Q4_K`/`Q5_K` scale record): `Q4_K` `192 → 148 B / 256` (`6.000 → 4.625 bpw`, −22.9%),
+  `Q5_K` `276 → 180 B` (`8.625 → 5.625 bpw`, −34.8%), `Q6_K` `276 → 212 B` (`8.625 → 6.625 bpw`,
+  −23.2%); extracted shared `q{4,5,6}k_u8x{8,16}`, `q4k_q5k_dm_at`, and `q6k_scale_at` helpers in
+  `wgsl/weights.wgsl` (direct zero-extra-shift upper-half masks in `q5k_u8x16`/`q6k_u8x16`: calling
+  `q5k_u8x8(w1, qh >> 2u)` added +15 VALU in `gemm_fast` `Q5_K` and +8 in `gemv_k` and cost ~3% on
+  Whisper turbo); added unified `stage_k16` in `gemm_fast.wgsl` (`KS >= 16u && F * KS >= 2u * WG`);
+  and added `gemv_k` (`GemvOp::KQuant`, 8 groups × 32 lanes, 4 rows/group, 16 weights/lane,
+  hoisted `a`/`sum_a`/`KCol` offsets, `ri = 0..4` loop) for `k % 256 == 0 && cols % 32 == 0 &&
+  src_k == 0`. `wavo bench -n 10` A/B/A vs `8288c7f` (warm median ms, pre-refactor binary where
+  every Whisper baseline drifted < 3%): Parakeet Ultra `jfk` `Q6_K` `109.5 / 94.8 / 109.4`
+  (−13.4%), `Q5_K_M` `109.0 / 92.9 / 108.8` (−14.7%), `Q4_K_M` `100.6 / 92.2 / 101.0` (−8.5%);
+  `dots` `Q6_K` `317.3 / 279.0 / 317.3` (−12.1%), `Q5_K_M` `315.0 / 274.2 / 316.2` (−13.1%),
+  `Q4_K_M` `291.9 / 276.6 / 284.7` (−4.1%); GigaAM v3 RNN-T `ru-long` `Q6_K` `221.8 / 203.9 /
+  220.3` (−7.8%), `Q5_K_M` `218.4 / 198.7 / 221.4` (−9.6%), `Q4_K_M` `209.2 / 196.8 / 214.2`
+  (−7.0%); Whisper turbo `jfk` `Q6_K` `1005.4 / 845.0 / 1006.3` (−16.0%), `Q5_K_M` `999.2 / 842.2 /
+  999.0` (−15.7%), `Q4_K_M` `922.3 / 799.6 / 899.7` (−12.2%). Final refactored binary vs
+  pre-refactor (`pre1 / ref2 / pre2`): Whisper turbo `jfk` `Q6_K` `879.6 / 882.5 / 849.4`,
+  `Q5_K_M` `838.0 / 815.8 / 849.8`, `Q4_K_M` `814.3 / 818.8 / 841.6`; Parakeet Ultra `Q5_K_M`
+  `jfk` `89.3 / 90.2 / 88.9`; GigaAM v3 RNN-T `Q5_K_M` `ru-long` `159.0 / 160.9 / 159.4` ms.
+  `Q8_0` controls flat (Parakeet Ultra `jfk` `101.6 / 101.5 / 101.3 / 101.5`, GigaAM v3 `ru-long`
+  `175.1 / 175.0 / 174.5` ms). All 27 transcripts (`jfk`, `dots`, `ru-long` × 3 models × 3
+  quants) match baseline identically; GPU weight tensors shrink by 14.2–29.8% (Whisper turbo
+  `Q5_K_M` `895.9 → 628.7 MB`). Rejected an unrolled 4-row `gemv_k` (`acc0..acc3`, 6–18% slower
+  from VGPR/I-cache pressure) and kept the `ri = 0..4` loop. Updated `gemm_tensor.metal` for the
+  new layouts (not executable on Linux). Kept.
+
 - 2026-12-23, GigaAM v3 and Parakeet Ultra, AMD Radeon 760M (RADV PHOENIX, Wave64): prefetched the
   next K step's first 8 activations (two `vec4<f32>`) in `gemm_fast.wgsl`, issued either before the
   WMMA loop or just before its trailing barrier. `wavo bench -n 5` A/B/A vs `529cb0d`, warm median

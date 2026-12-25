@@ -189,11 +189,62 @@ fn stage_a_tile(m0: u32, k0: u32, lane: u32) {
   }
 }
 
+fn stage_k16(n0: u32, k0: u32, i: u32) {
+  let ks16 = max(KS / 16u, 1u);
+  let r = i / ks16;
+  let kk = i % ks16 * 16u;
+  let x = (n0 + r) * p.k + k0 + kk;
+  var v0 = vec4<f32>(0.0);
+  var v1 = vec4<f32>(0.0);
+  var v2 = vec4<f32>(0.0);
+  var v3 = vec4<f32>(0.0);
+  if (!WIDE || n0 + r < p.n) {
+    let block = x >> 8u;
+    let local = x & 255u;
+    var c: vec4<u32>;
+    var s: vec2<f32>;
+    switch WTYPE {
+      case 7u: {
+        let q = x >> 3u;
+        c = q4k_u8x16(w[q], w[q + 1u]);
+        s = q4k_q5k_dm(x);
+      }
+      case 8u: {
+        let bw = block * 48u;
+        let q = bw + (local >> 3u);
+        c = q6k_u8x16(w[q], w[q + 1u], w[bw + 32u + (local >> 4u)]);
+        let d = q6k_scale(x);
+        s = vec2(d, 32.0 * d);
+      }
+      default: {
+        let bw = block * 40u;
+        let q = bw + (local >> 3u);
+        let qh = w[bw + 32u + (local >> 5u)] >> ((local >> 2u) & 4u);
+        c = q5k_u8x16(w[q], w[q + 1u], qh);
+        s = q4k_q5k_dm(x);
+      }
+    }
+    v0 = vec4<f32>(unpack4xU8(c.x)) * s.x - s.y;
+    v1 = vec4<f32>(unpack4xU8(c.y)) * s.x - s.y;
+    v2 = vec4<f32>(unpack4xU8(c.z)) * s.x - s.y;
+    v3 = vec4<f32>(unpack4xU8(c.w)) * s.x - s.y;
+  }
+  put_w4(r, kk, v0);
+  put_w4(r, kk + 4u, v1);
+  put_w4(r, kk + 8u, v2);
+  put_w4(r, kk + 12u, v3);
+}
+
 fn stage_w_tile(n0: u32, k0: u32, lane: u32) {
   if (WTYPE == 2u && KS >= 32u) {
     stage_q8_16(n0, k0, lane);
     for (var j = 1u; j < F * KS / (2u * WG); j++) {
       stage_q8_16(n0, k0, lane + j * WG);
+    }
+  } else if ((WTYPE == 7u || WTYPE == 8u || WTYPE == 9u) && KS >= 16u && F * KS >= 2u * WG) {
+    stage_k16(n0, k0, lane);
+    for (var j = 1u; j < F * KS / (2u * WG); j++) {
+      stage_k16(n0, k0, lane + j * WG);
     }
   } else if (WTYPE == 0u && KS >= 32u) {
     stage_f32_8(n0, k0, lane);
