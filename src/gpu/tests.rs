@@ -1194,7 +1194,9 @@ fn gemma3_rms_add_matches_norm_then_add() {
     for gpu in gpus() {
       let tb = up(gpu, &t);
       let ch = gpu.channels(&w, &vec![0.0; cols]).unwrap();
-      let got = run(gpu, &x, |p, out| p.g3_rms_add(out, &tb, &ch, 1, cols, 0, eps));
+      let got = run(gpu, &x, |p, out| {
+        p.g3_rms_add(out, &tb, &ch, G3RmsAddArgs { rows: 1, cols, offset: 0, eps })
+      });
       assert_close(&got, &want);
     }
   }
@@ -1255,17 +1257,19 @@ fn gemma3_kv_pack_and_attend_match_f32() {
           let len = r_len * attend_len(n, heads, hd);
           let part = gpu.buffer(len);
           let got = run(gpu, &vec![0.0; rows * q_dim], |p, o| {
-            p.g3_kv_pack(&k0, &v0, &cache, pos, 0, kv_heads, hd, cols);
-            p.g3_kv_pack(&k1, &v1, &cache, rows, pos, kv_heads, hd, cols);
+            p.g3_kv_pack(&k0, &v0, &cache, G3KvPackArgs { rows: pos, pos: 0, kv_heads, hd, cols });
+            p.g3_kv_pack(&k1, &v1, &cache, G3KvPackArgs { rows, pos, kv_heads, hd, cols });
             p.g3_attend(
               &qb,
               &cache,
               (&part, len),
               o,
-              [n, cols],
-              [rows, q_dim],
-              [heads, hd, group],
-              window,
+              G3AttendArgs {
+                keys: [n, cols],
+                query: [rows, q_dim],
+                heads: [heads, hd, group],
+                window,
+              },
             );
           });
           for (i, (g, w)) in got.iter().zip(&want).enumerate() {
@@ -1433,7 +1437,14 @@ fn gemma4_attend_rows_matches_f32() {
       let got = run(gpu, &vec![0.0; rows * heads * hd], |p, o| {
         p.g4_pack(&kkv, &k, hd, cols * kvh, 0);
         p.g4_pack(&vvb, &v, hd, cols * kvh, 0);
-        p.g4_attend(&qb, &k, &v, o, [heads, kvh, hd], cols, pos, window, rows);
+        p.g4_attend(
+          &qb,
+          &k,
+          &v,
+          o,
+          pos,
+          G4AttendArgs { dims: [heads, kvh, hd], cols, window, rows },
+        );
       });
       let err = got.iter().zip(&want).fold(0f32, |m, (g, w)| m.max((g - w).abs()));
       assert!(err < 1e-2, "case {case}: max error {err}");
@@ -1463,7 +1474,11 @@ fn im2col2d_images() {
       let xb = up(gpu, &x);
       let mut shape = [0; 2];
       let got = run(gpu, &vec![1.0; want.len()], |p, col| {
-        shape = p.im2col2d(&xb, col, [t, f, ch, cs], 2, pads, [1, 2], transposed);
+        shape = p.im2col2d(
+          &xb,
+          col,
+          Im2col2dArgs { shape: [t, f, ch, cs], stride: 2, pads, images: [1, 2], transposed },
+        );
       });
       assert_eq!(shape, [4, 3]);
       assert_eq!(got, want, "transposed {transposed}");

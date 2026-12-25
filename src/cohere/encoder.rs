@@ -6,7 +6,7 @@
 use crate::conformer::{self, Buffers, Conformer, Subsampling, SubsamplingKind};
 use crate::error::Result;
 use crate::gguf::Gguf;
-use crate::gpu::{Buffer, Channels, Epilogue, Gpu, Linear, Pass};
+use crate::gpu::{Buffer, Channels, Epilogue, Gpu, Linear, Pass, RmsNormArgs};
 use crate::parakeet::frontend::MELS;
 
 pub struct Encoder {
@@ -64,7 +64,13 @@ impl Encoder {
     let c = &self.conformer.cfg;
     self.subsampling.record(p, b, mel, frames, t);
     let x = self.conformer.record(p, b, t);
-    p.rms_norm(x, &self.norm, &b.y, None, t, c.d, c.rms.unwrap_or(0.0));
+    p.rms_norm(
+      x,
+      &self.norm,
+      &b.y,
+      None,
+      RmsNormArgs { rows: t, cols: c.d, eps: c.rms.unwrap_or(0.0) },
+    );
     p.gemm(&b.y, &self.proj, out, t, Epilogue::Bias);
   }
 }

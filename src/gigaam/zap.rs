@@ -926,15 +926,42 @@ impl Gpu {
     let fr = &self.front;
     let [c1, c2, c3] = c.channels;
     let act = c.act.epilogue();
-    let [t1, f1] =
-      p.im2col2d(&a.mel, &a.big, [mel_frames, c.mels, 1, 1], 1, [2, 0, 1], [0, 1], false);
+    let [t1, f1] = p.im2col2d(
+      &a.mel,
+      &a.big,
+      gpu::Im2col2dArgs {
+        shape: [mel_frames, c.mels, 1, 1],
+        stride: 1,
+        pads: [2, 0, 1],
+        images: [0, 1],
+        transposed: false,
+      },
+    );
     p.gemm(&a.big, &fr.conv[0], &a.fa, t1 * f1, act);
     // The first conv's rows are padded to the GEMM's 64 outputs.
-    let [t2, f2] =
-      p.im2col2d(&a.fa, &a.big, [t1, f1, c1, fr.conv[0].width()], 2, [1, 1, 0], [0, 1], false);
+    let [t2, f2] = p.im2col2d(
+      &a.fa,
+      &a.big,
+      gpu::Im2col2dArgs {
+        shape: [t1, f1, c1, fr.conv[0].width()],
+        stride: 2,
+        pads: [1, 1, 0],
+        images: [0, 1],
+        transposed: false,
+      },
+    );
     p.gemm(&a.big, &fr.conv[1], &a.fb, t2 * f2, act);
-    let [t, f] =
-      p.im2col2d(&a.fb, &a.big, [t2, f2, c2, fr.conv[1].width()], 2, [1, 1, 0], [0, 1], false);
+    let [t, f] = p.im2col2d(
+      &a.fb,
+      &a.big,
+      gpu::Im2col2dArgs {
+        shape: [t2, f2, c2, fr.conv[1].width()],
+        stride: 2,
+        pads: [1, 1, 0],
+        images: [0, 1],
+        transposed: false,
+      },
+    );
     p.gemm(&a.big, &fr.conv[2], &a.fa, t * f, act);
     p.dw2d(&a.fa, &fr.dw, &a.fb, [t, f, c3]);
     p.gemm(&a.fb, &fr.pw1, &a.big, t * f, c.act.convnext().epilogue());
@@ -971,7 +998,13 @@ impl Gpu {
 
       &a.l
     });
-    p.rms_norm(&a.x, &self.out_norm, &a.n, None, t, d, c.out_eps * c.out_eps);
+    p.rms_norm(
+      &a.x,
+      &self.out_norm,
+      &a.n,
+      None,
+      gpu::RmsNormArgs { rows: t, cols: d, eps: c.out_eps * c.out_eps },
+    );
     if let Some([f0, f1]) = &self.fusion {
       p.gemm(&a.n, f0, &a.big, t, Epilogue::Relu);
       p.gemm(&a.big, f1, &a.n, t, Epilogue::Residual(1.0));
@@ -985,7 +1018,13 @@ impl Gpu {
     let e = st.dim;
     let act = self.cfg.act.epilogue();
     let (hq, hv) = (st.heads * st.qdim, st.heads * st.vdim);
-    p.rms_norm(&a.l, &k.in_norm, &a.n, Some(&a.y), ts, e, 1e-6);
+    p.rms_norm(
+      &a.l,
+      &k.in_norm,
+      &a.n,
+      Some(&a.y),
+      gpu::RmsNormArgs { rows: ts, cols: e, eps: 1e-6 },
+    );
     p.gemm(&a.y, &k.ff1[0], &a.big, ts, act);
     p.gemm(&a.big, &k.ff1[1], &a.y, ts, Epilogue::Residual(1.0));
 
@@ -1000,7 +1039,13 @@ impl Gpu {
     if let Some(cv) = &k.conv {
       p.gemm(&a.y, &cv.inp, &a.ag, ts, Epilogue::Bias);
       p.col_mean(&a.ag, &cv.mean, &a.mean, ts, e, 2 * e);
-      p.zap_conv(&a.ag, &cv.dw, &a.mean, &a.z, ts, e, st.kernel, self.cfg.act.code());
+      p.zap_conv(
+        &a.ag,
+        &cv.dw,
+        &a.mean,
+        &a.z,
+        gpu::ZapConvArgs { t: ts, ch: e, kernel: st.kernel, act: self.cfg.act.code() },
+      );
       p.gemm(&a.z, &cv.out, &a.y, ts, Epilogue::Residual(1.0));
     }
 
@@ -1009,7 +1054,7 @@ impl Gpu {
       p.gemm(&a.big, &ff2[1], &a.y, ts, Epilogue::Residual(1.0));
     }
 
-    p.mix_norm(&a.l, &a.y, &k.norm, &a.byp, alpha, ts, e);
+    p.mix_norm(&a.l, &a.y, &k.norm, &a.byp, gpu::MixNormArgs { alpha, rows: ts, cols: e });
   }
 
   fn arena(&self, gpu: &gpu::Gpu, frames: usize) -> Arena {

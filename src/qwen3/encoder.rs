@@ -6,7 +6,7 @@
 
 use crate::error::Result;
 use crate::gguf::Gguf;
-use crate::gpu::{Buffer, Epilogue, Gpu, Linear, Pass, half};
+use crate::gpu::{Buffer, Epilogue, Gpu, Im2col2dArgs, Linear, Pass, half};
 use crate::transformer::{self, Encoder as Blocks};
 
 /// Chunks whose convs run at once: the second conv's columns take ~14 MB per chunk.
@@ -114,13 +114,31 @@ impl Encoder {
     for first in (0..chunks).step_by(GROUP) {
       let n = GROUP.min(chunks - first);
       let pads = [1, 1, 1];
-      let [t1, f1] = p.im2col2d(&b.mel, &b.col, [c.chunk, c.mels, 1, 1], 2, pads, [first, n], true);
+      let [t1, f1] = p.im2col2d(
+        &b.mel,
+        &b.col,
+        Im2col2dArgs {
+          shape: [c.chunk, c.mels, 1, 1],
+          stride: 2,
+          pads,
+          images: [first, n],
+          transposed: true,
+        },
+      );
       p.gemm(&b.col, &self.conv[0], &b.a, n * t1 * f1, Epilogue::Gelu);
       let shape = [t1, f1, c.ch, self.conv[0].width()];
-      let [t2, f2] = p.im2col2d(&b.a, &b.col, shape, 2, pads, [0, n], true);
+      let [t2, f2] = p.im2col2d(
+        &b.a,
+        &b.col,
+        Im2col2dArgs { shape, stride: 2, pads, images: [0, n], transposed: true },
+      );
       p.gemm(&b.col, &self.conv[1], &b.b, n * t2 * f2, Epilogue::Gelu);
       let shape = [t2, f2, c.ch, self.conv[1].width()];
-      let [t3, f3] = p.im2col2d(&b.b, &b.col, shape, 2, pads, [0, n], true);
+      let [t3, f3] = p.im2col2d(
+        &b.b,
+        &b.col,
+        Im2col2dArgs { shape, stride: 2, pads, images: [0, n], transposed: true },
+      );
       p.gemm(&b.col, &self.conv[2], &b.a, n * t3 * f3, Epilogue::Gelu);
       p.flatten(&b.a, (&b.flat, first * rows), n * t3, f3, c.ch);
     }

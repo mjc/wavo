@@ -2022,7 +2022,14 @@ fn pipeline_with_layout(
 
 mod pass;
 pub use pass::Pass;
-pub(crate) use pass::{KvCacheRef, tiger_linear_view};
+pub(crate) use pass::{
+  G3AttendArgs, G3KvPackArgs, G3RmsAddArgs, G4AttendArgs, G4HeadNormArgs, G4RmsAddArgs,
+  Im2col2dArgs, KvCacheRef, MixNormArgs, Q3bAttendArgs, Q3bPackQ8Args, Q3bQkvArgs, Q35ArgmaxArgs,
+  Q35AttendArgs, Q35AttnPrepArgs, Q35AttnPrepAt, Q35BatchLanes, Q35ConvArgs, Q35ConvAt, Q35GdnArgs,
+  Q35GdnAt, Q35LaneMask, Q35LaneSlice, QkNormArgs, QkvNormPackArgs, RmsNormArgs, TigerAvgPoolArgs,
+  TigerConvDims, TigerDwConvArgs, TigerGlobLnArgs, TigerImsArgs, TigerLnResDims, TigerPackDims,
+  TigerQkvPostArgs, TigerScatterCtxArgs, TigerTransposeDims, ZapConvArgs, tiger_linear_view,
+};
 
 #[cfg(test)]
 mod arena_slot_tests {

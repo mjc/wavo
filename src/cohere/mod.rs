@@ -448,11 +448,31 @@ impl Cohere {
           }
           on.decoder.record_cross(p, dec, out, cross, t);
           for i in 0..last {
-            on.decoder.record_step(p, dec, (ids, i), i, t, Some(rope), false);
+            on.decoder.record_step(
+              p,
+              dec,
+              crate::transformer::StepArgs {
+                token: (ids, i),
+                pos: i,
+                frames: t,
+                rope: Some(rope),
+                logits: false,
+              },
+            );
           }
         }
         for i in 0..n {
-          on.decoder.record_step(p, dec, (ids, at + i), pos + i, t, Some(rope), true);
+          on.decoder.record_step(
+            p,
+            dec,
+            crate::transformer::StepArgs {
+              token: (ids, at + i),
+              pos: pos + i,
+              frames: t,
+              rope: Some(rope),
+              logits: true,
+            },
+          );
           p.argmax(&dec.logits, (ids, at + i + 1), vocab);
         }
       })?;

@@ -655,6 +655,17 @@ pub fn multipart_stream<'a, R: BufRead, T>(
   })
 }
 
+/// Limits and target field name for [`multipart_stream_with_limits`].
+#[derive(Clone, Copy)]
+pub struct MultipartLimits<'a> {
+  /// Maximum total request body size in bytes.
+  pub body: usize,
+  /// Form field name carrying the streamed file upload.
+  pub file_field: &'a str,
+  /// Per-field byte limits overriding [`MAX_FORM_FIELD`].
+  pub fields: &'a [(&'a str, usize)],
+}
+
 /// [`multipart_stream`], giving the file callback the small fields read before it too: it can
 /// decide on the file by fields sent ahead of it, while fields after it are read once it returns.
 pub fn multipart_stream_with<'a, R: BufRead, T>(
@@ -666,26 +677,24 @@ pub fn multipart_stream_with<'a, R: BufRead, T>(
   fields: &mut Vec<(String, Vec<u8>)>,
   file: impl FnMut(Option<&str>, &mut FileReader<'_, 'a, R>, &[(String, Vec<u8>)]) -> Res<T>,
 ) -> Res<Option<T>> {
-  multipart_stream_with_limits(r, w, head, limit, file_field, &[], fields, file)
+  let limits = MultipartLimits { body: limit, file_field, fields: &[] };
+  multipart_stream_with_limits(r, w, head, limits, fields, file)
 }
 
 /// Like [`multipart_stream_with`], allowing per-field byte limits overriding `MAX_FORM_FIELD`.
-#[allow(clippy::too_many_arguments)]
 pub fn multipart_stream_with_limits<'a, R: BufRead, T>(
   r: &'a mut R,
   w: &mut impl Write,
   head: &Head,
-  limit: usize,
-  file_field: &str,
-  field_limits: &[(&str, usize)],
+  limits: MultipartLimits<'_>,
   fields: &mut Vec<(String, Vec<u8>)>,
   mut file: impl FnMut(Option<&str>, &mut FileReader<'_, 'a, R>, &[(String, Vec<u8>)]) -> Res<T>,
 ) -> Res<Option<T>> {
-  let mut form = Form::new(r, w, head, limit)?;
+  let mut form = Form::new(r, w, head, limits.body)?;
   let mut found = None;
   while form.next_part()? {
     let (name, filename) = form.headers()?;
-    if name == file_field && found.is_none() {
+    if name == limits.file_field && found.is_none() {
       let value = {
         let mut reader = FileReader { form: &mut form };
         file(filename.as_deref(), &mut reader, fields)
@@ -695,10 +704,10 @@ pub fn multipart_stream_with_limits<'a, R: BufRead, T>(
       }
       found = Some(value?);
       form.skip_part()?;
-    } else if name == file_field {
+    } else if name == limits.file_field {
       form.skip_part()?;
     } else {
-      let max = field_limits.iter().find(|&&(k, _)| k == name).map_or(MAX_FORM_FIELD, |&(_, v)| v);
+      let max = limits.fields.iter().find(|&&(k, _)| k == name).map_or(MAX_FORM_FIELD, |&(_, v)| v);
       let mut value = Vec::new();
       form.field_limit(&mut value, max)?;
       fields.push((name, value));

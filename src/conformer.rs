@@ -9,7 +9,9 @@
 
 use crate::error::{Result, bail};
 use crate::gguf::Gguf;
-use crate::gpu::{Buffer, Channels, ConvNorm, Epilogue, Gpu, Linear, Pass, half, pos_rows};
+use crate::gpu::{
+  Buffer, Channels, ConvNorm, Epilogue, Gpu, Linear, Pass, RmsNormArgs, half, pos_rows,
+};
 
 #[derive(Clone, Copy)]
 pub enum Attention {
@@ -294,7 +296,7 @@ impl Block {
   fn record(&self, p: &mut Pass, c: &Config, b: &Buffers, x: &Buffer, y: &Buffer, t: usize) {
     let (d, hd) = (c.d, c.head_dim());
     let norm = |p: &mut Pass, n: &Channels| match c.rms {
-      Some(eps) => p.rms_norm(x, n, y, None, t, d, eps),
+      Some(eps) => p.rms_norm(x, n, y, None, RmsNormArgs { rows: t, cols: d, eps }),
       None => p.layer_norm(x, n, y, t, d, None),
     };
     let ffn = |p: &mut Pass, [up, down]: &[Linear; 2]| match c.gated {

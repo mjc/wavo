@@ -13,7 +13,7 @@
 use crate::conformer;
 use crate::error::{Result, bail};
 use crate::gguf::Gguf;
-use crate::gpu::{Buffer, Channels, Epilogue, Gpu, Linear, Pass, attend_len};
+use crate::gpu::{Buffer, Channels, Epilogue, Gpu, Linear, Pass, RmsNormArgs, attend_len};
 
 /// What normalizes a block's input.
 #[derive(Clone, Copy, PartialEq)]
@@ -324,6 +324,16 @@ pub struct Steps {
   cross: Vec<Buffer>,
 }
 
+/// Per-step inputs for [`Decoder::record_step`].
+#[derive(Clone, Copy)]
+pub(crate) struct StepArgs<'a> {
+  pub token: (&'a Buffer, usize),
+  pub pos: usize,
+  pub frames: usize,
+  pub rope: Option<&'a Buffer>,
+  pub logits: bool,
+}
+
 impl Decoder {
   pub fn load(gpu: &Gpu, g: &Gguf, cfg: Config, vocab: usize, context: usize) -> Result<Self> {
     cfg.check()?;
@@ -423,20 +433,11 @@ impl Decoder {
     }
   }
 
-  /// Records the decoder on a token at position `pos`, attending to `frames` encoder frames; with
-  /// `logits`, they end up in `b.logits`. The token is `ids[i]` (u32 bits) when the step runs.
-  /// With rotary dims, `rope` is the table of `Pass::rope` from position 0.
-  #[allow(clippy::too_many_arguments)]
-  pub fn record_step(
-    &self,
-    p: &mut Pass,
-    b: &Steps,
-    token: (&Buffer, usize),
-    pos: usize,
-    frames: usize,
-    rope: Option<&Buffer>,
-    logits: bool,
-  ) {
+  /// Records the decoder on a token at position `args.pos`, attending to `args.frames` encoder
+  /// frames; with `args.logits`, they end up in `b.logits`. The token is `ids[i]` (u32 bits) when
+  /// the step runs. With rotary dims, `args.rope` is the table of `Pass::rope` from position 0.
+  pub fn record_step(&self, p: &mut Pass, b: &Steps, args: StepArgs<'_>) {
+    let StepArgs { token, pos, frames, rope, logits } = args;
     let c = &self.cfg;
     let (d, heads, hd, f, kv) = (c.d, c.heads, c.head_dim(), c.d_ff, c.kv_dim());
     let at = match c.position {
@@ -444,7 +445,7 @@ impl Decoder {
       Position::Rope { .. } => 0,
     };
     let norm = |p: &mut Pass, x: &Buffer, n: &Channels| match c.norm {
-      Norm::Rms { eps } => p.rms_norm(x, n, &b.y, None, 1, d, eps),
+      Norm::Rms { eps } => p.rms_norm(x, n, &b.y, None, RmsNormArgs { rows: 1, cols: d, eps }),
       Norm::Layer => p.layer_norm_row(x, n, &b.y, d),
     };
     let eps = c.eps();

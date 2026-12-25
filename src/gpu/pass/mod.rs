@@ -20,14 +20,25 @@ mod tiger;
 mod zap;
 
 pub(super) use cohere::Cohere;
+pub(crate) use cohere::{QkNormArgs, QkvNormPackArgs};
 pub(super) use gemma3::Gemma3;
+pub(crate) use gemma3::{G3AttendArgs, G3KvPackArgs, G3RmsAddArgs};
 pub(super) use gemma4::Gemma4;
-pub(crate) use qwen3_batch::KvCacheRef;
+pub(crate) use gemma4::{G4AttendArgs, G4HeadNormArgs, G4RmsAddArgs};
 pub(super) use qwen3_batch::Qwen3Batch;
+pub(crate) use qwen3_batch::{KvCacheRef, Q3bAttendArgs, Q3bPackQ8Args, Q3bQkvArgs};
 pub(super) use qwen35::Qwen35;
+pub(crate) use qwen35::{
+  Q35ArgmaxArgs, Q35AttendArgs, Q35AttnPrepArgs, Q35AttnPrepAt, Q35BatchLanes, Q35ConvArgs,
+  Q35ConvAt, Q35GdnArgs, Q35GdnAt, Q35LaneMask, Q35LaneSlice,
+};
 pub(super) use tiger::Tiger;
-pub(crate) use tiger::tiger_linear_view;
+pub(crate) use tiger::{
+  TigerAvgPoolArgs, TigerConvDims, TigerDwConvArgs, TigerGlobLnArgs, TigerImsArgs, TigerLnResDims,
+  TigerPackDims, TigerQkvPostArgs, TigerScatterCtxArgs, TigerTransposeDims, tiger_linear_view,
+};
 pub(super) use zap::Zap;
+pub(crate) use zap::{Im2col2dArgs, MixNormArgs, RmsNormArgs, ZapConvArgs};
 
 /// Head normalization and rotary ordering mode shared by head-norm / QKV-pack kernels.
 #[derive(Clone, Copy)]
