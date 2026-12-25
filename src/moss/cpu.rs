@@ -231,7 +231,7 @@ impl OnCpu {
         rope_table_extend(&mut scratch.rope, cfg.text.rope_theta, hd, scratch.cache.cols());
       }
       let next = m.lm.step_argmax(&mut scratch.cache, &mut scratch.step, token, pos, &scratch.rope);
-      if decode_guard.push(&mut out, next) {
+      if decode_guard.push(&mut out, next).is_some() {
         return Ok(out);
       }
       token = next;
