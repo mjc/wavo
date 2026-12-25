@@ -197,36 +197,44 @@ fn span_3(k: usize, f: usize) -> (usize, usize, usize) {
 
 /// Computes `dst[fr][d] = sum_j st_agg[j][d] * outs[j][fr][d]` across frame bands, avoiding a
 /// separate zero-fill pass by initializing from `outs[0]`.
-fn aggregate_stages(outs: &[Vec<f32>], weights: &[f32], t: usize, cf: usize, dst: &mut [f32]) {
+fn aggregate_stages(
+  outs: &[Vec<f32>],
+  weights: &[f32],
+  t: usize,
+  cf: usize,
+  dst: &mut [f32],
+  parallel: bool,
+) {
   let band = (t / (cpu::threads() * 2)).clamp(4, 64);
-  cpu::par_each(
-    dst.chunks_mut(band * cf).enumerate(),
-    || (),
-    |_, (bi, dst_band)| {
-      let fr0 = bi * band;
-      let rows = dst_band.len() / cf;
-      let w0 = &weights[..cf];
-      let s0 = &outs[0][fr0 * cf..][..rows * cf];
+  let run = |(bi, dst_band): (usize, &mut [f32])| {
+    let fr0 = bi * band;
+    let rows = dst_band.len() / cf;
+    let w0 = &weights[..cf];
+    let s0 = &outs[0][fr0 * cf..][..rows * cf];
+    for r in 0..rows {
+      let drow = &mut dst_band[r * cf..(r + 1) * cf];
+      let srow = &s0[r * cf..(r + 1) * cf];
+      for ((d, &s), &w) in drow.iter_mut().zip(srow).zip(w0) {
+        *d = s * w;
+      }
+    }
+    for (j, prev) in outs.iter().enumerate().skip(1) {
+      let w = &weights[j * cf..(j + 1) * cf];
+      let sj = &prev[fr0 * cf..][..rows * cf];
       for r in 0..rows {
         let drow = &mut dst_band[r * cf..(r + 1) * cf];
-        let srow = &s0[r * cf..(r + 1) * cf];
-        for ((d, &s), &w) in drow.iter_mut().zip(srow).zip(w0) {
-          *d = s * w;
+        let srow = &sj[r * cf..(r + 1) * cf];
+        for ((d, &s), &wv) in drow.iter_mut().zip(srow).zip(w) {
+          *d += s * wv;
         }
       }
-      for (j, prev) in outs.iter().enumerate().skip(1) {
-        let w = &weights[j * cf..(j + 1) * cf];
-        let sj = &prev[fr0 * cf..][..rows * cf];
-        for r in 0..rows {
-          let drow = &mut dst_band[r * cf..(r + 1) * cf];
-          let srow = &sj[r * cf..(r + 1) * cf];
-          for ((d, &s), &wv) in drow.iter_mut().zip(srow).zip(w) {
-            *d += s * wv;
-          }
-        }
-      }
-    },
-  );
+    }
+  };
+  if parallel {
+    cpu::par_each(dst.chunks_mut(band * cf).enumerate(), || (), |_, item| run(item));
+  } else {
+    dst.chunks_mut(band * cf).enumerate().for_each(run);
+  }
 }
 
 #[derive(Default)]
@@ -239,6 +247,42 @@ struct TcScratch {
   v: Vec<f32>,
   ctx: Vec<f32>,
   exp: Vec<f32>,
+  scores: Vec<f32>,
+}
+
+#[derive(Default)]
+struct AstpScratch {
+  sum_x: Vec<f64>,
+  var_sum: Vec<f64>,
+  ctx_mean: Vec<f32>,
+  ctx_std: Vec<f32>,
+  logits: Vec<f32>,
+  x_chunk: Vec<f32>,
+  h_chunk: Vec<f32>,
+  mx: Vec<f32>,
+  exp_sum: Vec<f64>,
+  w_mean: Vec<f64>,
+  w_sq: Vec<f64>,
+  stats: Vec<f32>,
+}
+
+#[derive(Default)]
+struct EmbedScratch {
+  pe: Vec<f32>,
+  frame: Vec<f32>,
+  pow: Vec<f32>,
+  spec: Vec<f32>,
+  outs: Vec<Vec<f32>>,
+  agg: Vec<f32>,
+  h: Vec<f32>,
+  mid: Vec<f32>,
+  y1d: Vec<f32>,
+  head_out: Vec<f32>,
+  pooled_seq: Vec<f32>,
+  patch: Vec<f32>,
+  tmp: Vec<f32>,
+  tc: TcScratch,
+  astp: AstpScratch,
 }
 
 fn fold_raw_affine(w: &mut [f32], b: &mut [f32], in_dim: usize, scale: &[f32], shift: &[f32]) {
@@ -504,56 +548,127 @@ impl SpeakerEmbedder {
   ///
   /// Returns [`Error::Model`](crate::Error::Model) if `pcm` is empty.
   pub fn embed(&self, pcm: &[f32]) -> Result<Vec<f32>> {
+    let mut sc = EmbedScratch::default();
+    self.embed_inner(pcm, &mut sc, true)
+  }
+
+  /// Single-threaded embedding path that reuses `sc` across calls so speaker-level parallelism in
+  /// [`relink_speakers`] can keep one worker per speaker without nested thread pools or repeated
+  /// allocations.
+  fn embed_with_scratch(&self, pcm: &[f32], sc: &mut EmbedScratch) -> Result<Vec<f32>> {
+    self.embed_inner(pcm, sc, false)
+  }
+
+  fn embed_inner(&self, pcm: &[f32], sc: &mut EmbedScratch, parallel: bool) -> Result<Vec<f32>> {
     if pcm.is_empty() {
       bail!("cannot embed empty audio");
     }
-    let (spec, t) = self.frontend(pcm);
-    let mut x = conv2d_same_1_to_c(&spec, t, self.base_f, &self.stem.w, &self.stem.b, self.base_c);
-    layernorm_last(&mut x, self.base_c, &self.stem.ln);
+    let t = self.frontend(pcm, sc);
+    let n_outs = self.stages.len() + 1;
+    sc.outs.resize_with(n_outs, Vec::new);
+    let stem_len = t * self.base_f * self.base_c;
+    sc.outs[0].resize(stem_len, 0.0);
+    conv2d_same_1_to_c(
+      &sc.spec[..t * N_MELS],
+      t,
+      self.base_f,
+      &self.stem.w,
+      &self.stem.b,
+      self.base_c,
+      &mut sc.outs[0][..stem_len],
+      parallel,
+    );
+    layernorm_last(&mut sc.outs[0][..stem_len], self.base_c, &self.stem.ln);
     // Backbone `to1d` / `to2d` permute to `[F][C]`, matching our `[T][F][C]` layout with no copy.
-    let mut outs: Vec<Vec<f32>> = Vec::with_capacity(7);
-    outs.push(x);
-    let mut agg = vec![0.0f32; t * self.cf];
-    let mut mid = Vec::new();
-    let mut tc_scratch = TcScratch::default();
+    let tcf = t * self.cf;
+    sc.agg.resize(tcf, 0.0);
 
-    for st in &self.stages {
-      aggregate_stages(&outs, &st.agg, t, self.cf, &mut agg);
+    for (si, st) in self.stages.iter().enumerate() {
+      aggregate_stages(&sc.outs[..=si], &st.agg, t, self.cf, &mut sc.agg[..tcf], parallel);
       let t_out = t / st.kt;
-      let mut h = conv2d_down(
-        &agg, t, st.in_f, st.in_c, st.out_f, t_out, st.hc, st.kf, st.kt, &st.down_w, &st.down_b,
+      let h_len = t_out * st.out_f * st.hc;
+      sc.h.resize(h_len, 0.0);
+      conv2d_down(
+        &sc.agg[..tcf],
+        t,
+        st.in_f,
+        st.in_c,
+        st.out_f,
+        t_out,
+        st.hc,
+        st.kf,
+        st.kt,
+        &st.down_w,
+        &st.down_b,
+        &mut sc.h[..h_len],
+        &mut sc.patch,
+        parallel,
       );
-      let h_len = h.len();
-      mid.resize(h_len, 0.0);
+      sc.mid.resize(h_len, 0.0);
       for blk in &st.blocks {
-        run_resblock(&mut h, &mut mid[..h_len], t_out, st.out_f, blk);
+        run_resblock(
+          &mut sc.h[..h_len],
+          &mut sc.mid[..h_len],
+          t_out,
+          st.out_f,
+          blk,
+          &mut sc.patch,
+          &mut sc.tmp,
+          parallel,
+        );
       }
-      let mut y1d = match &st.proj {
-        Some(lin) => linear_seq(&h, lin),
-        None => h,
-      };
-      run_tc(&mut y1d, t_out, &st.tc, &mut tc_scratch);
-      // Nearest-neighbor upsample along time back to `t`.
-      let up = if st.kt == 1 {
-        y1d
-      } else {
-        let mut u = vec![0.0f32; t * self.cf];
-        for fr in 0..t {
-          let src = &y1d[(fr / st.kt) * self.cf..][..self.cf];
-          u[fr * self.cf..(fr + 1) * self.cf].copy_from_slice(src);
+      let y1d_len = match &st.proj {
+        Some(lin) => {
+          let len = t_out * st.out_f * lin.out_dim;
+          sc.y1d.resize(len, 0.0);
+          linear_seq_into(&sc.h[..h_len], lin, &mut sc.y1d[..len], parallel);
+          len
         }
-        u
+        None => {
+          std::mem::swap(&mut sc.y1d, &mut sc.h);
+          h_len
+        }
       };
-      outs.push(up);
+      run_tc(&mut sc.y1d[..y1d_len], t_out, &st.tc, &mut sc.tc, parallel);
+      // Nearest-neighbor upsample along time back to `t`.
+      if st.kt == 1 {
+        std::mem::swap(&mut sc.outs[si + 1], &mut sc.y1d);
+      } else {
+        let dst = &mut sc.outs[si + 1];
+        dst.resize(tcf, 0.0);
+        for fr in 0..t {
+          let src = &sc.y1d[(fr / st.kt) * self.cf..][..self.cf];
+          dst[fr * self.cf..(fr + 1) * self.cf].copy_from_slice(src);
+        }
+      }
     }
 
     // Final stage aggregation -> 2D head -> reshape `[C][F]` for ASTP pooling -> embedding.
-    aggregate_stages(&outs, &self.fin_agg, t, self.cf, &mut agg);
-    let head_out = linear_seq(&agg, &self.head); // [t][final_f][HEAD_OUT]
-    let pooled_seq = to1d(&head_out, t, self.final_f, HEAD_OUT); // [t][HEAD_OUT * final_f]
-    let mut stats = astp_pool(&pooled_seq, t, self.pool_dim, &self.pool_l1, &self.pool_l2);
-    affine_last(&mut stats, self.pool_dim * 2, &self.emb_bn_scale, &self.emb_bn_shift);
-    let mut emb = linear_one(&stats, &self.emb);
+    aggregate_stages(&sc.outs[..n_outs], &self.fin_agg, t, self.cf, &mut sc.agg[..tcf], parallel);
+    let head_len = t * self.final_f * HEAD_OUT;
+    sc.head_out.resize(head_len, 0.0);
+    linear_seq_into(&sc.agg[..tcf], &self.head, &mut sc.head_out[..head_len], parallel);
+    let pooled_len = t * self.pool_dim;
+    sc.pooled_seq.resize(pooled_len, 0.0);
+    to1d_into(
+      &sc.head_out[..head_len],
+      t,
+      self.final_f,
+      HEAD_OUT,
+      &mut sc.pooled_seq[..pooled_len],
+    );
+    let stats_len = self.pool_dim * 2;
+    astp_pool(
+      &sc.pooled_seq[..pooled_len],
+      t,
+      self.pool_dim,
+      &self.pool_l1,
+      &self.pool_l2,
+      &mut sc.astp,
+      parallel,
+    );
+    affine_last(&mut sc.astp.stats[..stats_len], stats_len, &self.emb_bn_scale, &self.emb_bn_shift);
+    let mut emb = linear_one(&sc.astp.stats[..stats_len], &self.emb);
     l2_normalize(&mut emb);
     Ok(emb)
   }
@@ -602,25 +717,30 @@ impl SpeakerEmbedder {
     relink_speakers(self, pcm, utterances, events, DEFAULT_CLUSTER_COS, true)
   }
 
-  /// Computes `[t][72]` mean-normalized log-mel spectrogram using the GGUF's bundled `mel.dft`
-  /// and `mel.bank`, truncated to a multiple of [`TIME_STRIDE`].
-  fn frontend(&self, pcm: &[f32]) -> (Vec<f32>, usize) {
+  /// Computes `[t][72]` mean-normalized log-mel spectrogram into `sc.spec` using the GGUF's bundled
+  /// `mel.dft` and `mel.bank`, truncated to a multiple of [`TIME_STRIDE`].
+  fn frontend(&self, pcm: &[f32], sc: &mut EmbedScratch) -> usize {
     let n = pcm.len();
     // Reflect-pad 1 sample on the left for pre-emphasis: y[0] = x[0] - preemph * x[1].
-    let mut pe = Vec::with_capacity(n);
+    sc.pe.clear();
+    sc.pe.reserve(n);
     let first_prev = if n > 1 { pcm[1] } else { pcm[0] };
-    pe.push(pcm[0] - self.preemph * first_prev);
+    sc.pe.push(pcm[0] - self.preemph * first_prev);
     for i in 1..n {
-      pe.push(pcm[i] - self.preemph * pcm[i - 1]);
+      sc.pe.push(pcm[i] - self.preemph * pcm[i - 1]);
     }
 
     let t_raw = (n + HOP_LEN).saturating_sub(WIN_LEN) / HOP_LEN + 1;
     let t = (t_raw / TIME_STRIDE).max(1) * TIME_STRIDE;
     let pad = HOP_LEN / 2;
 
-    let mut spec = vec![0.0f32; t * N_MELS];
-    let mut frame = vec![0.0f32; WIN_LEN];
-    let mut pow = vec![0.0f32; N_FREQ];
+    sc.spec.resize(t * N_MELS, 0.0);
+    sc.frame.resize(WIN_LEN, 0.0);
+    sc.pow.resize(N_FREQ, 0.0);
+    let pe = &sc.pe[..n];
+    let frame = &mut sc.frame[..WIN_LEN];
+    let pow = &mut sc.pow[..N_FREQ];
+    let spec = &mut sc.spec[..t * N_MELS];
     for fr in 0..t {
       let start = (fr * HOP_LEN) as isize - pad as isize;
       for (i, dst) in frame.iter_mut().enumerate() {
@@ -628,15 +748,14 @@ impl SpeakerEmbedder {
         *dst = if idx >= 0 && (idx as usize) < n { pe[idx as usize] } else { 0.0 };
       }
       for k in 0..N_FREQ {
-        let re = cpu::dot(&self.mel_dft[k * WIN_LEN..(k + 1) * WIN_LEN], &frame);
-        let im =
-          cpu::dot(&self.mel_dft[(N_FREQ + k) * WIN_LEN..(N_FREQ + k + 1) * WIN_LEN], &frame);
+        let re = cpu::dot(&self.mel_dft[k * WIN_LEN..(k + 1) * WIN_LEN], frame);
+        let im = cpu::dot(&self.mel_dft[(N_FREQ + k) * WIN_LEN..(N_FREQ + k + 1) * WIN_LEN], frame);
         pow[k] = (re * re + im * im).clamp(LOG_EPS, 1.0 / LOG_EPS);
       }
       let row = &mut spec[fr * N_MELS..(fr + 1) * N_MELS];
       for m in 0..N_MELS {
-        let e = cpu::dot(&self.mel_bank[m * N_FREQ..(m + 1) * N_FREQ], &pow)
-          .clamp(LOG_EPS, 1.0 / LOG_EPS);
+        let e =
+          cpu::dot(&self.mel_bank[m * N_FREQ..(m + 1) * N_FREQ], pow).clamp(LOG_EPS, 1.0 / LOG_EPS);
         row[m] = (e + LOG_EPS).ln();
       }
     }
@@ -653,14 +772,13 @@ impl SpeakerEmbedder {
         spec[fr * N_MELS + m] -= mean;
       }
     }
-    (spec, t)
+    t
   }
 }
 
 /// `[T][F][C]` -> `[T][C * F]` (PyTorch `to1d`: channel outer, frequency inner).
-fn to1d(x: &[f32], t: usize, f: usize, c: usize) -> Vec<f32> {
+fn to1d_into(x: &[f32], t: usize, f: usize, c: usize, out: &mut [f32]) {
   let cf = c * f;
-  let mut out = vec![0.0f32; t * cf];
   for fr in 0..t {
     let src = &x[fr * cf..(fr + 1) * cf];
     let dst = &mut out[fr * cf..(fr + 1) * cf];
@@ -671,6 +789,12 @@ fn to1d(x: &[f32], t: usize, f: usize, c: usize) -> Vec<f32> {
       }
     }
   }
+}
+
+#[cfg(test)]
+fn to1d(x: &[f32], t: usize, f: usize, c: usize) -> Vec<f32> {
+  let mut out = vec![0.0f32; t * c * f];
+  to1d_into(x, t, f, c, &mut out);
   out
 }
 
@@ -734,37 +858,33 @@ fn linear_chunk(n: usize) -> usize {
   (n / (cpu::threads() * 2)).next_multiple_of(mr).clamp(mr * 2, mr * 16)
 }
 
-fn linear_seq_into(x: &[f32], lin: &Linear, out: &mut [f32]) {
+fn linear_seq_into(x: &[f32], lin: &Linear, out: &mut [f32], parallel: bool) {
   let n = x.len() / lin.in_dim;
   let chunk = linear_chunk(n);
-  cpu::par_each(
-    x.chunks(chunk * lin.in_dim).zip(out.chunks_mut(chunk * lin.out_dim)),
-    || (),
-    |_, (xc, oc)| {
-      let rows = xc.len() / lin.in_dim;
-      cpu::gemm::product_bias(
-        xc,
-        lin.in_dim,
-        rows,
-        &lin.w,
-        lin.out_dim,
-        lin.in_dim,
-        &lin.b,
-        oc,
-        lin.out_dim,
-        Epilogue::Bias,
-      );
-    },
-  );
+  let run = |(xc, oc): (&[f32], &mut [f32])| {
+    let rows = xc.len() / lin.in_dim;
+    cpu::gemm::product_bias(
+      xc,
+      lin.in_dim,
+      rows,
+      &lin.w,
+      lin.out_dim,
+      lin.in_dim,
+      &lin.b,
+      oc,
+      lin.out_dim,
+      Epilogue::Bias,
+    );
+  };
+  let items = x.chunks(chunk * lin.in_dim).zip(out.chunks_mut(chunk * lin.out_dim));
+  if parallel {
+    cpu::par_each(items, || (), |_, item| run(item));
+  } else {
+    items.for_each(run);
+  }
 }
 
-fn linear_seq(x: &[f32], lin: &Linear) -> Vec<f32> {
-  let n = x.len() / lin.in_dim;
-  let mut out = vec![0.0f32; n * lin.out_dim];
-  linear_seq_into(x, lin, &mut out);
-  out
-}
-
+#[allow(clippy::too_many_arguments)]
 fn conv2d_same_1_to_c(
   spec: &[f32],
   t: usize,
@@ -772,44 +892,45 @@ fn conv2d_same_1_to_c(
   w: &[f32],
   b: &[f32],
   out_c: usize,
-) -> Vec<f32> {
+  out: &mut [f32],
+  parallel: bool,
+) {
   let fc = f * out_c;
-  let mut out = vec![0.0f32; t * fc];
   let band = (t / (cpu::threads() * 2)).clamp(4, 32);
-  cpu::par_each(
-    out.chunks_mut(band * fc).enumerate(),
-    || (),
-    |_, (bi, dst_band)| {
-      let fr0 = bi * band;
-      let rows = dst_band.len() / fc;
-      for r in 0..rows {
-        let fr = fr0 + r;
-        let dst_row = &mut dst_band[r * fc..(r + 1) * fc];
-        for dst in dst_row.chunks_exact_mut(out_c) {
-          dst.copy_from_slice(b);
+  let run = |(bi, dst_band): (usize, &mut [f32])| {
+    let fr0 = bi * band;
+    let rows = dst_band.len() / fc;
+    for r in 0..rows {
+      let fr = fr0 + r;
+      let dst_row = &mut dst_band[r * fc..(r + 1) * fc];
+      for dst in dst_row.chunks_exact_mut(out_c) {
+        dst.copy_from_slice(b);
+      }
+      for kt in 0..3usize {
+        let st = fr as isize + kt as isize - 1;
+        if st < 0 || st >= t as isize {
+          continue;
         }
-        for kt in 0..3usize {
-          let st = fr as isize + kt as isize - 1;
-          if st < 0 || st >= t as isize {
-            continue;
-          }
-          let spec_row = &spec[st as usize * f..][..f];
-          for kf in 0..3usize {
-            let (f_start, s_start, len) = span_3(kf, f);
-            let wk = &w[(kf * 3 + kt) * out_c..][..out_c];
-            for i in 0..len {
-              let v = spec_row[s_start + i];
-              let dst = &mut dst_row[(f_start + i) * out_c..][..out_c];
-              for (d, &wv) in dst.iter_mut().zip(wk) {
-                *d += v * wv;
-              }
+        let spec_row = &spec[st as usize * f..][..f];
+        for kf in 0..3usize {
+          let (f_start, s_start, len) = span_3(kf, f);
+          let wk = &w[(kf * 3 + kt) * out_c..][..out_c];
+          for i in 0..len {
+            let v = spec_row[s_start + i];
+            let dst = &mut dst_row[(f_start + i) * out_c..][..out_c];
+            for (d, &wv) in dst.iter_mut().zip(wk) {
+              *d += v * wv;
             }
           }
         }
       }
-    },
-  );
-  out
+    }
+  };
+  if parallel {
+    cpu::par_each(out.chunks_mut(band * fc).enumerate(), || (), |_, item| run(item));
+  } else {
+    out.chunks_mut(band * fc).enumerate().for_each(run);
+  }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -825,12 +946,14 @@ fn conv2d_down(
   kt: usize,
   w_packed: &[f32],
   b: &[f32],
-) -> Vec<f32> {
+  out: &mut [f32],
+  patch: &mut Vec<f32>,
+  parallel: bool,
+) {
   let n_out = t_out * f_out;
   let k_total = kf * kt * in_c;
-  let mut out = vec![0.0f32; n_out * out_c];
   let chunk = linear_chunk(n_out);
-  cpu::par_each(out.chunks_mut(chunk * out_c).enumerate(), Vec::<f32>::new, |patch, (ci, dst)| {
+  let run = |patch: &mut Vec<f32>, (ci, dst): (usize, &mut [f32])| {
     let idx0 = ci * chunk;
     let count = dst.len() / out_c;
     patch.resize(count * k_total, 0.0);
@@ -861,8 +984,14 @@ fn conv2d_down(
       out_c,
       Epilogue::Bias,
     );
-  });
-  out
+  };
+  if parallel {
+    cpu::par_each(out.chunks_mut(chunk * out_c).enumerate(), Vec::<f32>::new, run);
+  } else {
+    for item in out.chunks_mut(chunk * out_c).enumerate() {
+      run(patch, item);
+    }
+  }
 }
 
 /// Computes 3x3 depthwise convolution for frames starting at `fr0` into `out` (`[rows][f][c]`).
@@ -895,12 +1024,23 @@ fn dwconv3x3_rows(x: &[f32], t: usize, f: usize, c: usize, w: &[f32], fr0: usize
 }
 
 /// Fuses each depthwise 3x3 conv with its following pointwise 1x1 conv over frame bands so
-/// intermediate activations stay L1/L2-resident and each ResBlock uses two parallel barriers.
-fn run_resblock(h: &mut [f32], mid: &mut [f32], t: usize, f: usize, blk: &ResBlock) {
+/// intermediate activations stay L1/L2-resident and each ResBlock uses two parallel barriers when
+/// `parallel` is true, or runs inline reusing `patch` and `tmp` when false.
+#[allow(clippy::too_many_arguments)]
+fn run_resblock(
+  h: &mut [f32],
+  mid: &mut [f32],
+  t: usize,
+  f: usize,
+  blk: &ResBlock,
+  patch: &mut Vec<f32>,
+  tmp: &mut Vec<f32>,
+  parallel: bool,
+) {
   let c = blk.hc;
   let fc = f * c;
   let band = (t / (cpu::threads() * 2)).clamp(2, 8);
-  cpu::par_each(mid.chunks_mut(band * fc).enumerate(), Vec::<f32>::new, |patch, (bi, oc)| {
+  let run1 = |patch: &mut Vec<f32>, (bi, oc): (usize, &mut [f32])| {
     let fr0 = bi * band;
     let t_rows = oc.len() / fc;
     let n_rows = t_rows * f;
@@ -912,34 +1052,37 @@ fn run_resblock(h: &mut [f32], mid: &mut [f32], t: usize, f: usize, blk: &ResBlo
         *v = *v * sc + sh;
       }
     }
-  });
-  cpu::par_each(
-    h.chunks_mut(band * fc).enumerate(),
-    || (Vec::<f32>::new(), Vec::<f32>::new()),
-    |(patch, tmp), (bi, hc)| {
-      let fr0 = bi * band;
-      let t_rows = hc.len() / fc;
-      let n_rows = t_rows * f;
-      patch.resize(hc.len(), 0.0);
-      tmp.resize(hc.len(), 0.0);
-      dwconv3x3_rows(mid, t, f, c, &blk.dw2, fr0, patch);
-      cpu::gemm::product_bias(
-        patch,
-        c,
-        n_rows,
-        &blk.pw2.w,
-        c,
-        c,
-        &blk.pw2.b,
-        tmp,
-        c,
-        Epilogue::Bias,
-      );
-      for (dst, &v) in hc.iter_mut().zip(tmp.iter()) {
-        *dst = (*dst + v).max(0.0);
-      }
-    },
-  );
+  };
+  if parallel {
+    cpu::par_each(mid.chunks_mut(band * fc).enumerate(), Vec::<f32>::new, run1);
+  } else {
+    for item in mid.chunks_mut(band * fc).enumerate() {
+      run1(patch, item);
+    }
+  }
+  let run2 = |patch: &mut Vec<f32>, tmp: &mut Vec<f32>, (bi, hc): (usize, &mut [f32])| {
+    let fr0 = bi * band;
+    let t_rows = hc.len() / fc;
+    let n_rows = t_rows * f;
+    patch.resize(hc.len(), 0.0);
+    tmp.resize(hc.len(), 0.0);
+    dwconv3x3_rows(mid, t, f, c, &blk.dw2, fr0, patch);
+    cpu::gemm::product_bias(patch, c, n_rows, &blk.pw2.w, c, c, &blk.pw2.b, tmp, c, Epilogue::Bias);
+    for (dst, &v) in hc.iter_mut().zip(tmp.iter()) {
+      *dst = (*dst + v).max(0.0);
+    }
+  };
+  if parallel {
+    cpu::par_each(
+      h.chunks_mut(band * fc).enumerate(),
+      || (Vec::<f32>::new(), Vec::<f32>::new()),
+      |(p, tbuf), item| run2(p, tbuf, item),
+    );
+  } else {
+    for item in h.chunks_mut(band * fc).enumerate() {
+      run2(patch, tmp, item);
+    }
+  }
 }
 
 fn gelu_exact(x: f32) -> f32 {
@@ -960,7 +1103,7 @@ fn gelu_new(x: f32) -> f32 {
   0.5 * x * (1.0 + (c * (x + 0.044_715 * x * x * x)).tanh())
 }
 
-fn run_tc(x: &mut [f32], t: usize, tc: &TimeContext, sc: &mut TcScratch) {
+fn run_tc(x: &mut [f32], t: usize, tc: &TimeContext, sc: &mut TcScratch, parallel: bool) {
   let dim = tc.red.out_dim;
   let td = t * dim;
   sc.h.resize(td, 0.0);
@@ -971,7 +1114,7 @@ fn run_tc(x: &mut [f32], t: usize, tc: &TimeContext, sc: &mut TcScratch) {
   sc.v.resize(td, 0.0);
   sc.ctx.resize(td, 0.0);
   sc.exp.resize(x.len(), 0.0);
-  let (h, dw, pw, q, k, v, ctx, exp) = (
+  let (h, dw, pw, q, k, v, ctx, exp, scores_sc) = (
     &mut sc.h[..td],
     &mut sc.dw[..td],
     &mut sc.pw[..td],
@@ -980,43 +1123,45 @@ fn run_tc(x: &mut [f32], t: usize, tc: &TimeContext, sc: &mut TcScratch) {
     &mut sc.v[..td],
     &mut sc.ctx[..td],
     &mut sc.exp[..x.len()],
+    &mut sc.scores,
   );
 
-  linear_seq_into(x, &tc.red, h);
+  linear_seq_into(x, &tc.red, h, parallel);
   layernorm_last(h, dim, &tc.ln);
 
   let tc_band = (t / (cpu::threads() * 2)).clamp(4, 64);
   for cx in &tc.cx {
     let half = cx.k / 2;
     let h_ref: &[f32] = h;
-    cpu::par_each(
-      dw.chunks_mut(tc_band * dim).enumerate(),
-      || (),
-      |_, (bi, dw_band)| {
-        let fr0 = bi * tc_band;
-        let rows = dw_band.len() / dim;
-        for r in 0..rows {
-          let fr = fr0 + r;
-          let dst = &mut dw_band[r * dim..(r + 1) * dim];
-          dst.copy_from_slice(&cx.dwb);
-          for ki in 0..cx.k {
-            let st = fr as isize + ki as isize - half as isize;
-            if st < 0 || st >= t as isize {
-              continue;
-            }
-            let src = &h_ref[st as usize * dim..][..dim];
-            let wk = &cx.dw[ki * dim..][..dim];
-            for ((d, &sv), &wv) in dst.iter_mut().zip(src).zip(wk) {
-              *d += sv * wv;
-            }
+    let run_cx = |(bi, dw_band): (usize, &mut [f32])| {
+      let fr0 = bi * tc_band;
+      let rows = dw_band.len() / dim;
+      for r in 0..rows {
+        let fr = fr0 + r;
+        let dst = &mut dw_band[r * dim..(r + 1) * dim];
+        dst.copy_from_slice(&cx.dwb);
+        for ki in 0..cx.k {
+          let st = fr as isize + ki as isize - half as isize;
+          if st < 0 || st >= t as isize {
+            continue;
           }
-          for d in dst {
-            *d = gelu_exact(*d);
+          let src = &h_ref[st as usize * dim..][..dim];
+          let wk = &cx.dw[ki * dim..][..dim];
+          for ((d, &sv), &wv) in dst.iter_mut().zip(src).zip(wk) {
+            *d += sv * wv;
           }
         }
-      },
-    );
-    linear_seq_into(dw, &cx.pw, pw);
+        for d in dst {
+          *d = gelu_exact(*d);
+        }
+      }
+    };
+    if parallel {
+      cpu::par_each(dw.chunks_mut(tc_band * dim).enumerate(), || (), |_, item| run_cx(item));
+    } else {
+      dw.chunks_mut(tc_band * dim).enumerate().for_each(run_cx);
+    }
+    linear_seq_into(dw, &cx.pw, pw, parallel);
     for (hv, &pv) in h.iter_mut().zip(pw.iter()) {
       *hv += pv;
     }
@@ -1024,122 +1169,146 @@ fn run_tc(x: &mut [f32], t: usize, tc: &TimeContext, sc: &mut TcScratch) {
 
   // Post-LN TransformerEncoderLayer (4 heads, non-causal), parallelized across query frames.
   let att = &tc.att;
-  linear_seq_into(h, &att.q, q);
-  linear_seq_into(h, &att.k, k);
-  linear_seq_into(h, &att.v, v);
+  linear_seq_into(h, &att.q, q, parallel);
+  linear_seq_into(h, &att.k, k, parallel);
+  linear_seq_into(h, &att.v, v, parallel);
   let hd = dim / N_HEAD;
   let scale = (hd as f32).powf(-0.5);
   let (q_ref, k_ref, v_ref): (&[f32], &[f32], &[f32]) = (q, k, v);
-  cpu::par_each(
-    ctx.chunks_mut(tc_band * dim).enumerate(),
-    Vec::<f32>::new,
-    |scores, (bi, ctx_band)| {
-      scores.resize(t, 0.0);
-      let qt0 = bi * tc_band;
-      let rows = ctx_band.len() / dim;
-      for r in 0..rows {
-        let qt = qt0 + r;
-        let ctx_row = &mut ctx_band[r * dim..(r + 1) * dim];
-        for hi in 0..N_HEAD {
-          let off = hi * hd;
-          let qh = &q_ref[qt * dim + off..][..hd];
-          let mut mx = f32::NEG_INFINITY;
-          for (kt, sslot) in scores.iter_mut().enumerate() {
-            let kh = &k_ref[kt * dim + off..][..hd];
-            let s = cpu::dot(qh, kh) * scale;
-            *sslot = s;
-            if s > mx {
-              mx = s;
-            }
+  let run_att = |scores: &mut Vec<f32>, (bi, ctx_band): (usize, &mut [f32])| {
+    scores.resize(t, 0.0);
+    let qt0 = bi * tc_band;
+    let rows = ctx_band.len() / dim;
+    for r in 0..rows {
+      let qt = qt0 + r;
+      let ctx_row = &mut ctx_band[r * dim..(r + 1) * dim];
+      for hi in 0..N_HEAD {
+        let off = hi * hd;
+        let qh = &q_ref[qt * dim + off..][..hd];
+        let mut mx = f32::NEG_INFINITY;
+        for (kt, sslot) in scores.iter_mut().enumerate() {
+          let kh = &k_ref[kt * dim + off..][..hd];
+          let s = cpu::dot(qh, kh) * scale;
+          *sslot = s;
+          if s > mx {
+            mx = s;
           }
-          let mut sum = 0.0f32;
-          for sslot in scores.iter_mut() {
-            *sslot = (*sslot - mx).exp();
-            sum += *sslot;
-          }
-          let inv = 1.0 / sum;
-          let dst = &mut ctx_row[off..][..hd];
-          dst.fill(0.0);
-          for (kt, &sval) in scores.iter().enumerate() {
-            let p = sval * inv;
-            let vh = &v_ref[kt * dim + off..][..hd];
-            for (d, &vv) in dst.iter_mut().zip(vh) {
-              *d += p * vv;
-            }
+        }
+        let mut sum = 0.0f32;
+        for sslot in scores.iter_mut() {
+          *sslot = (*sslot - mx).exp();
+          sum += *sslot;
+        }
+        let inv = 1.0 / sum;
+        let dst = &mut ctx_row[off..][..hd];
+        dst.fill(0.0);
+        for (kt, &sval) in scores.iter().enumerate() {
+          let p = sval * inv;
+          let vh = &v_ref[kt * dim + off..][..hd];
+          for (d, &vv) in dst.iter_mut().zip(vh) {
+            *d += p * vv;
           }
         }
       }
-    },
-  );
-  linear_seq_into(ctx, &att.o, pw);
+    }
+  };
+  if parallel {
+    cpu::par_each(ctx.chunks_mut(tc_band * dim).enumerate(), Vec::<f32>::new, run_att);
+  } else {
+    for item in ctx.chunks_mut(tc_band * dim).enumerate() {
+      run_att(scores_sc, item);
+    }
+  }
+  linear_seq_into(ctx, &att.o, pw, parallel);
   for (hv, &av) in h.iter_mut().zip(pw.iter()) {
     *hv += av;
   }
   layernorm_last(h, dim, &att.ln1);
 
-  linear_seq_into(h, &att.ff1, dw);
-  cpu::par_each(
-    dw.chunks_mut(tc_band * dim),
-    || (),
-    |_, chunk| {
-      for fv in chunk {
-        *fv = gelu_new(*fv);
-      }
-    },
-  );
-  linear_seq_into(dw, &att.ff2, pw);
+  linear_seq_into(h, &att.ff1, dw, parallel);
+  let run_gelu = |chunk: &mut [f32]| {
+    for fv in chunk {
+      *fv = gelu_new(*fv);
+    }
+  };
+  if parallel {
+    cpu::par_each(dw.chunks_mut(tc_band * dim), || (), |_, chunk| run_gelu(chunk));
+  } else {
+    dw.chunks_mut(tc_band * dim).for_each(run_gelu);
+  }
+  linear_seq_into(dw, &att.ff2, pw, parallel);
   for (hv, &fv) in h.iter_mut().zip(pw.iter()) {
     *hv += fv;
   }
   layernorm_last(h, dim, &att.ln2);
 
-  linear_seq_into(h, &tc.exp, exp);
+  linear_seq_into(h, &tc.exp, exp, parallel);
   for (xv, &ev) in x.iter_mut().zip(exp.iter()) {
     *xv += ev;
   }
 }
 
-fn astp_pool(x: &[f32], t: usize, dim: usize, l1: &Linear, l2: &Linear) -> Vec<f32> {
+fn astp_pool(
+  x: &[f32],
+  t: usize,
+  dim: usize,
+  l1: &Linear,
+  l2: &Linear,
+  sc: &mut AstpScratch,
+  parallel: bool,
+) {
   // Row-major mean/std passes avoid strided column reads over `[t][dim]`.
-  let mut sum_x = vec![0.0f64; dim];
+  sc.sum_x.resize(dim, 0.0);
+  sc.sum_x.fill(0.0);
   for row in x.chunks_exact(dim) {
-    for (s, &v) in sum_x.iter_mut().zip(row) {
+    for (s, &v) in sc.sum_x.iter_mut().zip(row) {
       *s += v as f64;
     }
   }
   let inv_t = 1.0 / t as f64;
-  let mean_f64: Vec<f64> = sum_x.into_iter().map(|s| s * inv_t).collect();
-  let ctx_mean: Vec<f32> = mean_f64.iter().map(|&m| m as f32).collect();
-  let mut ctx_std = vec![0.0f32; dim];
+  for s in &mut sc.sum_x {
+    *s *= inv_t;
+  }
+  sc.ctx_mean.resize(dim, 0.0);
+  for (dst, &m) in sc.ctx_mean.iter_mut().zip(&sc.sum_x) {
+    *dst = m as f32;
+  }
+  sc.ctx_std.resize(dim, 0.0);
   if t > 1 {
-    let mut var_sum = vec![0.0f64; dim];
+    sc.var_sum.resize(dim, 0.0);
+    sc.var_sum.fill(0.0);
     for row in x.chunks_exact(dim) {
-      for ((vs, &v), &m) in var_sum.iter_mut().zip(row).zip(&mean_f64) {
+      for ((vs, &v), &m) in sc.var_sum.iter_mut().zip(row).zip(&sc.sum_x) {
         let diff = v as f64 - m;
         *vs += diff * diff;
       }
     }
     let inv_tm1 = 1.0 / (t - 1) as f64;
-    for (dst, vs) in ctx_std.iter_mut().zip(var_sum) {
+    for (dst, &vs) in sc.ctx_std.iter_mut().zip(&sc.var_sum) {
       *dst = ((vs * inv_tm1) as f32 + POOL_EPS).sqrt();
     }
   } else {
-    ctx_std.fill(POOL_EPS.sqrt());
+    sc.ctx_std.fill(POOL_EPS.sqrt());
   }
 
   let chunk = linear_chunk(t);
   let in_dim = dim * 3;
-  let mut logits = vec![0.0f32; t * dim];
-  cpu::par_each(
-    x.chunks(chunk * dim).zip(logits.chunks_mut(chunk * dim)),
-    || (Vec::<f32>::new(), Vec::<f32>::new()),
-    |(x_chunk, h_chunk), (src, dst)| {
+  sc.logits.resize(t * dim, 0.0);
+  let (ctx_mean, ctx_std, logits, x_chunk_sc, h_chunk_sc) = (
+    &sc.ctx_mean[..dim],
+    &sc.ctx_std[..dim],
+    &mut sc.logits[..t * dim],
+    &mut sc.x_chunk,
+    &mut sc.h_chunk,
+  );
+  let run_logits =
+    |x_chunk: &mut Vec<f32>, h_chunk: &mut Vec<f32>, (src, dst): (&[f32], &mut [f32])| {
       let n = src.len() / dim;
       x_chunk.resize(n * in_dim, 0.0);
       for (fr, row) in x_chunk.chunks_exact_mut(in_dim).enumerate() {
         row[..dim].copy_from_slice(&src[fr * dim..(fr + 1) * dim]);
-        row[dim..2 * dim].copy_from_slice(&ctx_mean);
-        row[2 * dim..].copy_from_slice(&ctx_std);
+        row[dim..2 * dim].copy_from_slice(ctx_mean);
+        row[2 * dim..].copy_from_slice(ctx_std);
       }
       h_chunk.resize(n * l1.out_dim, 0.0);
       cpu::gemm::product_bias(
@@ -1169,45 +1338,61 @@ fn astp_pool(x: &[f32], t: usize, dim: usize, l1: &Linear, l2: &Linear) -> Vec<f
         l2.out_dim,
         Epilogue::Bias,
       );
-    },
-  );
+    };
+  let items = x.chunks(chunk * dim).zip(logits.chunks_mut(chunk * dim));
+  if parallel {
+    cpu::par_each(
+      items,
+      || (Vec::<f32>::new(), Vec::<f32>::new()),
+      |(xc, hc), item| run_logits(xc, hc, item),
+    );
+  } else {
+    for item in items {
+      run_logits(x_chunk_sc, h_chunk_sc, item);
+    }
+  }
 
   // Row-major softmax + weighted stats: compute `exp()` once per entry instead of twice.
-  let mut mx = vec![f32::NEG_INFINITY; dim];
+  sc.mx.resize(dim, f32::NEG_INFINITY);
+  sc.mx.fill(f32::NEG_INFINITY);
   for row in logits.chunks_exact(dim) {
-    for (m, &v) in mx.iter_mut().zip(row) {
+    for (m, &v) in sc.mx.iter_mut().zip(row) {
       if v > *m {
         *m = v;
       }
     }
   }
-  let mut exp_sum = vec![0.0f64; dim];
+  sc.exp_sum.resize(dim, 0.0);
+  sc.exp_sum.fill(0.0);
   for row in logits.chunks_exact_mut(dim) {
-    for ((e, &m), s) in row.iter_mut().zip(&mx).zip(exp_sum.iter_mut()) {
+    for ((e, &m), s) in row.iter_mut().zip(&sc.mx).zip(sc.exp_sum.iter_mut()) {
       let ev = (*e - m).exp();
       *e = ev;
       *s += ev as f64;
     }
   }
-  let mut w_mean = vec![0.0f64; dim];
-  let mut w_sq = vec![0.0f64; dim];
+  sc.w_mean.resize(dim, 0.0);
+  sc.w_mean.fill(0.0);
+  sc.w_sq.resize(dim, 0.0);
+  sc.w_sq.fill(0.0);
   for (lrow, xrow) in logits.chunks_exact(dim).zip(x.chunks_exact(dim)) {
-    for (((&e, &v), m), sq) in lrow.iter().zip(xrow).zip(w_mean.iter_mut()).zip(w_sq.iter_mut()) {
+    for (((&e, &v), m), sq) in
+      lrow.iter().zip(xrow).zip(sc.w_mean.iter_mut()).zip(sc.w_sq.iter_mut())
+    {
       let w = e as f64;
       let vf = v as f64;
       *m += w * vf;
       *sq += w * vf * vf;
     }
   }
-  let mut stats = vec![0.0f32; dim * 2];
+  sc.stats.resize(dim * 2, 0.0);
   for d in 0..dim {
-    let inv = 1.0 / exp_sum[d];
-    let mean = w_mean[d] * inv;
-    let var = (w_sq[d] * inv - mean * mean).max(POOL_EPS as f64);
-    stats[d] = mean as f32;
-    stats[dim + d] = var.sqrt() as f32;
+    let inv = 1.0 / sc.exp_sum[d];
+    let mean = sc.w_mean[d] * inv;
+    let var = (sc.w_sq[d] * inv - mean * mean).max(POOL_EPS as f64);
+    sc.stats[d] = mean as f32;
+    sc.stats[dim + d] = var.sqrt() as f32;
   }
-  stats
 }
 
 fn l2_normalize(v: &mut [f32]) {
@@ -1400,6 +1585,37 @@ fn collect_clean_spans(
   (spans, raw_present)
 }
 
+/// Embeds `(raw_idx, clip)` jobs: uses the multi-threaded single-clip path for 1 job, or
+/// runs 1 speaker per worker via `cpu::par_each` with per-worker [`EmbedScratch`] reuse for >= 2
+/// jobs, preserving exact `raw_idx` ordering in `embs`.
+fn embed_jobs(
+  embedder: &SpeakerEmbedder,
+  jobs: &[(usize, Vec<f32>)],
+  embs: &mut [Option<Vec<f32>>],
+) -> Result<()> {
+  match jobs {
+    [] => Ok(()),
+    [(idx, clip)] => {
+      embs[*idx] = Some(embedder.embed(clip)?);
+      Ok(())
+    }
+    _ => {
+      let mut slots: Vec<Option<Result<Vec<f32>>>> = (0..jobs.len()).map(|_| None).collect();
+      cpu::par_each(
+        jobs.iter().zip(slots.iter_mut()),
+        EmbedScratch::default,
+        |sc, ((_, clip), slot)| {
+          *slot = Some(embedder.embed_with_scratch(clip, sc));
+        },
+      );
+      for ((idx, _), slot) in jobs.iter().zip(slots) {
+        embs[*idx] = Some(slot.expect("missing speaker embedding result")?);
+      }
+      Ok(())
+    }
+  }
+}
+
 /// Extracts representative clean non-overlapping audio for each speaker ID in `utterances`,
 /// embeds each speaker with `embedder`, merges matching voices by average-linkage cosine
 /// clustering at `min_cos`, and compacts speaker IDs in order of first appearance. Returns
@@ -1436,13 +1652,13 @@ fn relink_speakers(
     return Ok(((before, before), Vec::new()));
   }
 
-  let mut embs: Vec<Option<Vec<f32>>> = Vec::with_capacity(n);
-  let mut clean_ms: Vec<u64> = Vec::with_capacity(n);
+  let mut embs: Vec<Option<Vec<f32>>> = vec![None; n];
+  let mut clean_ms: Vec<u64> = vec![0; n];
   let mut sampled_spans: Vec<Vec<(u32, u32)>> = Vec::with_capacity(n);
-  let mut clip = Vec::new();
-  for sp in &mut spans {
+  let mut jobs: Vec<(usize, Vec<f32>)> = Vec::new();
+  for (idx, sp) in spans.iter_mut().enumerate() {
     sp.sort_by_key(|&(a, b)| std::cmp::Reverse(b.saturating_sub(a)));
-    clip.clear();
+    let mut clip = Vec::new();
     let mut used = Vec::new();
     for &(a_ms, b_ms) in sp.iter().take(MAX_EMBED_SPANS) {
       let a = (a_ms as usize).saturating_mul(16).min(pcm.len());
@@ -1461,14 +1677,12 @@ fn relink_speakers(
       }
     }
     if clip.len() >= MIN_EMBED_SAMPLES {
-      clean_ms.push((clip.len() / 16) as u64);
-      embs.push(Some(embedder.embed(&clip)?));
-    } else {
-      clean_ms.push(0);
-      embs.push(None);
+      clean_ms[idx] = (clip.len() / 16) as u64;
+      jobs.push((idx, clip));
     }
     sampled_spans.push(used);
   }
+  embed_jobs(embedder, &jobs, &mut embs)?;
 
   let remap =
     if before <= 1 { (0..n as u32).collect() } else { cluster_embeddings(&embs, min_cos) };
@@ -1605,6 +1819,188 @@ mod tests {
     assert_eq!(profiles[1].merged_from, 1);
     assert_eq!(profiles[1].min_pair_cos, None);
     assert!(profiles[1].embedding.is_none());
+  }
+
+  fn det_vec(seed: &mut u64, len: usize, scale: f32) -> Vec<f32> {
+    (0..len)
+      .map(|_| {
+        *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let v = ((*seed >> 33) as f32) / (u32::MAX as f32 / 2.0) - 0.5;
+        v * scale
+      })
+      .collect()
+  }
+
+  fn det_linear(seed: &mut u64, in_dim: usize, out_dim: usize) -> Linear {
+    let raw = det_vec(seed, in_dim * out_dim, 0.05);
+    let w = cpu::gemm::panels(&raw, in_dim, out_dim, in_dim, in_dim, false);
+    let b = det_vec(seed, out_dim, 0.05);
+    Linear { in_dim, out_dim, w, b }
+  }
+
+  fn det_ln(seed: &mut u64, dim: usize) -> LayerNorm {
+    LayerNorm {
+      w: det_vec(seed, dim, 0.1).into_iter().map(|v| 1.0 + v).collect(),
+      b: det_vec(seed, dim, 0.02),
+    }
+  }
+
+  fn det_tc(seed: &mut u64, cf: usize, tc_h: usize) -> TimeContext {
+    TimeContext {
+      red: det_linear(seed, cf, tc_h),
+      ln: det_ln(seed, tc_h),
+      cx: std::array::from_fn(|i| {
+        let k = CX_KERNELS[i];
+        ConvNeXt1d {
+          k,
+          dw: det_vec(seed, k * tc_h, 0.05),
+          dwb: det_vec(seed, tc_h, 0.05),
+          pw: det_linear(seed, tc_h, tc_h),
+        }
+      }),
+      att: AttnBlock {
+        q: det_linear(seed, tc_h, tc_h),
+        k: det_linear(seed, tc_h, tc_h),
+        v: det_linear(seed, tc_h, tc_h),
+        o: det_linear(seed, tc_h, tc_h),
+        ln1: det_ln(seed, tc_h),
+        ff1: det_linear(seed, tc_h, tc_h),
+        ff2: det_linear(seed, tc_h, tc_h),
+        ln2: det_ln(seed, tc_h),
+      },
+      exp: det_linear(seed, tc_h, cf),
+    }
+  }
+
+  fn synthetic_embedder() -> SpeakerEmbedder {
+    let mut seed = 0x5eed_cafe_1234_5678u64;
+    let base_c = 1;
+    let base_f = N_MELS;
+    let cf = base_c * base_f;
+    let stem = Stem {
+      w: det_vec(&mut seed, 9 * base_c, 0.05),
+      b: det_vec(&mut seed, base_c, 0.05),
+      ln: det_ln(&mut seed, base_c),
+    };
+    // Stage 0: kt=2, proj=Some, 1 ResBlock; exercises downsampling, projection, and upsampling.
+    let s0_hc = 4;
+    let s0_kf = base_f;
+    let s0_kt = 2;
+    let s0 = Stage {
+      agg: det_vec(&mut seed, cf, 0.5),
+      in_c: base_c,
+      in_f: base_f,
+      out_f: 1,
+      hc: s0_hc,
+      kf: s0_kf,
+      kt: s0_kt,
+      down_w: pack_down_w(
+        &det_vec(&mut seed, s0_kf * s0_kt * base_c * s0_hc, 0.05),
+        base_c,
+        s0_hc,
+        s0_kf * s0_kt,
+      ),
+      down_b: det_vec(&mut seed, s0_hc, 0.05),
+      blocks: vec![ResBlock {
+        hc: s0_hc,
+        dw1: det_vec(&mut seed, 9 * s0_hc, 0.05),
+        pw1: det_linear(&mut seed, s0_hc, s0_hc),
+        bn1_scale: det_vec(&mut seed, s0_hc, 0.1).into_iter().map(|v| 1.0 + v).collect(),
+        bn1_shift: det_vec(&mut seed, s0_hc, 0.05),
+        dw2: det_vec(&mut seed, 9 * s0_hc, 0.05),
+        pw2: det_linear(&mut seed, s0_hc, s0_hc),
+      }],
+      proj: Some(det_linear(&mut seed, s0_hc, cf)),
+      tc: det_tc(&mut seed, cf, 4),
+    };
+    // Stage 1: kt=1, proj=None, 0 ResBlocks; exercises zero-copy swaps for both proj and upsample.
+    let s1_hc = cf;
+    let s1 = Stage {
+      agg: det_vec(&mut seed, 2 * cf, 0.5),
+      in_c: cf,
+      in_f: 1,
+      out_f: 1,
+      hc: s1_hc,
+      kf: 1,
+      kt: 1,
+      down_w: pack_down_w(&det_vec(&mut seed, cf * s1_hc, 0.05), cf, s1_hc, 1),
+      down_b: det_vec(&mut seed, s1_hc, 0.05),
+      blocks: Vec::new(),
+      proj: None,
+      tc: det_tc(&mut seed, cf, 4),
+    };
+    let final_f = 1;
+    let pool_dim = HEAD_OUT * final_f;
+    SpeakerEmbedder {
+      preemph: 0.97,
+      base_c,
+      base_f,
+      cf,
+      mel_dft: det_vec(&mut seed, N_FREQ * 2 * WIN_LEN, 0.02),
+      mel_bank: det_vec(&mut seed, N_MELS * N_FREQ, 0.05).into_iter().map(f32::abs).collect(),
+      stem,
+      stages: vec![s0, s1],
+      fin_agg: det_vec(&mut seed, 3 * cf, 0.5),
+      head: det_linear(&mut seed, cf, HEAD_OUT),
+      pool_l1: det_linear(&mut seed, pool_dim * 3, 128),
+      pool_l2: det_linear(&mut seed, 128, pool_dim),
+      emb_bn_scale: det_vec(&mut seed, pool_dim * 2, 0.1).into_iter().map(|v| 1.0 + v).collect(),
+      emb_bn_shift: det_vec(&mut seed, pool_dim * 2, 0.05),
+      emb: det_linear(&mut seed, pool_dim * 2, EMB_DIM),
+      final_f,
+      pool_dim,
+    }
+  }
+
+  #[test]
+  fn embed_with_scratch_matches_embed_and_jobs_preserve_order() {
+    let model = synthetic_embedder();
+    let mut seed = 0x1234_5678_9abc_def0u64;
+    // Varying lengths (long -> short -> medium) exercise buffer reuse and stale-data resets.
+    let clips = [
+      det_vec(&mut seed, 6_400, 0.5),
+      det_vec(&mut seed, 2_000, 0.5),
+      det_vec(&mut seed, 4_800, 0.5),
+      det_vec(&mut seed, 3_200, 0.5),
+    ];
+    let want: Vec<Vec<f32>> = clips.iter().map(|c| model.embed(c).unwrap()).collect();
+
+    let mut sc = EmbedScratch::default();
+    for (clip, w) in clips.iter().zip(&want) {
+      let got = model.embed_with_scratch(clip, &mut sc).unwrap();
+      assert_eq!(
+        got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        w.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+      );
+    }
+
+    // Sparse raw speaker indices verify deterministic slot placement with >= 2 parallel jobs.
+    let jobs = vec![
+      (0usize, clips[0].clone()),
+      (2, clips[1].clone()),
+      (3, clips[2].clone()),
+      (5, clips[3].clone()),
+    ];
+    let mut embs: Vec<Option<Vec<f32>>> = vec![None; 6];
+    embed_jobs(&model, &jobs, &mut embs).unwrap();
+    assert!(embs[1].is_none());
+    assert!(embs[4].is_none());
+    for (slot, w) in [0usize, 2, 3, 5].into_iter().zip(&want) {
+      let got = embs[slot].as_ref().unwrap();
+      assert_eq!(
+        got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        w.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+      );
+    }
+
+    // Single-job path also preserves exact parity.
+    let mut single: Vec<Option<Vec<f32>>> = vec![None; 2];
+    embed_jobs(&model, &[(1, clips[1].clone())], &mut single).unwrap();
+    assert!(single[0].is_none());
+    assert_eq!(
+      single[1].as_ref().unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+      want[1].iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+    );
   }
 
   #[test]
