@@ -378,6 +378,40 @@ impl Lm {
     self.record_rows_at(p, b, rows, pos, 0);
   }
 
+  /// Copies `ts_rows` from `b.x` into `ts_x`, applies the final RMS norm into `ts_y`, projects
+  /// through `head` into `ts_logits`, and writes each row's argmax over `0..classes` as float bits
+  /// into `out_ids`.
+  #[cfg(test)]
+  pub(crate) fn record_classify(
+    &self,
+    p: &mut Pass,
+    b: &Buffers,
+    (ts_rows, ts_x, ts_y, ts_logits): (&[usize], &Buffer, &Buffer, &Buffer),
+    head: &Linear,
+    classes: usize,
+    out_ids: &Buffer,
+  ) {
+    if ts_rows.is_empty() {
+      return;
+    }
+    let c = &self.cfg;
+    let copies: Vec<(usize, usize, usize)> =
+      ts_rows.iter().enumerate().map(|(dst, &src)| (src, dst, 1)).collect();
+    p.copy_rows(&b.x, ts_x, &copies, c.d);
+    p.rms_norm(
+      ts_x,
+      &self.norm,
+      ts_y,
+      None,
+      RmsNormArgs { rows: ts_rows.len(), cols: c.d, eps: c.eps },
+    );
+    p.gemm(ts_y, head, ts_logits, ts_rows.len(), Epilogue::Bias);
+    let w = head.width();
+    for k in 0..ts_rows.len() {
+      p.argmax_at(ts_logits, k * w, (out_ids, k), classes);
+    }
+  }
+
   /// [`record_rows`](Self::record_rows) into lane `lane`'s KV cache, for a batch's prefill.
   pub fn record_rows_at(&self, p: &mut Pass, b: &Buffers, rows: usize, pos: usize, lane: usize) {
     self.record_prefill(p, b, &[PrefillLane { rows, pos, lane, x: &b.x }]);
