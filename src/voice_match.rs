@@ -11,10 +11,24 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::error::{Result, bail};
-use crate::redimnet::{SpeakerProfile, cosine};
+use crate::redimnet::{SpeakerProfile, UnitVec};
 
-/// Tolerance around `1.0` when validating that input embeddings are L2-normalized.
-const NORM_TOL: f64 = 1e-2;
+/// Catalog model and pinned commit revision identifying an embedding space.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EmbeddingPin<'a> {
+  /// Catalog name of the embedding model (e.g. `"redimnet2-plus"`).
+  pub model: &'a str,
+  /// Full pinned repository revision commit of the embedding model.
+  pub revision: &'a str,
+}
+
+impl<'a> EmbeddingPin<'a> {
+  /// Creates an embedding pin for `model` at commit `revision`.
+  pub const fn new(model: &'a str, revision: &'a str) -> Self {
+    Self { model, revision }
+  }
+}
 
 /// A known recurring voice supplied by the caller.
 #[non_exhaustive]
@@ -213,7 +227,7 @@ impl EnrollReason {
     match self {
       Self::Eligible => "eligible",
       Self::Unmatched => "unmatched",
-      Self::ShortCleanSpeech => "short_clean_ms",
+      Self::ShortCleanSpeech => "short_clean_speech",
       Self::MergedCluster => "merged_cluster",
       Self::LowMinPairCos => "low_min_pair_cos",
       Self::LowMatchCos => "low_match_cos",
@@ -222,60 +236,309 @@ impl EnrollReason {
   }
 }
 
-/// Matching decision and separate enrollment proposal for one [`SpeakerProfile`].
+/// Exhaustive match or abstain outcome for one [`SpeakerProfile`].
 ///
-/// [`Self::cosine`] is a raw similarity measurement, not a calibrated probability.
+/// Any `cosine` field is a raw similarity measurement, not a calibrated probability.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub enum MatchOutcome {
+  /// The speaker profile matched a known voice above threshold and margin.
+  Matched {
+    /// Matched caller-assigned voice ID.
+    voice_id: String,
+    /// Highest cosine similarity against the dictionary's voices.
+    cosine: f64,
+    /// Second-highest cosine similarity against the dictionary's voices, when at least two exist.
+    second_cosine: Option<f64>,
+    /// `cosine - second_cosine`, when at least two voices exist.
+    margin: Option<f64>,
+    /// Resolved character ID from a confirmed association, if any.
+    character_id: Option<String>,
+    /// Resolved character display name, matching `character_id`.
+    character_name: Option<String>,
+    /// Status of the resolved association (`Confirmed` when `character_id` is `Some`).
+    association_status: Option<AssociationStatus>,
+  },
+  /// No known voice was assigned.
+  Abstained {
+    /// Reason matching abstained.
+    reason: AbstainReason,
+    /// Highest cosine similarity against the dictionary's voices, when scored.
+    cosine: Option<f64>,
+    /// Second-highest cosine similarity against the dictionary's voices, when at least two exist.
+    second_cosine: Option<f64>,
+    /// `cosine - second_cosine`, when at least two voices exist.
+    margin: Option<f64>,
+  },
+}
+
+/// Matching decision and separate enrollment proposal for one [`SpeakerProfile`].
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProfileMatch {
   /// Canonical 0-based speaker ID matching [`SpeakerProfile::id`].
   pub speaker_id: u32,
-  /// Matched caller-assigned voice ID, or `None` when abstaining.
-  pub voice_id: Option<String>,
-  /// Highest cosine similarity against `dict.voices`, when scored.
-  pub cosine: Option<f64>,
-  /// Second-highest cosine similarity against `dict.voices`, when at least two voices exist.
-  pub second_cosine: Option<f64>,
-  /// `cosine - second_cosine`, when at least two voices exist.
-  pub margin: Option<f64>,
-  /// Reason for abstaining when `voice_id` is `None`.
-  pub abstain_reason: Option<AbstainReason>,
-  /// Resolved character ID from a confirmed association, if any.
-  pub character_id: Option<String>,
-  /// Resolved character display name, matching `character_id`.
-  pub character_name: Option<String>,
-  /// Status of the resolved association (`Confirmed` when `character_id` is `Some`).
-  pub association_status: Option<AssociationStatus>,
+  /// Exhaustive match or abstain outcome for this speaker profile.
+  pub outcome: MatchOutcome,
   /// Whether this observation is safe to propose for updating the matched voice.
   pub enroll_action: EnrollAction,
   /// Reason supporting `enroll_action`.
   pub enroll_reason: EnrollReason,
 }
 
-fn validate_unit_vector(vec: &[f32], expected_dim: &mut Option<usize>, label: &str) -> Result<()> {
-  if vec.is_empty() {
-    bail!("{label}: embedding must not be empty");
-  }
-  match *expected_dim {
-    Some(dim) if vec.len() != dim => {
-      bail!("{label}: embedding dimension {} does not match expected {dim}", vec.len());
+impl ProfileMatch {
+  fn abstained(
+    speaker_id: u32,
+    reason: AbstainReason,
+    cosine: Option<f64>,
+    second_cosine: Option<f64>,
+    margin: Option<f64>,
+  ) -> Self {
+    Self {
+      speaker_id,
+      outcome: MatchOutcome::Abstained { reason, cosine, second_cosine, margin },
+      enroll_action: EnrollAction::Skip,
+      enroll_reason: EnrollReason::Unmatched,
     }
-    None => *expected_dim = Some(vec.len()),
+  }
+}
+
+/// A [`VoiceDictionary`] validated once against an [`EmbeddingPin`].
+///
+/// Guarantees a compatible pin, unique non-empty IDs, non-dangling associations, and finite
+/// L2-normalized voice embeddings sharing a single dimension.
+#[non_exhaustive]
+#[derive(Debug, Clone)]
+pub struct ValidatedDictionary {
+  dim: Option<usize>,
+  voices: Vec<(String, UnitVec)>,
+  confirmed_by_voice: HashMap<String, (String, String)>,
+}
+
+fn validate_unit_dim(
+  vec: &[f32],
+  expected_dim: &mut Option<usize>,
+  label: &str,
+) -> Result<UnitVec> {
+  let unit = UnitVec::from_normalized(vec, label)?;
+  match *expected_dim {
+    Some(dim) if unit.len() != dim => {
+      bail!("{label}: embedding dimension {} does not match expected {dim}", unit.len());
+    }
+    None => *expected_dim = Some(unit.len()),
     _ => {}
   }
-  let mut norm_sq = 0.0f64;
-  for &v in vec {
-    if !v.is_finite() {
-      bail!("{label}: embedding contains non-finite value");
+  Ok(unit)
+}
+
+impl ValidatedDictionary {
+  /// Validates `dict` against `pin` with no fixed embedding dimension beyond consistency across
+  /// voices.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`Error::Model`](crate::Error::Model) if the pin disagrees, an ID is empty or
+  /// duplicated, an association dangles, or a vector is empty, non-finite, mismatched in dimension,
+  /// or not L2-normalized.
+  pub fn new(dict: &VoiceDictionary, pin: EmbeddingPin<'_>) -> Result<Self> {
+    Self::build(dict, pin, None)
+  }
+
+  /// Validates `dict` against `pin`, requiring every voice embedding to have dimension
+  /// `expected_dim`.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`Error::Model`](crate::Error::Model) if the pin disagrees, an ID is empty or
+  /// duplicated, an association dangles, or a vector is empty, non-finite, not of dimension
+  /// `expected_dim`, or not L2-normalized.
+  pub fn new_with_dim(
+    dict: &VoiceDictionary,
+    pin: EmbeddingPin<'_>,
+    expected_dim: usize,
+  ) -> Result<Self> {
+    Self::build(dict, pin, Some(expected_dim))
+  }
+
+  fn build(
+    dict: &VoiceDictionary,
+    pin: EmbeddingPin<'_>,
+    expected_dim: Option<usize>,
+  ) -> Result<Self> {
+    if !dict.voices.is_empty() {
+      if dict.embedding_model.is_empty() || dict.embedding_revision.is_empty() {
+        bail!("voice dictionary with voices requires embedding_model and embedding_revision");
+      }
+      if dict.embedding_model != pin.model || dict.embedding_revision != pin.revision {
+        bail!(
+          "incompatible embedding pin: dictionary has {}@{}, expected {}@{}",
+          dict.embedding_model,
+          dict.embedding_revision,
+          pin.model,
+          pin.revision
+        );
+      }
+    } else if (!dict.embedding_model.is_empty() && dict.embedding_model != pin.model)
+      || (!dict.embedding_revision.is_empty() && dict.embedding_revision != pin.revision)
+    {
+      bail!(
+        "incompatible embedding pin: dictionary has {}@{}, expected {}@{}",
+        dict.embedding_model,
+        dict.embedding_revision,
+        pin.model,
+        pin.revision
+      );
     }
-    let vf = v as f64;
-    norm_sq += vf * vf;
+
+    let mut voice_ids = HashSet::with_capacity(dict.voices.len());
+    let mut dim = expected_dim;
+    let mut voices = Vec::with_capacity(dict.voices.len());
+    for v in &dict.voices {
+      if v.id.trim().is_empty() {
+        bail!("voice dictionary contains an empty voice id");
+      }
+      if !voice_ids.insert(v.id.as_str()) {
+        bail!("duplicate voice id {:?}", v.id);
+      }
+      let unit = validate_unit_dim(&v.embedding, &mut dim, &format!("voice {:?}", v.id))?;
+      voices.push((v.id.clone(), unit));
+    }
+
+    let mut char_ids = HashSet::with_capacity(dict.characters.len());
+    let mut char_by_id: HashMap<&str, &CharacterEntry> =
+      HashMap::with_capacity(dict.characters.len());
+    for c in &dict.characters {
+      if c.id.trim().is_empty() {
+        bail!("voice dictionary contains an empty character id");
+      }
+      if c.name.trim().is_empty() {
+        bail!("character {:?} has an empty name", c.id);
+      }
+      if !char_ids.insert(c.id.as_str()) {
+        bail!("duplicate character id {:?}", c.id);
+      }
+      char_by_id.insert(c.id.as_str(), c);
+    }
+
+    let mut assoc_pairs = HashSet::with_capacity(dict.associations.len());
+    let mut confirmed_by_voice: HashMap<String, (String, String)> = HashMap::new();
+    for a in &dict.associations {
+      if !voice_ids.contains(a.voice_id.as_str()) {
+        bail!("association references unknown voice id {:?}", a.voice_id);
+      }
+      let Some(&ch) = char_by_id.get(a.character_id.as_str()) else {
+        bail!("association references unknown character id {:?}", a.character_id);
+      };
+      if !assoc_pairs.insert((a.voice_id.as_str(), a.character_id.as_str())) {
+        bail!(
+          "duplicate association between voice {:?} and character {:?}",
+          a.voice_id,
+          a.character_id
+        );
+      }
+      if a.status == AssociationStatus::Confirmed {
+        match confirmed_by_voice.get(a.voice_id.as_str()) {
+          Some((existing_id, _)) if existing_id.as_str() <= ch.id.as_str() => {}
+          _ => {
+            confirmed_by_voice.insert(a.voice_id.clone(), (ch.id.clone(), ch.name.clone()));
+          }
+        }
+      }
+    }
+
+    Ok(Self { dim, voices, confirmed_by_voice })
   }
-  let norm = norm_sq.sqrt();
-  if (norm - 1.0).abs() > NORM_TOL {
-    bail!("{label}: embedding is not L2-normalized (norm={norm:.4})");
+
+  /// Matches episode `profiles` against this pre-validated dictionary without re-validating it.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`Error::Model`](crate::Error::Model) if any non-null profile embedding is empty,
+  /// non-finite, not L2-normalized, or mismatched in dimension.
+  pub fn match_profiles(
+    &self,
+    profiles: &[SpeakerProfile],
+    options: &MatchOptions,
+  ) -> Result<Vec<ProfileMatch>> {
+    let mut dim = self.dim;
+    let mut profile_embs: Vec<Option<UnitVec>> = Vec::with_capacity(profiles.len());
+    for p in profiles {
+      let unit = match p.embedding.as_deref() {
+        Some(emb) => Some(validate_unit_dim(emb, &mut dim, &format!("speaker S{}", p.id + 1))?),
+        None => None,
+      };
+      profile_embs.push(unit);
+    }
+
+    let mut out = Vec::with_capacity(profiles.len());
+    for (p, emb) in profiles.iter().zip(&profile_embs) {
+      let Some(emb) = emb.as_ref() else {
+        out.push(ProfileMatch::abstained(p.id, AbstainReason::NoEmbedding, None, None, None));
+        continue;
+      };
+      if p.clean_ms < options.min_clean_ms {
+        out.push(ProfileMatch::abstained(p.id, AbstainReason::ShortCleanSpeech, None, None, None));
+        continue;
+      }
+      if self.voices.is_empty() {
+        out.push(ProfileMatch::abstained(p.id, AbstainReason::NoCandidateVoices, None, None, None));
+        continue;
+      }
+
+      let mut scored: Vec<(f64, &str)> =
+        self.voices.iter().map(|(id, v)| (emb.cosine(v), id.as_str())).collect();
+      scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+
+      let (best_cos, best_vid) = scored[0];
+      let second_cosine = scored.get(1).map(|&(c, _)| c);
+      let margin = second_cosine.map(|s| best_cos - s);
+      if best_cos < options.match_cos {
+        out.push(ProfileMatch::abstained(
+          p.id,
+          AbstainReason::BelowThreshold,
+          Some(best_cos),
+          second_cosine,
+          margin,
+        ));
+        continue;
+      }
+      if margin.is_some_and(|m| m < options.match_margin) {
+        out.push(ProfileMatch::abstained(
+          p.id,
+          AbstainReason::AmbiguousMargin,
+          Some(best_cos),
+          second_cosine,
+          margin,
+        ));
+        continue;
+      }
+
+      let (character_id, character_name, association_status) =
+        match self.confirmed_by_voice.get(best_vid) {
+          Some((cid, cname)) => {
+            (Some(cid.clone()), Some(cname.clone()), Some(AssociationStatus::Confirmed))
+          }
+          None => (None, None, None),
+        };
+      let (enroll_action, enroll_reason) = evaluate_enrollment(p, best_cos, margin, options);
+
+      out.push(ProfileMatch {
+        speaker_id: p.id,
+        outcome: MatchOutcome::Matched {
+          voice_id: best_vid.to_string(),
+          cosine: best_cos,
+          second_cosine,
+          margin,
+          character_id,
+          character_name,
+          association_status,
+        },
+        enroll_action,
+        enroll_reason,
+      });
+    }
+    Ok(out)
   }
-  Ok(())
 }
 
 impl VoiceDictionary {
@@ -291,80 +554,17 @@ impl VoiceDictionary {
   /// duplicated, an association dangles, or a vector is empty, non-finite, mismatched in dimension,
   /// or not L2-normalized.
   pub fn validate(&self, expected_model: &str, expected_revision: &str) -> Result<()> {
-    if !self.voices.is_empty() {
-      if self.embedding_model.is_empty() || self.embedding_revision.is_empty() {
-        bail!("voice dictionary with voices requires embedding_model and embedding_revision");
-      }
-      if self.embedding_model != expected_model || self.embedding_revision != expected_revision {
-        bail!(
-          "incompatible embedding pin: dictionary has {}@{}, expected {expected_model}@{expected_revision}",
-          self.embedding_model,
-          self.embedding_revision
-        );
-      }
-    } else if (!self.embedding_model.is_empty() && self.embedding_model != expected_model)
-      || (!self.embedding_revision.is_empty() && self.embedding_revision != expected_revision)
-    {
-      bail!(
-        "incompatible embedding pin: dictionary has {}@{}, expected {expected_model}@{expected_revision}",
-        self.embedding_model,
-        self.embedding_revision
-      );
-    }
-
-    let mut voice_ids = HashSet::with_capacity(self.voices.len());
-    let mut dim = None;
-    for v in &self.voices {
-      if v.id.trim().is_empty() {
-        bail!("voice dictionary contains an empty voice id");
-      }
-      if !voice_ids.insert(v.id.as_str()) {
-        bail!("duplicate voice id {:?}", v.id);
-      }
-      validate_unit_vector(&v.embedding, &mut dim, &format!("voice {:?}", v.id))?;
-    }
-
-    let mut char_ids = HashSet::with_capacity(self.characters.len());
-    for c in &self.characters {
-      if c.id.trim().is_empty() {
-        bail!("voice dictionary contains an empty character id");
-      }
-      if c.name.trim().is_empty() {
-        bail!("character {:?} has an empty name", c.id);
-      }
-      if !char_ids.insert(c.id.as_str()) {
-        bail!("duplicate character id {:?}", c.id);
-      }
-    }
-
-    let mut assoc_pairs = HashSet::with_capacity(self.associations.len());
-    for a in &self.associations {
-      if !voice_ids.contains(a.voice_id.as_str()) {
-        bail!("association references unknown voice id {:?}", a.voice_id);
-      }
-      if !char_ids.contains(a.character_id.as_str()) {
-        bail!("association references unknown character id {:?}", a.character_id);
-      }
-      if !assoc_pairs.insert((a.voice_id.as_str(), a.character_id.as_str())) {
-        bail!(
-          "duplicate association between voice {:?} and character {:?}",
-          a.voice_id,
-          a.character_id
-        );
-      }
-    }
-    Ok(())
+    ValidatedDictionary::new(self, EmbeddingPin::new(expected_model, expected_revision)).map(|_| ())
   }
 }
 
 fn evaluate_enrollment(
   profile: &SpeakerProfile,
-  voice_id: Option<&str>,
-  best_cos: Option<f64>,
+  best_cos: f64,
   margin: Option<f64>,
   options: &MatchOptions,
 ) -> (EnrollAction, EnrollReason) {
-  if voice_id.is_none() || profile.embedding.is_none() {
+  if profile.embedding.is_none() {
     return (EnrollAction::Skip, EnrollReason::Unmatched);
   }
   if profile.clean_ms < options.enroll_min_clean_ms {
@@ -378,7 +578,7 @@ fn evaluate_enrollment(
   {
     return (EnrollAction::Skip, EnrollReason::LowMinPairCos);
   }
-  if best_cos.is_none_or(|c| c < options.enroll_min_cos) {
+  if best_cos < options.enroll_min_cos {
     return (EnrollAction::Skip, EnrollReason::LowMatchCos);
   }
   if let Some(m) = margin
@@ -406,8 +606,8 @@ fn evaluate_enrollment(
 ///
 /// ```
 /// use wavo::{
-///   CharacterEntry, KnownVoice, MatchOptions, SpeakerProfile, VoiceAssociation,
-///   AssociationStatus, VoiceDictionary, match_profiles,
+///   AssociationStatus, CharacterEntry, KnownVoice, MatchOptions, MatchOutcome, SpeakerProfile,
+///   VoiceAssociation, VoiceDictionary, match_profiles,
 /// };
 ///
 /// let mut p = SpeakerProfile::default();
@@ -425,7 +625,7 @@ fn evaluate_enrollment(
 /// dict.voices.push(v);
 ///
 /// let out = match_profiles(&[p], "redimnet2-plus", "rev1", &dict, &MatchOptions::default())?;
-/// assert_eq!(out[0].voice_id.as_deref(), Some("v1"));
+/// assert!(matches!(&out[0].outcome, MatchOutcome::Matched { voice_id, .. } if voice_id == "v1"));
 /// # Ok::<(), wavo::Error>(())
 /// ```
 pub fn match_profiles(
@@ -435,125 +635,9 @@ pub fn match_profiles(
   dict: &VoiceDictionary,
   options: &MatchOptions,
 ) -> Result<Vec<ProfileMatch>> {
-  dict.validate(embedding_model, embedding_revision)?;
-
-  let mut dim = dict.voices.first().map(|v| v.embedding.len());
-  for p in profiles {
-    if let Some(emb) = p.embedding.as_deref() {
-      validate_unit_vector(emb, &mut dim, &format!("speaker S{}", p.id + 1))?;
-    }
-  }
-
-  let char_by_id: HashMap<&str, &CharacterEntry> =
-    dict.characters.iter().map(|c| (c.id.as_str(), c)).collect();
-  // Resolve only authoritative confirmed associations; pick lowest character_id on duplicates.
-  let mut confirmed_by_voice: HashMap<&str, &CharacterEntry> = HashMap::new();
-  for a in &dict.associations {
-    if a.status != AssociationStatus::Confirmed {
-      continue;
-    }
-    let Some(&ch) = char_by_id.get(a.character_id.as_str()) else { continue };
-    match confirmed_by_voice.get(a.voice_id.as_str()) {
-      Some(existing) if existing.id <= ch.id => {}
-      _ => {
-        confirmed_by_voice.insert(a.voice_id.as_str(), ch);
-      }
-    }
-  }
-
-  let mut out = Vec::with_capacity(profiles.len());
-  for p in profiles {
-    let Some(emb) = p.embedding.as_deref() else {
-      out.push(ProfileMatch {
-        speaker_id: p.id,
-        voice_id: None,
-        cosine: None,
-        second_cosine: None,
-        margin: None,
-        abstain_reason: Some(AbstainReason::NoEmbedding),
-        character_id: None,
-        character_name: None,
-        association_status: None,
-        enroll_action: EnrollAction::Skip,
-        enroll_reason: EnrollReason::Unmatched,
-      });
-      continue;
-    };
-    if p.clean_ms < options.min_clean_ms {
-      out.push(ProfileMatch {
-        speaker_id: p.id,
-        voice_id: None,
-        cosine: None,
-        second_cosine: None,
-        margin: None,
-        abstain_reason: Some(AbstainReason::ShortCleanSpeech),
-        character_id: None,
-        character_name: None,
-        association_status: None,
-        enroll_action: EnrollAction::Skip,
-        enroll_reason: EnrollReason::Unmatched,
-      });
-      continue;
-    }
-    if dict.voices.is_empty() {
-      out.push(ProfileMatch {
-        speaker_id: p.id,
-        voice_id: None,
-        cosine: None,
-        second_cosine: None,
-        margin: None,
-        abstain_reason: Some(AbstainReason::NoCandidateVoices),
-        character_id: None,
-        character_name: None,
-        association_status: None,
-        enroll_action: EnrollAction::Skip,
-        enroll_reason: EnrollReason::Unmatched,
-      });
-      continue;
-    }
-
-    let mut scored: Vec<(f64, &str)> =
-      dict.voices.iter().map(|v| (cosine(emb, &v.embedding), v.id.as_str())).collect();
-    scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(b.1)));
-
-    let (best_cos, best_vid) = scored[0];
-    let second_cosine = scored.get(1).map(|&(c, _)| c);
-    let margin = second_cosine.map(|s| best_cos - s);
-    let (voice_id, abstain_reason) = if best_cos < options.match_cos {
-      (None, Some(AbstainReason::BelowThreshold))
-    } else if margin.is_some_and(|m| m < options.match_margin) {
-      (None, Some(AbstainReason::AmbiguousMargin))
-    } else {
-      (Some(best_vid.to_string()), None)
-    };
-
-    let (character_id, character_name, association_status) = match voice_id.as_deref() {
-      Some(vid) => match confirmed_by_voice.get(vid) {
-        Some(ch) => {
-          (Some(ch.id.clone()), Some(ch.name.clone()), Some(AssociationStatus::Confirmed))
-        }
-        None => (None, None, None),
-      },
-      None => (None, None, None),
-    };
-    let (enroll_action, enroll_reason) =
-      evaluate_enrollment(p, voice_id.as_deref(), Some(best_cos), margin, options);
-
-    out.push(ProfileMatch {
-      speaker_id: p.id,
-      voice_id,
-      cosine: Some(best_cos),
-      second_cosine,
-      margin,
-      abstain_reason,
-      character_id,
-      character_name,
-      association_status,
-      enroll_action,
-      enroll_reason,
-    });
-  }
-  Ok(out)
+  let validated =
+    ValidatedDictionary::new(dict, EmbeddingPin::new(embedding_model, embedding_revision))?;
+  validated.match_profiles(profiles, options)
 }
 
 #[cfg(test)]
@@ -620,8 +704,10 @@ mod tests {
     let d = VoiceDictionary::default();
     let p = profile(0, 5_000, 1, None, Some(norm(vec![1.0, 0.0, 0.0, 0.0])));
     let out = match_profiles(&[p], "redimnet2-plus", "rev1", &d, &MatchOptions::default()).unwrap();
-    assert_eq!(out[0].voice_id, None);
-    assert_eq!(out[0].abstain_reason, Some(AbstainReason::NoCandidateVoices));
+    assert!(matches!(
+      out[0].outcome,
+      MatchOutcome::Abstained { reason: AbstainReason::NoCandidateVoices, .. }
+    ));
     assert_eq!(out[0].enroll_action, EnrollAction::Skip);
   }
 
@@ -639,27 +725,51 @@ mod tests {
     ];
     let out =
       match_profiles(&profiles, "redimnet2-plus", "rev1", &d, &MatchOptions::default()).unwrap();
-    assert_eq!(out[0].voice_id.as_deref(), Some("vA"));
-    assert_eq!(out[0].character_id.as_deref(), Some("cA"));
-    assert_eq!(out[0].character_name.as_deref(), Some("Alice"));
-    assert_eq!(out[0].association_status, Some(AssociationStatus::Confirmed));
+    assert!(matches!(
+      &out[0].outcome,
+      MatchOutcome::Matched {
+        voice_id,
+        character_id: Some(cid),
+        character_name: Some(cname),
+        association_status: Some(AssociationStatus::Confirmed),
+        ..
+      } if voice_id == "vA" && cid == "cA" && cname == "Alice"
+    ));
     assert_eq!(out[0].enroll_action, EnrollAction::AddObservation);
 
-    assert_eq!(out[1].voice_id.as_deref(), Some("vB"));
-    assert_eq!(out[1].character_id, None);
-    assert_eq!(out[1].character_name, None);
-    assert_eq!(out[1].association_status, None);
+    assert!(matches!(
+      &out[1].outcome,
+      MatchOutcome::Matched {
+        voice_id,
+        character_id: None,
+        character_name: None,
+        association_status: None,
+        ..
+      } if voice_id == "vB"
+    ));
 
-    assert_eq!(out[2].voice_id, None);
-    assert_eq!(out[2].abstain_reason, Some(AbstainReason::BelowThreshold));
+    assert!(matches!(
+      out[2].outcome,
+      MatchOutcome::Abstained { reason: AbstainReason::BelowThreshold, .. }
+    ));
     assert_eq!(out[2].enroll_action, EnrollAction::Skip);
 
-    assert_eq!(out[3].voice_id, None);
-    assert_eq!(out[3].abstain_reason, Some(AbstainReason::AmbiguousMargin));
-    assert!(out[3].second_cosine.is_some() && out[3].margin.unwrap() < 0.08);
+    match &out[3].outcome {
+      MatchOutcome::Abstained { reason, second_cosine, margin, .. } => {
+        assert_eq!(*reason, AbstainReason::AmbiguousMargin);
+        assert!(second_cosine.is_some() && margin.unwrap() < 0.08);
+      }
+      other => panic!("expected abstained, got {other:?}"),
+    }
 
-    assert_eq!(out[4].abstain_reason, Some(AbstainReason::NoEmbedding));
-    assert_eq!(out[5].abstain_reason, Some(AbstainReason::ShortCleanSpeech));
+    assert!(matches!(
+      out[4].outcome,
+      MatchOutcome::Abstained { reason: AbstainReason::NoEmbedding, .. }
+    ));
+    assert!(matches!(
+      out[5].outcome,
+      MatchOutcome::Abstained { reason: AbstainReason::ShortCleanSpeech, .. }
+    ));
   }
 
   #[test]
@@ -677,13 +787,29 @@ mod tests {
     assert_eq!(out[0].enroll_reason, EnrollReason::MergedCluster);
     assert_eq!(out[1].enroll_reason, EnrollReason::Eligible);
     assert_eq!(out[2].enroll_reason, EnrollReason::ShortCleanSpeech);
-    assert_eq!(out[3].voice_id.as_deref(), Some("vA"));
+    assert!(matches!(&out[3].outcome, MatchOutcome::Matched { voice_id, .. } if voice_id == "vA"));
     assert_eq!(out[3].enroll_reason, EnrollReason::LowMatchCos);
 
     let low_pair = profile(0, 5_000, 2, Some(0.35), Some(norm(vec![1.0, 0.0, 0.0, 0.0])));
     let out2 =
       match_profiles(&[low_pair], "redimnet2-plus", "rev1", &d, &MatchOptions::default()).unwrap();
     assert_eq!(out2[0].enroll_reason, EnrollReason::LowMinPairCos);
+  }
+
+  #[test]
+  fn short_clean_speech_wire_label_matches_abstain_reason() {
+    assert_eq!(EnrollReason::ShortCleanSpeech.as_str(), "short_clean_speech");
+    assert_eq!(EnrollReason::ShortCleanSpeech.as_str(), AbstainReason::ShortCleanSpeech.as_str());
+  }
+
+  #[test]
+  fn validated_dictionary_enforces_expected_dim_and_reuses_pin() {
+    let d = dict_two();
+    let pin = EmbeddingPin::new("redimnet2-plus", "rev1");
+    assert!(ValidatedDictionary::new_with_dim(&d, pin, 192).is_err());
+    let validated = ValidatedDictionary::new_with_dim(&d, pin, 4).unwrap();
+    let bad_profile = profile(0, 5_000, 1, None, Some(norm(vec![1.0, 0.0])));
+    assert!(validated.match_profiles(&[bad_profile], &MatchOptions::default()).is_err());
   }
 
   #[test]
@@ -754,6 +880,9 @@ mod tests {
     });
     let o4 =
       match_profiles(&profiles, "redimnet2-plus", "rev1", &d1, &MatchOptions::default()).unwrap();
-    assert_eq!(o4[0].character_id.as_deref(), Some("cA"));
+    assert!(matches!(
+      &o4[0].outcome,
+      MatchOutcome::Matched { character_id: Some(cid), .. } if cid == "cA"
+    ));
   }
 }

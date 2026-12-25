@@ -574,12 +574,13 @@ struct StreamStart {
   options: wavo::Options,
   used: Used,
   capture_spans: bool,
+  validated_context: Option<Arc<wavo::ValidatedDictionary>>,
 }
 
 /// Whether an upload streams window-by-window or buffers the full PCM before transcribing.
 enum UploadMode {
   Stream(StreamStart),
-  Buffer,
+  Buffer(Option<Arc<wavo::ValidatedDictionary>>),
 }
 
 /// True when the fields seen before `file` require buffering the full PCM before transcribing.
@@ -602,6 +603,48 @@ fn upload_needs_full_audio(
   // Models with native speakers (MOSS) capture a bounded clean-span reservoir while streaming;
   // `stream_start` still falls back to buffering for models without native speakers.
   Ok(false)
+}
+
+fn check_speaker_context_opts(
+  format: &str,
+  explicit_embeddings: Option<bool>,
+  before_file: bool,
+) -> Res<()> {
+  if format != "diarized_json" {
+    return Err(fail(400, "speaker_context requires response_format=diarized_json"));
+  }
+  if !before_file {
+    return Err(fail(400, "speaker_context must be sent before file"));
+  }
+  if explicit_embeddings == Some(false) {
+    return Err(fail(400, "speaker_context conflicts with include_embeddings=false"));
+  }
+  Ok(())
+}
+
+fn validate_speaker_context(
+  raw: &str,
+  pin: wavo::EmbeddingPin<'_>,
+  expected_dim: usize,
+) -> Res<wavo::ValidatedDictionary> {
+  let dict = parse_speaker_context(raw)?;
+  wavo::ValidatedDictionary::new_with_dim(&dict, pin, expected_dim)
+    .map_err(|e| fail(400, e.to_string()))
+}
+
+fn match_validated_profiles(
+  speaker_context: Option<&wavo::ValidatedDictionary>,
+  profiles: Option<&[wavo::SpeakerProfile]>,
+) -> Res<Option<Vec<wavo::ProfileMatch>>> {
+  let (Some(dict), Some(profs)) = (speaker_context, profiles) else {
+    return Ok(None);
+  };
+  // The dictionary was validated at the request boundary; any error here comes from server
+  // speaker-profile embeddings and is an internal error (HTTP 500), not a bad request.
+  dict
+    .match_profiles(profs, &wavo::MatchOptions::default())
+    .map(Some)
+    .map_err(|e| fail(500, format!("matching speakers: {e}")))
 }
 
 fn parse_speaker_context(raw: &str) -> Res<wavo::VoiceDictionary> {
@@ -1205,6 +1248,7 @@ impl Server {
     // What streaming the file decided while the upload arrived.
     let mut buffered: Option<Vec<f32>> = None;
     let mut rolled: Option<Rolled> = None;
+    let mut stream_context: Option<Arc<wavo::ValidatedDictionary>> = None;
     let mut embeddings_before_file = false;
     let mut context_before_file = false;
     let mut failure: Option<Fail> = None;
@@ -1257,6 +1301,7 @@ impl Server {
           // buffer stays within `limit` instead of doubling to 2x `limit`.
           match self.stream_start(seen) {
             Ok(UploadMode::Stream(start)) => {
+              stream_context = start.validated_context;
               rolling_model = Some(start.model);
               let model = &rolling_model.as_ref().unwrap().model;
               let mut stream =
@@ -1278,7 +1323,10 @@ impl Server {
               rolling = Some(stream);
               used = Some(start.used);
             }
-            Ok(UploadMode::Buffer) => {
+            Ok(UploadMode::Buffer(ctx)) => {
+              if ctx.is_some() {
+                stream_context = ctx;
+              }
               give_up = true;
               pending.extend_from_slice(samples);
             }
@@ -1345,19 +1393,15 @@ impl Server {
     let raw_context = form_text(&fields, SPEAKER_CONTEXT_FIELD, MAX_SPEAKER_CONTEXT)?;
     let speaker_context = match raw_context {
       Some(raw) => {
-        if format != "diarized_json" {
-          return Err(fail(400, "speaker_context requires response_format=diarized_json"));
+        check_speaker_context_opts(&format, explicit_embeddings, context_before_file)?;
+        match stream_context {
+          Some(dict) => Some(dict),
+          None => Some(Arc::new(validate_speaker_context(
+            &raw,
+            output::clusterer_pin(),
+            wavo::_SPEAKER_EMB_DIM,
+          )?)),
         }
-        if !context_before_file {
-          return Err(fail(400, "speaker_context must be sent before file"));
-        }
-        if explicit_embeddings == Some(false) {
-          return Err(fail(400, "speaker_context conflicts with include_embeddings=false"));
-        }
-        let dict = parse_speaker_context(&raw)?;
-        let pin = hub::lookup(crate::CLUSTERER).expect("the clusterer is a catalog model");
-        dict.validate(pin.name, pin.revision()).map_err(|e| fail(400, e.to_string()))?;
-        Some(Arc::new(dict))
       }
       None => None,
     };
@@ -1403,22 +1447,7 @@ impl Server {
         }
         _ => None,
       };
-      let matches = match (speaker_context.as_deref(), profiles.as_deref()) {
-        (Some(dict), Some(profs)) => {
-          let pin = hub::lookup(crate::CLUSTERER).expect("the clusterer is a catalog model");
-          Some(
-            wavo::match_profiles(
-              profs,
-              pin.name,
-              pin.revision(),
-              dict,
-              &wavo::MatchOptions::default(),
-            )
-            .map_err(|e| fail(400, e.to_string()))?,
-          )
-        }
-        _ => None,
-      };
+      let matches = match_validated_profiles(speaker_context.as_deref(), profiles.as_deref())?;
       return Ok(reply_transcript_with_matches(
         &rolled.model,
         &rolled.transcript,
@@ -1491,7 +1520,7 @@ impl Server {
     speakers: Option<Arc<wavo::Diarizer>>,
     clusterer: Option<Arc<wavo::SpeakerEmbedder>>,
     include_embeddings: bool,
-    speaker_context: Option<Arc<wavo::VoiceDictionary>>,
+    speaker_context: Option<Arc<wavo::ValidatedDictionary>>,
   ) -> Res<Reply> {
     let samples = pcm.len();
     let single_window =
@@ -2097,7 +2126,7 @@ impl Server {
   /// model without native speakers).
   fn stream_start(&self, seen: &[(String, Vec<u8>)]) -> Res<UploadMode> {
     if upload_needs_full_audio(seen, self.vad_default, self.cluster_default)? {
-      return Ok(UploadMode::Buffer);
+      return Ok(UploadMode::Buffer(None));
     }
 
     let field = |name| form_field(seen, name);
@@ -2121,14 +2150,27 @@ impl Server {
     options.window_ms = segment_ms;
 
     let name = field("model")?.unwrap_or_default();
-    let explicit_embeddings =
-      parse_bool("include_embeddings", field("include_embeddings")?.as_deref())?.unwrap_or(false);
-    let has_context = seen.iter().any(|(name, _)| name == SPEAKER_CONTEXT_FIELD);
+    let explicit_embeddings_opt =
+      parse_bool("include_embeddings", field("include_embeddings")?.as_deref())?;
+    let explicit_embeddings = explicit_embeddings_opt.unwrap_or(false);
+    // Validate speaker_context once here before selecting models or running streaming ASR.
+    let validated_context = match form_text(seen, SPEAKER_CONTEXT_FIELD, MAX_SPEAKER_CONTEXT)? {
+      Some(raw) => {
+        check_speaker_context_opts(&format, explicit_embeddings_opt, true)?;
+        Some(Arc::new(validate_speaker_context(
+          &raw,
+          output::clusterer_pin(),
+          wavo::_SPEAKER_EMB_DIM,
+        )?))
+      }
+      None => None,
+    };
+    let has_context = validated_context.is_some();
     let model = self.select(&name, options.language.as_deref(), diarize)?;
     if !model.model.has_speakers()
       && (diarize || explicit_embeddings || has_context || self.cluster_default)
     {
-      return Ok(UploadMode::Buffer);
+      return Ok(UploadMode::Buffer(validated_context));
     }
 
     let used = Used {
@@ -2142,7 +2184,7 @@ impl Server {
     let capture_spans =
       model.model.has_speakers() && (self.cluster_default || explicit_embeddings || has_context);
     let options = stream_options(&model, &options, segment_ms);
-    Ok(UploadMode::Stream(StreamStart { model, options, used, capture_spans }))
+    Ok(UploadMode::Stream(StreamStart { model, options, used, capture_spans, validated_context }))
   }
 
   /// Loads `m`, using a CLI-given slot when present, else the on-demand cache. 404 when not
@@ -2720,7 +2762,7 @@ fn reply(
   turns: Option<&[wavo::Turn]>,
   clusterer: Option<&wavo::SpeakerEmbedder>,
   include_embeddings: bool,
-  speaker_context: Option<&wavo::VoiceDictionary>,
+  speaker_context: Option<&wavo::ValidatedDictionary>,
 ) -> Res<Reply> {
   let (t, starts) = transcribe_pcm(m, pcm, o, segment_ms)?;
   finish_reply(
@@ -2750,19 +2792,10 @@ fn finish_reply(
   turns: Option<&[wavo::Turn]>,
   clusterer: Option<&wavo::SpeakerEmbedder>,
   include_embeddings: bool,
-  speaker_context: Option<&wavo::VoiceDictionary>,
+  speaker_context: Option<&wavo::ValidatedDictionary>,
 ) -> Res<Reply> {
   let (turns, profiles) = cluster_transcript(&mut t, pcm, turns, clusterer, include_embeddings)?;
-  let matches = match (speaker_context, profiles.as_deref()) {
-    (Some(dict), Some(profs)) => {
-      let pin = hub::lookup(crate::CLUSTERER).expect("the clusterer is a catalog model");
-      Some(
-        wavo::match_profiles(profs, pin.name, pin.revision(), dict, &wavo::MatchOptions::default())
-          .map_err(|e| fail(400, e.to_string()))?,
-      )
-    }
-    _ => None,
-  };
+  let matches = match_validated_profiles(speaker_context, profiles.as_deref())?;
   Ok(reply_transcript_with_matches(
     m,
     &t,
@@ -3507,10 +3540,10 @@ mod tests {
 
   #[test]
   fn parse_speaker_context_validates_bootstrap_v1_and_errors() {
-    let pin = hub::lookup(crate::CLUSTERER).unwrap();
+    let pin = output::clusterer_pin();
     let empty = parse_speaker_context("{}").unwrap();
     assert!(empty.voices.is_empty());
-    empty.validate(pin.name, pin.revision()).unwrap();
+    empty.validate(pin.model, pin.revision).unwrap();
 
     let v1 = format!(
       "{{\"version\": 1, \"embedding_model\": {:?}, \"embedding_revision\": {:?}, \
@@ -3518,11 +3551,10 @@ mod tests {
        \"characters\": [{{\"id\": \"c1\", \"name\": \"Alice\", \"aliases\": [\"Al\"]}}, \
        {{\"id\": \"cG\", \"name\": \"Guest\"}}], \
        \"associations\": [{{\"voice_id\": \"v1\", \"character_id\": \"c1\", \"status\": \"confirmed\"}}]}}",
-      pin.name,
-      pin.revision()
+      pin.model, pin.revision
     );
     let dict = parse_speaker_context(&v1).unwrap();
-    dict.validate(pin.name, pin.revision()).unwrap();
+    dict.validate(pin.model, pin.revision).unwrap();
     assert_eq!(dict.voices.len(), 1);
     assert_eq!(dict.characters.len(), 2);
     assert_eq!(dict.associations[0].status, wavo::AssociationStatus::Confirmed);
@@ -3554,14 +3586,42 @@ mod tests {
     )
     .unwrap();
     assert_eq!(
-      bad_pin.validate(pin.name, pin.revision()).unwrap_err().to_string(),
+      bad_pin.validate(pin.model, pin.revision).unwrap_err().to_string(),
       format!(
         "invalid model: incompatible embedding pin: dictionary has {}@wrong, expected {}@{}",
-        pin.name,
-        pin.name,
-        pin.revision()
+        pin.model, pin.model, pin.revision
       )
     );
+  }
+
+  #[test]
+  fn speaker_context_boundary_rejects_bad_dims_and_post_match_errors_are_500() {
+    let pin = output::clusterer_pin();
+    let bad_dim = format!(
+      "{{\"version\": 1, \"embedding_model\": {:?}, \"embedding_revision\": {:?}, \
+       \"voices\": [{{\"id\": \"v1\", \"embedding\": [1.0, 0.0, 0.0]}}]}}",
+      pin.model, pin.revision
+    );
+    let err = validate_speaker_context(&bad_dim, pin, wavo::_SPEAKER_EMB_DIM).unwrap_err();
+    assert_eq!(err.status, 400);
+    assert!(err.message.contains("embedding dimension 3 does not match expected 192"), "{err:?}");
+
+    assert_eq!(check_speaker_context_opts("json", None, true).unwrap_err().status, 400);
+    assert_eq!(
+      check_speaker_context_opts("diarized_json", Some(false), true).unwrap_err().status,
+      400
+    );
+    assert_eq!(check_speaker_context_opts("diarized_json", None, false).unwrap_err().status, 400);
+
+    // Bootstrap empty dictionary passes boundary validation with the server embedding dimension.
+    let validated = validate_speaker_context("{}", pin, wavo::_SPEAKER_EMB_DIM).unwrap();
+    let mut bad_server_profile = wavo::SpeakerProfile::default();
+    bad_server_profile.id = 0;
+    bad_server_profile.clean_ms = 5_000;
+    bad_server_profile.embedding = Some(vec![1.0, 0.0, 0.0]);
+    let match_err =
+      match_validated_profiles(Some(&validated), Some(&[bad_server_profile])).unwrap_err();
+    assert_eq!(match_err.status, 500);
   }
 
   /// Exact HTTP status and message goldens for option validation rejections.

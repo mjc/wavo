@@ -4,7 +4,10 @@
 
 use std::collections::HashMap;
 
-use super::{MAX_EMBED_SAMPLES, MAX_EMBED_SPANS, MIN_EMBED_SAMPLES, collect_clean_spans};
+use super::{
+  MAX_EMBED_SAMPLES, MAX_EMBED_SPANS, MIN_EMBED_SAMPLES, RawSpeaker, SpeakerTable,
+  collect_clean_spans,
+};
 use crate::{AcousticEvent, Utterance};
 
 /// One clean non-overlapping audio span stored for a raw speaker ID.
@@ -101,7 +104,7 @@ impl SpeakerBucket {
 #[doc(hidden)]
 #[derive(Debug, Clone, Default)]
 pub struct SpanReservoir {
-  buckets: Vec<Option<SpeakerBucket>>,
+  buckets: HashMap<u32, SpeakerBucket>,
 }
 
 /// Prepared embedding clip extracted from a [`SpanReservoir`] for one raw speaker slot.
@@ -117,13 +120,9 @@ impl SpanReservoir {
     Self::default()
   }
 
-  /// Adds one clean non-overlapping audio span for 0-based `speaker`.
+  /// Adds one clean non-overlapping audio span for raw `speaker`.
   pub(crate) fn push(&mut self, speaker: u32, start_ms: u32, end_ms: u32, pcm: &[f32]) {
-    let idx = speaker as usize;
-    if self.buckets.len() <= idx {
-      self.buckets.resize_with(idx + 1, || None);
-    }
-    self.buckets[idx].get_or_insert_with(SpeakerBucket::default).push(start_ms, end_ms, pcm);
+    self.buckets.entry(speaker).or_default().push(start_ms, end_ms, pcm);
   }
 
   /// Populates the reservoir from a full single-window PCM slice and its attributed utterances.
@@ -133,22 +132,18 @@ impl SpanReservoir {
     utterances: &[Utterance],
     events: &[AcousticEvent],
   ) {
-    let Some(max_id) = utterances
-      .iter()
-      .filter_map(|u| u.speaker)
-      .chain(events.iter().filter_map(|e| e.speaker))
-      .max()
-    else {
+    let table = SpeakerTable::from_slices(utterances, events);
+    if table.is_empty() {
       return;
-    };
-    let n = max_id as usize + 1;
-    let (spans, _) = collect_clean_spans(utterances, events, n);
-    for (spk, list) in spans.into_iter().enumerate() {
+    }
+    let spans = collect_clean_spans(utterances, &table);
+    for (slot, list) in spans.into_iter().enumerate() {
+      let spk = table.ids()[slot].0;
       for (a_ms, b_ms) in list {
         let a = (a_ms as usize).saturating_mul(16).min(pcm.len());
         let b = (b_ms as usize).saturating_mul(16).min(pcm.len());
         if b > a {
-          self.push(spk as u32, a_ms, b_ms, &pcm[a..b]);
+          self.push(spk, a_ms, b_ms, &pcm[a..b]);
         }
       }
     }
@@ -161,9 +156,8 @@ impl SpanReservoir {
     }
     let old = std::mem::take(&mut self.buckets);
     let mut merged: HashMap<u32, SpeakerBucket> = HashMap::new();
-    for (raw, bucket) in old.into_iter().enumerate() {
-      let Some(bucket) = bucket else { continue };
-      let target = remap.get(raw).copied().unwrap_or(raw as u32);
+    for (raw, bucket) in old {
+      let target = remap.get(raw as usize).copied().unwrap_or(raw);
       let Some(&canon) = dense.get(&target) else { continue };
       match merged.entry(canon) {
         std::collections::hash_map::Entry::Vacant(e) => {
@@ -174,33 +168,38 @@ impl SpanReservoir {
         }
       }
     }
-    if let Some(&max_id) = merged.keys().max() {
-      self.buckets.resize_with(max_id as usize + 1, || None);
-      for (id, bucket) in merged {
-        self.buckets[id as usize] = Some(bucket);
-      }
+    self.buckets = merged;
+  }
+
+  fn extract_clip(&self, speaker: u32, buf: &mut Vec<f32>) -> ReservoirClip {
+    let Some(bucket) = self.buckets.get(&speaker) else {
+      return ReservoirClip { clean_ms: 0, spans: Vec::new(), pcm: None };
+    };
+    let spans = bucket.build_clip(buf);
+    if buf.len() >= MIN_EMBED_SAMPLES {
+      ReservoirClip { clean_ms: (buf.len() / 16) as u64, spans, pcm: Some(buf.clone()) }
+    } else {
+      ReservoirClip { clean_ms: 0, spans, pcm: None }
     }
   }
 
   /// Extracts prepared embedding clips for each speaker slot `0..n`.
+  #[cfg(test)]
   pub(crate) fn build_clips(&self, n: usize) -> Vec<ReservoirClip> {
     let mut out = Vec::with_capacity(n);
     let mut buf = Vec::new();
     for i in 0..n {
-      let Some(bucket) = self.buckets.get(i).and_then(Option::as_ref) else {
-        out.push(ReservoirClip { clean_ms: 0, spans: Vec::new(), pcm: None });
-        continue;
-      };
-      let spans = bucket.build_clip(&mut buf);
-      if buf.len() >= MIN_EMBED_SAMPLES {
-        out.push(ReservoirClip {
-          clean_ms: (buf.len() / 16) as u64,
-          spans,
-          pcm: Some(buf.clone()),
-        });
-      } else {
-        out.push(ReservoirClip { clean_ms: 0, spans, pcm: None });
-      }
+      out.push(self.extract_clip(i as u32, &mut buf));
+    }
+    out
+  }
+
+  /// Extracts prepared embedding clips for each raw speaker ID in `ids`.
+  pub(crate) fn build_clips_for(&self, ids: &[RawSpeaker]) -> Vec<ReservoirClip> {
+    let mut out = Vec::with_capacity(ids.len());
+    let mut buf = Vec::new();
+    for &raw in ids {
+      out.push(self.extract_clip(raw.0, &mut buf));
     }
     out
   }
@@ -262,5 +261,18 @@ mod tests {
     assert_eq!(clips[0].spans, vec![(9000, 11000)]);
     assert_eq!(clips[1].clean_ms, 5000);
     assert_eq!(clips[1].spans, vec![(5000, 8000), (0, 2000)]);
+  }
+
+  #[test]
+  fn push_and_build_clips_for_handles_huge_sparse_id() {
+    let mut r = SpanReservoir::new();
+    let pcm = vec![1.0f32; 2 * 16_000];
+    let big = u32::MAX - 1;
+    r.push(big, 0, 2000, &pcm);
+    assert_eq!(r.buckets.len(), 1);
+    let clips = r.build_clips_for(&[RawSpeaker(big)]);
+    assert_eq!(clips.len(), 1);
+    assert_eq!(clips[0].clean_ms, 2000);
+    assert_eq!(clips[0].spans, vec![(0, 2000)]);
   }
 }
