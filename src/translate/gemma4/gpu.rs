@@ -4,7 +4,10 @@ use super::config::Config;
 use super::cpu::{KvCache, LayerKv, Rows};
 use crate::error::Result;
 use crate::gguf::Gguf;
-use crate::gpu::{Buffer, Channels, Epilogue, Gpu, Groups, Linear as GpuLinear, Pass};
+use crate::gpu::{
+  Buffer, Channels, Epilogue, G4AttendArgs, G4RmsAddArgs, Gpu, Groups, Linear as GpuLinear, Pass,
+  RmsNormArgs,
+};
 use crate::transformer::parallel;
 
 pub(super) struct LayerPos {
@@ -321,7 +324,13 @@ impl GpuModel {
     let total = c.layers * c.ple_dim;
     Self::mm(p, &s.x, &self.ple_model_proj, &s.ple_ctx, rows, Epilogue::Bias);
     let eps = c.rms_eps * c.d as f32;
-    p.rms_norm(&s.ple_ctx, &self.ple_norm, &s.ple, None, rows * c.layers, c.ple_dim, eps);
+    p.rms_norm(
+      &s.ple_ctx,
+      &self.ple_norm,
+      &s.ple,
+      None,
+      RmsNormArgs { rows: rows * c.layers, cols: c.ple_dim, eps },
+    );
     p.g4_ple(
       &s.ple,
       &s.ple_tok,
@@ -346,7 +355,7 @@ impl GpuModel {
     let kv_dim = c.kv_heads * hd;
     let rope = if l.sliding { (&s.rope_swa, pos) } else { (&s.rope_full, pos) };
 
-    p.rms_norm(&s.x, &l.attn_norm, &s.y, None, rows, d, c.rms_eps);
+    p.rms_norm(&s.x, &l.attn_norm, &s.y, None, RmsNormArgs { rows, cols: d, eps: c.rms_eps });
     Self::mm(p, &s.y, &l.q, &s.q, rows, Epilogue::Bias);
     if let LayerKv::Own { k, v, .. } = &l.kv {
       Self::mm(p, &s.y, k, &s.k, rows, Epilogue::Bias);
@@ -367,29 +376,43 @@ impl GpuModel {
       &cache.k,
       &cache.v,
       &s.att,
-      [c.heads, c.kv_heads, hd],
-      s.cols,
-      pos,
-      window,
-      rows,
-      kv_base,
+      [pos, kv_base],
+      G4AttendArgs { dims: [c.heads, c.kv_heads, hd], cols: s.cols, window, rows },
     );
     Self::mm(p, &s.att, &l.o, &s.out, rows, Epilogue::Bias);
-    p.g4_rms_add_scale(&s.out, &l.post_attn_norm, &s.x, &s.scratch, rows, d, c.rms_eps, 1.0);
+    p.g4_rms_add_scale(
+      &s.out,
+      &l.post_attn_norm,
+      &s.x,
+      &s.scratch,
+      G4RmsAddArgs { rows, cols: d, eps: c.rms_eps, scale: 1.0 },
+    );
 
     let ffn = c.ffn[li];
-    p.rms_norm(&s.scratch, &l.ffn_norm, &s.y, None, rows, d, c.rms_eps);
+    p.rms_norm(&s.scratch, &l.ffn_norm, &s.y, None, RmsNormArgs { rows, cols: d, eps: c.rms_eps });
     Self::mm(p, &s.y, &l.gate, &s.h, rows, Epilogue::Bias);
     Self::mm(p, &s.y, &l.up, &s.f, rows, Epilogue::Bias);
     p.g4_gelu_mul(&s.h, &s.f, &s.act, (rows, ffn), (ffn, 0));
     Self::mm(p, &s.act, &l.down, &s.out, rows, Epilogue::Bias);
-    p.g4_rms_add_scale(&s.out, &l.post_ffw_norm, &s.scratch, &s.y, rows, d, c.rms_eps, 1.0);
+    p.g4_rms_add_scale(
+      &s.out,
+      &l.post_ffw_norm,
+      &s.scratch,
+      &s.y,
+      G4RmsAddArgs { rows, cols: d, eps: c.rms_eps, scale: 1.0 },
+    );
 
     Self::mm(p, &s.y, &l.inp_gate, &s.ple_gate, rows, Epilogue::Bias);
     let total = c.layers * c.ple_dim;
     p.g4_gelu_mul(&s.ple_gate, &s.ple_ctx, &s.ple_act, (rows, c.ple_dim), (total, li * c.ple_dim));
     Self::mm(p, &s.ple_act, &l.proj, &s.out, rows, Epilogue::Bias);
-    p.g4_rms_add_scale(&s.out, &l.post_norm, &s.y, &s.x, rows, d, c.rms_eps, l.out_scale);
+    p.g4_rms_add_scale(
+      &s.out,
+      &l.post_norm,
+      &s.y,
+      &s.x,
+      G4RmsAddArgs { rows, cols: d, eps: c.rms_eps, scale: l.out_scale },
+    );
   }
 
   /// Records the prompt rows `ids[i..i + rows]` at positions `pos..` into `kv`, leaving the
@@ -436,7 +459,7 @@ impl GpuModel {
     for li in 0..c.layers {
       self.record_layer(p, s, &b.kv, LayerPos { li, rows: 1, pos, kv_base: 0 });
     }
-    p.rms_norm(&s.x, &self.norm, &s.y, None, 1, c.d, c.rms_eps);
+    p.rms_norm(&s.x, &self.norm, &s.y, None, RmsNormArgs { rows: 1, cols: c.d, eps: c.rms_eps });
     // Greedy decode argmaxes the logits, and the softcap is strictly monotonic: skip it.
     p.gemv(&s.y, &self.embed, &b.logits, Epilogue::Bias, 0);
   }

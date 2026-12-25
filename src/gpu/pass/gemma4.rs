@@ -36,6 +36,37 @@ impl Gemma4 {
   }
 }
 
+/// Parameters for [`Pass::g4_rms_add_scale`].
+#[derive(Clone, Copy)]
+pub(crate) struct G4RmsAddArgs {
+  pub rows: usize,
+  pub cols: usize,
+  pub eps: f32,
+  pub scale: f32,
+}
+
+/// Parameters for [`Pass::g4_head_norm_rows`].
+#[derive(Clone, Copy)]
+pub(crate) struct G4HeadNormArgs {
+  pub rows: usize,
+  /// `[stride, first, heads, head_dim]`.
+  pub dims: [usize; 4],
+  pub eps: f32,
+}
+
+/// Shape and window parameters for [`Pass::g4_attend`], [`Pass::g4_attend_from`], and
+/// [`Pass::g4_attend_pos`].
+#[derive(Clone, Copy)]
+pub(crate) struct G4AttendArgs {
+  /// `[heads, kv_heads, head_dim]`.
+  pub dims: [usize; 3],
+  /// Cache width in positions (or lane cache stride for [`Pass::g4_attend_pos`]).
+  pub cols: usize,
+  /// Sliding window width in keys (`0` attends to all keys).
+  pub window: usize,
+  pub rows: usize,
+}
+
 impl Pass<'_> {
   /// `o[r][i] = gelu(a[r][i]) · b[r · stride + off + i]` for `rows` rows of `n` columns.
   pub(crate) fn g4_gelu_mul(
@@ -65,22 +96,19 @@ impl Pass<'_> {
     self.run(&Gemma4::get(self.gpu).ple, &[ctx, tok, o], &p, size);
   }
 
-  /// `dst = (x + scale · rms_norm(out, n))` over `rows` rows of `cols` floats, the residual add
-  /// after a post-norm with an optional output scale.
-  #[allow(clippy::too_many_arguments)]
+  /// `dst = (x + args.scale · rms_norm(out, n))` over `args.rows` rows of `args.cols` floats, the
+  /// residual add after a post-norm with an optional output scale.
   pub(crate) fn g4_rms_add_scale(
     &mut self,
     out: &Buffer,
     n: &Channels,
     x: &Buffer,
     dst: &Buffer,
-    rows: usize,
-    cols: usize,
-    eps: f32,
-    scale: f32,
+    args: G4RmsAddArgs,
   ) {
-    let p = [cols as u32, rows as u32, scale.to_bits(), eps.to_bits(), 0, 0, 0, 0];
-    self.run(&Gemma4::get(self.gpu).rms_add_scale, &[out, &n.w, x, dst], &p, [rows, 1, 1]);
+    let p =
+      [args.cols as u32, args.rows as u32, args.scale.to_bits(), args.eps.to_bits(), 0, 0, 0, 0];
+    self.run(&Gemma4::get(self.gpu).rms_add_scale, &[out, &n.w, x, dst], &p, [args.rows, 1, 1]);
   }
 
   /// Packs `rows` f32 rows of `src` (`len` floats each) as F16 pairs into `dst` from row `at`:
@@ -112,77 +140,66 @@ impl Pass<'_> {
     );
   }
 
-  /// The RMS norm of each head of `rows` rows followed by NeoX RoPE, at each row's own position
-  /// `pos[row]`: `x[row][head][..hd]`, `heads` heads from float `first`, `hd` wide, norm weights
-  /// `w[offset..]`.
-  #[allow(clippy::too_many_arguments)]
+  /// The RMS norm of each head of `args.rows` rows followed by NeoX RoPE, at each row's own
+  /// position `pos[row]`: `x[row][head][..hd]`, `heads` heads from float `first`, `hd` wide, norm
+  /// weights `w[offset..]`.
   pub(crate) fn g4_head_norm_rows(
     &mut self,
     x: &Buffer,
     w: &Buffer,
     table: &Buffer,
     pos: &Buffer,
-    rows: usize,
-    [stride, first, heads, hd]: [usize; 4],
-    eps: f32,
+    args: G4HeadNormArgs,
   ) {
-    let p = [stride as u32, first as u32, hd as u32, eps.to_bits(), 0, 0, 0, 0];
+    let [stride, first, heads, hd] = args.dims;
+    let p = [stride as u32, first as u32, hd as u32, args.eps.to_bits(), 0, 0, 0, 0];
     let kernel = &Gemma4::get(self.gpu).head_norm_rows;
-    self.run(kernel, &[x, w, table, pos], &p, [heads, rows, 1]);
+    self.run(kernel, &[x, w, table, pos], &p, [heads, args.rows, 1]);
   }
 
-  /// Causal attention of `rows` query rows over the F16-packed caches `k` and `v` of `cols`
-  /// positions, `window` keys at most (0: all), one workgroup per (head, row); row `r` sits at
-  /// position `pos + r`.
+  /// Causal attention of `args.rows` query rows over the F16-packed caches `k` and `v` of
+  /// `args.cols` positions, `args.window` keys at most (0: all), one workgroup per (head, row);
+  /// row `r` sits at position `pos + r`.
   #[cfg(test)]
-  #[allow(clippy::too_many_arguments)]
   pub(crate) fn g4_attend(
     &mut self,
     q: &Buffer,
     k: &Buffer,
     v: &Buffer,
     o: &Buffer,
-    dims: [usize; 3],
-    cols: usize,
     pos: usize,
-    window: usize,
-    rows: usize,
+    args: G4AttendArgs,
   ) {
-    self.g4_attend_from(q, k, v, o, dims, cols, pos, window, rows, 0);
+    self.g4_attend_from(q, k, v, o, [pos, 0], args);
   }
 
   /// [`g4_attend`](Self::g4_attend) reading the cache from row `base` on (a batch lane's slice).
-  #[allow(clippy::too_many_arguments)]
   pub(crate) fn g4_attend_from(
     &mut self,
     q: &Buffer,
     k: &Buffer,
     v: &Buffer,
     o: &Buffer,
-    [heads, kv_heads, hd]: [usize; 3],
-    cols: usize,
-    pos: usize,
-    window: usize,
-    rows: usize,
-    base: usize,
+    [pos, base]: [usize; 2],
+    args: G4AttendArgs,
   ) {
+    let [heads, kv_heads, hd] = args.dims;
     assert!(hd <= G4_MAX_HEAD, "g4_attend_rows supports head_dim <= {G4_MAX_HEAD}, got {hd}");
     let p = [
       hd as u32,
       heads as u32,
       kv_heads as u32,
-      cols as u32,
+      args.cols as u32,
       pos as u32,
-      window as u32,
+      args.window as u32,
       0,
       base as u32,
     ];
-    self.run(&Gemma4::get(self.gpu).attend, &[q, k, v, o], &p, [heads, rows, 1]);
+    self.run(&Gemma4::get(self.gpu).attend, &[q, k, v, o], &p, [heads, args.rows, 1]);
   }
 
   /// [`g4_attend`](Self::g4_attend) of a batched decode step: row `r` is lane `r`, at position
-  /// `pos[r]`, its cache `stride` rows into the shared buffer.
-  #[allow(clippy::too_many_arguments)]
+  /// `pos[r]`, its cache `args.cols` rows into the shared buffer.
   pub(crate) fn g4_attend_pos(
     &mut self,
     q: &Buffer,
@@ -190,15 +207,21 @@ impl Pass<'_> {
     v: &Buffer,
     o: &Buffer,
     pos: &Buffer,
-    [heads, kv_heads, hd]: [usize; 3],
-    stride: usize,
-    window: usize,
-    rows: usize,
+    args: G4AttendArgs,
   ) {
+    let [heads, kv_heads, hd] = args.dims;
     assert!(hd <= G4_MAX_HEAD, "g4_attend_rows supports head_dim <= {G4_MAX_HEAD}, got {hd}");
-    let p =
-      [hd as u32, heads as u32, kv_heads as u32, stride as u32, 0, window as u32, 0, stride as u32];
+    let p = [
+      hd as u32,
+      heads as u32,
+      kv_heads as u32,
+      args.cols as u32,
+      0,
+      args.window as u32,
+      0,
+      args.cols as u32,
+    ];
     let kernel = &Gemma4::get(self.gpu).attend_pos;
-    self.run(kernel, &[q, k, v, o, pos], &p, [heads, rows, 1]);
+    self.run(kernel, &[q, k, v, o, pos], &p, [heads, args.rows, 1]);
   }
 }

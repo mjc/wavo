@@ -3,7 +3,7 @@
 use super::config::FamilyTok;
 use super::lanes;
 use crate::error::Result;
-use crate::gpu::{Buffer, Gpu, Groups, Pass};
+use crate::gpu::{Buffer, Gpu, Groups, Pass, Q35ArgmaxArgs};
 use crate::lanes::{ActiveLane, BatchPlan, LaneMask, LaneScheduler, SpeculativeLoop};
 use crate::qwen3::lm::{Buffers as GpuBuffers, Lm as GpuLm};
 
@@ -147,11 +147,13 @@ impl DenseBatchLoop<'_> {
         &bufs.logits,
         &bufs.arg_scratch,
         out,
-        na,
-        vocab,
-        width,
-        (k + 1) * na,
-        compact_mask,
+        Q35ArgmaxArgs {
+          batch: na,
+          n: vocab,
+          stride: width,
+          out_off: (k + 1) * na,
+          active_mask: compact_mask,
+        },
       );
       pass.q35_inc_pos(pos, lanes, rec_mask);
     }

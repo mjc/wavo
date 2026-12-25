@@ -43,30 +43,61 @@ impl Zap {
   }
 }
 
+/// Parameters for [`Pass::im2col2d`].
+#[derive(Clone, Copy)]
+pub(crate) struct Im2col2dArgs {
+  /// `[t, f, ch, cs]`: input shape and pixel stride.
+  pub shape: [usize; 4],
+  pub stride: usize,
+  /// `[pt, pb, pf]`: zero frames before and after, and bands on each side.
+  pub pads: [usize; 3],
+  /// `[first, n]`: image slice within `x`.
+  pub images: [usize; 2],
+  pub transposed: bool,
+}
+
+/// Parameters for [`Pass::rms_norm`].
+#[derive(Clone, Copy)]
+pub(crate) struct RmsNormArgs {
+  pub rows: usize,
+  pub cols: usize,
+  pub eps: f32,
+}
+
+/// Parameters for [`Pass::mix_norm`].
+#[derive(Clone, Copy)]
+pub(crate) struct MixNormArgs {
+  pub alpha: f32,
+  pub rows: usize,
+  pub cols: usize,
+}
+
+/// Parameters for [`Pass::zap_conv`].
+#[derive(Clone, Copy)]
+pub(crate) struct ZapConvArgs {
+  pub t: usize,
+  pub ch: usize,
+  pub kernel: usize,
+  pub act: u32,
+}
+
 impl Pass<'_> {
-  /// Columns of a 3×3 conv with `stride` over `x` `[t][f][ch]` (pixels `cs` floats apart: a GEMM's
-  /// output width), `pt` zero frames before and `pb` after, `pf` bands on both sides: rows
+  /// Columns of a 3×3 conv with `args.stride` over `x` `[t][f][ch]` (pixels `cs` floats apart: a
+  /// GEMM's output width), `pt` zero frames before and `pb` after, `pf` bands on both sides: rows
   /// `[t'][f']` of `ch · 9` (column c·9 + 3a + b, a over t and b over f; c·9 + 3b + a with
-  /// `transposed`, a PyTorch weight over `[f][t]` images), padded with zeros to a multiple of 32 as
-  /// `Gpu::conv` pads W. `images` `[first, n]`: `x` holds images one after another and the n from
-  /// image `first` on are each padded on their own, their rows one after another. Returns `[t',
-  /// f']`.
-  #[allow(clippy::too_many_arguments)]
-  pub fn im2col2d(
-    &mut self,
-    x: &Buffer,
-    col: &Buffer,
-    [t, f, ch, cs]: [usize; 4],
-    stride: usize,
-    [pt, pb, pf]: [usize; 3],
-    [first, n]: [usize; 2],
-    transposed: bool,
-  ) -> [usize; 2] {
-    let to = (t + pt + pb - 3) / stride + 1;
-    let fo = (f + 2 * pf - 3) / stride + 1;
+  /// `args.transposed`, a PyTorch weight over `[f][t]` images), padded with zeros to a multiple of
+  /// 32 as `Gpu::conv` pads W. `args.images` `[first, n]`: `x` holds images one after another and
+  /// the n from image `first` on are each padded on their own, their rows one after another.
+  /// Returns `[t', f']`.
+  pub fn im2col2d(&mut self, x: &Buffer, col: &Buffer, args: Im2col2dArgs) -> [usize; 2] {
+    let [t, f, ch, cs] = args.shape;
+    let [pt, pb, pf] = args.pads;
+    let [first, n] = args.images;
+    let to = (t + pt + pb - 3) / args.stride + 1;
+    let fo = (f + 2 * pf - 3) / args.stride + 1;
     let width = (ch * 9).next_multiple_of(32);
-    let e = pt | pf << 8 | (transposed as usize) << 15 | first << 16;
-    let params = [t, f, ch, stride, e, cs, fo, width].map(|v| v as u32);
+    let e = pt | pf << 8 | (args.transposed as usize) << 15 | first << 16;
+    let params = [t, f, ch, args.stride, e, cs, fo, width].map(|v| v as u32);
     let size = [(fo * width).div_ceil(256), to, n];
     self.run(&Zap::get(self.gpu).im2col2d, &[x, col], &params, size);
     [to, fo]
@@ -84,48 +115,41 @@ impl Pass<'_> {
     );
   }
 
-  /// RMS norm over `rows` rows of `cols`: `x · n.w / √(mean(x²) + eps)` into `y`, and the rows
-  /// copied to `copy`.
-  #[allow(clippy::too_many_arguments)]
+  /// RMS norm over `args.rows` rows of `args.cols`: `x · n.w / √(mean(x²) + args.eps)` into `y`,
+  /// and the rows copied to `copy`.
   pub fn rms_norm(
     &mut self,
     x: &Buffer,
     n: &Channels,
     y: &Buffer,
     copy: Option<&Buffer>,
-    rows: usize,
-    cols: usize,
-    eps: f32,
+    args: RmsNormArgs,
   ) {
-    let params = [cols as u32, eps.to_bits(), copy.is_some() as u32];
-    if copy.is_none() && cols.is_multiple_of(4) && cols <= 2048 {
-      self.run(&Zap::get(self.gpu).rms_norm_row, &[x, &n.w, y], &params, [rows, 1, 1]);
+    let params = [args.cols as u32, args.eps.to_bits(), copy.is_some() as u32];
+    if copy.is_none() && args.cols.is_multiple_of(4) && args.cols <= 2048 {
+      self.run(&Zap::get(self.gpu).rms_norm_row, &[x, &n.w, y], &params, [args.rows, 1, 1]);
       return;
     }
     let c = copy.unwrap_or(&self.gpu.spare);
-    self.run(&Zap::get(self.gpu).rms_norm, &[x, &n.w, y, c], &params, [rows, 1, 1]);
+    self.run(&Zap::get(self.gpu).rms_norm, &[x, &n.w, y, c], &params, [args.rows, 1, 1]);
   }
 
   /// A Zapformer layer's end in place over its input `x`: `x = RMS(x + ¼(y − x))·n.w + n.b`,
-  /// then `bypass += alpha · x`.
-  #[allow(clippy::too_many_arguments)]
+  /// then `bypass += args.alpha · x`.
   pub fn mix_norm(
     &mut self,
     x: &Buffer,
     y: &Buffer,
     n: &Channels,
     bypass: &Buffer,
-    alpha: f32,
-    rows: usize,
-    cols: usize,
+    args: MixNormArgs,
   ) {
-    let params = [cols as u32, alpha.to_bits()];
-    self.run(&Zap::get(self.gpu).mix_norm, &[x, y, &n.w, &n.b, bypass], &params, [rows, 1, 1]);
+    let params = [args.cols as u32, args.alpha.to_bits()];
+    self.run(&Zap::get(self.gpu).mix_norm, &[x, y, &n.w, &n.b, bypass], &params, [args.rows, 1, 1]);
   }
 
   /// `o[r][c] = x[r][ox + c] · sigmoid(g[r][og + c])` for `rows` rows and `cols` columns, rows of
   /// `x`, `g` and `o` `[sx, sg, so]` floats apart.
-  #[allow(clippy::too_many_arguments)]
   pub fn gate(
     &mut self,
     (x, ox): (&Buffer, usize),
@@ -156,20 +180,14 @@ impl Pass<'_> {
   /// GigaAM's Zapformer conv module between its linear layers over `a` `[t][x | gate]` of 2·`ch`:
   /// `act((dw(x) + dw.b + m) · sigmoid(gate))` into `z` `[t][ch]`, the taps `[kernel][ch]`
   /// centred; `act` 0: SiLU, 1: SwishR, 2: SwishL.
-  #[allow(clippy::too_many_arguments)]
-  pub fn zap_conv(
-    &mut self,
-    a: &Buffer,
-    dw: &Channels,
-    m: &Buffer,
-    z: &Buffer,
-    t: usize,
-    ch: usize,
-    kernel: usize,
-    act: u32,
-  ) {
-    let params = [t as u32, ch as u32, kernel as u32, act];
-    self.run(&Zap::get(self.gpu).conv, &[a, &dw.w, &dw.b, m, z], &params, [ch.div_ceil(256), t, 1]);
+  pub fn zap_conv(&mut self, a: &Buffer, dw: &Channels, m: &Buffer, z: &Buffer, args: ZapConvArgs) {
+    let params = [args.t as u32, args.ch as u32, args.kernel as u32, args.act];
+    self.run(
+      &Zap::get(self.gpu).conv,
+      &[a, &dw.w, &dw.b, m, z],
+      &params,
+      [args.ch.div_ceil(256), args.t, 1],
+    );
   }
 
   /// `x = s1 · h`, then `h = s0 · h`, over `n` floats.

@@ -4,7 +4,10 @@ use super::super::lanes::{accept_token_guarded, common_prefix_len};
 use super::cpu::LayerKv;
 use super::gpu::{BatchCache, GpuModel, GpuScratch, RowsSpan};
 use crate::error::{Result, bail};
-use crate::gpu::{Buffer, Epilogue, Gpu, Groups, Linear as GpuLinear, Pass};
+use crate::gpu::{
+  Buffer, Epilogue, G4AttendArgs, G4HeadNormArgs, G4RmsAddArgs, Gpu, Groups, Linear as GpuLinear,
+  Pass, RmsNormArgs,
+};
 use crate::lanes::{LaneScheduler, sort_lpt_by};
 
 struct RefillScratch<'s, 'p> {
@@ -38,7 +41,13 @@ impl GpuModel {
     let total = c.layers * c.ple_dim;
     Self::mm_batch(p, &s.x, &self.ple_model_proj, &s.ple_ctx, rows, Epilogue::Bias);
     let eps = c.rms_eps * c.d as f32;
-    p.rms_norm(&s.ple_ctx, &self.ple_norm, &s.ple, None, rows * c.layers, c.ple_dim, eps);
+    p.rms_norm(
+      &s.ple_ctx,
+      &self.ple_norm,
+      &s.ple,
+      None,
+      RmsNormArgs { rows: rows * c.layers, cols: c.ple_dim, eps },
+    );
     p.g4_ple(
       &s.ple,
       &s.ple_tok,
@@ -67,7 +76,13 @@ impl GpuModel {
       let kv_dim = c.kv_heads * hd;
       let rope = if l.sliding { &s.rope_swa } else { &s.rope_full };
 
-      p.rms_norm(&s.x, &l.attn_norm, &s.y, None, lanes, d, c.rms_eps);
+      p.rms_norm(
+        &s.x,
+        &l.attn_norm,
+        &s.y,
+        None,
+        RmsNormArgs { rows: lanes, cols: d, eps: c.rms_eps },
+      );
       Self::mm_batch(p, &s.y, &l.q, &s.q, lanes, Epilogue::Bias);
       if let LayerKv::Own { k, v, .. } = &l.kv {
         Self::mm_batch(p, &s.y, k, &s.k, lanes, Epilogue::Bias);
@@ -80,9 +95,7 @@ impl GpuModel {
         &l.q_norm,
         rope,
         &bc.pos,
-        lanes,
-        [q_dim, 0, c.heads, hd],
-        c.rms_eps,
+        G4HeadNormArgs { rows: lanes, dims: [q_dim, 0, c.heads, hd], eps: c.rms_eps },
       );
       if let LayerKv::Own { slot, k_norm, .. } = &l.kv {
         p.g4_head_norm_rows(
@@ -90,9 +103,7 @@ impl GpuModel {
           k_norm,
           rope,
           &bc.pos,
-          lanes,
-          [kv_dim, 0, c.kv_heads, hd],
-          c.rms_eps,
+          G4HeadNormArgs { rows: lanes, dims: [kv_dim, 0, c.kv_heads, hd], eps: c.rms_eps },
         );
         p.head_norm(&s.v, (&s.ones, 0), lanes, [kv_dim, 0, c.kv_heads, hd], c.rms_eps, None);
         let cache = &bc.lanes_kv[*slot];
@@ -107,21 +118,36 @@ impl GpuModel {
         &cache.v,
         &s.att,
         &bc.pos,
-        [c.heads, c.kv_heads, hd],
-        bc.cols,
-        window,
-        lanes,
+        G4AttendArgs { dims: [c.heads, c.kv_heads, hd], cols: bc.cols, window, rows: lanes },
       );
       Self::mm_batch(p, &s.att, &l.o, &s.out, lanes, Epilogue::Bias);
-      p.g4_rms_add_scale(&s.out, &l.post_attn_norm, &s.x, &s.scratch, lanes, d, c.rms_eps, 1.0);
+      p.g4_rms_add_scale(
+        &s.out,
+        &l.post_attn_norm,
+        &s.x,
+        &s.scratch,
+        G4RmsAddArgs { rows: lanes, cols: d, eps: c.rms_eps, scale: 1.0 },
+      );
 
       let ffn = c.ffn[li];
-      p.rms_norm(&s.scratch, &l.ffn_norm, &s.y, None, lanes, d, c.rms_eps);
+      p.rms_norm(
+        &s.scratch,
+        &l.ffn_norm,
+        &s.y,
+        None,
+        RmsNormArgs { rows: lanes, cols: d, eps: c.rms_eps },
+      );
       Self::mm_batch(p, &s.y, &l.gate, &s.h, lanes, Epilogue::Bias);
       Self::mm_batch(p, &s.y, &l.up, &s.f, lanes, Epilogue::Bias);
       p.g4_gelu_mul(&s.h, &s.f, &s.act, (lanes, ffn), (ffn, 0));
       Self::mm_batch(p, &s.act, &l.down, &s.out, lanes, Epilogue::Bias);
-      p.g4_rms_add_scale(&s.out, &l.post_ffw_norm, &s.scratch, &s.y, lanes, d, c.rms_eps, 1.0);
+      p.g4_rms_add_scale(
+        &s.out,
+        &l.post_ffw_norm,
+        &s.scratch,
+        &s.y,
+        G4RmsAddArgs { rows: lanes, cols: d, eps: c.rms_eps, scale: 1.0 },
+      );
 
       Self::mm_batch(p, &s.y, &l.inp_gate, &s.ple_gate, lanes, Epilogue::Bias);
       p.g4_gelu_mul(
@@ -132,10 +158,16 @@ impl GpuModel {
         (total, li * c.ple_dim),
       );
       Self::mm_batch(p, &s.ple_act, &l.proj, &s.out, lanes, Epilogue::Bias);
-      p.g4_rms_add_scale(&s.out, &l.post_norm, &s.y, &s.x, lanes, d, c.rms_eps, l.out_scale);
+      p.g4_rms_add_scale(
+        &s.out,
+        &l.post_norm,
+        &s.y,
+        &s.x,
+        G4RmsAddArgs { rows: lanes, cols: d, eps: c.rms_eps, scale: l.out_scale },
+      );
     }
 
-    p.rms_norm(&s.x, &self.norm, &s.y, None, lanes, d, c.rms_eps);
+    p.rms_norm(&s.x, &self.norm, &s.y, None, RmsNormArgs { rows: lanes, cols: d, eps: c.rms_eps });
     Self::mm_batch(p, &s.y, &self.embed, &bc.logits, lanes, Epilogue::Bias);
     let width = self.embed.width();
     for r in 0..lanes {

@@ -6,7 +6,11 @@ use super::separator::transpose_dw_weight;
 use super::{Config, load_dw_conv_norm, load_f32, load_glob_ln, load_scalar};
 use crate::error::{Result, bail};
 use crate::gguf::Gguf;
-use crate::gpu::{Buffer, Epilogue, Gpu, Groups, Linear, Pass, tiger_linear_view};
+use crate::gpu::{
+  Buffer, Epilogue, Gpu, Groups, Linear, Pass, TigerAvgPoolArgs, TigerConvDims, TigerDwConvArgs,
+  TigerGlobLnArgs, TigerImsArgs, TigerLnResDims, TigerPackDims, TigerQkvPostArgs,
+  TigerScatterCtxArgs, TigerTransposeDims, tiger_linear_view,
+};
 
 struct GpuGlobLn {
   w: Buffer,
@@ -408,11 +412,13 @@ impl GpuSeparator {
         buf_proj,
         &uconv.in_norm.w,
         &uconv.in_norm.b,
-        other_len,
-        seq_len,
-        h,
-        1e-8,
-        Some(uconv.in_prelu),
+        TigerGlobLnArgs {
+          other: other_len,
+          len: seq_len,
+          c: h,
+          eps: 1e-8,
+          prelu: Some(uconv.in_prelu),
+        },
       );
       for l in 0..uconv.spp.len() {
         let src = if l == 0 { buf_proj } else { &spp[l - 1] };
@@ -424,13 +430,15 @@ impl GpuSeparator {
           s.dw_b.as_ref(),
           Some((&s.norm.w, &s.norm.b)),
           &spp[l],
-          other_len,
-          in_l,
-          h,
-          s.kernel,
-          s.stride,
-          false,
-          false,
+          TigerDwConvArgs {
+            other: other_len,
+            in_len: in_l,
+            c: h,
+            kernel: s.kernel,
+            stride: s.stride,
+            sigmoid: false,
+            relu: false,
+          },
         );
       }
       let g_len = lens[lens.len() - 1];
@@ -445,37 +453,50 @@ impl GpuSeparator {
         );
       } else {
         for l in 0..spp.len() {
-          pass.tiger_avg_pool_add(&spp[l], global_f, other_len, h, lens[l], g_len, l == 0);
+          pass.tiger_avg_pool_add(
+            &spp[l],
+            global_f,
+            TigerAvgPoolArgs {
+              other: other_len,
+              c: h,
+              src_len: lens[l],
+              dst_len: g_len,
+              overwrite: l == 0,
+            },
+          );
         }
       }
       let g_rows = other_len * g_len;
       let ga = &uconv.globalatt;
       pass.gemm(global_f, &ga.fc1, tmp_g1, g_rows, Epilogue::Bias);
-      pass.tiger_glob_ln(tmp_g1, &ga.fc1_norm.w, &ga.fc1_norm.b, other_len, g_len, h, 1e-8, None);
+      pass.tiger_glob_ln(
+        tmp_g1,
+        &ga.fc1_norm.w,
+        &ga.fc1_norm.b,
+        TigerGlobLnArgs { other: other_len, len: g_len, c: h, eps: 1e-8, prelu: None },
+      );
       pass.tiger_dw_conv_norm(
         tmp_g1,
         &ga.dw_w,
         Some(&ga.dw_b),
         None,
         tmp_g2,
-        other_len,
-        g_len,
-        h,
-        5,
-        1,
-        false,
-        true,
+        TigerDwConvArgs {
+          other: other_len,
+          in_len: g_len,
+          c: h,
+          kernel: 5,
+          stride: 1,
+          sigmoid: false,
+          relu: true,
+        },
       );
       pass.gemm(tmp_g2, &ga.fc2, global_ctx, g_rows, Epilogue::Bias);
       pass.tiger_glob_ln(
         global_ctx,
         &ga.fc2_norm.w,
         &ga.fc2_norm.b,
-        other_len,
-        g_len,
-        h,
-        1e-8,
-        None,
+        TigerGlobLnArgs { other: other_len, len: g_len, c: h, eps: 1e-8, prelu: None },
       );
 
       // Fuse levels 0..depth-1 (fused[0] aliases buf_proj; fused[depth-1] is never read).
@@ -487,24 +508,21 @@ impl GpuSeparator {
           &ims.gv_params,
           tmp_g1,
           tmp_g2,
-          other_len,
-          g_len,
-          h,
-          ims.gv_kernel,
+          TigerConvDims { other: other_len, in_len: g_len, c: h, kernel: ims.gv_kernel },
         );
         pass.tiger_dw_conv_norm_ims(
           &spp[l],
           &ims.local_w,
-          &ims.local_nw,
-          &ims.local_nb,
-          tmp_g1,
-          tmp_g2,
+          (&ims.local_nw, &ims.local_nb),
+          (tmp_g1, tmp_g2),
           dst,
-          other_len,
-          lens[l],
-          g_len,
-          h,
-          ims.local_kernel,
+          TigerImsArgs {
+            other: other_len,
+            local_len: lens[l],
+            global_len: g_len,
+            c: h,
+            kernel: ims.local_kernel,
+          },
         );
       }
 
@@ -524,29 +542,26 @@ impl GpuSeparator {
           &ims.gv_params,
           tmp_g1,
           tmp_g2,
-          other_len,
-          g_l,
-          h,
-          ims.gv_kernel,
+          TigerConvDims { other: other_len, in_len: g_l, c: h, kernel: ims.gv_kernel },
         );
         pass.tiger_dw_conv_norm_ims(
           loc,
           &ims.local_w,
-          &ims.local_nw,
-          &ims.local_nb,
-          tmp_g1,
-          tmp_g2,
+          (&ims.local_nw, &ims.local_nb),
+          (tmp_g1, tmp_g2),
           &spp[i],
-          other_len,
-          lens[i],
-          g_l,
-          h,
-          ims.local_kernel,
+          TigerImsArgs {
+            other: other_len,
+            local_len: lens[i],
+            global_len: g_l,
+            c: h,
+            kernel: ims.local_kernel,
+          },
         );
       }
 
       pass.gemm(&spp[0], &uconv.proj_out, buf_d_n, total, Epilogue::Bias);
-      pass.tiger_add_pack_res(buf_d_n, inp, out_res, total, d, d_n, d_k);
+      pass.tiger_add_pack_res(buf_d_n, inp, out_res, TigerPackDims { rows: total, d, d_n, d_k });
     };
 
     let record_mhsa = |pass: &mut Pass<'_>,
@@ -582,14 +597,16 @@ impl GpuSeparator {
           q_pack,
           k_pack,
           v_t,
-          seq_len,
-          other_len,
-          hc,
-          vh,
-          qkv_w,
-          qk_dim_p,
-          seq_len_ld,
-          hi,
+          TigerQkvPostArgs {
+            seq_len,
+            other_len,
+            hc,
+            vh,
+            qkv_all_n: qkv_w,
+            qk_dim_p,
+            seq_len_k: seq_len_ld,
+            head_idx: hi,
+          },
         );
         pass.gemm(q_pack, &k_lin, scores, seq_len, Epilogue::Bias);
         pass.tiger_softmax_rows(scores, seq_len, seq_len_ld, seq_len_ld, scale);
@@ -597,14 +614,16 @@ impl GpuSeparator {
         pass.tiger_scatter_ctx(
           ctx,
           concat_buf,
-          seq_len,
-          other_len,
-          vh,
-          v_out_stride,
-          d,
-          d_k,
-          hi,
-          hi + 1 == attn.n_head,
+          TigerScatterCtxArgs {
+            seq_len,
+            other_len,
+            vh,
+            v_dim_n: v_out_stride,
+            d,
+            d_k,
+            head_idx: hi,
+            is_last: hi + 1 == attn.n_head,
+          },
         );
       }
       pass.gemm(concat_buf, &attn.out_proj, buf_d_n, total, Epilogue::Bias);
@@ -613,10 +632,7 @@ impl GpuSeparator {
         &attn.out_norm.w,
         &attn.out_norm.b,
         x_buf,
-        total,
-        d,
-        d_n,
-        d_k,
+        TigerPackDims { rows: total, d, d_n, d_k },
         attn.out_prelu,
       );
     };
@@ -630,10 +646,7 @@ impl GpuSeparator {
           x_in,
           concat,
           &arena.buf_a,
-          n_bands,
-          n_frames,
-          d,
-          d_k,
+          TigerTransposeDims { d0: n_bands, d1: n_frames, d, d_k },
         );
 
         // freq_path: [T, B, D_k], concat scratch in arena.x.
@@ -675,10 +688,7 @@ impl GpuSeparator {
           &freq_path.norm.w,
           &freq_path.norm.b,
           &arena.x,
-          n_frames,
-          n_bands,
-          d,
-          d_k,
+          TigerTransposeDims { d0: n_frames, d1: n_bands, d, d_k },
         );
 
         // frame_path: [B, T, D_k], concat scratch in arena.buf_a.
@@ -722,9 +732,7 @@ impl GpuSeparator {
             &frame_path.norm.w,
             &frame_path.norm.b,
             &arena.mixture,
-            total,
-            d,
-            d_k,
+            TigerLnResDims { rows: total, d, d_k },
           );
           &arena.mixture
         } else {
@@ -733,9 +741,7 @@ impl GpuSeparator {
             &frame_path.norm.w,
             &frame_path.norm.b,
             &arena.x,
-            total,
-            d,
-            d_k,
+            TigerLnResDims { rows: total, d, d_k },
           );
           &arena.x
         }

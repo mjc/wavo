@@ -945,11 +945,13 @@ impl MossWaveLoop<'_, '_, '_> {
         &lm_bufs.logits,
         &lm_bufs.arg_scratch,
         out,
-        na,
-        vocab,
-        width,
-        (k + 1) * na,
-        compact,
+        crate::gpu::Q35ArgmaxArgs {
+          batch: na,
+          n: vocab,
+          stride: width,
+          out_off: (k + 1) * na,
+          active_mask: compact,
+        },
       );
       pass.q35_inc_pos(pos, lanes, phys);
     }

@@ -22,7 +22,7 @@ use super::speaker_context::{
 };
 use super::translate::{TranslateJob, TranslateSpec, reply_translate, reply_translate_report};
 use super::upload::{
-  extend_capped, stream_audio_at_rate, stream_audio_into, stream_form_audio_at_rate,
+  FormAudio, extend_capped, stream_audio_at_rate, stream_audio_into, stream_form_audio_at_rate,
   stream_form_audio_into,
 };
 use super::{
@@ -357,13 +357,16 @@ impl Server {
     }
     let mut fields = Vec::new();
 
+    let limits = http::MultipartLimits {
+      body: MAX_BODY,
+      file_field: "file",
+      fields: &[(SPEAKER_CONTEXT_FIELD, MAX_SPEAKER_CONTEXT)],
+    };
     let found = http::multipart_stream_with_limits(
       r,
       w,
       head,
-      MAX_BODY,
-      "file",
-      &[(SPEAKER_CONTEXT_FIELD, MAX_SPEAKER_CONTEXT)],
+      limits,
       &mut fields,
       |filename, reader, seen| {
         let embeddings_before_file = seen.iter().any(|(name, _)| name == "include_embeddings");
@@ -649,7 +652,8 @@ impl Server {
       let mut stream =
         model.model._stream_with_reservoir(&stream_opts, want_cluster).map_err(transcribe_error)?;
       let mut failure = None;
-      stream_form_audio_into(r, w, head, "audio_file", raw, req.channel, &mut fields, |samples| {
+      let form_audio = FormAudio { field: "audio_file", raw, channel: req.channel };
+      stream_form_audio_into(r, w, head, form_audio, &mut fields, |samples| {
         match stream.push(&model.model, samples) {
           Ok(()) => ControlFlow::Continue(()),
           Err(e) => {
@@ -690,16 +694,9 @@ impl Server {
     }
 
     let target_rate = if req.separate { SEPARATION_SAMPLE_RATE } else { 16_000 };
-    let (pcm, channel_selection) = stream_form_audio_at_rate(
-      r,
-      w,
-      head,
-      "audio_file",
-      raw,
-      req.channel,
-      target_rate,
-      &mut fields,
-    )?;
+    let form_audio = FormAudio { field: "audio_file", raw, channel: req.channel };
+    let (pcm, channel_selection) =
+      stream_form_audio_at_rate(r, w, head, form_audio, target_rate, &mut fields)?;
     options.vad = self.vad(req.vad)?;
     let cluster = if want_cluster {
       Some(SpeakerCluster { embedder: self.clusterer()?, include_embeddings, context: None })

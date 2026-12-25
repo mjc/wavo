@@ -72,12 +72,48 @@ impl Qwen3Batch {
   }
 }
 
+/// Parameters for [`Pass::q3b_qkv_norm_pack`].
+#[derive(Clone, Copy)]
+pub(crate) struct Q3bQkvArgs {
+  pub batch: usize,
+  /// `[heads, kv_heads, head_dim, rope_dim]`.
+  pub dims: [usize; 4],
+  pub eps: f32,
+  /// `[cols, stride]`.
+  pub cache: [usize; 2],
+  pub rope_first: bool,
+  pub no_norm: bool,
+  pub lane_map: u32,
+}
+
+/// Parameters for [`Pass::q3b_attend`].
+#[derive(Clone, Copy)]
+pub(crate) struct Q3bAttendArgs {
+  pub batch: usize,
+  pub max_n: usize,
+  /// `[cols, heads, kv_heads, head_dim, stride]`.
+  pub dims: [usize; 5],
+  pub lane_map: u32,
+}
+
+/// Parameters for [`Pass::q3b_pack_q8`].
+#[derive(Clone, Copy)]
+pub(crate) struct Q3bPackQ8Args {
+  /// `[src, stride]` in `qkv`.
+  pub src: [usize; 2],
+  pub lane: usize,
+  pub rows: usize,
+  /// `[cols, pos]` in the KV cache.
+  pub cache: [usize; 2],
+  /// `[kv_heads, head_dim]`.
+  pub dims: [usize; 2],
+}
+
 impl Pass<'_> {
   /// Batched Q/K RMSNorm + NeoX RoPE (in place on `qkv`) and KV pack into `kv` (F16 or Q8_0),
-  /// using per-lane `pos_buf[lane]` and compact `lane_map`. With `no_norm` (a model without learned
-  /// Q/K head norms) the norms are skipped and the rope is interleaved: pairs `(2i, 2i + 1)` rotate
-  /// instead of NeoX `(i, i + hd/2)`.
-  #[allow(clippy::too_many_arguments)]
+  /// using per-lane `pos_buf[lane]` and compact `args.lane_map`. With `args.no_norm` (a model
+  /// without learned Q/K head norms) the norms are skipped and the rope is interleaved: pairs
+  /// `(2i, 2i + 1)` rotate instead of NeoX `(i, i + hd/2)`.
   pub(crate) fn q3b_qkv_norm_pack(
     &mut self,
     qkv: &Buffer,
@@ -85,15 +121,11 @@ impl Pass<'_> {
     rope: &Buffer,
     kv: KvCacheRef<'_>,
     pos_buf: &Buffer,
-    batch: usize,
-    [heads, kv_heads, hd, rope_dim]: [usize; 4],
-    eps: f32,
-    [cols, stride]: [usize; 2],
-    rope_first: bool,
-    no_norm: bool,
-    lane_map: u32,
+    args: Q3bQkvArgs,
   ) {
-    let mode = HeadNormMode::from_q3b(eps, rope_first, no_norm);
+    let [heads, kv_heads, hd, rope_dim] = args.dims;
+    let [cols, stride] = args.cache;
+    let mode = HeadNormMode::from_q3b(args.eps, args.rope_first, args.no_norm);
     let rope_param = (rope_dim as u32 & 0x3fffffff) | mode.q3b_flags();
     let params = [
       heads as u32,
@@ -102,11 +134,11 @@ impl Pass<'_> {
       mode.eps_bits(),
       cols as u32,
       stride as u32,
-      lane_map,
+      args.lane_map,
       rope_param,
     ];
     let k = Qwen3Batch::get(self.gpu);
-    let grid = [heads + 2 * kv_heads, batch, 1];
+    let grid = [heads + 2 * kv_heads, args.batch, 1];
     match kv {
       KvCacheRef::F16(data) => {
         self.run(&k.qkv_norm_pack_b, &[qkv, w, rope, data, pos_buf], &params, grid);
@@ -122,9 +154,8 @@ impl Pass<'_> {
   }
 
   /// GQA-paired batched attention over contiguous `[lanes][cols][kv]` cache `kv` (F16 or Q8_0)
-  /// using per-lane `pos_buf[phys]` and a 16-bit `lane_map`: compact row `i` maps to the `i`-th
-  /// set bit, so increasing physical lanes fill up to 16 rows.
-  #[allow(clippy::too_many_arguments)]
+  /// using per-lane `pos_buf[phys]` and a 16-bit `args.lane_map`: compact row `i` maps to the
+  /// `i`-th set bit, so increasing physical lanes fill up to 16 rows.
   pub(crate) fn q3b_attend(
     &mut self,
     q: &Buffer,
@@ -132,11 +163,10 @@ impl Pass<'_> {
     part: &Buffer,
     o: &Buffer,
     pos_buf: &Buffer,
-    batch: usize,
-    max_n: usize,
-    [cols, heads, kv_heads, hd, stride]: [usize; 5],
-    lane_map: u32,
+    args: Q3bAttendArgs,
   ) {
+    let [cols, heads, kv_heads, hd, stride] = args.dims;
+    let max_n = args.max_n;
     if matches!(kv, KvCacheRef::Q8 { .. }) {
       assert!(
         hd.is_multiple_of(32) && hd <= 128,
@@ -145,7 +175,7 @@ impl Pass<'_> {
     }
     let group = heads / kv_heads;
     let scale = (1.0 / (hd as f32).sqrt()).to_bits();
-    let tpw = attend_tpw(max_n, batch * kv_heads);
+    let tpw = attend_tpw(max_n, args.batch * kv_heads);
     let part_keys = tpw * ATTEND_KEYS;
     let params = [
       max_n as u32,
@@ -154,11 +184,11 @@ impl Pass<'_> {
       cols as u32,
       group as u32,
       stride as u32,
-      lane_map,
+      args.lane_map,
       (heads as u32) | ((tpw as u32) << 16),
     ];
     let k = Qwen3Batch::get(self.gpu);
-    let grid = [max_n.div_ceil(part_keys), kv_heads, batch];
+    let grid = [max_n.div_ceil(part_keys), kv_heads, args.batch];
     match kv {
       KvCacheRef::F16(data) => {
         self.run(&k.attend_b, &[q, data, part, o, pos_buf], &params, grid);
@@ -169,41 +199,39 @@ impl Pass<'_> {
     }
     if max_n > part_keys {
       assert!(max_n <= part_keys * 256, "qwen3 combine_b supports at most 256 parts");
-      self.run(&k.combine_b, &[part, o], &params, [heads, batch, 1]);
+      self.run(&k.combine_b, &[part, o], &params, [heads, args.batch, 1]);
     }
   }
 
-  /// Quantizes `rows` of F32 K and V from `qkv` into `lane`'s per-32-element Q8_0 KV cache
-  /// (`kv` + F16 block `scales`) at positions `pos..pos + rows`.
-  #[allow(clippy::too_many_arguments)]
+  /// Quantizes `args.rows` of F32 K and V from `qkv` into `args.lane`'s per-32-element Q8_0 KV
+  /// cache (`kv` + F16 block `scales`) at positions `pos..pos + rows`.
   pub(crate) fn q3b_pack_q8(
     &mut self,
     qkv: &Buffer,
-    [src, stride]: [usize; 2],
     kv: &Buffer,
     scales: &Buffer,
-    lane: usize,
-    rows: usize,
-    [cols, pos]: [usize; 2],
-    [kv_heads, hd]: [usize; 2],
+    args: Q3bPackQ8Args,
   ) {
+    let [src, stride] = args.src;
+    let [cols, pos] = args.cache;
+    let [kv_heads, hd] = args.dims;
     assert!(hd.is_multiple_of(32) && hd <= 128, "q3b_pack_q8 requires hd in {{32, 64, 96, 128}}");
     let sc_pairs = (hd / 32).div_ceil(2);
     let params = [
-      rows as u32,
+      args.rows as u32,
       kv_heads as u32,
       hd as u32,
       cols as u32,
       pos as u32,
       src as u32,
       stride as u32,
-      lane as u32,
+      args.lane as u32,
     ];
     self.run(
       &Qwen3Batch::get(self.gpu).pack_q8_at,
       &[qkv, kv, scales],
       &params,
-      [rows, 2 * kv_heads * sc_pairs, 1],
+      [args.rows, 2 * kv_heads * sc_pairs, 1],
     );
   }
 }

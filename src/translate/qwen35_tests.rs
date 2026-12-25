@@ -1,7 +1,10 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
 
 use super::*;
-use crate::gpu::Groups;
+use crate::gpu::{
+  Groups, Q35ArgmaxArgs, Q35AttendArgs, Q35AttnPrepArgs, Q35BatchLanes, Q35ConvArgs, Q35GdnArgs,
+  Q35LaneMask,
+};
 use crate::transformer::rope_table;
 
 fn det(n: usize, seed: u32) -> Vec<f32> {
@@ -154,7 +157,13 @@ fn conv1d_k4_state_update_cpu_matches_gpu() {
   let mut g = Groups::new();
   let gpu_out = gpu
     .run(&mut g, &b_out, &r_out, rows * conv_dim, |p| {
-      p.q35_conv_silu(&b_in, &b_w, &b_st, &b_out, rows, conv_dim, conv_k, stride);
+      p.q35_conv_silu(
+        &b_in,
+        &b_w,
+        &b_st,
+        &b_out,
+        Q35ConvArgs { rows, conv_dim, conv_k, in_stride: stride },
+      );
     })
     .unwrap();
   let gpu_st = gpu.run(&mut g, &b_st, &r_st, init_state.len(), |_| {}).unwrap();
@@ -318,27 +327,23 @@ fn partial_rope_hd256_and_gated_attend_cpu_matches_gpu() {
         &b_w,
         &b_rope,
         &b_kv,
-        pos,
-        [heads, kv_heads, hd, rope_dim, cols, 0, stride],
-        eps,
+        0,
+        Q35AttnPrepArgs { rows: pos, dims: [heads, kv_heads, hd, rope_dim, cols, stride], eps },
       );
       p.q35_attn_prep(
         &b_qkv,
         &b_w,
         &b_rope,
         &b_kv,
-        rows,
-        [heads, kv_heads, hd, rope_dim, cols, pos, stride],
-        eps,
+        pos,
+        Q35AttnPrepArgs { rows, dims: [heads, kv_heads, hd, rope_dim, cols, stride], eps },
       );
       p.q35_attend_gated(
         &b_qkv,
         &b_kv,
         (&b_part, part_len),
         &b_att,
-        [pos + rows, cols],
-        [rows, stride],
-        [heads, hd, group],
+        Q35AttendArgs { cache: [pos + rows, cols, stride], heads: [heads, hd, group], rows },
       );
     })
     .unwrap();
@@ -431,27 +436,23 @@ fn gated_attend_multi_part_combine_cpu_matches_gpu() {
         &b_w,
         &b_rope,
         &b_kv,
-        pos,
-        [heads, kv_heads, hd, rope_dim, cols, 0, stride],
-        eps,
+        0,
+        Q35AttnPrepArgs { rows: pos, dims: [heads, kv_heads, hd, rope_dim, cols, stride], eps },
       );
       p.q35_attn_prep(
         &b_qkv,
         &b_w,
         &b_rope,
         &b_kv,
-        rows,
-        [heads, kv_heads, hd, rope_dim, cols, pos, stride],
-        eps,
+        pos,
+        Q35AttnPrepArgs { rows, dims: [heads, kv_heads, hd, rope_dim, cols, stride], eps },
       );
       p.q35_attend_gated(
         &b_qkv,
         &b_kv,
         (&b_part, part_len),
         &b_att,
-        [pos + rows, cols],
-        [rows, stride],
-        [heads, hd, group],
+        Q35AttendArgs { cache: [pos + rows, cols, stride], heads: [heads, hd, group], rows },
       );
     })
     .unwrap();
@@ -493,12 +494,8 @@ fn batched_kernels_match_single_lane_gpu() {
         &b_w,
         &b_st_bat,
         &b_out_bat,
-        batch,
-        conv_dim,
-        conv_k,
-        in_stride,
-        active_mask,
-        no_map,
+        Q35ConvArgs { rows: batch, conv_dim, conv_k, in_stride },
+        Q35LaneMask { active_mask, lane_map: no_map },
       );
     })
     .unwrap();
@@ -511,7 +508,7 @@ fn batched_kernels_match_single_lane_gpu() {
     let rs = gpu.readback(st_len);
     let o = gpu
       .run(&mut g, &lo, &ro, conv_dim, |p| {
-        p.q35_conv_silu(&li, &b_w, &ls, &lo, 1, conv_dim, conv_k, in_stride);
+        p.q35_conv_silu(&li, &b_w, &ls, &lo, Q35ConvArgs { rows: 1, conv_dim, conv_k, in_stride });
       })
       .unwrap();
     let s = gpu.run(&mut g, &ls, &rs, st_len, |_| {}).unwrap();
@@ -550,10 +547,8 @@ fn batched_kernels_match_single_lane_gpu() {
         &b_ba,
         &b_ssm,
         &b_o,
-        batch,
-        [cdim, kh, hd, vh, ba_stride, 0],
-        active_mask,
-        no_map,
+        Q35GdnArgs { rows: batch, dims: [cdim, kh, hd, vh, ba_stride, 0] },
+        Q35LaneMask { active_mask, lane_map: no_map },
       );
     })
     .unwrap();
@@ -617,9 +612,8 @@ fn batched_kernels_match_single_lane_gpu() {
           &b_wh,
           &b_rope,
           &b_kv_s,
-          pos,
-          [heads, kv_heads, ahd, rope_dim, cols, 0, astride],
-          eps,
+          0,
+          Q35AttnPrepArgs { rows: pos, dims: [heads, kv_heads, ahd, rope_dim, cols, astride], eps },
         );
         p.q35_copy_u32(&b_kv_s, 0, &b_kv_bat, lane * kv_len, kv_len);
       })
@@ -631,47 +625,37 @@ fn batched_kernels_match_single_lane_gpu() {
           &b_wh,
           &b_rope,
           &b_kv_s,
-          1,
-          [heads, kv_heads, ahd, rope_dim, cols, pos, astride],
-          eps,
+          pos,
+          Q35AttnPrepArgs { rows: 1, dims: [heads, kv_heads, ahd, rope_dim, cols, astride], eps },
         );
         p.q35_attend_gated(
           &b_q_s,
           &b_kv_s,
           (&b_p_s, attend_len(cols, heads, ahd)),
           &b_o_s,
-          [pos + 1, cols],
-          [1, astride],
-          [heads, ahd, group],
+          Q35AttendArgs { cache: [pos + 1, cols, astride], heads: [heads, ahd, group], rows: 1 },
         );
       })
       .unwrap();
   }
   let got_ao = gpu
     .run(&mut g, &b_ao_bat, &r_ao_bat, batch * heads * ahd, |p| {
+      let lanes = Q35BatchLanes { pos_buf: &b_pos, active_mask, lane_map: no_map };
       p.q35_attn_prep_b(
         &b_qkv_bat,
         &b_wh,
         &b_rope,
         &b_kv_bat,
-        &b_pos,
-        batch,
-        [heads, kv_heads, ahd, rope_dim, cols, astride],
-        eps,
-        active_mask,
-        no_map,
+        lanes,
+        Q35AttnPrepArgs { rows: batch, dims: [heads, kv_heads, ahd, rope_dim, cols, astride], eps },
       );
       p.q35_attend_gated_b(
         &b_qkv_bat,
         &b_kv_bat,
         &b_part_bat,
         &b_ao_bat,
-        &b_pos,
-        batch,
-        [max_n, cols, astride],
-        [heads, ahd, group],
-        active_mask,
-        no_map,
+        lanes,
+        Q35AttendArgs { cache: [max_n, cols, astride], heads: [heads, ahd, group], rows: batch },
       );
     })
     .unwrap();
@@ -695,7 +679,12 @@ fn batched_kernels_match_single_lane_gpu() {
   let r_ids = gpu.readback(batch);
   let got_ids = gpu
     .run(&mut g, &b_ids, &r_ids, batch, |p| {
-      p.q35_argmax_b(&b_logits, &b_scratch, &b_ids, batch, n, stride, 0, active_mask);
+      p.q35_argmax_b(
+        &b_logits,
+        &b_scratch,
+        &b_ids,
+        Q35ArgmaxArgs { batch, n, stride, out_off: 0, active_mask },
+      );
     })
     .unwrap();
   assert_eq!(got_ids.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), vec![42, 88, 4999]);
@@ -840,12 +829,8 @@ fn batched_lane_map_past_8_matches_single_lanes_gpu() {
         &b_w,
         &b_st,
         &b_out,
-        batch,
-        conv_dim,
-        conv_k,
-        in_stride,
-        map.compact_mask(),
-        map.physical_mask(),
+        Q35ConvArgs { rows: batch, conv_dim, conv_k, in_stride },
+        Q35LaneMask { active_mask: map.compact_mask(), lane_map: map.physical_mask() },
       );
     })
     .unwrap();
@@ -859,7 +844,7 @@ fn batched_lane_map_past_8_matches_single_lanes_gpu() {
     let rs = gpu.readback(st_len);
     let o = gpu
       .run(&mut g, &lo, &ro, conv_dim, |p| {
-        p.q35_conv_silu(&li, &b_w, &ls, &lo, 1, conv_dim, conv_k, in_stride);
+        p.q35_conv_silu(&li, &b_w, &ls, &lo, Q35ConvArgs { rows: 1, conv_dim, conv_k, in_stride });
       })
       .unwrap();
     let s = gpu.run(&mut g, &ls, &rs, st_len, |_| {}).unwrap();

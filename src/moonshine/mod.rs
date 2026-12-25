@@ -219,7 +219,17 @@ impl Moonshine {
     let record = |groups: &mut Groups, pos: usize, n: usize| {
       gpu.record(groups, next, read, n + 1, |p| {
         for i in 0..n {
-          on.decoder.record_step(p, dec, (next, i), pos + i, t, Some(rope), true);
+          on.decoder.record_step(
+            p,
+            dec,
+            crate::transformer::StepArgs {
+              token: (next, i),
+              pos: pos + i,
+              frames: t,
+              rope: Some(rope),
+              logits: true,
+            },
+          );
           p.argmax(&dec.logits, (next, i + 1), vocab);
         }
       })
@@ -235,7 +245,17 @@ impl Moonshine {
           on.encoder.record(p, enc, samples, rope);
           on.decoder.record_cross(p, dec, &enc.t.y, &enc.t.h, t);
           for i in 0..n {
-            on.decoder.record_step(p, dec, (next, i), i, t, Some(rope), true);
+            on.decoder.record_step(
+              p,
+              dec,
+              crate::transformer::StepArgs {
+                token: (next, i),
+                pos: i,
+                frames: t,
+                rope: Some(rope),
+                logits: true,
+              },
+            );
             p.argmax(&dec.logits, (next, i + 1), vocab);
           }
         })?;

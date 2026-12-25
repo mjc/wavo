@@ -33,13 +33,32 @@ struct HeadNormArgs<'a> {
   rope: Option<(&'a Buffer, usize)>,
 }
 
+/// Shared shape and normalization options for [`Pass::qk_norm_order`] and [`Pass::qk_norm_lane`].
+#[derive(Clone, Copy)]
+pub(crate) struct QkNormArgs {
+  /// `[stride, heads, kv_heads, head_dim]`.
+  pub dims: [usize; 4],
+  pub eps: f32,
+  pub rope_first: bool,
+}
+
+/// Shape and normalization options for [`Pass::qkv_norm_pack`] and
+/// [`Pass::qkv_norm_pack_order`].
+#[derive(Clone, Copy)]
+pub(crate) struct QkvNormPackArgs {
+  /// `[heads, kv_heads, head_dim]`.
+  pub dims: [usize; 3],
+  pub eps: f32,
+  /// `[cols, pos]` in the KV cache.
+  pub pos_cols: [usize; 2],
+}
+
 impl Pass<'_> {
   /// The RMS norm of each attention head in place, `x · w / √(mean(x²) + eps)` over its `hd`
   /// values with `w` from `w[offset..]`: `heads` heads from float `first` of each of `rows` rows
   /// `stride` floats apart. With `rope` (a table and the first row's position) the pairs (i, i +
   /// hd/2) then rotate as GPT-NeoX does, the table holding per position hd/2 cosines, then as
   /// many sines.
-  #[allow(clippy::too_many_arguments)]
   pub fn head_norm(
     &mut self,
     x: &Buffer,
@@ -64,7 +83,6 @@ impl Pass<'_> {
 
   /// `head_norm` of q's `heads` heads from float 0 of each row with `w[..hd]`, and of k's
   /// `kv_heads` right after them with `w[hd..]`, in one dispatch.
-  #[allow(clippy::too_many_arguments)]
   pub fn qk_norm(
     &mut self,
     x: &Buffer,
@@ -74,22 +92,20 @@ impl Pass<'_> {
     eps: f32,
     rope: Option<(&Buffer, usize)>,
   ) {
-    self.qk_norm_order(x, w, rows, dims, eps, rope, false);
+    self.qk_norm_order(x, w, rows, rope, QkNormArgs { dims, eps, rope_first: false });
   }
 
   /// Like [`qk_norm`](Self::qk_norm), applying RoPE before the learned norm weights when
-  /// `rope_first` is true.
-  #[allow(clippy::too_many_arguments)]
+  /// `args.rope_first` is true.
   pub fn qk_norm_order(
     &mut self,
     x: &Buffer,
     w: &Buffer,
     rows: usize,
-    [stride, heads, kv_heads, hd]: [usize; 4],
-    eps: f32,
     rope: Option<(&Buffer, usize)>,
-    rope_first: bool,
+    args: QkNormArgs,
   ) {
+    let [stride, heads, kv_heads, hd] = args.dims;
     self.head_norms_mode(
       x,
       (w, 0),
@@ -97,7 +113,7 @@ impl Pass<'_> {
       HeadNormArgs {
         dims: [stride, 0, heads + kv_heads, hd],
         split: heads,
-        mode: HeadNormMode::from_rope_order(eps, rope_first, rope.is_some()),
+        mode: HeadNormMode::from_rope_order(args.eps, args.rope_first, rope.is_some()),
         rope,
       },
     );
@@ -128,19 +144,17 @@ impl Pass<'_> {
   }
 
   /// [`qk_norm_order`](Self::qk_norm_order) of one row `row` of a batch's `x`, whose rows are
-  /// `stride` floats apart, at the position `rope.1`.
+  /// `args.dims[0]` floats apart, at the position `rope.1`.
   #[cfg(test)]
-  #[allow(clippy::too_many_arguments)]
   pub fn qk_norm_lane(
     &mut self,
     x: &Buffer,
     w: &Buffer,
     row: usize,
-    [stride, heads, kv_heads, hd]: [usize; 4],
-    eps: f32,
     rope: (&Buffer, usize),
-    rope_first: bool,
+    args: QkNormArgs,
   ) {
+    let [stride, heads, kv_heads, hd] = args.dims;
     self.head_norms_mode(
       x,
       (w, 0),
@@ -148,7 +162,7 @@ impl Pass<'_> {
       HeadNormArgs {
         dims: [stride, row * stride, heads + kv_heads, hd],
         split: heads,
-        mode: HeadNormMode::from_rope_order(eps, rope_first, true),
+        mode: HeadNormMode::from_rope_order(args.eps, args.rope_first, true),
         rope: Some(rope),
       },
     );
@@ -177,36 +191,34 @@ impl Pass<'_> {
   }
 
   /// Like [`qkv_norm_pack_order`](Self::qkv_norm_pack_order), with norm before RoPE.
-  #[allow(dead_code, clippy::too_many_arguments)]
+  #[allow(dead_code)]
   pub fn qkv_norm_pack(
     &mut self,
     qkv: &Buffer,
     w: &Buffer,
     table: &Buffer,
     cache: &Buffer,
-    dims: [usize; 3],
-    eps: f32,
-    pos_cols: [usize; 2],
+    args: QkvNormPackArgs,
   ) {
-    self.qkv_norm_pack_order(qkv, w, table, cache, dims, eps, pos_cols, false);
+    self.qkv_norm_pack_order(qkv, w, table, cache, args, false);
   }
 
   /// Like [`qkv_norm_pack`](Self::qkv_norm_pack), applying RoPE before learned norm weights when
   /// `rope_first` is true.
-  #[allow(clippy::too_many_arguments)]
   pub fn qkv_norm_pack_order(
     &mut self,
     qkv: &Buffer,
     w: &Buffer,
     table: &Buffer,
     cache: &Buffer,
-    [heads, kv_heads, hd]: [usize; 3],
-    eps: f32,
-    [cols, pos]: [usize; 2],
+    args: QkvNormPackArgs,
     rope_first: bool,
   ) {
-    let params = [heads, kv_heads, hd, eps.to_bits() as usize, cols, pos, usize::from(rope_first)]
-      .map(|v| v as u32);
+    let [heads, kv_heads, hd] = args.dims;
+    let [cols, pos] = args.pos_cols;
+    let params =
+      [heads, kv_heads, hd, args.eps.to_bits() as usize, cols, pos, usize::from(rope_first)]
+        .map(|v| v as u32);
     self.run(
       &Cohere::get(self.gpu).qkv_norm_pack,
       &[qkv, w, table, cache],

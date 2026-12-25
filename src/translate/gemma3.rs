@@ -14,7 +14,10 @@ use crate::cpu::ops::{head_norm_order, rms_norm as cpu_rms_norm, softmax_row};
 use crate::cpu::{f16_to_f32, f32_to_f16, par_range};
 use crate::error::{Result, bail};
 use crate::gguf::Gguf;
-use crate::gpu::{Buffer, Channels, Epilogue, Gpu, Groups, Linear as GpuLinear, Pass, attend_len};
+use crate::gpu::{
+  Buffer, Channels, Epilogue, G3AttendArgs, G3KvPackArgs, G3RmsAddArgs, Gpu, Groups,
+  Linear as GpuLinear, Pass, RmsNormArgs, attend_len,
+};
 use crate::lanes::{
   ActiveLane, BatchPlan, LaneMask, LaneScheduler, SpeculativeLoop, drive_speculative, sort_lpt_by,
 };
@@ -748,7 +751,7 @@ impl GpuModel {
       let l = &self.layers[li];
       let rope = if c.is_global(li) { &b.rope_global } else { &b.rope_local };
       let window = c.window(li);
-      p.rms_norm(&b.x, &l.norm_attn, &b.y, None, rows, d, c.rms_eps);
+      p.rms_norm(&b.x, &l.norm_attn, &b.y, None, RmsNormArgs { rows, cols: d, eps: c.rms_eps });
       p.gemm(&b.y, &l.q, &b.q, rows, Epilogue::Bias);
       p.gemm(&b.y, &l.k, &b.k, rows, Epilogue::Bias);
       p.gemm(&b.y, &l.v, &b.v, rows, Epilogue::Bias);
@@ -768,25 +771,42 @@ impl GpuModel {
         c.rms_eps,
         Some((rope, pos)),
       );
-      p.g3_kv_pack(&b.k, &b.v, &kv[li], rows, pos, c.kv_heads, hd, b.cols);
+      p.g3_kv_pack(
+        &b.k,
+        &b.v,
+        &kv[li],
+        G3KvPackArgs { rows, pos, kv_heads: c.kv_heads, hd, cols: b.cols },
+      );
       p.g3_attend(
         &b.q,
         &kv[li],
         (&b.part, b.part_len),
         &b.att,
-        [pos + rows, b.cols],
-        [rows, q_dim],
-        [c.heads, hd, group],
-        window,
+        G3AttendArgs {
+          keys: [pos + rows, b.cols],
+          query: [rows, q_dim],
+          heads: [c.heads, hd, group],
+          window,
+        },
       );
       p.gemm(&b.att, &l.out, &b.t, rows, Epilogue::Bias);
-      p.g3_rms_add(&b.x, &b.t, &l.post_attn, rows, d, 0, c.rms_eps);
-      p.rms_norm(&b.x, &l.norm_ffn, &b.y, None, rows, d, c.rms_eps);
+      p.g3_rms_add(
+        &b.x,
+        &b.t,
+        &l.post_attn,
+        G3RmsAddArgs { rows, cols: d, offset: 0, eps: c.rms_eps },
+      );
+      p.rms_norm(&b.x, &l.norm_ffn, &b.y, None, RmsNormArgs { rows, cols: d, eps: c.rms_eps });
       p.gemm(&b.y, &l.up, &b.up, rows, Epilogue::Bias);
       p.gemm(&b.y, &l.gate, &b.gate, rows, Epilogue::Bias);
       p.g3_geglu(&b.up, &b.gate, &b.act, rows, f);
       p.gemm(&b.act, &l.down, &b.t, rows, Epilogue::Bias);
-      p.g3_rms_add(&b.x, &b.t, &l.post_ffw, rows, d, 0, c.rms_eps);
+      p.g3_rms_add(
+        &b.x,
+        &b.t,
+        &l.post_ffw,
+        G3RmsAddArgs { rows, cols: d, offset: 0, eps: c.rms_eps },
+      );
       &b.x
     });
   }
@@ -813,7 +833,7 @@ impl GpuModel {
     for (li, l) in self.layers.iter().enumerate() {
       let rope = if c.is_global(li) { &b.rope_global } else { &b.rope_local };
       let window = c.window(li);
-      p.rms_norm(&b.x, &l.norm_attn, &b.y, None, 1, d, c.rms_eps);
+      p.rms_norm(&b.x, &l.norm_attn, &b.y, None, RmsNormArgs { rows: 1, cols: d, eps: c.rms_eps });
       p.gemv(&b.y, &l.q, &b.q, Epilogue::Bias, 0);
       p.gemv(&b.y, &l.k, &b.k, Epilogue::Bias, 0);
       p.gemv(&b.y, &l.v, &b.v, Epilogue::Bias, 0);
@@ -826,27 +846,44 @@ impl GpuModel {
         c.rms_eps,
         Some((rope, pos)),
       );
-      p.g3_kv_pack(&b.k, &b.v, &kv[li], 1, pos, c.kv_heads, hd, b.cols);
+      p.g3_kv_pack(
+        &b.k,
+        &b.v,
+        &kv[li],
+        G3KvPackArgs { rows: 1, pos, kv_heads: c.kv_heads, hd, cols: b.cols },
+      );
       p.g3_attend(
         &b.q,
         &kv[li],
         (&b.part, b.part_len),
         &b.att,
-        [pos + 1, b.cols],
-        [1, q_dim],
-        [c.heads, hd, group],
-        window,
+        G3AttendArgs {
+          keys: [pos + 1, b.cols],
+          query: [1, q_dim],
+          heads: [c.heads, hd, group],
+          window,
+        },
       );
       p.gemv(&b.att, &l.out, &b.t, Epilogue::Bias, 0);
-      p.g3_rms_add(&b.x, &b.t, &l.post_attn, 1, d, 0, c.rms_eps);
-      p.rms_norm(&b.x, &l.norm_ffn, &b.y, None, 1, d, c.rms_eps);
+      p.g3_rms_add(
+        &b.x,
+        &b.t,
+        &l.post_attn,
+        G3RmsAddArgs { rows: 1, cols: d, offset: 0, eps: c.rms_eps },
+      );
+      p.rms_norm(&b.x, &l.norm_ffn, &b.y, None, RmsNormArgs { rows: 1, cols: d, eps: c.rms_eps });
       p.gemv(&b.y, &l.up, &b.up, Epilogue::Bias, 0);
       p.gemv(&b.y, &l.gate, &b.gate, Epilogue::Bias, 0);
       p.g3_geglu(&b.up, &b.gate, &b.act, 1, f);
       p.gemv(&b.act, &l.down, &b.t, Epilogue::Bias, 0);
-      p.g3_rms_add(&b.x, &b.t, &l.post_ffw, 1, d, 0, c.rms_eps);
+      p.g3_rms_add(
+        &b.x,
+        &b.t,
+        &l.post_ffw,
+        G3RmsAddArgs { rows: 1, cols: d, offset: 0, eps: c.rms_eps },
+      );
     }
-    p.rms_norm(&b.x, &self.norm, &b.y, None, 1, d, c.rms_eps);
+    p.rms_norm(&b.x, &self.norm, &b.y, None, RmsNormArgs { rows: 1, cols: d, eps: c.rms_eps });
     p.gemv(&b.y, &self.embed, &b.logits, Epilogue::Bias, 0);
   }
 
@@ -873,7 +910,13 @@ impl GpuModel {
     for (li, l) in self.layers.iter().enumerate() {
       let rope = if c.is_global(li) { &b.rope_global } else { &b.rope_local };
       let window = c.window(li);
-      p.rms_norm(&b.x, &l.norm_attn, &b.y, None, lanes, d, c.rms_eps);
+      p.rms_norm(
+        &b.x,
+        &l.norm_attn,
+        &b.y,
+        None,
+        RmsNormArgs { rows: lanes, cols: d, eps: c.rms_eps },
+      );
       p.gemv_batch(&b.y, &l.q, &b.q, lanes, Epilogue::Bias);
       p.gemv_batch(&b.y, &l.k, &b.k, lanes, Epilogue::Bias);
       p.gemv_batch(&b.y, &l.v, &b.v, lanes, Epilogue::Bias);
@@ -896,28 +939,52 @@ impl GpuModel {
           c.rms_eps,
           Some((rope, pos[r])),
         );
-        p.g3_kv_pack_at(&b.k, &b.v, &b.kv[slot][li], 1, pos[r], c.kv_heads, hd, b.cols, r);
+        p.g3_kv_pack_at(
+          &b.k,
+          &b.v,
+          &b.kv[slot][li],
+          G3KvPackArgs { rows: 1, pos: pos[r], kv_heads: c.kv_heads, hd, cols: b.cols },
+          r,
+        );
         p.g3_attend_lane(
           &b.q,
           &b.kv[slot][li],
           &b.part,
           &b.att,
-          [pos[r] + 1, b.cols],
-          [r, q_dim],
-          [c.heads, hd, group],
-          window,
+          G3AttendArgs {
+            keys: [pos[r] + 1, b.cols],
+            query: [r, q_dim],
+            heads: [c.heads, hd, group],
+            window,
+          },
         );
       }
       p.gemv_batch(&b.att, &l.out, &b.t, lanes, Epilogue::Bias);
-      p.g3_rms_add(&b.x, &b.t, &l.post_attn, lanes, d, 0, c.rms_eps);
-      p.rms_norm(&b.x, &l.norm_ffn, &b.y, None, lanes, d, c.rms_eps);
+      p.g3_rms_add(
+        &b.x,
+        &b.t,
+        &l.post_attn,
+        G3RmsAddArgs { rows: lanes, cols: d, offset: 0, eps: c.rms_eps },
+      );
+      p.rms_norm(
+        &b.x,
+        &l.norm_ffn,
+        &b.y,
+        None,
+        RmsNormArgs { rows: lanes, cols: d, eps: c.rms_eps },
+      );
       p.gemv_batch(&b.y, &l.up, &b.up, lanes, Epilogue::Bias);
       p.gemv_batch(&b.y, &l.gate, &b.gate, lanes, Epilogue::Bias);
       p.g3_geglu(&b.up, &b.gate, &b.act, lanes, f);
       p.gemv_batch(&b.act, &l.down, &b.t, lanes, Epilogue::Bias);
-      p.g3_rms_add(&b.x, &b.t, &l.post_ffw, lanes, d, 0, c.rms_eps);
+      p.g3_rms_add(
+        &b.x,
+        &b.t,
+        &l.post_ffw,
+        G3RmsAddArgs { rows: lanes, cols: d, offset: 0, eps: c.rms_eps },
+      );
     }
-    p.rms_norm(&b.x, &self.norm, &b.y, None, lanes, d, c.rms_eps);
+    p.rms_norm(&b.x, &self.norm, &b.y, None, RmsNormArgs { rows: lanes, cols: d, eps: c.rms_eps });
     p.gemv_batch(&b.y, &self.embed, &b.logits, lanes, Epilogue::Bias);
     let (vocab, stride) = (c.vocab_size, self.embed.width());
     for r in 0..lanes {

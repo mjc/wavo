@@ -76,6 +76,15 @@ pub(super) fn pcm16(bytes: &[u8], carry: &mut Option<u8>, out: &mut Vec<f32>) {
   }
 }
 
+/// Multipart audio extraction options shared by [`stream_form_audio_at_rate`] and
+/// [`stream_form_audio_into`].
+#[derive(Clone, Copy)]
+pub(super) struct FormAudio<'a> {
+  pub(super) field: &'a str,
+  pub(super) raw: bool,
+  pub(super) channel: audio::ChannelMode,
+}
+
 /// Streams the multipart form's audio field `field` into 16 kHz mono PCM, collecting small fields.
 /// Returns `ChannelSelection` only when `channel == ChannelMode::AutoCenter`.
 pub(super) fn stream_form_audio<R: BufRead + Send + Sync>(
@@ -87,48 +96,44 @@ pub(super) fn stream_form_audio<R: BufRead + Send + Sync>(
   channel: audio::ChannelMode,
   fields: &mut Vec<(String, Vec<u8>)>,
 ) -> Res<(Vec<f32>, Option<audio::ChannelSelection>)> {
-  stream_form_audio_at_rate(r, w, head, field, raw, channel, 16_000, fields)
+  stream_form_audio_at_rate(r, w, head, FormAudio { field, raw, channel }, 16_000, fields)
 }
 
 /// [`stream_form_audio`] targeting an explicit output sample rate `target_rate` Hz.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn stream_form_audio_at_rate<R: BufRead + Send + Sync>(
   r: &mut R,
   w: &mut impl Write,
   head: &Head,
-  field: &str,
-  raw: bool,
-  channel: audio::ChannelMode,
+  audio: FormAudio<'_>,
   target_rate: usize,
   fields: &mut Vec<(String, Vec<u8>)>,
 ) -> Res<(Vec<f32>, Option<audio::ChannelSelection>)> {
-  let found = http::multipart_stream(r, w, head, MAX_BODY, field, fields, |filename, reader| {
-    stream_audio_at_rate(reader, extension(filename), raw, channel, target_rate)
-  })?;
+  let found =
+    http::multipart_stream(r, w, head, MAX_BODY, audio.field, fields, |filename, reader| {
+      stream_audio_at_rate(reader, extension(filename), audio.raw, audio.channel, target_rate)
+    })?;
   let Some(audio) = found else {
-    return Err(fail(400, format!("send the audio in the form field {field}")));
+    return Err(fail(400, format!("send the audio in the form field {}", audio.field)));
   };
   Ok(audio)
 }
 
-/// Streams the multipart form's audio field `field` into `out` as it decodes, collecting small
-/// fields; `out` returning [`ControlFlow::Break`] stops decoding and drains the rest.
-#[allow(clippy::too_many_arguments)]
+/// Streams the multipart form's audio field `audio.field` into `out` as it decodes, collecting
+/// small fields; `out` returning [`ControlFlow::Break`] stops decoding and drains the rest.
 pub(super) fn stream_form_audio_into<R: BufRead + Send + Sync>(
   r: &mut R,
   w: &mut impl Write,
   head: &Head,
-  field: &str,
-  raw: bool,
-  channel: audio::ChannelMode,
+  audio: FormAudio<'_>,
   fields: &mut Vec<(String, Vec<u8>)>,
   mut out: impl FnMut(&[f32]) -> ControlFlow<()>,
 ) -> Res<()> {
-  let found = http::multipart_stream(r, w, head, MAX_BODY, field, fields, |filename, reader| {
-    stream_audio_into(reader, extension(filename), raw, channel, &mut out)
-  })?;
+  let found =
+    http::multipart_stream(r, w, head, MAX_BODY, audio.field, fields, |filename, reader| {
+      stream_audio_into(reader, extension(filename), audio.raw, audio.channel, &mut out)
+    })?;
   if found.is_none() {
-    return Err(fail(400, format!("send the audio in the form field {field}")));
+    return Err(fail(400, format!("send the audio in the form field {}", audio.field)));
   }
   Ok(())
 }

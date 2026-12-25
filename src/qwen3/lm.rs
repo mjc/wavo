@@ -11,7 +11,8 @@ use crate::gguf::Gguf;
 #[cfg(test)]
 use crate::gpu::Groups;
 use crate::gpu::{
-  Buffer, Channels, Epilogue, Gpu, KvCacheRef, Linear, Pass, StackedLinear, attend_len,
+  Buffer, Channels, Epilogue, Gpu, KvCacheRef, Linear, Pass, Q3bAttendArgs, Q3bPackQ8Args,
+  Q3bQkvArgs, QkNormArgs, QkvNormPackArgs, RmsNormArgs, StackedLinear, attend_len,
 };
 use crate::transformer::parallel;
 
@@ -159,6 +160,14 @@ pub(crate) struct PrefillLane<'a> {
   pub x: &'a Buffer,
 }
 
+/// Tensor names passed to [`Lm::load_with_head`].
+#[derive(Clone, Copy)]
+pub(crate) struct TensorNames<'a> {
+  pub embed: &'a str,
+  pub head: Option<&'a str>,
+  pub norm: &'a str,
+}
+
 impl Lm {
   pub fn load(gpu: &Gpu, g: &Gguf, cfg: Config, vocab: usize) -> Result<Self> {
     Self::load_with(
@@ -184,19 +193,17 @@ impl Lm {
     norm_name: &str,
     layer_name: impl Fn(usize, &str) -> String + Sync,
   ) -> Result<Self> {
-    Self::load_with_head(gpu, g, cfg, vocab, embed_name, None, norm_name, layer_name)
+    let names = TensorNames { embed: embed_name, head: None, norm: norm_name };
+    Self::load_with_head(gpu, g, cfg, vocab, names, layer_name)
   }
 
   /// [`load_with`](Self::load_with) with an optional untied output head tensor name.
-  #[allow(clippy::too_many_arguments)]
   pub fn load_with_head(
     gpu: &Gpu,
     g: &Gguf,
     cfg: Config,
     vocab: usize,
-    embed_name: &str,
-    head_name: Option<&str>,
-    norm_name: &str,
+    names: TensorNames<'_>,
     layer_name: impl Fn(usize, &str) -> String + Sync,
   ) -> Result<Self> {
     cfg.check()?;
@@ -225,8 +232,8 @@ impl Lm {
     };
     let (layers, embed, lm_head) = std::thread::scope(|s| {
       let layers = s.spawn(|| parallel(cfg.layers, layer));
-      let embed = gpu.linear(&[g.tensor(embed_name, &[d, vocab])?], &[]);
-      let lm_head = match head_name {
+      let embed = gpu.linear(&[g.tensor(names.embed, &[d, vocab])?], &[]);
+      let lm_head = match names.head {
         Some(name) if g.dims(name).is_ok() => {
           Some(gpu.linear(&[g.tensor(name, &[d, vocab])?], &[]))
         }
@@ -235,7 +242,7 @@ impl Lm {
       let lm_head = lm_head.transpose()?;
       Ok::<_, crate::Error>((layers.join().unwrap()?, embed?, lm_head))
     })?;
-    Ok(Self { layers, norm: channels(norm_name)?, embed, lm_head, vocab, cfg })
+    Ok(Self { layers, norm: channels(names.norm)?, embed, lm_head, vocab, cfg })
   }
 
   fn head(&self) -> &Linear {
@@ -468,11 +475,11 @@ impl Lm {
     let c = &self.cfg;
     let (rows, pos, x) = (lane.rows, lane.pos, lane.x);
     let [d, _, _, stride] = ctx.dims;
-    p.rms_norm(x, &l.norm_attn, &b.y, None, rows, d, c.eps);
+    p.rms_norm(x, &l.norm_attn, &b.y, None, RmsNormArgs { rows, cols: d, eps: c.eps });
     p.gemm_stacked(&b.y, &l.qkv, &b.qkv, stride, &b.qkv_scratch, rows, Epilogue::Bias);
     self.record_attention_at(p, b, (&b.qkv, &b.att), (rows, pos, lane.lane), l.heads.as_ref(), ctx);
     p.gemm(&b.att, &l.out, x, rows, Epilogue::Residual(1.0));
-    p.rms_norm(x, &l.norm_ffn, &b.y, None, rows, d, c.eps);
+    p.rms_norm(x, &l.norm_ffn, &b.y, None, RmsNormArgs { rows, cols: d, eps: c.eps });
     p.gemm(&b.y, &l.up, &b.h, rows, Epilogue::Bias);
     p.swiglu_rows_layout(&b.h, &b.f, rows, c.d_ff, true);
     p.gemm(&b.f, &l.down, x, rows, Epilogue::Residual(1.0));
@@ -493,7 +500,7 @@ impl Lm {
   ) {
     let c = &self.cfg;
     let [d, q, _, stride] = ctx.dims;
-    p.rms_norm(&b.y, &l.norm_attn, &b.x, None, total, d, c.eps);
+    p.rms_norm(&b.y, &l.norm_attn, &b.x, None, RmsNormArgs { rows: total, cols: d, eps: c.eps });
     p.gemm_stacked(&b.x, &l.qkv, &b.qkv, stride, &b.qkv_scratch, total, Epilogue::Bias);
     let mut base = 0;
     for lane in lanes {
@@ -511,7 +518,7 @@ impl Lm {
       base += rows;
     }
     p.gemm(&b.att, &l.out, &b.y, total, Epilogue::Residual(1.0));
-    p.rms_norm(&b.y, &l.norm_ffn, &b.x, None, total, d, c.eps);
+    p.rms_norm(&b.y, &l.norm_ffn, &b.x, None, RmsNormArgs { rows: total, cols: d, eps: c.eps });
     p.gemm(&b.x, &l.up, &b.h, total, Epilogue::Bias);
     p.swiglu_rows_layout(&b.h, &b.f, total, c.d_ff, true);
     p.gemm(&b.f, &l.down, &b.y, total, Epilogue::Residual(1.0));
@@ -536,10 +543,12 @@ impl Lm {
         qkv,
         heads,
         rows,
-        [stride, c.heads, c.kv_heads, c.hd],
-        c.eps,
         rope,
-        c.rope_first,
+        QkNormArgs {
+          dims: [stride, c.heads, c.kv_heads, c.hd],
+          eps: c.eps,
+          rope_first: c.rope_first,
+        },
       ),
       // No learned head norm: rotate q and k in place, each over its own heads.
       (None, Some((table, pos))) => {
@@ -562,7 +571,18 @@ impl Lm {
         c.hd,
         group,
       );
-      p.q3b_pack_q8(qkv, [q, stride], cache, scales, lane, rows, [b.cols, 0], [c.kv_heads, c.hd]);
+      p.q3b_pack_q8(
+        qkv,
+        cache,
+        scales,
+        Q3bPackQ8Args {
+          src: [q, stride],
+          lane,
+          rows,
+          cache: [b.cols, 0],
+          dims: [c.kv_heads, c.hd],
+        },
+      );
     } else {
       let kv_off = lane * b.cols * kv;
       p.pack_at(qkv, [q, stride], cache, kv_off, rows, kv, [b.cols, pos]);
@@ -595,9 +615,11 @@ impl Lm {
           heads,
           &b.rope,
           cache,
-          [c.heads, c.kv_heads, c.hd],
-          c.eps,
-          [b.cols, pos],
+          QkvNormPackArgs {
+            dims: [c.heads, c.kv_heads, c.hd],
+            eps: c.eps,
+            pos_cols: [b.cols, pos],
+          },
           c.rope_first,
         ),
         None => {
@@ -610,7 +632,7 @@ impl Lm {
       p.gemv_rms(&b.x, &l.norm_ffn, &l.up, &b.h, c.eps, true, 0);
       p.gemv(&b.h, &l.down, &b.x, Epilogue::Residual(1.0), 0);
     }
-    p.rms_norm(&b.x, &self.norm, &b.y, None, 1, d, c.eps);
+    p.rms_norm(&b.x, &self.norm, &b.y, None, RmsNormArgs { rows: 1, cols: d, eps: c.eps });
     p.gemv(&b.y, self.head(), &b.logits, Epilogue::Bias, 0);
   }
 
@@ -645,7 +667,7 @@ impl Lm {
       p.embed_rows(&self.embed, &b.zeros, (&b.x, lane), (tokens.0, tokens.1[lane]), 1, 0);
     }
     for (i, l) in self.layers.iter().enumerate() {
-      p.rms_norm(&b.x, &l.norm_attn, &b.y, None, lanes, d, c.eps);
+      p.rms_norm(&b.x, &l.norm_attn, &b.y, None, RmsNormArgs { rows: lanes, cols: d, eps: c.eps });
       p.gemv_batch_stacked(&b.y, &l.qkv, &b.qkv, stride, &b.qkv_scratch, lanes, Epilogue::Bias);
       for (lane, &pos) in positions.iter().enumerate().take(lanes) {
         let kv_off = lane * b.cols * kv;
@@ -655,10 +677,12 @@ impl Lm {
             &b.qkv,
             heads,
             lane,
-            [stride, c.heads, c.kv_heads, c.hd],
-            c.eps,
             (&b.rope, pos),
-            c.rope_first,
+            QkNormArgs {
+              dims: [stride, c.heads, c.kv_heads, c.hd],
+              eps: c.eps,
+              rope_first: c.rope_first,
+            },
           );
         } else {
           // No learned head norm: rotate q and k in place, each over its own heads.
@@ -685,7 +709,7 @@ impl Lm {
       p.gemv_batch_rms(&b.x, &l.norm_ffn, &l.up, &b.f, lanes, c.eps, true);
       p.gemv_batch(&b.f, &l.down, &b.x, lanes, Epilogue::Residual(1.0));
     }
-    p.rms_norm(&b.x, &self.norm, &b.y, None, lanes, d, c.eps);
+    p.rms_norm(&b.x, &self.norm, &b.y, None, RmsNormArgs { rows: lanes, cols: d, eps: c.eps });
     p.gemv_batch(&b.y, self.head(), &b.logits, lanes, Epilogue::Bias);
   }
 
@@ -693,7 +717,6 @@ impl Lm {
   /// `attend_b`, `combine_b`), `gemv_batch` / `gemv_batch_swiglu`, and compact active-lane
   /// mapping (`active_lanes` lists the physical KV lanes `0..b.lanes` in increasing order, up to
   /// 16, so finished lanes consume zero projection or attention work).
-  #[allow(clippy::too_many_arguments)]
   pub(crate) fn record_batch_step_fast(
     &self,
     p: &mut Pass,
@@ -740,13 +763,15 @@ impl Lm {
         &b.rope,
         kv,
         pos_buf,
-        n_active,
-        [c.heads, c.kv_heads, c.hd, c.hd],
-        c.eps,
-        [b.cols, stride],
-        c.rope_first,
-        no_norm,
-        lane_map,
+        Q3bQkvArgs {
+          batch: n_active,
+          dims: [c.heads, c.kv_heads, c.hd, c.hd],
+          eps: c.eps,
+          cache: [b.cols, stride],
+          rope_first: c.rope_first,
+          no_norm,
+          lane_map,
+        },
       );
       p.q3b_attend(
         &b.qkv,
@@ -754,16 +779,18 @@ impl Lm {
         &b.part,
         &b.att,
         pos_buf,
-        n_active,
-        max_pos + 1,
-        [b.cols, c.heads, c.kv_heads, c.hd, stride],
-        lane_map,
+        Q3bAttendArgs {
+          batch: n_active,
+          max_n: max_pos + 1,
+          dims: [b.cols, c.heads, c.kv_heads, c.hd, stride],
+          lane_map,
+        },
       );
       p.gemv_batch(&b.att, &l.out, &b.x, n_active, Epilogue::Residual(1.0));
       p.gemv_batch_rms(&b.x, &l.norm_ffn, &l.up, &b.f, n_active, c.eps, true);
       p.gemv_batch(&b.f, &l.down, &b.x, n_active, Epilogue::Residual(1.0));
     }
-    p.rms_norm(&b.x, &self.norm, &b.y, None, n_active, c.d, c.eps);
+    p.rms_norm(&b.x, &self.norm, &b.y, None, RmsNormArgs { rows: n_active, cols: c.d, eps: c.eps });
     p.gemv_batch(&b.y, self.head(), &b.logits, n_active, Epilogue::Bias);
   }
 }
@@ -1093,11 +1120,13 @@ mod tests {
                 &bb.logits,
                 &bb.arg_scratch,
                 &tok_buf,
-                na,
-                lm.vocab,
-                lm.logits_width(),
-                (s + 1) * na,
-                (1u32 << na) - 1,
+                crate::gpu::Q35ArgmaxArgs {
+                  batch: na,
+                  n: lm.vocab,
+                  stride: lm.logits_width(),
+                  out_off: (s + 1) * na,
+                  active_mask: (1u32 << na) - 1,
+                },
               );
               p.q35_inc_pos(&pos_buf, lanes, mask);
             }

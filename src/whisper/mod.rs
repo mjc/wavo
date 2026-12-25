@@ -340,7 +340,17 @@ impl Whisper {
     gpu.run(window, &dec.logits, read, on.decoder.vocab, |p| {
       on.encoder.record(p, enc, FRAMES);
       on.decoder.record_cross(p, dec, &enc.t.y, &enc.t.h, FRAMES);
-      on.decoder.record_step(p, dec, (ids, 0), 0, FRAMES, None, true);
+      on.decoder.record_step(
+        p,
+        dec,
+        crate::transformer::StepArgs {
+          token: (ids, 0),
+          pos: 0,
+          frames: FRAMES,
+          rope: None,
+          logits: true,
+        },
+      );
     })
   }
 
@@ -365,7 +375,17 @@ impl Whisper {
     let record = |steps: &mut Groups, pos: usize, n: usize| {
       gpu.record(steps, &dec.logits, read, on.decoder.vocab, |p| {
         for i in 0..n {
-          on.decoder.record_step(p, dec, (ids, i), pos + i, FRAMES, None, true);
+          on.decoder.record_step(
+            p,
+            dec,
+            crate::transformer::StepArgs {
+              token: (ids, i),
+              pos: pos + i,
+              frames: FRAMES,
+              rope: None,
+              logits: true,
+            },
+          );
         }
       })
     };

@@ -6,7 +6,8 @@ use super::config::Config;
 use crate::error::Result;
 use crate::gguf::Gguf;
 use crate::gpu::{
-  Buffer, Channels, Epilogue, Gpu, Linear as GpuLinear, Pass, StackedLinear, attend_len,
+  Buffer, Channels, Epilogue, Gpu, Linear as GpuLinear, Pass, Q35AttendArgs, Q35AttnPrepArgs,
+  Q35ConvArgs, Q35GdnArgs, Q35GdnAt, RmsNormArgs, StackedLinear, attend_len,
 };
 use crate::lanes::MAX_LANES;
 use crate::transformer::parallel;
@@ -312,7 +313,7 @@ impl GpuModel {
     let c = &self.cfg;
     p.layers_range(self.layers.len(), |p, li| {
       let l = &self.layers[li];
-      p.rms_norm(&b.x, &l.norm_attn, &b.y, None, rows, c.d, c.rms_eps);
+      p.rms_norm(&b.x, &l.norm_attn, &b.y, None, RmsNormArgs { rows, cols: c.d, eps: c.rms_eps });
       match &l.kind {
         GpuLayerKind::Recurrent(r) => {
           let (conv_state, ssm_state) = &b.recr[r.state_idx];
@@ -331,10 +332,12 @@ impl GpuModel {
             &r.conv_w,
             conv_state,
             &b.qkv_conv,
-            rows,
-            c.conv_dim(),
-            c.conv_k,
-            self.qkvz_stride,
+            Q35ConvArgs {
+              rows,
+              conv_dim: c.conv_dim(),
+              conv_k: c.conv_k,
+              in_stride: self.qkvz_stride,
+            },
           );
           p.q35_gdn_prep_at(
             &b.qkv_conv,
@@ -349,11 +352,18 @@ impl GpuModel {
             &b.qkvz,
             ssm_state,
             &b.att,
-            rows,
-            [c.conv_dim(), c.num_k_heads, c.head_k_dim, c.num_v_heads, self.qkvz_stride, ba_off],
-            0,
-            0,
-            false,
+            Q35GdnArgs {
+              rows,
+              dims: [
+                c.conv_dim(),
+                c.num_k_heads,
+                c.head_k_dim,
+                c.num_v_heads,
+                self.qkvz_stride,
+                ba_off,
+              ],
+            },
+            Q35GdnAt { start_row: 0, lane: 0, reset: false },
           );
           p.q35_norm_gated(
             &b.att,
@@ -381,9 +391,12 @@ impl GpuModel {
             &a.heads,
             &b.rope,
             cache,
-            rows,
-            [c.heads, c.kv_heads, c.hd, c.rope_dim, b.cols, pos, self.attn_qkv_stride],
-            c.rms_eps,
+            pos,
+            Q35AttnPrepArgs {
+              rows,
+              dims: [c.heads, c.kv_heads, c.hd, c.rope_dim, b.cols, self.attn_qkv_stride],
+              eps: c.rms_eps,
+            },
           );
           let group = c.heads / c.kv_heads;
           p.q35_attend_gated(
@@ -391,14 +404,16 @@ impl GpuModel {
             cache,
             (&b.part, b.part_len),
             &b.att,
-            [pos + rows, b.cols],
-            [rows, self.attn_qkv_stride],
-            [c.heads, c.hd, group],
+            Q35AttendArgs {
+              cache: [pos + rows, b.cols, self.attn_qkv_stride],
+              heads: [c.heads, c.hd, group],
+              rows,
+            },
           );
           p.gemm(&b.att, &a.out, &b.x, rows, Epilogue::Residual(1.0));
         }
       }
-      p.rms_norm(&b.x, &l.norm_ffn, &b.y, None, rows, c.d, c.rms_eps);
+      p.rms_norm(&b.x, &l.norm_ffn, &b.y, None, RmsNormArgs { rows, cols: c.d, eps: c.rms_eps });
       p.gemm(&b.y, &l.up, &b.h, rows, Epilogue::Bias);
       p.swiglu_rows_layout(&b.h, &b.f, rows, c.d_ff, true);
       p.gemm(&b.f, &l.down, &b.x, rows, Epilogue::Residual(1.0));
@@ -420,10 +435,12 @@ impl GpuModel {
             &r.conv_w,
             conv_state,
             &b.qkv_conv,
-            1,
-            c.conv_dim(),
-            c.conv_k,
-            self.qkvz_stride,
+            Q35ConvArgs {
+              rows: 1,
+              conv_dim: c.conv_dim(),
+              conv_k: c.conv_k,
+              in_stride: self.qkvz_stride,
+            },
           );
           p.q35_gdn_prep_at(
             &b.qkv_conv,
@@ -438,11 +455,18 @@ impl GpuModel {
             &b.qkvz,
             ssm_state,
             &b.att,
-            1,
-            [c.conv_dim(), c.num_k_heads, c.head_k_dim, c.num_v_heads, self.qkvz_stride, ba_off],
-            0,
-            0,
-            false,
+            Q35GdnArgs {
+              rows: 1,
+              dims: [
+                c.conv_dim(),
+                c.num_k_heads,
+                c.head_k_dim,
+                c.num_v_heads,
+                self.qkvz_stride,
+                ba_off,
+              ],
+            },
+            Q35GdnAt { start_row: 0, lane: 0, reset: false },
           );
           p.q35_norm_gated(
             &b.att,
@@ -462,9 +486,12 @@ impl GpuModel {
             &a.heads,
             &b.rope,
             cache,
-            1,
-            [c.heads, c.kv_heads, c.hd, c.rope_dim, b.cols, pos, self.attn_qkv_stride],
-            c.rms_eps,
+            pos,
+            Q35AttnPrepArgs {
+              rows: 1,
+              dims: [c.heads, c.kv_heads, c.hd, c.rope_dim, b.cols, self.attn_qkv_stride],
+              eps: c.rms_eps,
+            },
           );
           let group = c.heads / c.kv_heads;
           p.q35_attend_gated(
@@ -472,9 +499,11 @@ impl GpuModel {
             cache,
             (&b.part, b.part_len),
             &b.att,
-            [pos + 1, b.cols],
-            [1, self.attn_qkv_stride],
-            [c.heads, c.hd, group],
+            Q35AttendArgs {
+              cache: [pos + 1, b.cols, self.attn_qkv_stride],
+              heads: [c.heads, c.hd, group],
+              rows: 1,
+            },
           );
           p.gemv(&b.att, &a.out, &b.x, Epilogue::Residual(1.0), 0);
         }
@@ -482,7 +511,7 @@ impl GpuModel {
       p.gemv_rms(&b.x, &l.norm_ffn, &l.up, &b.f, c.rms_eps, true, 0);
       p.gemv(&b.f, &l.down, &b.x, Epilogue::Residual(1.0), 0);
     }
-    p.rms_norm(&b.x, &self.norm, &b.y, None, 1, c.d, c.rms_eps);
+    p.rms_norm(&b.x, &self.norm, &b.y, None, RmsNormArgs { rows: 1, cols: c.d, eps: c.rms_eps });
     let head = self.lm_head.as_ref().unwrap_or(&self.embed);
     p.gemv(&b.y, head, &b.logits, Epilogue::Bias, 0);
   }
