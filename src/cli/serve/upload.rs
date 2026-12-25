@@ -77,6 +77,7 @@ pub(super) fn pcm16(bytes: &[u8], carry: &mut Option<u8>, out: &mut Vec<f32>) {
 }
 
 /// Streams the multipart form's audio field `field` into 16 kHz mono PCM, collecting small fields.
+/// Returns `ChannelSelection` only when `channel == ChannelMode::AutoCenter`.
 pub(super) fn stream_form_audio<R: BufRead + Send + Sync>(
   r: &mut R,
   w: &mut impl Write,
@@ -85,15 +86,15 @@ pub(super) fn stream_form_audio<R: BufRead + Send + Sync>(
   raw: bool,
   channel: audio::ChannelMode,
   fields: &mut Vec<(String, Vec<u8>)>,
-) -> Res<Vec<f32>> {
+) -> Res<(Vec<f32>, Option<audio::ChannelSelection>)> {
   let mut pcm = Vec::new();
   let found = http::multipart_stream(r, w, head, MAX_BODY, field, fields, |filename, reader| {
     stream_audio(reader, extension(filename), raw, channel, &mut pcm)
   })?;
-  if found.is_none() {
+  let Some(selection) = found else {
     return Err(fail(400, format!("send the audio in the form field {field}")));
-  }
-  Ok(pcm)
+  };
+  Ok((pcm, selection))
 }
 
 /// Streams the multipart form's audio field `field` into `out` as it decodes, collecting small
@@ -119,14 +120,14 @@ pub(super) fn stream_form_audio_into<R: BufRead + Send + Sync>(
 }
 
 /// Reads a request's audio part into `pcm`, streaming it: `raw` 16 kHz mono 16-bit PCM, or a
-/// file `ext` names the format of.
+/// file `ext` names the format of. Returns `ChannelSelection` only for `AutoCenter`.
 pub(super) fn stream_audio<R: BufRead + Send + Sync>(
   reader: &mut http::FileReader<'_, '_, R>,
   ext: Option<&str>,
   raw: bool,
   channel: audio::ChannelMode,
   pcm: &mut Vec<f32>,
-) -> Res<()> {
+) -> Res<Option<audio::ChannelSelection>> {
   stream_audio_into(reader, ext, raw, channel, &mut |samples| {
     pcm.extend_from_slice(samples);
     ControlFlow::Continue(())
@@ -135,19 +136,20 @@ pub(super) fn stream_audio<R: BufRead + Send + Sync>(
 
 /// Reads a request's audio part, handing 16 kHz mono chunks to `out` as they decode. Returning
 /// `ControlFlow::Break(())` stops decoding early; `multipart_stream` drains the remaining bytes.
+/// Returns `ChannelSelection` only when `channel == ChannelMode::AutoCenter`.
 pub(super) fn stream_audio_into<R: BufRead + Send + Sync>(
   reader: &mut http::FileReader<'_, '_, R>,
   ext: Option<&str>,
   raw: bool,
   channel: audio::ChannelMode,
   out: &mut impl FnMut(&[f32]) -> ControlFlow<()>,
-) -> Res<()> {
+) -> Res<Option<audio::ChannelSelection>> {
   if raw {
     let (mut carry, mut total, mut buf, mut samples) = (None, 0usize, [0u8; 8192], Vec::new());
     loop {
       let n = reader.read(&mut buf).map_err(|e| fail(400, format!("reading the audio: {e}")))?;
       if n == 0 {
-        return Ok(());
+        return Ok(None);
       }
       samples.clear();
       pcm16(&buf[..n], &mut carry, &mut samples);
@@ -156,7 +158,7 @@ pub(super) fn stream_audio_into<R: BufRead + Send + Sync>(
         return Err(fail(400, format!("the audio is over {} hours", MAX_AUDIO / 3600)));
       }
       if out(&samples).is_break() {
-        return Ok(());
+        return Ok(None);
       }
     }
   }
@@ -167,14 +169,15 @@ pub(super) fn stream_audio_into<R: BufRead + Send + Sync>(
     reader.read_to_end(&mut bytes).map_err(|e| fail(400, format!("reading the audio: {e}")))?;
     let selected =
       audio::decode_bytes_channel(bytes, ext, MAX_AUDIO, channel).map_err(decode_error)?;
-    // Internal only: the retry counts of auto-center go to the request log, not the response.
+    // Retry counts go to the request log; auto-center metadata also attaches to JSON formats.
     if let Some(note) = selected.selection.fallback_note() {
       eprintln!("channel {note}");
     }
     let _ = out(&selected.pcm);
-    return Ok(());
+    return Ok((channel == audio::ChannelMode::AutoCenter).then_some(selected.selection));
   }
 
   let source = StreamSource { reader };
-  audio::decode_stream(Box::new(source), ext, MAX_AUDIO, out).map_err(decode_error)
+  audio::decode_stream(Box::new(source), ext, MAX_AUDIO, out).map_err(decode_error)?;
+  Ok(None)
 }

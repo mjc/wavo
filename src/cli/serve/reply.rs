@@ -6,7 +6,7 @@ use super::transcribe::transcribe_pcm;
 use super::{JSON, Reply, TEXT};
 use crate::http::Res;
 use crate::output::{self, Diarized, quote};
-use crate::subtitles;
+use crate::{audio, subtitles};
 
 /// Translation output attached to a [`Report`] when rendering a translated response.
 pub(super) struct Translation<'a> {
@@ -30,6 +30,7 @@ pub(super) struct Report<'a> {
   pub(super) turns: Option<&'a [wavo::Turn]>,
   pub(super) profiles: Option<&'a [wavo::SpeakerProfile]>,
   pub(super) matches: Option<&'a [wavo::ProfileMatch]>,
+  pub(super) channel_selection: Option<&'a audio::ChannelSelection>,
   pub(super) translation: Option<Translation<'a>>,
 }
 
@@ -51,6 +52,7 @@ impl<'a> Report<'a> {
       turns: None,
       profiles: None,
       matches: None,
+      channel_selection: None,
       translation: None,
     }
   }
@@ -81,7 +83,8 @@ impl<'a> Report<'a> {
       ResponseFormat::Json => match tr {
         Some(tr) => {
           let body =
-            output::verbose_json(tr.text, &t.tokens, tr.cues, tr.target, ms, "translate") + "\n";
+            output::verbose_json(tr.text, &t.tokens, tr.cues, tr.target, ms, "translate", None)
+              + "\n";
           (JSON, body)
         }
         None if self.diarize => {
@@ -137,19 +140,36 @@ impl<'a> Report<'a> {
           task,
           profiles: self.profiles,
           matches: self.matches,
+          channel_selection: self.channel_selection,
         }) + "\n";
         (JSON, body)
       }
       ResponseFormat::VerboseJson => {
         let body = match tr {
           Some(tr) => {
-            output::verbose_json(tr.text, &t.tokens, tr.cues, tr.target, ms, "translate") + "\n"
+            output::verbose_json(
+              tr.text,
+              &t.tokens,
+              tr.cues,
+              tr.target,
+              ms,
+              "translate",
+              self.channel_selection,
+            ) + "\n"
           }
           None => {
             // The language the model wrote in, else the one asked for (Parakeet v3 doesn't say).
             let language =
               t.language.as_deref().or(self.options.language.as_deref()).unwrap_or_default();
-            output::verbose_json(&t.text, &t.tokens, &cues(), language, ms, "transcribe") + "\n"
+            output::verbose_json(
+              &t.text,
+              &t.tokens,
+              &cues(),
+              language,
+              ms,
+              "transcribe",
+              self.channel_selection,
+            ) + "\n"
           }
         };
         (JSON, body)
@@ -182,9 +202,11 @@ pub(super) fn reply(
   window: Window,
   format: ResponseFormat,
   speakers: &Speakers,
+  channel_selection: Option<&audio::ChannelSelection>,
 ) -> Res<Reply> {
   let (t, starts) = transcribe_pcm(m, pcm, o, window)?;
-  let report = Report::new(m, t, &starts, (pcm.len() / 16) as u32, o);
+  let report =
+    Report { channel_selection, ..Report::new(m, t, &starts, (pcm.len() / 16) as u32, o) };
   finish_reply(report, pcm, format, speakers)
 }
 

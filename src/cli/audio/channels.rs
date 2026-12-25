@@ -36,6 +36,17 @@ pub enum ChannelMode {
   AutoCenter,
 }
 
+impl ChannelMode {
+  /// Stable snake/kebab string label for JSON metadata and logs.
+  pub fn as_str(self) -> &'static str {
+    match self {
+      Self::Mix => "mix",
+      Self::Center => "center",
+      Self::AutoCenter => "auto-center",
+    }
+  }
+}
+
 /// Which channel source produced the returned mono PCM.
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,6 +59,18 @@ pub enum SelectedSource {
   FrontCenter,
   /// Mostly `FRONT_CENTER`, with flagged windows switched to level-matched `Mix`.
   HybridCenterMix,
+}
+
+impl SelectedSource {
+  /// Stable string label for JSON metadata.
+  pub fn as_str(self) -> &'static str {
+    match self {
+      Self::MonoPassthrough => "mono_passthrough",
+      Self::Mix => "mix",
+      Self::FrontCenter => "center",
+      Self::HybridCenterMix => "hybrid_center_mix",
+    }
+  }
 }
 
 /// Why a center-based selection fell back to `Mix` (fully or per window).
@@ -64,6 +87,19 @@ pub enum FallbackReason {
   OffAxisDialogue,
   /// A brief reply in non-center channels appears missing from `FRONT_CENTER`.
   ShortReplyMissing,
+}
+
+impl FallbackReason {
+  /// Stable snake_case string label for JSON metadata.
+  pub fn as_str(self) -> &'static str {
+    match self {
+      Self::NoFrontCenter => "no_front_center",
+      Self::UnknownLayout => "unknown_layout",
+      Self::SilentCenter => "silent_center",
+      Self::OffAxisDialogue => "off_axis_dialogue",
+      Self::ShortReplyMissing => "short_reply_missing",
+    }
+  }
 }
 
 /// Structured channel-selection metadata (contains no audio samples or transcript text).

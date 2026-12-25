@@ -555,7 +555,7 @@ impl Server {
     }
 
     if models::family_meta(by.info.family).and_then(|f| f.arch) == Some(models::Arch::Whisper) {
-      let pcm =
+      let (pcm, _) =
         stream_form_audio(r, w, head, "audio_file", raw, audio::ChannelMode::Mix, &mut fields)?;
       let ranked = by.model.detect_language(&pcm).map_err(failed)?;
       let top = ranked.first().map(|t| (t.code.as_str(), t.probability as f64));
@@ -577,6 +577,7 @@ impl Server {
         stream_audio_into(reader, extension(filename), raw, audio::ChannelMode::Mix, &mut |s| {
           detector.push(s)
         })
+        .map(|_| ())
       },
     )?;
     if audio.is_none() {
@@ -961,9 +962,10 @@ mod tests {
       |_, _, _| unreachable!(),
     );
     match upload.finish(|_, _| unreachable!("buffered upload never finishes a stream")).unwrap() {
-      FinishedUpload::Buffered { pcm, stream_context } => {
+      FinishedUpload::Buffered { pcm, stream_context, channel_selection } => {
         assert_eq!(pcm, vec![1.0, 2.0, 3.0, 4.0, 5.0]);
         assert!(stream_context.is_none());
+        assert!(channel_selection.is_none());
       }
       FinishedUpload::Rolled(_) => panic!("expected buffered upload"),
     }
@@ -1046,11 +1048,32 @@ mod tests {
     };
     assert_eq!((err.status, err.message), (400, "bad speaker_context".into()));
 
-    let whole: Upload<&'static str, Vec<f32>> = Upload::whole_file(vec![7.0, 8.0]);
+    let whole: Upload<&'static str, Vec<f32>> = Upload::whole_file(vec![7.0, 8.0], None);
     match whole.finish(|_, _| unreachable!()).unwrap() {
-      FinishedUpload::Buffered { pcm, stream_context } => {
+      FinishedUpload::Buffered { pcm, stream_context, channel_selection } => {
         assert_eq!(pcm, vec![7.0, 8.0]);
         assert!(stream_context.is_none());
+        assert!(channel_selection.is_none());
+      }
+      FinishedUpload::Rolled(_) => panic!("expected buffered upload from whole file"),
+    }
+    let sel = audio::ChannelSelection {
+      mode: audio::ChannelMode::AutoCenter,
+      selected_source: audio::SelectedSource::Mix,
+      fallback_reason: Some(audio::FallbackReason::NoFrontCenter),
+      layout: "[FL,FR]".into(),
+      channel_count: 2,
+      sample_rate: 16_000,
+      fallback_windows: 0,
+      fallback_spans: 0,
+      whole_track_fallback: true,
+    };
+    let whole_sel: Upload<&'static str, Vec<f32>> =
+      Upload::whole_file(vec![7.0], Some(sel.clone()));
+    match whole_sel.finish(|_, _| unreachable!()).unwrap() {
+      FinishedUpload::Buffered { pcm, channel_selection, .. } => {
+        assert_eq!(pcm, vec![7.0]);
+        assert_eq!(channel_selection, Some(sel));
       }
       FinishedUpload::Rolled(_) => panic!("expected buffered upload from whole file"),
     }
@@ -2087,6 +2110,60 @@ mod tests {
     assert!(err.message.contains("conflicts"), "{}", err.message);
     let err = resolve_channel(Some(ChannelMode::AutoCenter), Some(ChannelMode::Mix)).unwrap_err();
     assert_eq!(err.status, 400);
+  }
+
+  #[test]
+  fn stream_form_audio_returns_selection_only_for_auto_center() {
+    let mut wav = std::io::Cursor::new(Vec::new());
+    let spec = hound::WavSpec {
+      channels: 2,
+      sample_rate: 16_000,
+      bits_per_sample: 16,
+      sample_format: hound::SampleFormat::Int,
+    };
+    let mut writer = hound::WavWriter::new(&mut wav, spec).unwrap();
+    for _ in 0..160 {
+      writer.write_sample(1000i16).unwrap();
+      writer.write_sample(1000i16).unwrap();
+    }
+    writer.finalize().unwrap();
+    let wav = wav.into_inner();
+
+    let run = |mode| {
+      let mut body = Vec::new();
+      body.extend_from_slice(
+        b"--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"s.wav\"\r\n\r\n",
+      );
+      body.extend_from_slice(&wav);
+      body.extend_from_slice(b"\r\n--b--\r\n");
+      let raw_head = format!(
+        "POST /v1/audio/transcriptions HTTP/1.1\r\n\
+         Content-Type: multipart/form-data; boundary=b\r\n\
+         Content-Length: {}\r\n\r\n",
+        body.len()
+      );
+      let mut reader = BufReader::new(io::Cursor::new(
+        raw_head.into_bytes().into_iter().chain(body).collect::<Vec<_>>(),
+      ));
+      let head = http::head(&mut reader).unwrap().unwrap();
+      let mut out = Vec::new();
+      let mut fields = Vec::new();
+      stream_form_audio(&mut reader, &mut out, &head, "file", false, mode, &mut fields).unwrap()
+    };
+
+    let (pcm_mix, sel_mix) = run(audio::ChannelMode::Mix);
+    let (pcm_center, sel_center) = run(audio::ChannelMode::Center);
+    let (pcm_auto, sel_auto) = run(audio::ChannelMode::AutoCenter);
+    assert_eq!(pcm_mix.len(), 160);
+    assert_eq!(pcm_center.len(), 160);
+    assert_eq!(pcm_auto.len(), 160);
+    assert!(sel_mix.is_none());
+    assert!(sel_center.is_none());
+    let sel = sel_auto.expect("auto-center must return selection metadata");
+    assert_eq!(sel.mode, audio::ChannelMode::AutoCenter);
+    assert_eq!(sel.selected_source, audio::SelectedSource::Mix);
+    assert_eq!(sel.fallback_reason, Some(audio::FallbackReason::NoFrontCenter));
+    assert!(sel.whole_track_fallback);
   }
 
   #[test]

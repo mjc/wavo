@@ -13,7 +13,7 @@ use super::speaker_context::cluster_transcript;
 use super::transcribe::{diarize_pcm, transcribe_pcm};
 use super::{JSON, MAX_BODY, Reply, Server, TEXT};
 use crate::http::{self, Head, Res, fail};
-use crate::{output, subtitles, translate};
+use crate::{audio, output, subtitles, translate};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum TranslateHttpMode {
@@ -217,6 +217,7 @@ pub(super) struct TranslateJob {
   pub(super) translate_info: &'static ModelInfo,
   pub(super) target: String,
   pub(super) glossary: Vec<(String, String)>,
+  pub(super) channel_selection: Option<audio::ChannelSelection>,
 }
 
 /// Target language, glossary, and ASR timing attached to a translated [`Report`].
@@ -241,6 +242,7 @@ pub(super) fn reply_translate(
     translate_info,
     target,
     glossary,
+    channel_selection,
   } = job;
   let samples = pcm.len();
   let diarize = speakers.is_diarized();
@@ -273,6 +275,7 @@ pub(super) fn reply_translate(
       diarize,
       turns: turns.as_deref(),
       profiles: profiles.as_deref(),
+      channel_selection: channel_selection.as_ref(),
       ..Report::new(&m, t, &starts, ms, &o)
     };
     reply_translate_report(

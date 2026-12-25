@@ -107,14 +107,18 @@ pub(super) enum Upload<M = Arc<Loaded>, S = wavo::Stream> {
     stream_context: Option<Arc<wavo::ValidatedDictionary>>,
   },
   /// Channel selection requires decoding the whole interleaved file before inference.
-  WholeFile { pcm: Vec<f32> },
+  WholeFile { pcm: Vec<f32>, channel_selection: Option<audio::ChannelSelection> },
   /// Terminal error state; drops any prior buffers, stream, or model immediately.
   Failed(Fail),
 }
 
 /// Completed outcome of a multipart upload after the `file` part finishes.
 pub(super) enum FinishedUpload<M = Arc<Loaded>> {
-  Buffered { pcm: Vec<f32>, stream_context: Option<Arc<wavo::ValidatedDictionary>> },
+  Buffered {
+    pcm: Vec<f32>,
+    stream_context: Option<Arc<wavo::ValidatedDictionary>>,
+    channel_selection: Option<audio::ChannelSelection>,
+  },
   Rolled(Box<Rolled<M>>),
 }
 
@@ -123,8 +127,11 @@ impl<M, S> Upload<M, S> {
     Self::Buffering { pending: Vec::new(), cap, stream_context: None }
   }
 
-  pub(super) fn whole_file(pcm: Vec<f32>) -> Self {
-    Self::WholeFile { pcm }
+  pub(super) fn whole_file(
+    pcm: Vec<f32>,
+    channel_selection: Option<audio::ChannelSelection>,
+  ) -> Self {
+    Self::WholeFile { pcm, channel_selection }
   }
 
   /// Accepts the next decoded PCM chunk, transitioning `Buffering -> Rolling` once `cap` is
@@ -137,7 +144,7 @@ impl<M, S> Upload<M, S> {
     push_chunk: impl FnOnce(&M, &mut S, &[f32]) -> Res<()>,
   ) -> ControlFlow<()> {
     match self {
-      Self::WholeFile { pcm } => {
+      Self::WholeFile { pcm, .. } => {
         pcm.extend_from_slice(samples);
         ControlFlow::Continue(())
       }
@@ -206,9 +213,11 @@ impl<M, S> Upload<M, S> {
   ) -> Res<FinishedUpload<M>> {
     match self {
       Self::Buffering { pending, stream_context, .. } => {
-        Ok(FinishedUpload::Buffered { pcm: pending, stream_context })
+        Ok(FinishedUpload::Buffered { pcm: pending, stream_context, channel_selection: None })
       }
-      Self::WholeFile { pcm } => Ok(FinishedUpload::Buffered { pcm, stream_context: None }),
+      Self::WholeFile { pcm, channel_selection } => {
+        Ok(FinishedUpload::Buffered { pcm, stream_context: None, channel_selection })
+      }
       Self::Rolling { model, stream, used, stream_context } => {
         let (transcript, starts, total, reservoir) = finish_stream(&model, stream)?;
         Ok(FinishedUpload::Rolled(Box::new(Rolled {
@@ -231,6 +240,7 @@ struct ShortConfig {
   window: Window,
   format: ResponseFormat,
   speakers: Speakers,
+  channel_selection: Option<audio::ChannelSelection>,
 }
 
 /// Metadata and finalized upload state returned by the multipart `file` callback.
@@ -298,8 +308,8 @@ impl Server {
         let (upload, pre, pre_field_count) = if effective_channel != audio::ChannelMode::Mix {
           // Channel selection needs the whole interleaved track.
           let mut pcm = Vec::new();
-          stream_audio(reader, ext, false, effective_channel, &mut pcm)?;
-          (Upload::whole_file(pcm), None, 0)
+          let selection = stream_audio(reader, ext, false, effective_channel, &mut pcm)?;
+          (Upload::whole_file(pcm, selection), None, 0)
         } else {
           let pre = TranscribeRequest::from_form_pre_file(seen, defaults)?;
           let cap = self.buffer_cap(&pre)?;
@@ -356,7 +366,7 @@ impl Server {
 
     let diarize = req.speakers.is_diarized();
     let include_embeddings = req.speakers.include_embeddings();
-    let (pcm, speaker_context) = match outcome.upload {
+    let (pcm, speaker_context, channel_selection) = match outcome.upload {
       // The audio streamed through: only the fields after the file still wait to be applied.
       FinishedUpload::Rolled(mut rolled) => {
         let speaker_context =
@@ -407,10 +417,10 @@ impl Server {
           .render(req.format),
         );
       }
-      FinishedUpload::Buffered { pcm, stream_context } => {
+      FinishedUpload::Buffered { pcm, stream_context, channel_selection } => {
         let speaker_context =
           resolve_speaker_context(req.speakers.speaker_context(), stream_context)?;
-        (pcm, speaker_context)
+        (pcm, speaker_context, channel_selection)
       }
     };
 
@@ -440,7 +450,7 @@ impl Server {
       model,
       pcm,
       options,
-      ShortConfig { window: req.window, format: req.format, speakers },
+      ShortConfig { window: req.window, format: req.format, speakers, channel_selection },
     )
   }
 
@@ -451,7 +461,7 @@ impl Server {
     options: wavo::Options,
     cfg: ShortConfig,
   ) -> Res<Reply> {
-    let ShortConfig { window, format, speakers } = cfg;
+    let ShortConfig { window, format, speakers, channel_selection } = cfg;
     let samples = pcm.len();
     if self.batch.enabled
       && samples <= SHORT_MAX
@@ -466,6 +476,7 @@ impl Server {
         options,
         format,
         diarize: speakers.is_diarized(),
+        channel_selection,
       });
     }
     let diarizer = speakers.diarizer().cloned();
@@ -478,6 +489,7 @@ impl Server {
     // CPU clustering and profile matching run after the lane is released.
     let report = Report {
       turns: turns.as_deref(),
+      channel_selection: channel_selection.as_ref(),
       ..Report::new(&model, t, &starts, (pcm.len() / 16) as u32, &options)
     };
     finish_reply(report, &pcm, format, &speakers)
@@ -576,7 +588,8 @@ impl Server {
       };
     }
 
-    let pcm = stream_form_audio(r, w, head, "audio_file", raw, req.channel, &mut fields)?;
+    let (pcm, channel_selection) =
+      stream_form_audio(r, w, head, "audio_file", raw, req.channel, &mut fields)?;
     options.vad = self.vad(req.vad)?;
     let cluster = if want_cluster {
       Some(SpeakerCluster { embedder: self.clusterer()?, include_embeddings, context: None })
@@ -602,6 +615,7 @@ impl Server {
             translate_info,
             target: target.to_string(),
             glossary,
+            channel_selection,
           },
           move || load_translator_in(&translator, &translate_model, backend),
         )
@@ -610,7 +624,7 @@ impl Server {
         model,
         pcm,
         options,
-        ShortConfig { window: req.window, format: req.format, speakers },
+        ShortConfig { window: req.window, format: req.format, speakers, channel_selection },
       ),
     }
   }
