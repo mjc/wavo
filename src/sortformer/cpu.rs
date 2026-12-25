@@ -24,6 +24,16 @@ pub struct Encoder {
   head: Linear,
 }
 
+/// Reusable buffers across chunks on the CPU path.
+#[derive(Default)]
+pub struct Scratch {
+  padded: Vec<f32>,
+  y: Vec<f32>,
+  h: Vec<f32>,
+  up: Vec<f32>,
+  hidden: Vec<f32>,
+}
+
 impl Encoder {
   /// Loads the network of `cfg` and the head's `width`, with the rotary table `rope`.
   pub fn new(g: &Gguf, cfg: Config, width: usize, speakers: usize, rope: Vec<f32>) -> Result<Self> {
@@ -52,33 +62,58 @@ impl Encoder {
     })
   }
 
-  /// The embeddings `[⌈m / 8⌉][d]` of `m` mel frames `[m][MELS]`, the last 8 padded with zeros.
-  pub fn embed(&self, mel: &[f32]) -> Vec<f32> {
+  /// The embeddings `[⌈m / 8⌉][d]` of `m` mel frames `[m][MELS]`, the last 8 padded with zeros,
+  /// writing into `out` and reusing `scratch.padded` when tail padding is needed.
+  pub fn embed_into(&self, mel: &[f32], scratch: &mut Scratch, out: &mut Vec<f32>) {
     let t = (mel.len() / MELS).div_ceil(STACK);
-    let mut padded = mel.to_vec();
-    padded.resize(t * STACK * MELS, 0.0);
-    let mut out = vec![0.0; t * self.stack.n];
-    gemm(&padded, &self.stack, &mut out, t, Epilogue::Bias);
-    out
+    let full = t * STACK * MELS;
+    let input = if mel.len() == full {
+      mel
+    } else {
+      scratch.padded.clear();
+      scratch.padded.reserve(full);
+      scratch.padded.extend_from_slice(mel);
+      scratch.padded.resize(full, 0.0);
+      scratch.padded.as_slice()
+    };
+    let len = t * self.stack.n;
+    out.resize(len, 0.0);
+    gemm(input, &self.stack, &mut out[..len], t, Epilogue::Bias);
   }
 
   /// Per output frame, 8 per embedding of `x` `[t][d]`, each speaker's probability:
-  /// `[8t][speakers]`.
-  pub fn predict(&self, x: &[f32]) -> Vec<f32> {
+  /// `[8t][speakers]`, written into `out` reusing `scratch`.
+  pub fn predict_into(&self, x: &[f32], scratch: &mut Scratch, out: &mut Vec<f32>) {
     let (d, width) = (self.blocks.cfg.d, self.proj.n);
     let t = x.len() / d;
-    let mut y = vec![0.0; x.len()];
-    layer_norm(x, (&self.embed_norm.0, &self.embed_norm.1), &mut y, None);
-    let y = self.blocks.run(y, t, Some(&self.rope));
-    let mut h = vec![0.0; t * width];
-    gemm(&y, &self.proj, &mut h, t, Epilogue::Bias);
+    scratch.y.resize(x.len(), 0.0);
+    layer_norm(x, (&self.embed_norm.0, &self.embed_norm.1), &mut scratch.y[..x.len()], None);
+    let y = self.blocks.run(std::mem::take(&mut scratch.y), t, Some(&self.rope));
+    let h_len = t * width;
+    scratch.h.resize(h_len, 0.0);
+    gemm(&y, &self.proj, &mut scratch.h[..h_len], t, Epilogue::Bias);
+    scratch.y = y;
     // Each frame's 8·width outputs are 8 frames of width.
-    let mut up = vec![0.0; t * STACK * width];
-    gemm(&im2col(&h, t, width, [3, 1, 1]), &self.conv, &mut up, t, Epilogue::Relu);
-    let mut hidden = vec![0.0; up.len()];
-    gemm(&up, &self.hidden, &mut hidden, STACK * t, Epilogue::Relu);
-    let mut logits = vec![0.0; STACK * t * self.head.n];
-    gemm(&hidden, &self.head, &mut logits, STACK * t, Epilogue::Bias);
-    logits.iter().map(|&z| 1.0 / (1.0 + (-z).exp())).collect()
+    let up_len = t * STACK * width;
+    scratch.up.resize(up_len, 0.0);
+    gemm(
+      &im2col(&scratch.h[..h_len], t, width, [3, 1, 1]),
+      &self.conv,
+      &mut scratch.up[..up_len],
+      t,
+      Epilogue::Relu,
+    );
+    scratch.hidden.resize(up_len, 0.0);
+    gemm(
+      &scratch.up[..up_len],
+      &self.hidden,
+      &mut scratch.hidden[..up_len],
+      STACK * t,
+      Epilogue::Relu,
+    );
+    let out_len = STACK * t * self.head.n;
+    out.resize(out_len, 0.0);
+    gemm(&scratch.hidden[..up_len], &self.head, &mut out[..out_len], STACK * t, Epilogue::Bias);
+    super::sigmoid_inplace(&mut out[..out_len]);
   }
 }

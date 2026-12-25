@@ -99,9 +99,13 @@ impl State {
     Self { d: silence.len(), n, cache, fifo, fifo_preds, silence }
   }
 
-  /// The speaker cache then the FIFO, `[frames][d]`: the rows before a chunk's.
-  pub fn context(&self) -> impl Iterator<Item = &f32> {
-    self.cache.embs().iter().chain(&self.fifo)
+  /// Copies the speaker cache then the FIFO, `[frames][d]`, into `out` and returns the frame
+  /// count before a chunk's rows.
+  pub fn copy_context(&self, out: &mut Vec<f32>) -> usize {
+    out.clear();
+    out.extend_from_slice(self.cache.embs());
+    out.extend_from_slice(&self.fifo);
+    out.len() / self.d
   }
 
   /// Takes a chunk's embeddings `[c][d]` and the predictions `[context + c][n]` of the forward
@@ -110,21 +114,22 @@ impl State {
     let (d, n) = (self.d, self.n);
     let (s, f) = (self.cache.frames(d), self.fifo.len() / d);
     let c = embs.len() / d;
-    self.fifo_preds = preds[s * n..].to_vec();
+    self.fifo_preds.clear();
+    self.fifo_preds.extend_from_slice(&preds[s * n..]);
     self.fifo.extend_from_slice(embs);
 
     if f + c > p.fifo {
       let pop = p.period.max(f + c - p.fifo).min(f + c);
-      let pop_embs: Vec<f32> = self.fifo.drain(..pop * d).collect();
-      let pop_preds: Vec<f32> = self.fifo_preds.drain(..pop * n).collect();
-      self.cache.push(&pop_embs, &pop_preds);
+      self.cache.push(&self.fifo[..pop * d], &self.fifo_preds[..pop * n]);
 
       if self.cache.frames(d) > p.cache {
         // The first compression takes the cache's predictions from this forward.
-        let first = || [&preds[..s * n], &pop_preds].concat();
+        let first = || [&preds[..s * n], &self.fifo_preds[..pop * n]].concat();
         let ready = std::mem::take(&mut self.cache).into_ready(first);
         self.cache = Cache::Ready(ready.compress(d, n, p.cache, p.silence, &self.silence));
       }
+      self.fifo.drain(..pop * d);
+      self.fifo_preds.drain(..pop * n);
     }
   }
 }
@@ -220,11 +225,13 @@ fn disable_low_scores(preds: &[f32], scores: &mut [f32], n: usize, min_pos: usiz
 fn boost_top(scores: &mut [f32], n: usize, k: usize, scale: f32) {
   let delta = scale * 0.5f32.ln();
   let frames = scores.len() / n;
+  let mut order: Vec<usize> = Vec::with_capacity(frames);
   for s in 0..n {
-    let mut order: Vec<usize> = (0..frames).collect();
+    order.clear();
+    order.extend(0..frames);
     let score = |i: usize| scores[i * n + s];
     order.sort_by(|&a, &b| score(b).total_cmp(&score(a)).then(a.cmp(&b)));
-    for i in order.into_iter().take(k) {
+    for &i in order.iter().take(k) {
       scores[i * n + s] -= delta;
     }
   }
@@ -277,11 +284,31 @@ mod tests {
 
     // The forward saw [cache | chunk]. 8 frames pass the cache's 5: per speaker 5 − 3 = 2 frames
     // stay, the best after boosts (6, the latest, then 0 of the equal 0, 2, 4), then 3 of silence.
-    assert_eq!(st.context().count(), 4);
+    let mut ctx = Vec::new();
+    assert_eq!(st.copy_context(&mut ctx), 4);
+    assert_eq!(ctx, [0.0, 1.0, 2.0, 3.0]);
     st.update(&p, &embs(4..8), &preds(0..8));
     let Cache::Ready(ready) = &st.cache else { panic!("the cache wasn't compressed") };
     assert_eq!(ready.embs, [0.0, 6.0, 9.0, 9.0, 9.0]);
     assert_eq!(ready.preds, [0.9, 0.9, 0.0, 0.0, 0.0]);
+  }
+
+  #[test]
+  fn partial_fifo_drain_preserves_tail() {
+    let p = Params { chunk: 3, right: 0, fifo: 3, cache: 10, period: 2, silence: 1 };
+    let mut st = State::new(2, vec![9.0]);
+    st.update(&p, &[1.0, 2.0, 3.0], &[0.1, 0.2, 0.3, 0.4, 0.5, 0.6]);
+    assert_eq!(st.fifo, [1.0, 2.0, 3.0]);
+    assert_eq!(st.fifo_preds, [0.1, 0.2, 0.3, 0.4, 0.5, 0.6]);
+
+    // f + c = 5 > fifo (3): pop 2 frames, keep the last 3 in FIFO and their predictions.
+    st.update(&p, &[4.0, 5.0], &[0.7, 0.8, 0.9, 1.0, 1.1, 1.2, 1.3, 1.4, 1.5, 1.6]);
+    assert_eq!(st.cache.embs(), [1.0, 2.0]);
+    assert_eq!(st.fifo, [3.0, 4.0, 5.0]);
+    assert_eq!(st.fifo_preds, [1.1, 1.2, 1.3, 1.4, 1.5, 1.6]);
+    let mut ctx = Vec::new();
+    assert_eq!(st.copy_context(&mut ctx), 5);
+    assert_eq!(ctx, [1.0, 2.0, 3.0, 4.0, 5.0]);
   }
 
   #[test]
