@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 use std::ops::{BitOr, BitOrAssign};
 
+use crate::error::{Result, bail};
 use crate::{Transcript, Turn};
 
 /// Typed bitmask of reasons a passage was flagged for retry.
@@ -115,6 +116,8 @@ impl RetryInterval {
 pub(crate) struct UncertaintyConfig {
   /// Minimum continuous multi-speaker duration (ms) before flagging `OVERLAP`.
   pub(crate) min_overlap_ms: u32,
+  /// Soft per-frame probability threshold in `(0.0, 1.0)` used by `detect_overlap_from_probs`.
+  pub(crate) overlap_prob_threshold: f32,
   /// Minimum duration (ms) of an uncovered diarizer turn before flagging `SPEECH_GAP`.
   pub(crate) min_uncovered_turn_ms: u32,
   /// Minimum internal gap (ms) inside active diarizer speech without transcript text.
@@ -139,6 +142,7 @@ impl Default for UncertaintyConfig {
   fn default() -> Self {
     Self {
       min_overlap_ms: 100,
+      overlap_prob_threshold: 0.30,
       min_uncovered_turn_ms: 200,
       min_speech_gap_ms: 1_000,
       max_word_turn_gap_ms: 160,
@@ -230,9 +234,13 @@ pub(crate) fn concurrent_overlaps(turns: &[Turn], min_overlap_ms: u32) -> Vec<Ac
 /// Groups touching multi-speaker active spans whose combined duration meets `min_overlap_ms`,
 /// keeping per-sub-span speaker sets intact so split retry chunks retain exact speakers.
 fn concurrent_overlap_runs(turns: &[Turn], min_overlap_ms: u32) -> Vec<Vec<ActiveSpan>> {
+  overlap_runs_from_spans(active_spans(turns), min_overlap_ms)
+}
+
+fn overlap_runs_from_spans(spans: Vec<ActiveSpan>, min_overlap_ms: u32) -> Vec<Vec<ActiveSpan>> {
   let min_len = min_overlap_ms.max(1);
   let mut runs: Vec<Vec<ActiveSpan>> = Vec::new();
-  for span in active_spans(turns) {
+  for span in spans {
     if span.speakers.len() < 2 {
       continue;
     }
@@ -249,6 +257,105 @@ fn concurrent_overlap_runs(turns: &[Turn], min_overlap_ms: u32) -> Vec<Vec<Activ
     end.saturating_sub(start) >= min_len
   });
   runs
+}
+
+/// Converts row-major soft diarizer frame probabilities `[frames * speakers]` into disjoint
+/// half-open active spans. Non-finite probability entries are ignored (treated as inactive).
+///
+/// Fails if `speakers == 0`, `frame_ms == 0`, `probs.len()` is not divisible by `speakers`, or
+/// `threshold` is not finite and strictly inside `(0.0, 1.0)`.
+pub(crate) fn active_spans_from_probs(
+  probs: &[f32],
+  speakers: usize,
+  frame_ms: u32,
+  threshold: f32,
+) -> Result<Vec<ActiveSpan>> {
+  if speakers == 0 {
+    bail!("speakers must be greater than zero");
+  }
+  if frame_ms == 0 {
+    bail!("frame_ms must be greater than zero");
+  }
+  if !probs.len().is_multiple_of(speakers) {
+    bail!("probability buffer length {} is not divisible by {speakers} speakers", probs.len());
+  }
+  if !threshold.is_finite() || threshold <= 0.0 || threshold >= 1.0 {
+    bail!("overlap probability threshold must be finite and in (0.0, 1.0), got {threshold}");
+  }
+
+  let mut out: Vec<ActiveSpan> = Vec::new();
+  let mut active: Vec<u32> = Vec::with_capacity(speakers);
+  for (frame_idx, row) in probs.chunks_exact(speakers).enumerate() {
+    active.clear();
+    for (speaker, &p) in row.iter().enumerate() {
+      if p.is_finite() && p >= threshold {
+        active.push(speaker as u32);
+      }
+    }
+    if active.is_empty() {
+      continue;
+    }
+
+    let start_ms = frame_to_ms(frame_idx, frame_ms);
+    let end_ms = frame_to_ms(frame_idx + 1, frame_ms);
+    if end_ms <= start_ms {
+      break;
+    }
+
+    match out.last_mut() {
+      Some(last) if last.end_ms == start_ms && last.speakers == active => last.end_ms = end_ms,
+      _ => out.push(ActiveSpan { start_ms, end_ms, speakers: active.clone() }),
+    }
+  }
+
+  Ok(out)
+}
+
+/// Detects overlapping retry intervals directly from row-major soft diarizer probabilities
+/// `[frames * speakers]` using `cfg.overlap_prob_threshold`, `cfg.min_overlap_ms`, and the shared
+/// padding/coalescing/splitting logic.
+///
+/// Fails on the same validation errors as `active_spans_from_probs`.
+pub(crate) fn detect_overlap_from_probs(
+  probs: &[f32],
+  speakers: usize,
+  audio_ms: u32,
+  frame_ms: u32,
+  cfg: &UncertaintyConfig,
+) -> Result<Vec<RetryInterval>> {
+  let spans = active_spans_from_probs(probs, speakers, frame_ms, cfg.overlap_prob_threshold)?;
+  if audio_ms == 0 {
+    return Ok(Vec::new());
+  }
+
+  let clipped: Vec<ActiveSpan> = spans
+    .into_iter()
+    .filter_map(|mut span| {
+      if span.start_ms >= audio_ms {
+        return None;
+      }
+      span.end_ms = span.end_ms.min(audio_ms);
+      (span.end_ms > span.start_ms).then_some(span)
+    })
+    .collect();
+
+  let mut raw = Vec::new();
+  for run in overlap_runs_from_spans(clipped, cfg.min_overlap_ms) {
+    for overlap in run {
+      raw.push(RawInterval {
+        start_ms: overlap.start_ms,
+        end_ms: overlap.end_ms,
+        reasons: UncertaintyReasons::OVERLAP,
+        speakers: overlap.speakers,
+      });
+    }
+  }
+
+  Ok(finalize_intervals(raw, audio_ms, cfg))
+}
+
+fn frame_to_ms(frame_idx: usize, frame_ms: u32) -> u32 {
+  (frame_idx as u64).saturating_mul(u64::from(frame_ms)).min(u64::from(u32::MAX)) as u32
 }
 
 /// Retains all per-speaker overlap totals and simultaneous multi-speaker spans intersecting
@@ -1181,5 +1288,147 @@ mod tests {
       }]
     );
     assert_eq!(got[0].reasons.bits(), UncertaintyReasons::OVERLAP.bits());
+  }
+
+  fn fill_prob_span(
+    probs: &mut [f32],
+    speakers: usize,
+    start: usize,
+    end: usize,
+    s: usize,
+    p: f32,
+  ) {
+    for frame in start..end {
+      probs[frame * speakers + s] = p;
+    }
+  }
+
+  #[test]
+  fn soft_prob_overlap_catches_sub_half_overlap_missed_at_half() {
+    let speakers = 2;
+    let frames = 100; // 1000 ms at 10 ms/frame
+    let mut probs = vec![0.0f32; frames * speakers];
+    fill_prob_span(&mut probs, speakers, 0, 100, 0, 0.90);
+    fill_prob_span(&mut probs, speakers, 30, 50, 1, 0.35);
+
+    let soft_cfg = UncertaintyConfig::default();
+    let hard_cfg = UncertaintyConfig { overlap_prob_threshold: 0.50, ..Default::default() };
+
+    let soft = detect_overlap_from_probs(&probs, speakers, 1000, 10, &soft_cfg).unwrap();
+    assert_eq!(
+      soft,
+      [RetryInterval {
+        start_ms: 50,
+        end_ms: 750,
+        reasons: UncertaintyReasons::OVERLAP,
+        speakers: vec![0, 1],
+      }]
+    );
+
+    let hard = detect_overlap_from_probs(&probs, speakers, 1000, 10, &hard_cfg).unwrap();
+    assert!(hard.is_empty());
+  }
+
+  #[test]
+  fn soft_prob_overlap_ignores_brief_spikes_and_alternating_turns() {
+    let speakers = 2;
+    let frames = 100;
+    let mut probs = vec![0.0f32; frames * speakers];
+    // Touching alternating speech: speaker 0 on 0..30, speaker 1 on 30..60.
+    fill_prob_span(&mut probs, speakers, 0, 30, 0, 0.95);
+    fill_prob_span(&mut probs, speakers, 30, 60, 1, 0.95);
+    // Brief 60 ms spike (< 100 ms min_overlap_ms) on 70..76.
+    fill_prob_span(&mut probs, speakers, 65, 95, 0, 0.90);
+    fill_prob_span(&mut probs, speakers, 70, 76, 1, 0.42);
+
+    let cfg = UncertaintyConfig::default();
+    assert!(detect_overlap_from_probs(&probs, speakers, 1000, 10, &cfg).unwrap().is_empty());
+
+    let spans = active_spans_from_probs(&probs, speakers, 10, cfg.overlap_prob_threshold).unwrap();
+    assert_eq!(
+      spans,
+      [
+        ActiveSpan { start_ms: 0, end_ms: 300, speakers: vec![0] },
+        ActiveSpan { start_ms: 300, end_ms: 600, speakers: vec![1] },
+        ActiveSpan { start_ms: 650, end_ms: 700, speakers: vec![0] },
+        ActiveSpan { start_ms: 700, end_ms: 760, speakers: vec![0, 1] },
+        ActiveSpan { start_ms: 760, end_ms: 950, speakers: vec![0] },
+      ]
+    );
+  }
+
+  #[test]
+  fn soft_prob_overlap_preserves_three_way_and_reuses_splitting() {
+    let speakers = 3;
+    let frames = 80; // 800 ms at 10 ms/frame
+    let mut probs = vec![0.0f32; frames * speakers];
+    fill_prob_span(&mut probs, speakers, 0, 80, 0, 0.85);
+    fill_prob_span(&mut probs, speakers, 20, 60, 1, 0.34);
+    fill_prob_span(&mut probs, speakers, 30, 50, 2, 0.31);
+
+    let cfg = UncertaintyConfig { pad_ms: 100, max_interval_ms: 300, ..Default::default() };
+    let got = detect_overlap_from_probs(&probs, speakers, 800, 10, &cfg).unwrap();
+    assert_eq!(
+      got,
+      [
+        RetryInterval {
+          start_ms: 100,
+          end_ms: 400,
+          reasons: UncertaintyReasons::OVERLAP,
+          speakers: vec![0, 1, 2],
+        },
+        RetryInterval {
+          start_ms: 400,
+          end_ms: 700,
+          reasons: UncertaintyReasons::OVERLAP,
+          speakers: vec![0, 1, 2],
+        },
+      ]
+    );
+
+    // Clipping past audio_ms clamps cleanly and empty audio_ms returns empty after validation.
+    let clipped = detect_overlap_from_probs(
+      &probs,
+      speakers,
+      450,
+      10,
+      &UncertaintyConfig { pad_ms: 0, max_interval_ms: 1000, ..Default::default() },
+    )
+    .unwrap();
+    assert_eq!(
+      clipped,
+      [RetryInterval {
+        start_ms: 200,
+        end_ms: 450,
+        reasons: UncertaintyReasons::OVERLAP,
+        speakers: vec![0, 1, 2],
+      }]
+    );
+    assert!(detect_overlap_from_probs(&probs, speakers, 0, 10, &cfg).unwrap().is_empty());
+  }
+
+  #[test]
+  fn soft_prob_overlap_ignores_non_finite_frames_and_rejects_invalid_inputs() {
+    let probs = [0.90, f32::NAN, 0.85, f32::INFINITY, f32::NEG_INFINITY, 0.80, 0.90, 0.35];
+    let spans = active_spans_from_probs(&probs, 2, 10, 0.30).unwrap();
+    assert_eq!(
+      spans,
+      [
+        ActiveSpan { start_ms: 0, end_ms: 20, speakers: vec![0] },
+        ActiveSpan { start_ms: 20, end_ms: 30, speakers: vec![1] },
+        ActiveSpan { start_ms: 30, end_ms: 40, speakers: vec![0, 1] },
+      ]
+    );
+
+    let cfg = UncertaintyConfig::default();
+    assert!(active_spans_from_probs(&[], 2, 10, 0.30).unwrap().is_empty());
+    assert!(active_spans_from_probs(&probs, 0, 10, 0.30).is_err());
+    assert!(active_spans_from_probs(&probs, 2, 0, 0.30).is_err());
+    assert!(active_spans_from_probs(&[0.5, 0.6, 0.7], 2, 10, 0.30).is_err());
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.1, 0.0, 1.0, 1.5] {
+      assert!(active_spans_from_probs(&probs, 2, 10, bad).is_err());
+      let bad_cfg = UncertaintyConfig { overlap_prob_threshold: bad, ..cfg.clone() };
+      assert!(detect_overlap_from_probs(&probs, 2, 0, 10, &bad_cfg).is_err());
+    }
   }
 }

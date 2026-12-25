@@ -205,6 +205,8 @@ pub(crate) fn apply_speaker_map_slice(
 }
 
 #[cfg(test)]
+pub(crate) mod merge;
+#[cfg(test)]
 pub(crate) mod retry;
 #[cfg(test)]
 pub(crate) mod uncertain;
