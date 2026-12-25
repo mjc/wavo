@@ -7,6 +7,10 @@ fn hunyuan_pretokenizer_splits_numbers_cjk_and_words() {
   assert_eq!(hunyuan_pieces("你好 world!"), vec!["你好", " world", "!"]);
   assert_eq!(hunyuan_pieces("Поезд 18:45."), vec!["Поезд", " ", "18", ":", "45", "."]);
   assert_eq!(hunyuan_pieces("hello\n  world"), vec!["hello", "\n", " ", " world"]);
+  // Thai tone marks, Bengali virama, and Tamil virama stay attached to their words.
+  assert_eq!(hunyuan_pieces("น้ำ สวัสดีครับ"), vec!["น้ำ", " สวัสดีครับ"]);
+  assert_eq!(hunyuan_pieces("ক্লাস বাংলা"), vec!["ক্লাস", " বাংলা"]);
+  assert_eq!(hunyuan_pieces("தமிழ் மொழி"), vec!["தமிழ்", " மொழி"]);
 }
 
 #[test]
