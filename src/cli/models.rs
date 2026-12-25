@@ -114,11 +114,11 @@ pub enum Timing {
 
 impl Timing {
   /// The timing of `arch`: Whisper and MOSS time segments; Moonshine, Cohere Transcribe,
-  /// Qwen3-ASR and Canary-Qwen time none; the rest, and an unknown file, time words.
+  /// Qwen3-ASR, Canary and Canary-Qwen time none; the rest, and an unknown file, time words.
   pub fn of(arch: Option<&str>) -> Self {
     match arch {
       Some("whisper" | "moss_transcribe_diarize") => Self::Segment,
-      Some("moonshine" | "cohere_v2" | "qwen3_asr" | "canary_qwen") => Self::None,
+      Some("moonshine" | "cohere_v2" | "qwen3_asr" | "canary" | "canary_qwen") => Self::None,
       _ => Self::Word,
     }
   }
@@ -127,14 +127,14 @@ impl Timing {
   pub fn of_family(family: &str) -> Self {
     match family {
       "Whisper" | "MOSS" => Self::Segment,
-      "Moonshine" | "Cohere" | "Qwen3-ASR" | "Canary-Qwen" => Self::None,
+      "Moonshine" | "Cohere" | "Qwen3-ASR" | "Canary" | "Canary-Qwen" => Self::None,
       _ => Self::Word,
     }
   }
 }
 
 /// Whether the model times its tokens: not Whisper or MOSS, which time segments, nor Moonshine,
-/// Cohere Transcribe, Qwen3-ASR and Canary-Qwen, which time none.
+/// Cohere Transcribe, Qwen3-ASR, Canary and Canary-Qwen, which time none.
 pub fn timed(path: &Path) -> bool {
   Timing::of(architecture(path).as_deref()) == Timing::Word
 }

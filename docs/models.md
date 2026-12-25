@@ -92,6 +92,7 @@ Wrong words per 100 on the FLEURS test set, lower is better, the best in bold. T
 | `qwen3-asr-0.6b` | 0.85GB | 30 languages | cased, punctuated | 1.4× |
 | `qwen3-asr-1.7b` | 2.19GB | 30 languages | cased, punctuated | 0.9× |
 | `moss-transcribe` | 0.99GB | 32 languages | cased, punctuated, speakers | – |
+| `canary-1b-v2` | 1.14GB | 25 European languages | cased, punctuated | – |
 | `index-translate-2b` | 2.08GB | multilingual | translated text | – |
 | `hy-mt3-1.8b` | 1.91GB | multilingual | translated text | – |
 | `qwen3-4b-translate` | 4.28GB | multilingual | translated text | – |
@@ -156,3 +157,4 @@ wavo's kernels and algorithms are built from the ideas and code of these project
 - [parakeet-tdt-0.6b-v3-uk](https://huggingface.co/ihnatov-yuri/parakeet-tdt-0.6b-v3-uk) © Yurii Ihnatov, CC-BY-4.0
 - [Nemotron 3 Diarization](https://huggingface.co/nvidia/Nemotron-3-Diarization) © NVIDIA, OpenMDW 1.1
 - [MOSS-Transcribe-Diarize](https://huggingface.co/OpenMOSS-Team/MOSS-Transcribe-Diarize) © OpenMOSS Team, Apache-2.0
+- [Canary-1B-v2](https://huggingface.co/nvidia/canary-1b-v2) © NVIDIA, CC-BY-4.0

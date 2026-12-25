@@ -112,6 +112,7 @@ fn family(arch: &str) -> &'static str {
     "cohere_v2" => "Cohere",
     "qwen3_asr" => "Qwen3-ASR",
     "moss_transcribe_diarize" => "MOSS",
+    "canary" => "Canary",
     "canary_qwen" => "Canary-Qwen",
     _ => "Other",
   }
@@ -611,6 +612,7 @@ pub(super) mod tests {
   fn family_names_each_architecture() {
     assert_eq!(family("gigaam"), "GigaAM");
     assert_eq!(family("qwen3_asr"), "Qwen3-ASR");
+    assert_eq!(family("canary"), "Canary");
     assert_eq!(family("canary_qwen"), "Canary-Qwen");
     assert_eq!(family("moss_transcribe_diarize"), "MOSS");
     assert_eq!(family("cohere_v2"), "Cohere");

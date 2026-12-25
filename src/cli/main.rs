@@ -977,12 +977,15 @@ fn run(args: &[&str]) -> Result<()> {
   // The model, from its name, the cache or a .gguf file's header, so that wrong options fail
   // before a download is offered; a link not downloaded yet, after it.
   let known = Hub::new().lookup(model).ok();
-  // Moonshine, Cohere Transcribe and Qwen3-ASR time no words.
+  // Moonshine, Cohere Transcribe, Qwen3-ASR, Canary and Canary-Qwen time no words.
   let untimed = |arch: Option<String>| {
-    matches!(arch.as_deref(), Some("moonshine" | "cohere_v2" | "qwen3_asr" | "canary_qwen"))
+    matches!(
+      arch.as_deref(),
+      Some("moonshine" | "cohere_v2" | "qwen3_asr" | "canary" | "canary_qwen")
+    )
   };
   let words = match known {
-    Some(m) => !matches!(m.family, "Moonshine" | "Cohere" | "Qwen3-ASR" | "Canary-Qwen"),
+    Some(m) => !matches!(m.family, "Moonshine" | "Cohere" | "Qwen3-ASR" | "Canary" | "Canary-Qwen"),
     None => !untimed(models::architecture(Path::new(model))),
   };
   let (diarizer, detector, clusterer_model, translator_model) = match known {
