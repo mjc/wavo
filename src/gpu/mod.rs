@@ -886,6 +886,20 @@ impl Gpu {
     self.device.limits().max_storage_buffer_binding_size
   }
 
+  /// Submits `encoder`, maps `read`, waits for completion, and returns its contents as `[f32; 2]`
+  /// pairs, or `None` on a device, poll, map, or readback error.
+  fn submit_read(&self, encoder: wgpu::CommandEncoder, read: &Buffer) -> Option<Vec<[f32; 2]>> {
+    self.queue.submit([encoder.finish()]);
+    let (tx, rx) = mpsc::channel();
+    read.slice(..).map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
+    let _unmap = MappedGuard(read);
+    let mapped = self.device.poll(wgpu::PollType::wait_indefinitely()).is_ok()
+      && rx.recv().unwrap().is_ok()
+      && self.failure.lock().unwrap_or_else(PoisonError::into_inner).take().is_none();
+    let range = mapped.then(|| read.slice(..).get_mapped_range().ok()).flatten()?;
+    Some(bytemuck::cast_slice::<u8, [f32; 2]>(&range).to_vec())
+  }
+
   /// Dispatches each present probe in one submission with zeroed params and reads back
   /// `[subgroup_size, num_subgroups]` per entry. Returns `None` on a device or readback error.
   fn run_probes_raw(&self, probes: &[ProbeSpec<'_>]) -> Option<Vec<[f32; 2]>> {
@@ -906,14 +920,7 @@ impl Gpu {
     for (i, out) in outs.iter().enumerate() {
       encoder.copy_buffer_to_buffer(out, 0, &read, 8 * i as u64, 8);
     }
-    self.queue.submit([encoder.finish()]);
-    let (tx, rx) = mpsc::channel();
-    read.slice(..).map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
-    let mapped = self.device.poll(wgpu::PollType::wait_indefinitely()).is_ok()
-      && rx.recv().unwrap().is_ok()
-      && self.failure.lock().unwrap_or_else(PoisonError::into_inner).take().is_none();
-    let range = mapped.then(|| read.slice(..).get_mapped_range().ok()).flatten()?;
-    Some(bytemuck::cast_slice::<u8, [f32; 2]>(&range).to_vec())
+    self.submit_read(encoder, &read)
   }
 
   /// Whether a 128-thread subgroup attention probe reported a row-aligned layout of >= 8 lanes.
@@ -973,16 +980,10 @@ impl Gpu {
     if let Some(c) = &f16_out {
       encoder.copy_buffer_to_buffer(c, 0, &read, 16, 8);
     }
-    self.queue.submit([encoder.finish()]);
-    let (tx, rx) = mpsc::channel();
-    read.slice(..).map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
-    let mapped = self.device.poll(wgpu::PollType::wait_indefinitely()).is_ok()
-      && rx.recv().unwrap().is_ok()
-      && self.failure.lock().unwrap_or_else(PoisonError::into_inner).take().is_none();
-    let Some(range) = mapped.then(|| read.slice(..).get_mapped_range().ok()).flatten() else {
+    let Some(got) = self.submit_read(encoder, &read) else {
       return (false, None, None);
     };
-    let [rel, fl, f16] = *bytemuck::cast_slice::<u8, [f32; 2]>(&range) else {
+    let [rel, fl, f16] = *got.as_slice() else {
       return (false, None, None);
     };
     (

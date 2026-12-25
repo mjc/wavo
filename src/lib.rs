@@ -662,20 +662,57 @@ enum StreamInner {
   },
 }
 
+/// Accumulates transcribed pieces into one [`Transcript`], picking the language heard over the
+/// most audio (ties keep the first piece with text).
+struct Joiner {
+  chars: bool,
+  out: Transcript,
+  heard: Vec<(String, usize)>,
+  pieces: usize,
+}
+
+impl Joiner {
+  fn new(chars: bool) -> Self {
+    Self { chars, out: Transcript::default(), heard: Vec::new(), pieces: 0 }
+  }
+
+  fn push(&mut self, t: Transcript, len: usize) {
+    if self.pieces == 0 {
+      self.out.language.clone_from(&t.language);
+    }
+    self.pieces += 1;
+    if let (Some(code), false) = (&t.language, t.text.is_empty()) {
+      match self.heard.iter_mut().find(|h| &h.0 == code) {
+        Some(h) => h.1 += len,
+        None => self.heard.push((code.clone(), len)),
+      }
+    }
+    split::append(&mut self.out, t, self.chars);
+  }
+
+  fn finish(mut self, single_language: Option<&str>) -> Transcript {
+    if let Some((code, _)) =
+      self.heard.into_iter().reduce(|best, h| if h.1 > best.1 { h } else { best })
+    {
+      self.out.language = Some(code);
+    } else if self.pieces == 0
+      && let Some(only) = single_language
+    {
+      self.out.language = Some(only.to_owned());
+    }
+    self.out
+  }
+}
+
 /// The rolling stream of every family but MOSS: pieces cut by [`split`], transcribed one by one.
 struct PieceStream {
   options: Options,
   boost: Option<hotwords::Boost>,
   window: u32,
-  chars: bool,
   buf: Vec<f32>,
   /// The whole-audio sample where `buf` starts.
   offset: usize,
-  out: Transcript,
-  first_language: Option<String>,
-  /// The samples of each language among the pieces with text.
-  heard: Vec<(String, usize)>,
-  pieces: usize,
+  joiner: Joiner,
   starts: Vec<usize>,
   tokens: usize,
 }
@@ -825,24 +862,11 @@ impl PieceStream {
     let range = self.offset..self.offset + cut;
     let ranges = std::slice::from_ref(&range);
     let mut t = model.transcribe_one(&self.buf[..cut], &self.options, self.boost.as_ref())?;
-    shift(&mut t.tokens, ranges);
-    shift_utterances(&mut t.utterances, ranges);
-    shift_events(&mut t.events, ranges);
+    shift_transcript(&mut t, ranges);
 
     self.starts.push(self.tokens);
     self.tokens += t.tokens.len();
-    self.pieces += 1;
-    if self.pieces == 1 {
-      self.first_language.clone_from(&t.language);
-    }
-    if let (Some(code), false) = (&t.language, t.text.is_empty()) {
-      match self.heard.iter_mut().find(|h| &h.0 == code) {
-        Some(h) => h.1 += cut,
-        None => self.heard.push((code.clone(), cut)),
-      }
-    }
-
-    split::append(&mut self.out, t, self.chars);
+    self.joiner.push(t, cut);
     self.buf.drain(..cut);
     self.offset += cut;
     Ok(())
@@ -854,13 +878,7 @@ impl PieceStream {
     }
     let cut = self.buf.len();
     self.piece(model, cut)?;
-    let mut out = self.out;
-    out.language = self.first_language;
-    let most = self.heard.into_iter().reduce(|best, h| if h.1 > best.1 { h } else { best });
-    if let Some((code, _)) = most {
-      out.language = Some(code);
-    }
-    Ok((out, self.starts))
+    Ok((self.joiner.finish(None), self.starts))
   }
 }
 
@@ -1413,13 +1431,9 @@ impl Model {
       options: options.clone(),
       boost: self.boost(&options.hotwords),
       window,
-      chars: matches!(&self.family, Family::Gigaam(m) if m.chars()),
       buf: Vec::new(),
       offset: 0,
-      out: Transcript::default(),
-      first_language: None,
-      heard: Vec::new(),
-      pieces: 0,
+      joiner: Joiner::new(matches!(&self.family, Family::Gigaam(m) if m.chars())),
       starts: Vec::new(),
       tokens: 0,
     };
@@ -1436,10 +1450,8 @@ impl Model {
     boost: Option<&hotwords::Boost>,
     mut on_piece: impl FnMut(Piece<'_>) -> ControlFlow<()>,
   ) -> Result<Transcript> {
-    let (count, mut out) = (pieces.len(), Transcript::default());
-    let chars = matches!(&self.family, Family::Gigaam(m) if m.chars());
-    // Samples per language among the pieces with text.
-    let mut heard: Vec<(String, usize)> = Vec::new();
+    let count = pieces.len();
+    let mut joiner = Joiner::new(matches!(&self.family, Family::Gigaam(m) if m.chars()));
     for (index, ranges) in pieces.into_iter().enumerate() {
       // Cuts fall on multiples of 160 samples, a VAD's on 320 but at the end: whole ms.
       let start_ms = (ranges[0].start / 16) as u32;
@@ -1449,39 +1461,19 @@ impl Model {
         _ => Cow::Owned(ranges.iter().flat_map(|r| &pcm[r.clone()]).copied().collect()),
       };
       let mut transcript = self.transcribe_one(&audio, options, boost)?;
-      shift(&mut transcript.tokens, &ranges);
-      shift_utterances(&mut transcript.utterances, &ranges);
-      shift_events(&mut transcript.events, &ranges);
+      shift_transcript(&mut transcript, &ranges);
       if on_piece(Piece { index, count, start_ms, transcript: &transcript }).is_break() {
         return Err(Error::Cancelled);
       }
-
-      if index == 0 {
-        out.language.clone_from(&transcript.language);
-      }
-
-      if let (Some(code), false) = (&transcript.language, transcript.text.is_empty()) {
-        match heard.iter_mut().find(|h| &h.0 == code) {
-          Some(h) => h.1 += len,
-          None => heard.push((code.clone(), len)),
-        }
-      }
-
-      split::append(&mut out, transcript, chars);
-    }
-
-    // The first of the most heard.
-    let most = heard.into_iter().reduce(|best, h| if h.1 > best.1 { h } else { best });
-    if let Some((code, _)) = most {
-      out.language = Some(code);
+      joiner.push(transcript, len);
     }
 
     // No speech: the language of a model of one, as `transcribe_with` names it.
-    if let (0, [only]) = (count, &self.languages[..]) {
-      out.language = Some(only.clone());
-    }
-
-    Ok(out)
+    let only = match &self.languages[..] {
+      [only] => Some(only.as_str()),
+      _ => None,
+    };
+    Ok(joiner.finish(only))
   }
 
   /// The languages the model transcribes: the codes its GGUF lists in `general.languages`, such
@@ -1756,6 +1748,13 @@ pub(crate) fn shift_span(start_ms: u32, end_ms: u32, ranges: &[Range<usize>]) ->
   let start = shift_ms(start_ms, ranges);
   let end = if end_ms <= start_ms { start } else { shift_ms_end(end_ms, ranges).max(start) };
   (start, end)
+}
+
+/// Shifts a piece's token, utterance, and event times from joined `ranges` back to the whole audio.
+fn shift_transcript(t: &mut Transcript, ranges: &[Range<usize>]) {
+  shift(&mut t.tokens, ranges);
+  shift_utterances(&mut t.utterances, ranges);
+  shift_events(&mut t.events, ranges);
 }
 
 /// Token times in audio made of `ranges` of the whole, from the start of the whole.
@@ -2095,5 +2094,64 @@ mod tests {
     assert_eq!((utts[0].start_ms, utts[0].end_ms), (1000, 2000));
     assert_eq!((utts[1].start_ms, utts[1].end_ms), (3000, 4000));
     assert_eq!((utts[2].start_ms, utts[2].end_ms), (3000, 3000));
+  }
+
+  fn piece(text: &str, lang: Option<&str>, tokens: &[(&str, u32)]) -> Transcript {
+    Transcript {
+      text: text.into(),
+      language: lang.map(str::to_owned),
+      tokens: tokens
+        .iter()
+        .enumerate()
+        .map(|(i, &(p, start_ms))| Token { id: i as u32, piece: p.into(), start_ms })
+        .collect(),
+      ..Default::default()
+    }
+  }
+
+  #[test]
+  fn joiner_resolves_language_and_joins_pieces() {
+    // Empty input falls back to the model's single language when present.
+    assert_eq!(Joiner::new(false).finish(Some("ru")).language.as_deref(), Some("ru"));
+    assert_eq!(Joiner::new(false).finish(None).language, None);
+
+    // Empty-text pieces keep the first piece's language instead of overriding it.
+    let mut empty = Joiner::new(false);
+    empty.push(piece("", Some("en"), &[]), 100);
+    empty.push(piece("", Some("fr"), &[]), 500);
+    assert_eq!(empty.finish(Some("ru")).language.as_deref(), Some("en"));
+
+    // Most-heard non-empty language wins; ties keep the first language seen.
+    let mut tied = Joiner::new(false);
+    tied.push(piece("a", Some("de"), &[("a", 0)]), 200);
+    tied.push(piece("b", Some("fr"), &[("b", 100)]), 200);
+    assert_eq!(tied.finish(None).language.as_deref(), Some("de"));
+
+    let mut weighted = Joiner::new(true);
+    weighted.push(piece("hi", Some("en"), &[("hi", 0)]), 100);
+    weighted.push(piece("bonjour", Some("fr"), &[("bonjour", 100)]), 150);
+    weighted.push(piece("salut", Some("fr"), &[("salut", 200)]), 100);
+    let out = weighted.finish(None);
+    assert_eq!(out.language.as_deref(), Some("fr"));
+    assert_eq!(out.text, "hi bonjour salut");
+    assert_eq!(
+      out.tokens.iter().map(|t| t.piece.as_str()).collect::<Vec<_>>(),
+      ["hi", " bonjour", " salut"]
+    );
+  }
+
+  #[test]
+  fn shift_transcript_shifts_tokens_utterances_and_events() {
+    let ranges = [16_000..32_000, 48_000..64_000];
+    let mut t = Transcript {
+      tokens: vec![Token { id: 0, piece: "a".into(), start_ms: 1000 }],
+      utterances: vec![Utterance { start_ms: 500, end_ms: 1500, ..Default::default() }],
+      events: vec![AcousticEvent { start_ms: 200, end_ms: 1000, ..Default::default() }],
+      ..Default::default()
+    };
+    shift_transcript(&mut t, &ranges);
+    assert_eq!(t.tokens[0].start_ms, 3000);
+    assert_eq!((t.utterances[0].start_ms, t.utterances[0].end_ms), (1500, 3500));
+    assert_eq!((t.events[0].start_ms, t.events[0].end_ms), (1200, 2000));
   }
 }

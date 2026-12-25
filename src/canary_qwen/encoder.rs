@@ -4,21 +4,19 @@
 //! perception projection to the decoder's width. All dispatches of a call go into one compute pass
 //! over a preallocated arena.
 
-use std::sync::{Mutex, PoisonError};
-
 use super::encoder_frames;
 use super::frontend::MELS;
 use crate::conformer::{self, Buffers, Conformer, Subsampling, SubsamplingKind};
 use crate::error::Result;
 use crate::gguf::Gguf;
-use crate::gpu::{Buffer, Epilogue, Gpu, Groups, Linear, Pass, pos_rows};
+use crate::gpu::{ArenaSlot, Buffer, Epilogue, Gpu, Groups, Linear, Pass, pos_rows};
 
 pub struct Encoder {
   subsampling: Subsampling,
   conformer: Conformer,
   /// `enc.proj`: d_model to the decoder's width, with its bias.
   proj: Linear,
-  arena: Mutex<Option<Arena>>,
+  arena: ArenaSlot<Arena>,
 }
 
 /// Activations for up to `frames` encoder frames, and the bind groups recorded over them.
@@ -54,7 +52,7 @@ impl Encoder {
       subsampling: Subsampling::load(gpu, g, [ch, MELS, d], SubsamplingKind::Parakeet)?,
       conformer: Conformer::load(gpu, g, cfg)?,
       proj: conformer::linear(gpu, g, &["enc.proj".into()], &[d, out], bias)?,
-      arena: Mutex::new(None),
+      arena: ArenaSlot::new(),
     })
   }
 
@@ -69,14 +67,9 @@ impl Encoder {
   pub fn run_into(&self, gpu: &Gpu, mel: &[f32], dst: &Buffer, read: &Buffer) -> Result<()> {
     let mel_frames = mel.len() / MELS;
     let t = encoder_frames(mel_frames);
-    let mut arena = self.arena.lock().unwrap_or_else(PoisonError::into_inner);
-    let a = match arena.take() {
-      Some(a) if a.frames >= t => arena.insert(a),
-      old => {
-        drop(old);
-        arena.insert(self.arena(gpu, t.next_multiple_of(64))?)
-      }
-    };
+    let mut arena =
+      self.arena.get_or_rebuild(|a| a.frames >= t, || self.arena(gpu, t.next_multiple_of(64)));
+    let a = arena.as_mut().expect("the arena is built when missing");
     gpu.write(&a.mel, mel);
     let start_row = a.frames - t;
     let rows = pos_rows(t);
@@ -106,7 +99,7 @@ impl Encoder {
     p.gemm(x, &self.proj, out, t, Epilogue::Bias);
   }
 
-  fn arena(&self, gpu: &Gpu, frames: usize) -> Result<Arena> {
+  fn arena(&self, gpu: &Gpu, frames: usize) -> Arena {
     let c = &self.conformer.cfg;
     let (d, n) = (c.d, pos_rows(frames));
     let positions = conformer::rel_positions(d, frames as i64 + 15, n);
@@ -123,6 +116,6 @@ impl Encoder {
       yr: gpu.buffer(((n + 64) * d).max(chunk)),
       pos: gpu.buffer(n * d),
     };
-    Ok(Arena { frames, bufs, pos_table, mel: gpu.buffer(8 * frames * MELS), groups: Groups::new() })
+    Arena { frames, bufs, pos_table, mel: gpu.buffer(8 * frames * MELS), groups: Groups::new() }
   }
 }
