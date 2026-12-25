@@ -1574,9 +1574,9 @@ fn build_speaker_profiles(
   utterances: &[Utterance],
   table: &SpeakerTable,
   raw_speech_ms: &[u64],
-  raw_embs: &[Option<Vec<f32>>],
+  mut raw_embs: Vec<Option<Vec<f32>>>,
   raw_clean_ms: &[u64],
-  raw_spans: &[Vec<(u32, u32)>],
+  mut raw_spans: Vec<Vec<(u32, u32)>>,
   remap: &[u32],
   dense: &HashMap<u32, u32>,
 ) -> Vec<SpeakerProfile> {
@@ -1629,16 +1629,17 @@ fn build_speaker_profiles(
       } else {
         None
       };
+      drop(embedded);
       let mut members: Vec<SpeakerMember> = raws
         .iter()
         .map(|&r| {
-          let mut member_spans = raw_spans.get(r).cloned().unwrap_or_default();
+          let mut member_spans = raw_spans.get_mut(r).map(std::mem::take).unwrap_or_default();
           member_spans.sort_unstable();
           SpeakerMember {
             speech_ms: raw_speech_ms.get(r).copied().unwrap_or(0),
             clean_ms: raw_clean_ms.get(r).copied().unwrap_or(0),
             spans: member_spans,
-            embedding: raw_embs.get(r).and_then(Clone::clone),
+            embedding: raw_embs.get_mut(r).and_then(Option::take),
           }
         })
         .collect();
@@ -1716,6 +1717,56 @@ fn embed_jobs(
   }
 }
 
+/// Shared relinking flow for full-PCM and streaming-reservoir clip sources: builds the compact
+/// speaker table, delegates job preparation to `prepare`, embeds jobs, clusters, remaps IDs, and
+/// optionally builds canonical [`SpeakerProfile`]s.
+fn relink_with_jobs(
+  embedder: &SpeakerEmbedder,
+  utterances: &mut [Utterance],
+  events: &mut [AcousticEvent],
+  min_cos: f64,
+  want_profiles: bool,
+  prepare: impl FnOnce(
+    &[Utterance],
+    &SpeakerTable,
+  ) -> (Vec<u64>, Vec<Vec<(u32, u32)>>, Vec<(usize, Vec<f32>)>),
+) -> Result<((usize, usize), Vec<SpeakerProfile>)> {
+  let table = SpeakerTable::from_slices(utterances, events);
+  if table.is_empty() {
+    return Ok(((0, 0), Vec::new()));
+  }
+  let n = table.len();
+  let mut raw_speech_ms = vec![0u64; n];
+  for u in utterances.iter() {
+    if let Some(s) = u.speaker {
+      raw_speech_ms[table.slot(s)] += u.end_ms.saturating_sub(u.start_ms) as u64;
+    }
+  }
+
+  let before =
+    utterances.iter().filter_map(|u| u.speaker).collect::<std::collections::HashSet<_>>().len();
+  if before <= 1 && !want_profiles {
+    return Ok(((before, before), Vec::new()));
+  }
+
+  let (clean_ms, sampled_spans, jobs) = prepare(utterances, &table);
+  let mut embs: Vec<Option<Vec<f32>>> = vec![None; n];
+  embed_jobs(embedder, &jobs, &mut embs)?;
+
+  finish_relink(
+    utterances,
+    events,
+    &table,
+    &raw_speech_ms,
+    embs,
+    &clean_ms,
+    sampled_spans,
+    before,
+    min_cos,
+    want_profiles,
+  )
+}
+
 /// Extracts representative clean non-overlapping audio for each speaker ID in `utterances`,
 /// embeds each speaker with `embedder`, merges matching voices by average-linkage cosine
 /// clustering at `min_cos`, and compacts speaker IDs in order of first appearance. Returns
@@ -1729,69 +1780,40 @@ fn relink_speakers(
   min_cos: f64,
   want_profiles: bool,
 ) -> Result<((usize, usize), Vec<SpeakerProfile>)> {
-  let table = SpeakerTable::from_slices(utterances, events);
-  if table.is_empty() {
-    return Ok(((0, 0), Vec::new()));
-  }
-  let n = table.len();
-  let mut spans = collect_clean_spans(utterances, &table);
-  let mut raw_speech_ms = vec![0u64; n];
-  for u in utterances.iter() {
-    if let Some(s) = u.speaker {
-      raw_speech_ms[table.slot(s)] += u.end_ms.saturating_sub(u.start_ms) as u64;
-    }
-  }
-
-  let before =
-    utterances.iter().filter_map(|u| u.speaker).collect::<std::collections::HashSet<_>>().len();
-  if before <= 1 && !want_profiles {
-    return Ok(((before, before), Vec::new()));
-  }
-
-  let mut embs: Vec<Option<Vec<f32>>> = vec![None; n];
-  let mut clean_ms: Vec<u64> = vec![0; n];
-  let mut sampled_spans: Vec<Vec<(u32, u32)>> = Vec::with_capacity(n);
-  let mut jobs: Vec<(usize, Vec<f32>)> = Vec::new();
-  for (idx, sp) in spans.iter_mut().enumerate() {
-    sp.sort_by_key(|&(a, b)| std::cmp::Reverse(b.saturating_sub(a)));
-    let mut clip = Vec::new();
-    let mut used = Vec::new();
-    for &(a_ms, b_ms) in sp.iter().take(MAX_EMBED_SPANS) {
-      let a = (a_ms as usize).saturating_mul(16).min(pcm.len());
-      let b = (b_ms as usize).saturating_mul(16).min(pcm.len());
-      if b <= a {
-        continue;
+  relink_with_jobs(embedder, utterances, events, min_cos, want_profiles, |utterances, table| {
+    let n = table.len();
+    let mut spans = collect_clean_spans(utterances, table);
+    let mut clean_ms: Vec<u64> = vec![0; n];
+    let mut sampled_spans: Vec<Vec<(u32, u32)>> = Vec::with_capacity(n);
+    let mut jobs: Vec<(usize, Vec<f32>)> = Vec::new();
+    for (idx, sp) in spans.iter_mut().enumerate() {
+      sp.sort_by_key(|&(a, b)| std::cmp::Reverse(b.saturating_sub(a)));
+      let mut clip = Vec::new();
+      let mut used = Vec::new();
+      for &(a_ms, b_ms) in sp.iter().take(MAX_EMBED_SPANS) {
+        let a = (a_ms as usize).saturating_mul(16).min(pcm.len());
+        let b = (b_ms as usize).saturating_mul(16).min(pcm.len());
+        if b <= a {
+          continue;
+        }
+        let take = (b - a).min(MAX_EMBED_SAMPLES.saturating_sub(clip.len()));
+        if take == 0 {
+          break;
+        }
+        clip.extend_from_slice(&pcm[a..a + take]);
+        used.push((a_ms, a_ms.saturating_add((take / 16) as u32)));
+        if clip.len() >= MAX_EMBED_SAMPLES {
+          break;
+        }
       }
-      let take = (b - a).min(MAX_EMBED_SAMPLES.saturating_sub(clip.len()));
-      if take == 0 {
-        break;
+      if clip.len() >= MIN_EMBED_SAMPLES {
+        clean_ms[idx] = (clip.len() / 16) as u64;
+        jobs.push((idx, clip));
       }
-      clip.extend_from_slice(&pcm[a..a + take]);
-      used.push((a_ms, a_ms.saturating_add((take / 16) as u32)));
-      if clip.len() >= MAX_EMBED_SAMPLES {
-        break;
-      }
+      sampled_spans.push(used);
     }
-    if clip.len() >= MIN_EMBED_SAMPLES {
-      clean_ms[idx] = (clip.len() / 16) as u64;
-      jobs.push((idx, clip));
-    }
-    sampled_spans.push(used);
-  }
-  embed_jobs(embedder, &jobs, &mut embs)?;
-
-  finish_relink(
-    utterances,
-    events,
-    &table,
-    &raw_speech_ms,
-    &embs,
-    &clean_ms,
-    &sampled_spans,
-    before,
-    min_cos,
-    want_profiles,
-  )
+    (clean_ms, sampled_spans, jobs)
+  })
 }
 
 /// Clusters and optionally builds [`SpeakerProfile`]s from pre-collected streaming audio spans.
@@ -1803,49 +1825,21 @@ fn relink_from_reservoir(
   min_cos: f64,
   want_profiles: bool,
 ) -> Result<((usize, usize), Vec<SpeakerProfile>)> {
-  let table = SpeakerTable::from_slices(utterances, events);
-  if table.is_empty() {
-    return Ok(((0, 0), Vec::new()));
-  }
-  let n = table.len();
-  let mut raw_speech_ms = vec![0u64; n];
-  for u in utterances.iter() {
-    if let Some(s) = u.speaker {
-      raw_speech_ms[table.slot(s)] += u.end_ms.saturating_sub(u.start_ms) as u64;
+  relink_with_jobs(embedder, utterances, events, min_cos, want_profiles, |_, table| {
+    let n = table.len();
+    let clips = reservoir.build_clips_for(table.ids());
+    let mut clean_ms: Vec<u64> = Vec::with_capacity(n);
+    let mut sampled_spans: Vec<Vec<(u32, u32)>> = Vec::with_capacity(n);
+    let mut jobs: Vec<(usize, Vec<f32>)> = Vec::new();
+    for (idx, clip) in clips.into_iter().enumerate() {
+      clean_ms.push(clip.clean_ms);
+      sampled_spans.push(clip.spans);
+      if let Some(pcm) = clip.pcm {
+        jobs.push((idx, pcm));
+      }
     }
-  }
-  let before =
-    utterances.iter().filter_map(|u| u.speaker).collect::<std::collections::HashSet<_>>().len();
-  if before <= 1 && !want_profiles {
-    return Ok(((before, before), Vec::new()));
-  }
-
-  let clips = reservoir.build_clips_for(table.ids());
-  let mut embs: Vec<Option<Vec<f32>>> = vec![None; n];
-  let mut clean_ms: Vec<u64> = Vec::with_capacity(n);
-  let mut sampled_spans: Vec<Vec<(u32, u32)>> = Vec::with_capacity(n);
-  let mut jobs: Vec<(usize, Vec<f32>)> = Vec::new();
-  for (idx, clip) in clips.into_iter().enumerate() {
-    clean_ms.push(clip.clean_ms);
-    sampled_spans.push(clip.spans);
-    if let Some(pcm) = clip.pcm {
-      jobs.push((idx, pcm));
-    }
-  }
-  embed_jobs(embedder, &jobs, &mut embs)?;
-
-  finish_relink(
-    utterances,
-    events,
-    &table,
-    &raw_speech_ms,
-    &embs,
-    &clean_ms,
-    &sampled_spans,
-    before,
-    min_cos,
-    want_profiles,
-  )
+    (clean_ms, sampled_spans, jobs)
+  })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1854,15 +1848,16 @@ fn finish_relink(
   events: &mut [AcousticEvent],
   table: &SpeakerTable,
   raw_speech_ms: &[u64],
-  embs: &[Option<Vec<f32>>],
+  embs: Vec<Option<Vec<f32>>>,
   clean_ms: &[u64],
-  sampled_spans: &[Vec<(u32, u32)>],
+  sampled_spans: Vec<Vec<(u32, u32)>>,
   before: usize,
   min_cos: f64,
   want_profiles: bool,
 ) -> Result<((usize, usize), Vec<SpeakerProfile>)> {
   let n = table.len();
-  let remap = if before <= 1 { (0..n as u32).collect() } else { cluster_embeddings(embs, min_cos) };
+  let remap =
+    if before <= 1 { (0..n as u32).collect() } else { cluster_embeddings(&embs, min_cos) };
   let mut dense: HashMap<u32, u32> = HashMap::new();
   let mut map_raw = |raw: u32| -> u32 {
     let slot = table.slot(raw);
@@ -2058,9 +2053,9 @@ mod tests {
       &utterances,
       &table,
       &raw_speech_ms,
-      &raw_embs,
+      raw_embs.to_vec(),
       &raw_clean_ms,
-      &raw_spans,
+      raw_spans.to_vec(),
       &remap,
       &dense,
     );
@@ -2086,6 +2081,77 @@ mod tests {
     assert_eq!(profiles[1].merged_from, 1);
     assert_eq!(profiles[1].min_pair_cos, None);
     assert!(profiles[1].embedding.is_none());
+  }
+
+  #[test]
+  fn build_speaker_profiles_moves_members_and_preserves_order() {
+    // Raw slots 0, 1, 2 merge into canonical 0; slot 3 maps to canonical 1 (no embedding).
+    // Slot 2 has no embedding and out-of-order spans on slot 1 exercise span sorting and
+    // deterministic member ordering `(first_span_start, Reverse(speech_ms))`.
+    let utterances = vec![
+      Utterance { speaker: Some(0), start_ms: 0, end_ms: 6000, ..Default::default() },
+      Utterance { speaker: Some(1), start_ms: 6000, end_ms: 7000, ..Default::default() },
+    ];
+    let table = SpeakerTable::from_slices(
+      &[
+        Utterance { speaker: Some(10), ..Default::default() },
+        Utterance { speaker: Some(20), ..Default::default() },
+        Utterance { speaker: Some(30), ..Default::default() },
+        Utterance { speaker: Some(40), ..Default::default() },
+      ],
+      &[],
+    );
+    let e0 = vec![1.0f32, 0.0, 0.0];
+    let e1 = vec![0.0f32, 1.0, 0.0];
+    let raw_speech_ms = [1500, 2500, 2000, 1000];
+    let raw_clean_ms = [1000, 3000, 0, 0];
+    let raw_embs = vec![Some(e0.clone()), Some(e1.clone()), None, None];
+    let raw_spans =
+      vec![vec![(500, 1500)], vec![(4000, 5000), (500, 2500)], Vec::new(), Vec::new()];
+    let remap = [0u32, 0, 0, 3];
+    let dense = HashMap::from([(0u32, 0u32), (3u32, 1u32)]);
+
+    let profiles = build_speaker_profiles(
+      &utterances,
+      &table,
+      &raw_speech_ms,
+      raw_embs,
+      &raw_clean_ms,
+      raw_spans,
+      &remap,
+      &dense,
+    );
+    assert_eq!(profiles.len(), 2);
+    let p0 = &profiles[0];
+    assert_eq!(p0.id, 0);
+    assert_eq!(p0.speech_ms, 6000);
+    assert_eq!(p0.clean_ms, 4000);
+    assert_eq!(p0.merged_from, 3);
+    assert!((p0.min_pair_cos.unwrap() - 0.0).abs() < 1e-6);
+    // Weighted mean: 1000*[1,0,0] + 3000*[0,1,0] -> normalized [1,3,0]/sqrt(10).
+    let norm = 10.0f32.sqrt();
+    let merged = p0.embedding.as_ref().unwrap();
+    assert!((merged[0] - 1.0 / norm).abs() < 1e-6);
+    assert!((merged[1] - 3.0 / norm).abs() < 1e-6);
+    assert_eq!(merged[2], 0.0);
+
+    // Slot 1 and slot 0 both start at 500 ms; slot 1 has more speech_ms (2500 > 1500), slot 2 last.
+    assert_eq!(p0.members.len(), 3);
+    assert_eq!(p0.members[0].spans, vec![(500, 2500), (4000, 5000)]);
+    assert_eq!(p0.members[0].embedding.as_deref(), Some(e1.as_slice()));
+    assert_eq!(p0.members[1].spans, vec![(500, 1500)]);
+    assert_eq!(p0.members[1].embedding.as_deref(), Some(e0.as_slice()));
+    assert!(p0.members[2].spans.is_empty());
+    assert_eq!(p0.members[2].speech_ms, 2000);
+    assert!(p0.members[2].embedding.is_none());
+
+    let p1 = &profiles[1];
+    assert_eq!(p1.id, 1);
+    assert_eq!(p1.speech_ms, 1000);
+    assert_eq!(p1.clean_ms, 0);
+    assert_eq!(p1.merged_from, 1);
+    assert_eq!(p1.min_pair_cos, None);
+    assert!(p1.embedding.is_none());
   }
 
   fn det_vec(seed: &mut u64, len: usize, scale: f32) -> Vec<f32> {

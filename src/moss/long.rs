@@ -221,15 +221,9 @@ fn stream_ready_to_run(
 /// Reserves the full buffer cap once the buffer is near one wave, so a long upload allocates and
 /// copies once instead of doubling (29 MiB -> 58 MiB) right before draining; short clips never
 /// reach one wave and keep their small buffer.
-fn reserve_stream_buf(
-  buf: &mut Vec<f32>,
-  one_wave: usize,
-  batch_cap: usize,
-  window_samples: usize,
-) {
-  let want = batch_cap.saturating_add(window_samples);
-  if buf.len() >= one_wave && buf.capacity() < want {
-    buf.reserve_exact(want - buf.len());
+fn reserve_stream_buf(buf: &mut Vec<f32>, one_wave: usize, batch_cap: usize) {
+  if buf.len() >= one_wave && buf.capacity() < batch_cap {
+    buf.reserve_exact(batch_cap - buf.len());
   }
 }
 
@@ -1014,14 +1008,29 @@ fn sort_transcript(t: &mut Transcript) {
   if !utt_unsorted {
     return;
   }
-  let mut order: Vec<usize> = (0..t.utterances.len()).collect();
-  order.sort_by_key(|&i| (t.utterances[i].start_ms, t.utterances[i].end_ms));
+  let mut utterances = std::mem::take(&mut t.utterances);
+  utterances.sort_by_key(|u| (u.start_ms, u.end_ms));
+  let mut tok_slots: Vec<Option<crate::Token>> =
+    std::mem::take(&mut t.tokens).into_iter().map(Some).collect();
 
-  let mut rebuilt = Transcript { language: t.language.clone(), ..Default::default() };
-  rebuilt.events = std::mem::take(&mut t.events);
-  for i in order {
-    let mut u = t.utterances[i].clone();
-    let mut tokens = t.tokens.get(u.tokens.clone()).map(<[_]>::to_vec).unwrap_or_default();
+  let mut rebuilt = Transcript {
+    language: t.language.take(),
+    events: std::mem::take(&mut t.events),
+    ..Default::default()
+  };
+  rebuilt.text.reserve(t.text.len());
+  rebuilt.tokens.reserve(tok_slots.len());
+  rebuilt.utterances.reserve(utterances.len());
+  for mut u in utterances {
+    let mut tokens = Vec::new();
+    if let Some(slice) = tok_slots.get_mut(u.tokens.clone()) {
+      tokens.reserve_exact(slice.len());
+      for slot in slice {
+        if let Some(tok) = slot.take() {
+          tokens.push(tok);
+        }
+      }
+    }
     if let Some(first) = tokens.first_mut()
       && first.piece.len() == u.text.len() + 1
       && first.piece.starts_with(' ')
@@ -1091,6 +1100,87 @@ impl Stitcher {
     }
   }
 
+  /// Reconciles one window's raw output into its piece [`Transcript`] without appending it.
+  fn window_piece(
+    &mut self,
+    placement: Placement<'_>,
+    raw: String,
+    raw_segs: Vec<Segment<LocalSpeaker>>,
+    profiles: WindowProfiles,
+  ) -> Transcript {
+    let (local_profiles, win_speech) = profiles.into_parts();
+    let (global_empty, piece_start_ms, piece_end_ms, use_last_fallback, pieces_kept) =
+      match placement {
+        Placement::Overlap { win_start_ms, win_end_ms, cut_left_ms, cut_right_ms, audio } => {
+          let mut shifted = raw_segs;
+          for seg in &mut shifted {
+            seg.start_ms = seg.start_ms.saturating_add(win_start_ms);
+            seg.end_ms = seg.end_ms.saturating_add(win_start_ms);
+          }
+          let overlap_range =
+            (self.prev_win_end_ms > win_start_ms).then_some((win_start_ms, self.prev_win_end_ms));
+          let mapping = self.tracker.reconcile(
+            &self.prev_all_global,
+            &shifted,
+            &local_profiles,
+            &win_speech,
+            overlap_range,
+          );
+          let global_segs: Vec<Segment<GlobalSpeaker>> = shifted
+            .into_iter()
+            .map(|seg| {
+              let g_spk = mapping[&seg.speaker];
+              seg.map_speaker(|_| g_spk)
+            })
+            .collect();
+          let (kept, next_deferred) = select_kept_segments(
+            &global_segs,
+            &self.prev_emitted,
+            &self.prev_deferred,
+            cut_left_ms,
+            cut_right_ms,
+          );
+          self.prev_emitted = kept;
+          if let (Some(reservoir), Some((buf, buf_start))) = (self.reservoir.as_mut(), audio) {
+            capture_clean_window_spans(reservoir, &global_segs, &self.prev_emitted, buf, buf_start);
+          }
+          let global_empty = global_segs.is_empty();
+          self.prev_all_global = global_segs;
+          self.prev_deferred = next_deferred;
+          self.prev_win_end_ms = win_end_ms;
+          (global_empty, cut_left_ms.unwrap_or(0), win_end_ms, true, None)
+        }
+        Placement::Pieces { ranges } => {
+          let start_ms = ranges.first().map_or(0, |r| (r.start / 16) as u32);
+          let end_ms = ranges.last().map_or(start_ms, |r| (r.end / 16) as u32);
+          let mapping = self.tracker.reconcile(&[], &raw_segs, &local_profiles, &win_speech, None);
+          let global_segs: Vec<Segment<GlobalSpeaker>> = raw_segs
+            .into_iter()
+            .map(|seg| {
+              let g_spk = mapping[&seg.speaker];
+              let mut g = seg.map_speaker(|_| g_spk);
+              (g.start_ms, g.end_ms) = crate::shift_span(g.start_ms, g.end_ms, ranges);
+              g
+            })
+            .collect();
+          let global_empty = global_segs.is_empty();
+          (global_empty, start_ms, end_ms, false, Some(global_segs))
+        }
+      };
+    let kept = pieces_kept.as_deref().unwrap_or(&self.prev_emitted);
+    let mut no_prev = None;
+    let last_fallback = if use_last_fallback { &mut self.last_fallback } else { &mut no_prev };
+    finish_window_transcript(
+      kept,
+      global_empty,
+      &raw,
+      last_fallback,
+      self.language.clone(),
+      piece_start_ms,
+      piece_end_ms,
+    )
+  }
+
   /// Reconciles one window's raw output into the running transcript according to `placement`,
   /// returning the piece's transcript.
   fn window(
@@ -1100,77 +1190,24 @@ impl Stitcher {
     raw_segs: Vec<Segment<LocalSpeaker>>,
     profiles: WindowProfiles,
   ) -> Transcript {
-    let (local_profiles, win_speech) = profiles.into_parts();
-    let (kept, global_empty, piece_start_ms, piece_end_ms, use_last_fallback) = match placement {
-      Placement::Overlap { win_start_ms, win_end_ms, cut_left_ms, cut_right_ms, audio } => {
-        let mut shifted = raw_segs;
-        for seg in &mut shifted {
-          seg.start_ms = seg.start_ms.saturating_add(win_start_ms);
-          seg.end_ms = seg.end_ms.saturating_add(win_start_ms);
-        }
-        let overlap_range =
-          (self.prev_win_end_ms > win_start_ms).then_some((win_start_ms, self.prev_win_end_ms));
-        let mapping = self.tracker.reconcile(
-          &self.prev_all_global,
-          &shifted,
-          &local_profiles,
-          &win_speech,
-          overlap_range,
-        );
-        let global_segs: Vec<Segment<GlobalSpeaker>> = shifted
-          .into_iter()
-          .map(|seg| {
-            let g_spk = mapping[&seg.speaker];
-            seg.map_speaker(|_| g_spk)
-          })
-          .collect();
-        let (kept, next_deferred) = select_kept_segments(
-          &global_segs,
-          &self.prev_emitted,
-          &self.prev_deferred,
-          cut_left_ms,
-          cut_right_ms,
-        );
-        if let (Some(reservoir), Some((buf, buf_start))) = (self.reservoir.as_mut(), audio) {
-          capture_clean_window_spans(reservoir, &global_segs, &kept, buf, buf_start);
-        }
-        let global_empty = global_segs.is_empty();
-        self.prev_all_global = global_segs;
-        self.prev_emitted = kept.clone();
-        self.prev_deferred = next_deferred;
-        self.prev_win_end_ms = win_end_ms;
-        (kept, global_empty, cut_left_ms.unwrap_or(0), win_end_ms, true)
-      }
-      Placement::Pieces { ranges } => {
-        let start_ms = ranges.first().map_or(0, |r| (r.start / 16) as u32);
-        let end_ms = ranges.last().map_or(start_ms, |r| (r.end / 16) as u32);
-        let mapping = self.tracker.reconcile(&[], &raw_segs, &local_profiles, &win_speech, None);
-        let global_segs: Vec<Segment<GlobalSpeaker>> = raw_segs
-          .into_iter()
-          .map(|seg| {
-            let g_spk = mapping[&seg.speaker];
-            let mut g = seg.map_speaker(|_| g_spk);
-            (g.start_ms, g.end_ms) = crate::shift_span(g.start_ms, g.end_ms, ranges);
-            g
-          })
-          .collect();
-        let global_empty = global_segs.is_empty();
-        (global_segs, global_empty, start_ms, end_ms, false)
-      }
-    };
-    let mut no_prev = None;
-    let last_fallback = if use_last_fallback { &mut self.last_fallback } else { &mut no_prev };
-    let piece_transcript = finish_window_transcript(
-      &kept,
-      global_empty,
-      &raw,
-      last_fallback,
-      self.language.clone(),
-      piece_start_ms,
-      piece_end_ms,
-    );
+    let piece_transcript = self.window_piece(placement, raw, raw_segs, profiles);
     crate::split::append(&mut self.out, piece_transcript.clone(), true);
     piece_transcript
+  }
+
+  /// Reconciles one window's raw output directly into the running transcript, returning the
+  /// number of tokens appended for that piece without cloning its [`Transcript`].
+  fn window_count(
+    &mut self,
+    placement: Placement<'_>,
+    raw: String,
+    raw_segs: Vec<Segment<LocalSpeaker>>,
+    profiles: WindowProfiles,
+  ) -> usize {
+    let piece_transcript = self.window_piece(placement, raw, raw_segs, profiles);
+    let count = piece_transcript.tokens.len();
+    crate::split::append(&mut self.out, piece_transcript, true);
+    count
   }
 
   fn finish(self) -> Transcript {
@@ -1442,7 +1479,7 @@ impl Stream {
     let window_samples = geom.window_samples();
     let batch_cap = stream_batch_cap(target_lanes, geom.base_max, window_samples);
     let one_wave = target_lanes.saturating_mul(geom.base_max).saturating_add(window_samples);
-    reserve_stream_buf(&mut self.buf, one_wave, batch_cap, window_samples);
+    reserve_stream_buf(&mut self.buf, one_wave, batch_cap);
     let refill_lanes = target_lanes.saturating_mul(refill_waves(target_lanes, geom.base_max));
     if !stream_ready_to_run(self.ready.len(), self.buf.len(), refill_lanes, batch_cap) {
       return Ok(());
@@ -1492,7 +1529,7 @@ impl Stream {
     for (plan, (raw, segs, profiles)) in plans.iter().zip(results) {
       let start = (self.buf_start + plan.samples.start) / 16;
       let end = (self.buf_start + plan.samples.end) / 16;
-      let piece = self.stitcher.window(
+      let count = self.stitcher.window_count(
         Placement::Overlap {
           win_start_ms: start as u32,
           win_end_ms: end as u32,
@@ -1505,7 +1542,7 @@ impl Stream {
         profiles,
       );
       self.starts.push(self.tokens);
-      self.tokens += piece.tokens.len();
+      self.tokens += count;
       self.windows += 1;
     }
     Ok(())
@@ -1747,15 +1784,15 @@ mod tests {
     let mut short = Vec::with_capacity(4_096);
     short.extend(std::iter::repeat_n(0.0, window));
     let small = short.capacity();
-    reserve_stream_buf(&mut short, one, cap, window);
+    reserve_stream_buf(&mut short, one, cap);
     assert_eq!(short.capacity(), small);
 
     let mut long = Vec::new();
     long.extend(std::iter::repeat_n(0.0, one));
-    reserve_stream_buf(&mut long, one, cap, window);
+    reserve_stream_buf(&mut long, one, cap);
     let reserved = long.capacity();
-    assert!(reserved >= cap + window);
-    reserve_stream_buf(&mut long, one, cap, window);
+    assert_eq!(reserved, cap, "reserves batch_cap without double-adding window_samples");
+    reserve_stream_buf(&mut long, one, cap);
     assert_eq!(long.capacity(), reserved, "the reserve is a no-op once sized");
   }
 
@@ -2635,5 +2672,152 @@ mod tests {
     assert_eq!(out.utterances[2].text, "world again");
     assert_eq!(out.utterances[3].text, "New speaker.");
     assert_eq!(out.utterances[3].speaker, Some(1));
+  }
+
+  #[test]
+  fn stitcher_window_count_matches_window_and_appended_tokens() {
+    let voice_a = [0.9f32, -0.5, 0.4, -0.2];
+    let voice_b = [-0.6f32, 0.8, -0.3, 0.5];
+    let bg = [0.15f32, 0.15, 0.05, 0.15];
+
+    let mut s_win = Stitcher::new(4, Some("en".into()));
+    let mut s_cnt = Stitcher::new(4, Some("en".into()));
+
+    let mk_p0 = || WindowProfiles {
+      local: HashMap::from([
+        (LocalSpeaker(1), constant_profile(&voice_a, 80)),
+        (LocalSpeaker(2), constant_profile(&voice_b, 80)),
+      ]),
+      speech: constant_profile(&bg, 160),
+    };
+    let segs0 = vec![
+      seg(1_000, 4_000, 1, "Opening line."),
+      seg(42_000, 44_500, 1, "Handing over."),
+      seg(44_800, 48_000, 2, "Taking over."),
+    ];
+    let p0 = Placement::Overlap {
+      win_start_ms: 0,
+      win_end_ms: 50_000,
+      cut_left_ms: None,
+      cut_right_ms: Some(45_000),
+      audio: None,
+    };
+    let piece0 = s_win.window(p0, String::new(), segs0.clone(), mk_p0());
+    let p0_cnt = Placement::Overlap {
+      win_start_ms: 0,
+      win_end_ms: 50_000,
+      cut_left_ms: None,
+      cut_right_ms: Some(45_000),
+      audio: None,
+    };
+    let count0 = s_cnt.window_count(p0_cnt, String::new(), segs0, mk_p0());
+    assert_eq!(count0, piece0.tokens.len());
+    assert_eq!(count0, 2);
+
+    let mk_p1 = || WindowProfiles {
+      local: HashMap::from([
+        (LocalSpeaker(2), constant_profile(&voice_a, 80)),
+        (LocalSpeaker(1), constant_profile(&voice_b, 80)),
+      ]),
+      speech: constant_profile(&bg, 160),
+    };
+    let segs1 = vec![
+      seg(2_100, 4_550, 2, "Handing over."),
+      seg(4_700, 8_100, 1, "Taking over."),
+      seg(9_000, 11_000, 1, "Follow up."),
+    ];
+    let piece1 = s_win.window(
+      Placement::Overlap {
+        win_start_ms: 40_000,
+        win_end_ms: 60_000,
+        cut_left_ms: Some(45_000),
+        cut_right_ms: Some(55_000),
+        audio: None,
+      },
+      String::new(),
+      segs1.clone(),
+      mk_p1(),
+    );
+    let count1 = s_cnt.window_count(
+      Placement::Overlap {
+        win_start_ms: 40_000,
+        win_end_ms: 60_000,
+        cut_left_ms: Some(45_000),
+        cut_right_ms: Some(55_000),
+        audio: None,
+      },
+      String::new(),
+      segs1,
+      mk_p1(),
+    );
+    assert_eq!(count1, piece1.tokens.len());
+    assert_eq!(count1, 2);
+
+    let piece2 = s_win.window(
+      Placement::Overlap {
+        win_start_ms: 50_000,
+        win_end_ms: 65_000,
+        cut_left_ms: Some(55_000),
+        cut_right_ms: None,
+        audio: None,
+      },
+      "Fallback tail words.".into(),
+      Vec::new(),
+      WindowProfiles::empty(4),
+    );
+    let count2 = s_cnt.window_count(
+      Placement::Overlap {
+        win_start_ms: 50_000,
+        win_end_ms: 65_000,
+        cut_left_ms: Some(55_000),
+        cut_right_ms: None,
+        audio: None,
+      },
+      "Fallback tail words.".into(),
+      Vec::new(),
+      WindowProfiles::empty(4),
+    );
+    assert_eq!(count2, piece2.tokens.len());
+    assert_eq!(count2, 0);
+
+    let t_win = s_win.finish();
+    let t_cnt = s_cnt.finish();
+    assert_eq!(t_cnt.text, t_win.text);
+    assert_eq!(t_cnt.language, t_win.language);
+    assert_eq!(t_cnt.tokens, t_win.tokens);
+    assert_eq!(t_cnt.utterances, t_win.utterances);
+    assert_eq!(t_cnt.events, t_win.events);
+  }
+
+  #[test]
+  fn sort_transcript_preserves_ties_events_fallback_and_language() {
+    let mut out = to_transcript(&[gseg(5_000, 6_000, 1, "Late.")], Some("en".into()));
+    let mut tie = to_transcript(
+      &[gseg(2_000, 3_000, 2, "First tie."), gseg(2_000, 3_000, 1, "Second tie.")],
+      None,
+    );
+    append_fallback(&mut tie, "Fallback.", 1_000, 1_500);
+    tie.events = vec![
+      crate::AcousticEvent { start_ms: 4_000, end_ms: 4_500, speaker: Some(0), label: "b".into() },
+      crate::AcousticEvent { start_ms: 1_000, end_ms: 1_200, speaker: Some(1), label: "a".into() },
+    ];
+    crate::split::append(&mut out, tie, true);
+    sort_transcript(&mut out);
+
+    assert_eq!(out.language.as_deref(), Some("en"));
+    assert_eq!(out.text, "Fallback. First tie. Second tie. Late.");
+    assert_eq!(
+      out.utterances.iter().map(|u| u.text.as_str()).collect::<Vec<_>>(),
+      ["Fallback.", "First tie.", "Second tie.", "Late."]
+    );
+    assert_eq!(
+      out.utterances.iter().map(|u| u.tokens.clone()).collect::<Vec<_>>(),
+      [0..0, 0..1, 1..2, 2..3]
+    );
+    assert_eq!(
+      out.tokens.iter().map(|t| t.piece.as_str()).collect::<Vec<_>>(),
+      [" First tie.", " Second tie.", " Late."]
+    );
+    assert_eq!(out.events.iter().map(|e| e.label.as_str()).collect::<Vec<_>>(), ["a", "b"]);
   }
 }
