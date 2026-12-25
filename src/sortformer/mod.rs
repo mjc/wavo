@@ -102,11 +102,16 @@ impl Sortformer {
   /// The turns of 16 kHz PCM, by start then speaker.
   pub fn diarize(&self, pcm: &[f32]) -> Result<Vec<Turn>> {
     let probs = self.probabilities(pcm)?;
-    Ok(turns(&probs, self.speakers))
+    Ok(turns(&probs, self.speakers()))
+  }
+
+  /// Number of speaker probability columns per frame returned by [`Self::probabilities`].
+  pub(crate) fn speakers(&self) -> usize {
+    self.speakers
   }
 
   /// Per 10 ms frame, `pcm.len() / 160` of them, each speaker's probability.
-  fn probabilities(&self, pcm: &[f32]) -> Result<Vec<f32>> {
+  pub(crate) fn probabilities(&self, pcm: &[f32]) -> Result<Vec<f32>> {
     let (frames, n, d) = (pcm.len() / HOP, self.speakers, self.silence.len());
     if frames == 0 {
       return Ok(Vec::new());
