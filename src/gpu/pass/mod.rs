@@ -461,13 +461,66 @@ impl<'a> Pass<'a> {
     } else if !l.fits_f16 {
       let (pipe, bind, grid) = gpu.kernels.dispatch_wide(&gpu.device, l, m, &buffers);
       self.run(pipe, bind, &params, grid);
-    } else if let Some((pipe, bind, grid, params_len)) = gpu.kernels.gemm.dispatch(l, m, &buffers) {
+    } else if let super::PortableGemm::F16 { module, rows64, exact: Some(ex), .. } =
+      &gpu.kernels.gemm
+      && let Some(ovf) = &gpu.compact_ovf
+    {
+      let (cols, rows) = (l.n.div_ceil(64), m.div_ceil(64));
+      if cols * rows <= super::tiers::COMPACT_OVF_MAX_WGS
+        && let Some(pipe) = rows64.get_or_init(&gpu.device, module, l.weight.kind())
+        && let Some(ex_pipe) = ex.get_or_init(&gpu.device, l.weight.kind())
+      {
+        self.compact_gemm(pipe, ex_pipe, &ex.reset, &buffers, ovf, &params[..6], [cols, rows, 1]);
+      } else {
+        let (pipe, bind, grid) = gpu.kernels.dispatch_wide(&gpu.device, l, m, &buffers);
+        self.run(pipe, bind, &params, grid);
+      }
+    } else if let Some((pipe, bind, grid, params_len)) =
+      gpu.kernels.gemm.dispatch(&gpu.device, l, m, &buffers)
+    {
       // `gemm_f16.wgsl` reads fewer immediates than `gemm.wgsl`; `dispatch` reports how many.
       self.run(pipe, bind, &params[..params_len], grid);
     } else {
       let (pipe, bind, grid) = gpu.kernels.dispatch_wide(&gpu.device, l, m, &buffers);
       self.run(pipe, bind, &params, grid);
     }
+  }
+
+  /// Dispatches compact `gemm_f16_16k.wgsl` followed by an indirect exact fallback and reset.
+  #[allow(clippy::too_many_arguments)]
+  pub(super) fn compact_gemm(
+    &mut self,
+    pipe: &Pipeline,
+    exact_pipe: &Pipeline,
+    reset_pipe: &Pipeline,
+    buffers: &[&Buffer; 5],
+    ovf: &super::tiers::CompactOvf,
+    params: &[u32],
+    grid: [usize; 3],
+  ) {
+    let main_bufs =
+      [buffers[0], buffers[1], buffers[2], buffers[3], buffers[4], &ovf.ind, &ovf.bits];
+    self.run(pipe, &main_bufs, params, grid);
+    let exact_bufs = [buffers[0], buffers[1], buffers[2], buffers[3], buffers[4], &ovf.bits];
+    if self.groups.get(GroupKeyRef::Pipeline(exact_pipe), &exact_bufs).is_none() {
+      let bg = self.bind_group(exact_pipe, &exact_bufs);
+      self.groups.insert(GroupKeyRef::Pipeline(exact_pipe).into_owned(), &exact_bufs, bg);
+    }
+    if self.groups.get(GroupKeyRef::Pipeline(reset_pipe), &[&ovf.ind]).is_none() {
+      let bg = self.bind_group(reset_pipe, &[&ovf.ind]);
+      self.groups.insert(GroupKeyRef::Pipeline(reset_pipe).into_owned(), &[&ovf.ind], bg);
+    }
+    self.last_pipeline = Some(std::ptr::from_ref(reset_pipe));
+    let bg = self.groups.get(GroupKeyRef::Pipeline(exact_pipe), &exact_bufs).unwrap();
+    let rbg = self.groups.get(GroupKeyRef::Pipeline(reset_pipe), &[&ovf.ind]).unwrap();
+    let pass = self.pass.as_mut().unwrap();
+    pass.set_pipeline(exact_pipe);
+    pass.set_bind_group(0, bg, &[]);
+    pass.set_immediates(0, bytemuck::cast_slice(params));
+    pass.dispatch_workgroups_indirect(&ovf.ind, 0);
+    pass.set_pipeline(reset_pipe);
+    pass.set_bind_group(0, rbg, &[]);
+    pass.dispatch_workgroups(1, 1, 1);
   }
 
   /// LayerNorm (eps 1e-5) over `rows` rows of `cols` into `y`; with `rope` (a table, `yr`,
@@ -992,7 +1045,8 @@ impl<'a> Pass<'a> {
     let (k, tiles) = (&self.gpu.kernels, t.div_ceil(16));
     if let Some(flash) = k.portable_flash(head_dim, d == 1) {
       let buffers: &[&Buffer] = if d == 1 { &[qk, pos, o] } else { &[qk, v, o] };
-      return self.run(flash, buffers, &params[..7], [t.div_ceil(32), heads, 1]);
+      let q_tile = if d == 1 { k.relative_queries } else { 32 };
+      return self.run(flash, buffers, &params[..7], [t.div_ceil(q_tile), heads, 1]);
     }
     self.run(&k.scores, &[qk, pos, s], &params, [tiles, tiles, heads]);
     self.run(&k.softmax, &[s], &params[..1], [t, heads, 1]);
