@@ -42,8 +42,7 @@ pub(crate) struct QkNormArgs {
   pub rope_first: bool,
 }
 
-/// Shape and normalization options for [`Pass::qkv_norm_pack`] and
-/// [`Pass::qkv_norm_pack_order`].
+/// Shape and normalization options for [`Pass::qkv_norm_pack_order`].
 #[derive(Clone, Copy)]
 pub(crate) struct QkvNormPackArgs {
   /// `[heads, kv_heads, head_dim]`.
@@ -190,21 +189,8 @@ impl Pass<'_> {
     self.run(&Cohere::get(self.gpu).head_norm, &[x, w, table], &params, [heads, rows, 1]);
   }
 
-  /// Like [`qkv_norm_pack_order`](Self::qkv_norm_pack_order), with norm before RoPE.
-  #[allow(dead_code)]
-  pub fn qkv_norm_pack(
-    &mut self,
-    qkv: &Buffer,
-    w: &Buffer,
-    table: &Buffer,
-    cache: &Buffer,
-    args: QkvNormPackArgs,
-  ) {
-    self.qkv_norm_pack_order(qkv, w, table, cache, args, false);
-  }
-
-  /// Like [`qkv_norm_pack`](Self::qkv_norm_pack), applying RoPE before learned norm weights when
-  /// `rope_first` is true.
+  /// Norm and RoPE-pack q, k, and v into the F16 KV cache, applying RoPE before learned norm
+  /// weights when `rope_first` is true.
   pub fn qkv_norm_pack_order(
     &mut self,
     qkv: &Buffer,

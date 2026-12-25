@@ -13,7 +13,10 @@
 use crate::conformer;
 use crate::error::{Result, bail};
 use crate::gguf::Gguf;
-use crate::gpu::{Buffer, Channels, Epilogue, Gpu, Linear, Pass, RmsNormArgs, attend_len};
+use crate::gpu::{
+  AttendArgs, AttentionArgs, Buffer, Channels, Epilogue, Gpu, Linear, PackArgs, Pass, RmsNormArgs,
+  attend_len,
+};
 
 /// What normalizes a block's input.
 #[derive(Clone, Copy, PartialEq)]
@@ -246,7 +249,13 @@ impl Encoder {
         let Position::Rope { dims, neox } = self.cfg.position else { unreachable!() };
         p.rope(table, &b.qkv, t, 0, [heads, hd, dims], neox);
       }
-      p.attention(&b.qkv, Pass::attention_packed(), &b.s, &b.y, t, heads, hd);
+      p.attention(
+        &b.qkv,
+        Pass::attention_packed(),
+        &b.s,
+        &b.y,
+        AttentionArgs { t, heads, head_dim: hd },
+      );
       p.gemm(&b.y, &k.out, &b.x, t, Epilogue::Residual(1.0));
       p.layer_norm(&b.x, &k.norm_ffn, &b.y, t, d, None);
       p.gemm(&b.y, &k.fc1, &b.h, t, Epilogue::Gelu);
@@ -429,7 +438,7 @@ impl Decoder {
       if let Some(w) = &l.heads {
         p.head_norm(scratch, (w, 3 * hd), t, [2 * d, 0, heads, hd], self.cfg.eps(), None);
       }
-      p.pack(scratch, [0, 2 * d], cache, t, d, [t, 0]);
+      p.pack(scratch, cache, PackArgs { src: [0, 2 * d], rows: t, d, cache: [t, 0] });
     }
   }
 
@@ -465,16 +474,28 @@ impl Decoder {
         (None, None) => {}
       }
       // k and v (2·kv_dim floats from d) into the cache at `pos`.
-      p.pack(&b.qkv, [d, 0], own, 1, kv, [self.context, pos]);
+      p.pack(&b.qkv, own, PackArgs { src: [d, 0], rows: 1, d: kv, cache: [self.context, pos] });
       let group = heads / c.kv_heads;
-      p.attend(&b.qkv, own, &b.part, &b.att, pos + 1, self.context, heads, hd, group);
+      p.attend(
+        &b.qkv,
+        own,
+        &b.part,
+        &b.att,
+        AttendArgs { cache: [pos + 1, self.context], heads: [heads, hd, group] },
+      );
       p.gemv(&b.att, &l.self_out, &b.x, Epilogue::Residual(1.0), 0);
       norm(p, &b.x, &l.norm_cross);
       p.gemv(&b.y, &l.cross_q, &b.qkv, Epilogue::Bias, 0);
       if let Some(w) = &l.heads {
         p.head_norm(&b.qkv, (w, 2 * hd), 1, [0, 0, heads, hd], eps, None);
       }
-      p.attend(&b.qkv, cross, &b.part, &b.att, frames, frames, heads, hd, 1);
+      p.attend(
+        &b.qkv,
+        cross,
+        &b.part,
+        &b.att,
+        AttendArgs { cache: [frames, frames], heads: [heads, hd, 1] },
+      );
       p.gemv(&b.att, &l.cross_out, &b.x, Epilogue::Residual(1.0), 0);
       norm(p, &b.x, &l.norm_ffn);
       let act = if c.ffn.gated() { Epilogue::Bias } else { Epilogue::Gelu };

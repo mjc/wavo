@@ -1098,7 +1098,7 @@ fn gemv_batch_rms_matches_reference() {
           })
           .collect();
         let got_plain = run(gpu, &vec![0.0; m * plain.cols], |p, out| {
-          p.gemv_batch_rms(&ab, &ch, &plain, out, m, eps, false)
+          p.gemv_batch_rms(&ab, &ch, &plain, out, m, GemvRmsArgs { eps, swiglu: false })
         });
         assert_close(&got_plain, &want_plain);
 
@@ -1114,7 +1114,7 @@ fn gemv_batch_rms_matches_reference() {
           })
           .collect();
         let got_sw = run(gpu, &vec![0.0; m * stride], |p, out| {
-          p.gemv_batch_rms(&ab, &ch, &inter, out, m, eps, true)
+          p.gemv_batch_rms(&ab, &ch, &inter, out, m, GemvRmsArgs { eps, swiglu: true })
         });
         assert_close(&got_sw, &want_sw);
       }
@@ -1147,8 +1147,9 @@ fn gemv_rms_and_interleaved_swiglu() {
         let nc = gpu.channels(&nw, &vec![0.0; k]).unwrap();
         let xb = up(gpu, &x);
         let lu = gpu.linear(&[f_u.tensor("u", &[k, half]).unwrap()], &[]).unwrap();
-        let got =
-          run(gpu, &vec![0.0; half], |p, out| p.gemv_rms(&xb, &nc, &lu, out, eps, false, 0));
+        let got = run(gpu, &vec![0.0; half], |p, out| {
+          p.gemv_rms(&xb, &nc, &lu, out, 0, GemvRmsArgs { eps, swiglu: false })
+        });
         assert_close(&got, &want_rms);
 
         let lug = gpu
@@ -1157,8 +1158,9 @@ fn gemv_rms_and_interleaved_swiglu() {
             &f_g.tensor("g", &[k, half]).unwrap(),
           )
           .unwrap();
-        let got =
-          run(gpu, &vec![0.0; half], |p, out| p.gemv_rms(&xb, &nc, &lug, out, eps, true, 0));
+        let got = run(gpu, &vec![0.0; half], |p, out| {
+          p.gemv_rms(&xb, &nc, &lug, out, 0, GemvRmsArgs { eps, swiglu: true })
+        });
         assert_close(&got, &want_glu);
       }
     }
@@ -1317,8 +1319,8 @@ fn attend_and_pack() {
           }
         }
         let got = run(gpu, &vec![0.0; d], |p, o| {
-          p.pack(&xb, [0, 2 * d], &cache, keys, d, [keys, 0]);
-          p.attend(&qb, &cache, &part, o, n, keys, heads, hd, 1);
+          p.pack(&xb, &cache, PackArgs { src: [0, 2 * d], rows: keys, d, cache: [keys, 0] });
+          p.attend(&qb, &cache, &part, o, AttendArgs { cache: [n, keys], heads: [heads, hd, 1] });
         });
         assert_close(&got, &want);
       }
@@ -1332,7 +1334,9 @@ fn attend_and_pack() {
     let xb = up(gpu, &x);
     for (rows, col) in [(1, 4), (2, 5)] {
       let y = random(7 * 6, 9);
-      let got = run(gpu, &y, |p, out| p.pack(&xb, [3, 13], out, rows, 6, [7, col]));
+      let got = run(gpu, &y, |p, out| {
+        p.pack(&xb, out, PackArgs { src: [3, 13], rows, d: 6, cache: [7, col] })
+      });
       let mut want: Vec<u32> = y.iter().map(|v| v.to_bits()).collect();
       for j in 0..rows {
         let pair = |i: usize| h(x[3 + 13 * j + 2 * i]) | h(x[4 + 13 * j + 2 * i]) << 16;
@@ -1384,8 +1388,15 @@ fn attend_rows_causally() {
         let len = r_len * attend_len(n, heads, hd);
         let part = gpu.buffer(len);
         let got = run(gpu, &vec![0.0; rows * q], |p, o| {
-          p.pack(&xb, [0, 2 * kv], &cache, n, kv, [cols, 0]);
-          p.attend_rows(&qb, &cache, (&part, len), o, [n, cols], [rows, stride], heads, hd, group);
+          p.pack(&xb, &cache, PackArgs { src: [0, 2 * kv], rows: n, d: kv, cache: [cols, 0] });
+          p.attend_rows(
+            &qb,
+            &cache,
+            (&part, len),
+            o,
+            [rows, stride],
+            AttendArgs { cache: [n, cols], heads: [heads, hd, group] },
+          );
         });
         assert_close(&got, &want);
       }
@@ -1510,8 +1521,9 @@ fn conv_glu() {
     for gpu in gpus() {
       let (n, dw, hb) =
         (gpu.channels(&g, &b).unwrap(), gpu.channels(&w, &wb).unwrap(), up(gpu, &h));
-      let got =
-        run(gpu, &vec![0.0; t * ch], |p, y| p.conv_glu(&hb, &dw, kernel, &n, norm, y, t, ch));
+      let got = run(gpu, &vec![0.0; t * ch], |p, y| {
+        p.conv_glu(&hb, &dw, &n, y, ConvGluArgs { kernel, norm, t, ch })
+      });
       assert_close(&got, &want);
     }
   }
@@ -1550,7 +1562,13 @@ fn attention() {
       let (qb, vb) = (up(gpu, &qk), up(gpu, &v));
       let s = gpu.buffer(gpu.scores_len(t, heads, hd, false));
       let got = run(gpu, &vec![0.0; t * d], |p, o| {
-        p.attention(&qb, AttentionInput::Split(&vb), &s, o, t, heads, hd)
+        p.attention(
+          &qb,
+          AttentionInput::Split(&vb),
+          &s,
+          o,
+          AttentionArgs { t, heads, head_dim: hd },
+        )
       });
       let wide = gpu.flash(hd, false).is_some_and(|(t, _)| t.packs_f16());
       assert_near(&got, &want, if wide { 1e-3 } else { 2e-5 });
@@ -1589,7 +1607,13 @@ fn relative_attention() {
       let (qb, pb) = (up(gpu, &qkv), up(gpu, &pos));
       let s = gpu.buffer(gpu.scores_len(t, heads, hd, true));
       let got = run(gpu, &vec![0.0; t * d], |p, o| {
-        p.attention(&qb, AttentionInput::Relative(&pb), &s, o, t, heads, hd)
+        p.attention(
+          &qb,
+          AttentionInput::Relative(&pb),
+          &s,
+          o,
+          AttentionArgs { t, heads, head_dim: hd },
+        )
       });
       let wide = gpu.flash(hd, true).is_some_and(|(t, _)| t.packs_f16());
       assert_near(&got, &want, if wide { 1e-3 } else { 2e-5 });
@@ -1640,8 +1664,14 @@ fn subsampling() {
       let chunk = gpu.buffer(5 * f2 * ch);
       let got = run(gpu, &vec![0.0; want.len()], |p, y| {
         for t0 in [0, 2] {
-          p.depthwise(&mb, Some((&c0, false)), &c2, &chunk, [valid, f, ch], t0, 5);
-          p.depthwise(&chunk, None, &c5, y, [t2, f2, ch], t0, 2);
+          p.depthwise(
+            &mb,
+            Some((&c0, false)),
+            &c2,
+            &chunk,
+            DepthwiseArgs { image: [valid, f, ch], t0, rows: 5 },
+          );
+          p.depthwise(&chunk, None, &c5, y, DepthwiseArgs { image: [t2, f2, ch], t0, rows: 2 });
         }
       });
       assert_close(&got, &want);

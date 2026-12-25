@@ -761,25 +761,38 @@ pub fn panels_into(
   }
 }
 
+/// Dimensions and leading strides for [`product_strided`].
+#[derive(Clone, Copy)]
+pub struct ProductStridedArgs {
+  pub lda: usize,
+  pub m: usize,
+  /// Panel row stride in `b` (`>= k`).
+  pub b_rows: usize,
+  pub k: usize,
+  pub ldc: usize,
+}
+
+/// Dimensions, leading strides, and epilogue for [`product_bias`].
+#[derive(Clone, Copy)]
+pub struct ProductBiasArgs {
+  pub lda: usize,
+  pub m: usize,
+  pub n: usize,
+  pub k: usize,
+  pub ldc: usize,
+  pub epilogue: Epilogue,
+}
+
 /// `c = a·b` for `m` rows of `a` (row stride `lda`, `k` long) and `b` as `panels`, on this
 /// thread: all the panels' columns of `c` (row stride `ldc`, at least as wide).
 pub fn product(a: &[f32], lda: usize, m: usize, b: &[f32], k: usize, c: &mut [f32], ldc: usize) {
-  product_strided(a, lda, m, b, k, k, c, ldc);
+  product_strided(a, b, c, ProductStridedArgs { lda, m, b_rows: k, k, ldc });
 }
 
-/// Like `product`, where each panel in `b` has row stride `b_rows` (`>= k`), reading only the
-/// first `k` rows of each panel.
-#[allow(clippy::too_many_arguments)]
-pub fn product_strided(
-  a: &[f32],
-  lda: usize,
-  m: usize,
-  b: &[f32],
-  b_rows: usize,
-  k: usize,
-  c: &mut [f32],
-  ldc: usize,
-) {
+/// Like [`product`], where each panel in `b` has row stride `args.b_rows` (`>= args.k`), reading
+/// only the first `args.k` rows of each panel.
+pub fn product_strided(a: &[f32], b: &[f32], c: &mut [f32], args: ProductStridedArgs) {
+  let ProductStridedArgs { lda, m, b_rows, k, ldc } = args;
   // No rows or no summed dimension: nothing to write (and `b_rows` may then be 0).
   if m == 0 || k == 0 {
     return;
@@ -858,21 +871,11 @@ fn store_tile_bias(
   }
 }
 
-/// `c = epilogue(a·b + bias)` for `m` rows of `a` (row stride `lda`, `k` long) and `b` as
-/// `panels` covering `n` output columns, on this thread. `bias` has at least `n` entries.
-#[allow(clippy::too_many_arguments)]
-pub fn product_bias(
-  a: &[f32],
-  lda: usize,
-  m: usize,
-  b: &[f32],
-  n: usize,
-  k: usize,
-  bias: &[f32],
-  c: &mut [f32],
-  ldc: usize,
-  epilogue: Epilogue,
-) {
+/// `c = epilogue(a·b + bias)` for `args.m` rows of `a` (row stride `args.lda`, `args.k` long) and
+/// `b` as `panels` covering `args.n` output columns, on this thread. `bias` has at least
+/// `args.n` entries.
+pub fn product_bias(a: &[f32], b: &[f32], bias: &[f32], c: &mut [f32], args: ProductBiasArgs) {
+  let ProductBiasArgs { lda, m, n, k, ldc, epilogue } = args;
   if m == 0 || n == 0 || k == 0 {
     return;
   }

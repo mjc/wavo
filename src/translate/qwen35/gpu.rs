@@ -6,8 +6,9 @@ use super::config::Config;
 use crate::error::Result;
 use crate::gguf::Gguf;
 use crate::gpu::{
-  Buffer, Channels, Epilogue, Gpu, Linear as GpuLinear, Pass, Q35AttendArgs, Q35AttnPrepArgs,
-  Q35ConvArgs, Q35GdnArgs, Q35GdnAt, RmsNormArgs, StackedLinear, attend_len,
+  Buffer, Channels, Epilogue, GemvRmsArgs, Gpu, Linear as GpuLinear, Pass, Q35AttendArgs,
+  Q35AttnPrepArgs, Q35ConvArgs, Q35GdnArgs, Q35GdnAt, RmsNormArgs, StackedLinear, StackedOut,
+  attend_len,
 };
 use crate::lanes::MAX_LANES;
 use crate::transformer::parallel;
@@ -321,10 +322,7 @@ impl GpuModel {
           p.gemm_stacked(
             &b.y,
             &r.qkvz,
-            &b.qkvz,
-            self.qkvz_stride,
-            &b.qkv_scratch,
-            rows,
+            StackedOut { dst: &b.qkvz, scratch: &b.qkv_scratch, stride: self.qkvz_stride, rows },
             Epilogue::Bias,
           );
           p.q35_conv_silu(
@@ -380,10 +378,12 @@ impl GpuModel {
           p.gemm_stacked(
             &b.y,
             &a.qkv,
-            &b.qkvz,
-            self.attn_qkv_stride,
-            &b.qkv_scratch,
-            rows,
+            StackedOut {
+              dst: &b.qkvz,
+              scratch: &b.qkv_scratch,
+              stride: self.attn_qkv_stride,
+              rows,
+            },
             Epilogue::Bias,
           );
           p.q35_attn_prep(
@@ -508,7 +508,7 @@ impl GpuModel {
           p.gemv(&b.att, &a.out, &b.x, Epilogue::Residual(1.0), 0);
         }
       }
-      p.gemv_rms(&b.x, &l.norm_ffn, &l.up, &b.f, c.rms_eps, true, 0);
+      p.gemv_rms(&b.x, &l.norm_ffn, &l.up, &b.f, 0, GemvRmsArgs { eps: c.rms_eps, swiglu: true });
       p.gemv(&b.f, &l.down, &b.x, Epilogue::Residual(1.0), 0);
     }
     p.rms_norm(&b.x, &self.norm, &b.y, None, RmsNormArgs { rows: 1, cols: c.d, eps: c.rms_eps });

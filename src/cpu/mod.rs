@@ -1341,24 +1341,18 @@ mod x86 {
     }
   }
 
-  pub struct F16Kv<'a> {
-    pub k: &'a [half::f16],
-    pub v: &'a [half::f16],
-    pub n: usize,
-  }
-
   /// Single-head attention over f16 K/V cache `[n][hd]` in one AVX2+FMA+F16C function (no
   /// per-position feature checks or function calls), bit-exact with `dot_f32_f16` + `axpy_f16`.
   #[target_feature(enable = "avx2,fma,f16c")]
   pub fn attend_head_f16_avx2(
     q: &[f32],
-    kv: F16Kv<'_>,
+    kv: super::F16Kv<'_>,
     hd: usize,
     scale: f32,
     scores: &mut [f32],
     out: &mut [f32],
   ) {
-    let F16Kv { k, v, n } = kv;
+    let super::F16Kv { k, v, n } = kv;
     let mut qh = [0.0f32; 128];
     let qh = &mut qh[..hd];
     round_f16(&q[..hd], qh);
@@ -1623,18 +1617,24 @@ pub fn axpy_f16(o: &mut [f32], s: f32, v: &[f16]) {
   }
 }
 
-/// Single-head attention over f16 K/V cache `[n][hd]`, writing the head output into `out[..hd]`.
-#[allow(clippy::too_many_arguments)]
+/// f16 K/V cache slices `[n][hd]` for [`attend_head_f16`].
+#[derive(Clone, Copy)]
+pub struct F16Kv<'a> {
+  pub k: &'a [f16],
+  pub v: &'a [f16],
+  pub n: usize,
+}
+
+/// Single-head attention over f16 K/V cache `[kv.n][hd]`, writing the head output into `out[..hd]`.
 pub fn attend_head_f16(
   q: &[f32],
-  k: &[f16],
-  v: &[f16],
-  n: usize,
+  kv: F16Kv<'_>,
   hd: usize,
   scale: f32,
   scores: &mut [f32],
   out: &mut [f32],
 ) {
+  let F16Kv { k, v, n } = kv;
   assert!(q.len() >= hd && out.len() >= hd);
   assert!(k.len() >= n * hd && v.len() >= n * hd && scores.len() >= n);
   #[cfg(target_arch = "x86_64")]
@@ -1645,7 +1645,7 @@ pub fn attend_head_f16(
   #[cfg(target_arch = "x86_64")]
   if x86::f16c() {
     // SAFETY: CPU has AVX2, FMA, and F16C.
-    return unsafe { x86::attend_head_f16_avx2(q, x86::F16Kv { k, v, n }, hd, scale, scores, out) };
+    return unsafe { x86::attend_head_f16_avx2(q, kv, hd, scale, scores, out) };
   }
   let mut qh = [0.0f32; 128];
   let qh = &mut qh[..hd];
@@ -1823,15 +1823,17 @@ mod tests {
     let mut got = vec![-99.0; m * n];
     super::gemm::product_bias(
       &a,
-      k,
-      m,
       &panels,
-      n,
-      k,
       &bias,
       &mut got,
-      n,
-      crate::gpu::Epilogue::Relu,
+      super::gemm::ProductBiasArgs {
+        lda: k,
+        m,
+        n,
+        k,
+        ldc: n,
+        epilogue: crate::gpu::Epilogue::Relu,
+      },
     );
     for r in 0..m {
       for col in 0..n {

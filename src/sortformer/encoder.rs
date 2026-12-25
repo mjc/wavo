@@ -12,7 +12,7 @@ use std::sync::{Mutex, PoisonError};
 use crate::conformer;
 use crate::error::Result;
 use crate::gguf::Gguf;
-use crate::gpu::{Buffer, Channels, Epilogue, Gpu, Groups, Linear, Pass};
+use crate::gpu::{Buffer, Channels, CopyColsArgs, Epilogue, Gpu, Groups, Linear, Pass};
 use crate::parakeet::frontend::MELS;
 use crate::transformer::{self, Block, Buffers, Config, norm, parallel};
 
@@ -154,7 +154,17 @@ impl Encoder {
     if self.speakers < head_width {
       // Slice active speaker columns on GPU before readback to skip GEMM row padding.
       p.gemm(&b.qkv, &self.head, &b.h, STACK * t, Epilogue::Bias);
-      p.copy_cols(&b.h, head_width, out, self.speakers, 0, self.speakers, STACK * t);
+      p.copy_cols(
+        &b.h,
+        out,
+        CopyColsArgs {
+          src_stride: head_width,
+          dst_stride: self.speakers,
+          dst_off: 0,
+          cols: self.speakers,
+          rows: STACK * t,
+        },
+      );
     } else {
       p.gemm(&b.qkv, &self.head, out, STACK * t, Epilogue::Bias);
     }

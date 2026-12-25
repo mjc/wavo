@@ -1032,7 +1032,13 @@ impl Gpu {
     p.rope_pairs(&a.pos, &a.qk, ts, 2 * hq, 2 * st.heads, st.qdim);
     p.gemm(&a.y, &k.vg, &a.vg, ts, Epilogue::Bias);
     p.gate((&a.vg, 0), (&a.vg, hv), &a.v, [3 * hv, 3 * hv, hv], ts, hv);
-    p.attention(&a.qk, gpu::Pass::attention_split(&a.v), &a.s, &a.o, ts, st.heads, st.qdim);
+    p.attention(
+      &a.qk,
+      gpu::Pass::attention_split(&a.v),
+      &a.s,
+      &a.o,
+      gpu::AttentionArgs { t: ts, heads: st.heads, head_dim: st.qdim },
+    );
     p.gate((&a.o, 0), (&a.vg, 2 * hv), &a.og, [hv, 3 * hv, hv], ts, hv);
     p.gemm(&a.og, &k.out, &a.y, ts, Epilogue::Residual(1.0));
 

@@ -133,6 +133,83 @@ struct GemvBatchArgs {
   alpha: u32,
 }
 
+/// Row strides, destination column offset, and shape for [`Pass::copy_cols`].
+#[derive(Clone, Copy)]
+pub(crate) struct CopyColsArgs {
+  pub src_stride: usize,
+  pub dst_stride: usize,
+  pub dst_off: usize,
+  pub cols: usize,
+  pub rows: usize,
+}
+
+/// Destination buffer, split-projection scratch buffer, row stride, and row count shared by
+/// [`Pass::gemm_stacked`], `Pass::gemv_batch_stacked`, and [`Pass::gemv_batch_rms_stacked`].
+#[derive(Clone, Copy)]
+pub(crate) struct StackedOut<'a> {
+  pub dst: &'a Buffer,
+  pub scratch: &'a Buffer,
+  pub stride: usize,
+  pub rows: usize,
+}
+
+/// RMSNorm epsilon and fused SwiGLU flag shared by [`Pass::gemv_rms`] and
+/// [`Pass::gemv_batch_rms`].
+#[derive(Clone, Copy)]
+pub(crate) struct GemvRmsArgs {
+  pub eps: f32,
+  pub swiglu: bool,
+}
+
+/// Cache and head shape shared by [`Pass::attend`], [`Pass::attend_rows`],
+/// [`Pass::attend_rows_at`], and `Pass::attend_lane`.
+#[derive(Clone, Copy)]
+pub(crate) struct AttendArgs {
+  /// `[n, cols]`: active keys and cache capacity in positions.
+  pub cache: [usize; 2],
+  /// `[heads, head_dim, group]`: query heads, head dimension, and query heads per K/V head.
+  pub heads: [usize; 3],
+}
+
+/// Source slice, row count, K/V width, and destination cache coordinates for [`Pass::pack`] and
+/// [`Pass::pack_at`].
+#[derive(Clone, Copy)]
+pub(crate) struct PackArgs {
+  /// `[src, stride]`: start element and row stride in `x`.
+  pub src: [usize; 2],
+  pub rows: usize,
+  /// K (and V) width in floats.
+  pub d: usize,
+  /// `[cols, col]`: cache capacity in positions and first position to write.
+  pub cache: [usize; 2],
+}
+
+/// Kernel width, normalization kind, and `[t, ch]` shape for [`Pass::conv_glu`].
+#[derive(Clone, Copy)]
+pub(crate) struct ConvGluArgs {
+  pub kernel: usize,
+  pub norm: ConvNorm,
+  pub t: usize,
+  pub ch: usize,
+}
+
+/// Sequence length and head shape for [`Pass::attention`].
+#[derive(Clone, Copy)]
+pub(crate) struct AttentionArgs {
+  pub t: usize,
+  pub heads: usize,
+  pub head_dim: usize,
+}
+
+/// Input image dimensions and output row slice for [`Pass::depthwise`].
+#[derive(Clone, Copy)]
+pub(crate) struct DepthwiseArgs {
+  /// `[t, f, ch]`.
+  pub image: [usize; 3],
+  pub t0: usize,
+  pub rows: usize,
+}
+
 impl<'a> Pass<'a> {
   pub(super) fn new(gpu: &'a Gpu, groups: &'a mut Groups, call: u32) -> Self {
     let (encoder, pass) = gpu.begin();
@@ -457,19 +534,10 @@ impl<'a> Pass<'a> {
     }
   }
 
-  /// Copies `cols` floats per row from `src` (stride `src_stride`) into `dst` (stride
-  /// `dst_stride`, column offset `dst_off`) for `rows` rows.
-  #[allow(clippy::too_many_arguments)]
-  pub(crate) fn copy_cols(
-    &mut self,
-    src: &Buffer,
-    src_stride: usize,
-    dst: &Buffer,
-    dst_stride: usize,
-    dst_off: usize,
-    cols: usize,
-    rows: usize,
-  ) {
+  /// Copies `args.cols` floats per row from `src` (stride `args.src_stride`) into `dst` (stride
+  /// `args.dst_stride`, column offset `args.dst_off`) for `args.rows` rows.
+  pub(crate) fn copy_cols(&mut self, src: &Buffer, dst: &Buffer, args: CopyColsArgs) {
+    let CopyColsArgs { src_stride, dst_stride, dst_off, cols, rows } = args;
     if cols == 0 || rows == 0 {
       return;
     }
@@ -478,25 +546,31 @@ impl<'a> Pass<'a> {
     self.run(&self.gpu.kernels.copy_cols, &[src, dst], &params, [cols.div_ceil(256), rows, 1]);
   }
 
-  /// `Pass::gemm` for a [`StackedLinear`], copying parts through `scratch` only when mixed types
-  /// split the projection.
-  #[allow(clippy::too_many_arguments)]
+  /// `Pass::gemm` for a [`StackedLinear`], copying parts through `out.scratch` only when mixed
+  /// types split the projection.
   pub(crate) fn gemm_stacked(
     &mut self,
     a: &Buffer,
     l: &StackedLinear,
-    dst: &Buffer,
-    dst_stride: usize,
-    scratch: &Buffer,
-    m: usize,
+    out: StackedOut<'_>,
     epilogue: Epilogue,
   ) {
     match l {
-      StackedLinear::Single(linear) => self.gemm(a, linear, dst, m, epilogue),
+      StackedLinear::Single(linear) => self.gemm(a, linear, out.dst, out.rows, epilogue),
       StackedLinear::Split { parts, .. } => {
         for part in parts {
-          self.gemm(a, &part.linear, scratch, m, epilogue);
-          self.copy_cols(scratch, part.linear.width(), dst, dst_stride, part.col_off, part.cols, m);
+          self.gemm(a, &part.linear, out.scratch, out.rows, epilogue);
+          self.copy_cols(
+            out.scratch,
+            out.dst,
+            CopyColsArgs {
+              src_stride: part.linear.width(),
+              dst_stride: out.stride,
+              dst_off: part.col_off,
+              cols: part.cols,
+              rows: out.rows,
+            },
+          );
         }
       }
     }
@@ -511,60 +585,75 @@ impl<'a> Pass<'a> {
     dst: &Buffer,
     eps: f32,
   ) {
+    let args = GemvRmsArgs { eps, swiglu: false };
     match l {
-      StackedLinear::Single(linear) => self.gemv_rms(x, n, linear, dst, eps, false, 0),
+      StackedLinear::Single(linear) => self.gemv_rms(x, n, linear, dst, 0, args),
       StackedLinear::Split { parts, .. } => {
         for part in parts {
-          self.gemv_rms(x, n, &part.linear, dst, eps, false, part.col_off);
+          self.gemv_rms(x, n, &part.linear, dst, part.col_off, args);
         }
       }
     }
   }
 
-  /// `Pass::gemv_batch` for a [`StackedLinear`], copying parts through `scratch` only when split.
+  /// `Pass::gemv_batch` for a [`StackedLinear`], copying parts through `out.scratch` only when
+  /// split.
   #[cfg(test)]
-  #[allow(clippy::too_many_arguments)]
   pub(crate) fn gemv_batch_stacked(
     &mut self,
     a: &Buffer,
     l: &StackedLinear,
-    dst: &Buffer,
-    dst_stride: usize,
-    scratch: &Buffer,
-    m: usize,
+    out: StackedOut<'_>,
     epilogue: Epilogue,
   ) {
     match l {
-      StackedLinear::Single(linear) => self.gemv_batch(a, linear, dst, m, epilogue),
+      StackedLinear::Single(linear) => self.gemv_batch(a, linear, out.dst, out.rows, epilogue),
       StackedLinear::Split { parts, .. } => {
         for part in parts {
-          self.gemv_batch(a, &part.linear, scratch, m, epilogue);
-          self.copy_cols(scratch, part.linear.width(), dst, dst_stride, part.col_off, part.cols, m);
+          self.gemv_batch(a, &part.linear, out.scratch, out.rows, epilogue);
+          self.copy_cols(
+            out.scratch,
+            out.dst,
+            CopyColsArgs {
+              src_stride: part.linear.width(),
+              dst_stride: out.stride,
+              dst_off: part.col_off,
+              cols: part.cols,
+              rows: out.rows,
+            },
+          );
         }
       }
     }
   }
 
-  /// `Pass::gemv_batch_rms` for a [`StackedLinear`], copying parts through `scratch` only when
+  /// `Pass::gemv_batch_rms` for a [`StackedLinear`], copying parts through `out.scratch` only when
   /// split.
-  #[allow(clippy::too_many_arguments)]
   pub(crate) fn gemv_batch_rms_stacked(
     &mut self,
     x: &Buffer,
     n: &Channels,
     l: &StackedLinear,
-    dst: &Buffer,
-    dst_stride: usize,
-    scratch: &Buffer,
-    m: usize,
+    out: StackedOut<'_>,
     eps: f32,
   ) {
+    let args = GemvRmsArgs { eps, swiglu: false };
     match l {
-      StackedLinear::Single(linear) => self.gemv_batch_rms(x, n, linear, dst, m, eps, false),
+      StackedLinear::Single(linear) => self.gemv_batch_rms(x, n, linear, out.dst, out.rows, args),
       StackedLinear::Split { parts, .. } => {
         for part in parts {
-          self.gemv_batch_rms(x, n, &part.linear, scratch, m, eps, false);
-          self.copy_cols(scratch, part.linear.width(), dst, dst_stride, part.col_off, part.cols, m);
+          self.gemv_batch_rms(x, n, &part.linear, out.scratch, out.rows, args);
+          self.copy_cols(
+            out.scratch,
+            out.dst,
+            CopyColsArgs {
+              src_stride: part.linear.width(),
+              dst_stride: out.stride,
+              dst_off: part.col_off,
+              cols: part.cols,
+              rows: out.rows,
+            },
+          );
         }
       }
     }
@@ -618,9 +707,8 @@ impl<'a> Pass<'a> {
     self.dispatch_gemv_batch(&buffers, l, args, GemvOp::Batch);
   }
 
-  /// Single-pass fused `RMSNorm(x, n, eps) · Wᵀ` for `m` rows and a biasless `Linear`. With
-  /// `swiglu`, `l` is row-interleaved `[up_0, gate_0, ...]` and writes `SiLU(gate) · up`.
-  #[allow(clippy::too_many_arguments)]
+  /// Single-pass fused `RMSNorm(x, n, args.eps) · Wᵀ` for `m` rows and a biasless `Linear`. With
+  /// `args.swiglu`, `l` is row-interleaved `[up_0, gate_0, ...]` and writes `SiLU(gate) · up`.
   pub(crate) fn gemv_batch_rms(
     &mut self,
     x: &Buffer,
@@ -628,9 +716,9 @@ impl<'a> Pass<'a> {
     l: &Linear,
     c: &Buffer,
     m: usize,
-    eps: f32,
-    swiglu: bool,
+    args: GemvRmsArgs,
   ) {
+    let GemvRmsArgs { eps, swiglu } = args;
     assert_eq!(l.dual, 0, "gemv_batch_rms does not support dual-bias outputs");
     assert_eq!(l.src_k, 0, "gemv_batch_rms does not support padded src_k");
     let buffers = [x, &n.w, c, l.weight.buffer(), l.weight.scales().unwrap_or(&l.bias)];
@@ -646,20 +734,19 @@ impl<'a> Pass<'a> {
     self.dispatch_gemv_batch(&buffers, l, args, op);
   }
 
-  /// Fused `RMSNorm(x, n, eps) · Wᵀ` into `c[offset..]` for one row `x` and a biasless `Linear`
-  /// (two rows per 64-thread workgroup). With `swiglu`, `l` is row-interleaved `[up_0, gate_0,
-  /// ...]` and `c[offset + i] = SiLU(gate_i) · up_i`.
-  #[allow(clippy::too_many_arguments)]
+  /// Fused `RMSNorm(x, n, args.eps) · Wᵀ` into `c[offset..]` for one row `x` and a biasless
+  /// `Linear` (two rows per 64-thread workgroup). With `args.swiglu`, `l` is row-interleaved
+  /// `[up_0, gate_0, ...]` and `c[offset + i] = SiLU(gate_i) · up_i`.
   pub fn gemv_rms(
     &mut self,
     x: &Buffer,
     n: &Channels,
     l: &Linear,
     c: &Buffer,
-    eps: f32,
-    swiglu: bool,
     offset: usize,
+    args: GemvRmsArgs,
   ) {
+    let GemvRmsArgs { eps, swiglu } = args;
     let params = [
       1,
       l.cols as u32,
@@ -715,68 +802,41 @@ impl<'a> Pass<'a> {
   /// `cols` positions (see `pack`) into `o`, through `part` (`attend_len` floats). With `group`
   /// query heads per K/V head (grouped-query attention), the cache holds heads / group heads and
   /// query head h reads head h / group; 1 for one each.
-  #[allow(clippy::too_many_arguments)]
-  pub fn attend(
-    &mut self,
-    q: &Buffer,
-    kv: &Buffer,
-    part: &Buffer,
-    o: &Buffer,
-    n: usize,
-    cols: usize,
-    heads: usize,
-    hd: usize,
-    group: usize,
-  ) {
-    self.attend_rows(
-      q,
-      kv,
-      (part, attend_len(n, heads, hd)),
-      o,
-      [n, cols],
-      [1, 0],
-      heads,
-      hd,
-      group,
-    );
+  pub fn attend(&mut self, q: &Buffer, kv: &Buffer, part: &Buffer, o: &Buffer, args: AttendArgs) {
+    let [n, _] = args.cache;
+    let [heads, hd, _] = args.heads;
+    self.attend_rows(q, kv, (part, attend_len(n, heads, hd)), o, [1, 0], args);
   }
 
   /// `attend` of `rows` rows of queries, `stride` floats apart, each over the keys up to its own
   /// position: the last over keys 0..n, the one before over 0..n − 1 and so on (causal). `o` gets
   /// `[rows][heads · head_dim]`; n ≥ rows. The rows go in groups whose scratch fits `part`, of
   /// `len` ≥ `attend_len(n, ..)` floats: all at once in `rows · attend_len(n, ..)`.
-  #[allow(clippy::too_many_arguments)]
   pub fn attend_rows(
     &mut self,
     q: &Buffer,
     kv: &Buffer,
     (part, len): (&Buffer, usize),
     o: &Buffer,
-    [n, cols]: [usize; 2],
-    [rows, stride]: [usize; 2],
-    heads: usize,
-    hd: usize,
-    group: usize,
+    rows: [usize; 2],
+    args: AttendArgs,
   ) {
-    self.attend_rows_at(q, kv, 0, (part, len), o, [n, cols], [rows, stride], heads, hd, group);
+    self.attend_rows_at(q, (kv, 0), (part, len), o, rows, args);
   }
 
   /// Like [`attend_rows`](Self::attend_rows), reading from `kv[kv_off..]` inside a contiguous
   /// multi-lane KV cache.
-  #[allow(clippy::too_many_arguments)]
   pub(crate) fn attend_rows_at(
     &mut self,
     q: &Buffer,
-    kv: &Buffer,
-    kv_off: usize,
+    (kv, kv_off): (&Buffer, usize),
     (part, len): (&Buffer, usize),
     o: &Buffer,
-    [n, cols]: [usize; 2],
     [rows, stride]: [usize; 2],
-    heads: usize,
-    hd: usize,
-    group: usize,
+    args: AttendArgs,
   ) {
+    let [n, cols] = args.cache;
+    let [heads, hd, group] = args.heads;
     let scale = (1.0 / (hd as f32).sqrt()).to_bits();
     let k = self.gpu.decoder();
     if rows >= 16
@@ -815,26 +875,21 @@ impl<'a> Pass<'a> {
   }
 
   /// Attention of one query row `row` of `q` (`stride` floats per row) over keys `0..n` of the
-  /// F16 cache `kv` of `cols` positions, into row `row` of `o`, through `part`
+  /// F16 cache `kv[kv_off..]` of `cols` positions, into row `row` of `o`, through `part`
   /// (`attend_len(n, heads, hd)` floats): [`attend_rows`](Self::attend_rows) for one lane of a
   /// batch, whose query and output row are explicit.
   #[cfg(test)]
-  #[allow(clippy::too_many_arguments)]
   pub fn attend_lane(
     &mut self,
-    q: &Buffer,
-    row: usize,
-    kv: &Buffer,
-    kv_off: usize,
+    (q, row): (&Buffer, usize),
+    (kv, kv_off): (&Buffer, usize),
     part: &Buffer,
     o: &Buffer,
-    n: usize,
-    cols: usize,
-    heads: usize,
-    hd: usize,
-    group: usize,
     stride: usize,
+    args: AttendArgs,
   ) {
+    let [n, cols] = args.cache;
+    let [heads, hd, group] = args.heads;
     let scale = (1.0 / (hd as f32).sqrt()).to_bits();
     let k = self.gpu.decoder();
     let params = [
@@ -853,35 +908,17 @@ impl<'a> Pass<'a> {
     }
   }
 
-  /// Packs `rows` rows of `x` from float `src` on, `stride` floats apart, each K then V of `d`
-  /// floats, into the F16 cache `y` of `cols` positions at positions `col..`. The cache holds K
-  /// transposed (pair i of position j at word i·cols + j), then V by position (word d/2·cols +
-  /// j·d/2 + i).
-  #[allow(clippy::too_many_arguments)]
-  pub fn pack(
-    &mut self,
-    x: &Buffer,
-    [src, stride]: [usize; 2],
-    y: &Buffer,
-    rows: usize,
-    d: usize,
-    [cols, col]: [usize; 2],
-  ) {
-    self.pack_at(x, [src, stride], y, 0, rows, d, [cols, col]);
+  /// Packs `args.rows` rows of `x` from float `args.src[0]` on, `args.src[1]` floats apart, each K
+  /// then V of `args.d` floats, into the F16 cache `y` of `args.cache[0]` positions at positions
+  /// `args.cache[1]..`. The cache holds K transposed (pair i of position j at word i·cols + j),
+  /// then V by position (word d/2·cols + j·d/2 + i).
+  pub fn pack(&mut self, x: &Buffer, y: &Buffer, args: PackArgs) {
+    self.pack_at(x, (y, 0), args);
   }
 
   /// Like [`pack`](Self::pack), writing to `y[kv_off..]` inside a contiguous multi-lane KV cache.
-  #[allow(clippy::too_many_arguments)]
-  pub(crate) fn pack_at(
-    &mut self,
-    x: &Buffer,
-    [src, stride]: [usize; 2],
-    y: &Buffer,
-    kv_off: usize,
-    rows: usize,
-    d: usize,
-    [cols, col]: [usize; 2],
-  ) {
+  pub(crate) fn pack_at(&mut self, x: &Buffer, (y, kv_off): (&Buffer, usize), args: PackArgs) {
+    let PackArgs { src: [src, stride], rows, d, cache: [cols, col] } = args;
     let params = [rows, d, 0, cols, col, src, stride, kv_off].map(|v| v as u32);
     let size =
       if rows == 1 { [d.div_ceil(256), 1, 1] } else { [rows.div_ceil(16), d.div_ceil(16), 1] };
@@ -898,20 +935,17 @@ impl<'a> Pass<'a> {
     self.run(&self.gpu.kernels.im2col, &[x, col], &params, [width.div_ceil(256), rows, 1]);
   }
 
-  /// Conformer conv module between the pointwise convs: GLU, depthwise conv (odd `kernel`,
-  /// centred) + bias, `norm`, SiLU. `h` is `[t][2·ch]`, `y` is `[t][ch]`.
-  #[allow(clippy::too_many_arguments)]
+  /// Conformer conv module between the pointwise convs: GLU, depthwise conv (odd `args.kernel`,
+  /// centred) + bias, `args.norm`, SiLU. `h` is `[t][2·ch]`, `y` is `[t][ch]`.
   pub fn conv_glu(
     &mut self,
     h: &Buffer,
     dw: &Channels,
-    kernel: usize,
     n: &Channels,
-    norm: ConvNorm,
     y: &Buffer,
-    t: usize,
-    ch: usize,
+    args: ConvGluArgs,
   ) {
+    let ConvGluArgs { kernel, norm, t, ch } = args;
     let gpu = self.gpu;
     let buffers = [h, &dw.w, &dw.b, &n.w, &n.b, y];
     let layer_norm = (norm == ConvNorm::LayerNorm) as u32;
@@ -930,17 +964,15 @@ impl<'a> Pass<'a> {
   /// `((q + u)_i·k_j + (q + v)_i·pos[j − i + t + 15]) / √head_dim`. `s` holds `scores_len` floats.
   /// Apple's fast path reads rows of `qk` and `v` up to `t` rounded up to 64, which must be
   /// finite, and with heads of 4·(2k + 1) dims 4 floats past the last row of `v`.
-  #[allow(clippy::too_many_arguments)]
   pub(crate) fn attention(
     &mut self,
     qk: &Buffer,
     input: AttentionInput<'_>,
     s: &Buffer,
     o: &Buffer,
-    t: usize,
-    heads: usize,
-    head_dim: usize,
+    args: AttentionArgs,
   ) {
+    let AttentionArgs { t, heads, head_dim } = args;
     let ch = (heads * head_dim) as u32;
     // attention.wgsl's params: stride, v_stride, v_offset and relative after t, ch, head_dim and
     // the scale.
@@ -1007,17 +1039,15 @@ impl<'a> Pass<'a> {
   /// its `true`, a 3×3 stride-2 conv from the one-channel image `x` `[t][f]` to ch channels that
   /// is never stored, and `y` gets `rows` rows of `[⌈f/4⌉][ch]`, the output rows from 2·t0 − 1 on,
   /// those from ⌈t/4⌉ on zero.
-  #[allow(clippy::too_many_arguments)]
   pub fn depthwise(
     &mut self,
     x: &Buffer,
     first: Option<(&Channels, bool)>,
     dw: &Channels,
     y: &Buffer,
-    image: [usize; 3],
-    t0: usize,
-    rows: usize,
+    args: DepthwiseArgs,
   ) {
+    let DepthwiseArgs { image, t0, rows } = args;
     let k = &self.gpu.kernels;
     let [t, f, ch] = image.map(|v| v as u32);
     match first {

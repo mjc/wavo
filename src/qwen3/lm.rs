@@ -11,8 +11,9 @@ use crate::gguf::Gguf;
 #[cfg(test)]
 use crate::gpu::Groups;
 use crate::gpu::{
-  Buffer, Channels, Epilogue, Gpu, KvCacheRef, Linear, Pass, Q3bAttendArgs, Q3bPackQ8Args,
-  Q3bQkvArgs, QkNormArgs, QkvNormPackArgs, RmsNormArgs, StackedLinear, attend_len,
+  AttendArgs, Buffer, Channels, Epilogue, GemvRmsArgs, Gpu, KvCacheRef, Linear, PackArgs, Pass,
+  Q3bAttendArgs, Q3bPackQ8Args, Q3bQkvArgs, QkNormArgs, QkvNormPackArgs, RmsNormArgs,
+  StackedLinear, StackedOut, attend_len,
 };
 use crate::transformer::parallel;
 
@@ -476,7 +477,12 @@ impl Lm {
     let (rows, pos, x) = (lane.rows, lane.pos, lane.x);
     let [d, _, _, stride] = ctx.dims;
     p.rms_norm(x, &l.norm_attn, &b.y, None, RmsNormArgs { rows, cols: d, eps: c.eps });
-    p.gemm_stacked(&b.y, &l.qkv, &b.qkv, stride, &b.qkv_scratch, rows, Epilogue::Bias);
+    p.gemm_stacked(
+      &b.y,
+      &l.qkv,
+      StackedOut { dst: &b.qkv, scratch: &b.qkv_scratch, stride, rows },
+      Epilogue::Bias,
+    );
     self.record_attention_at(p, b, (&b.qkv, &b.att), (rows, pos, lane.lane), l.heads.as_ref(), ctx);
     p.gemm(&b.att, &l.out, x, rows, Epilogue::Residual(1.0));
     p.rms_norm(x, &l.norm_ffn, &b.y, None, RmsNormArgs { rows, cols: d, eps: c.eps });
@@ -501,7 +507,12 @@ impl Lm {
     let c = &self.cfg;
     let [d, q, _, stride] = ctx.dims;
     p.rms_norm(&b.y, &l.norm_attn, &b.x, None, RmsNormArgs { rows: total, cols: d, eps: c.eps });
-    p.gemm_stacked(&b.x, &l.qkv, &b.qkv, stride, &b.qkv_scratch, total, Epilogue::Bias);
+    p.gemm_stacked(
+      &b.x,
+      &l.qkv,
+      StackedOut { dst: &b.qkv, scratch: &b.qkv_scratch, stride, rows: total },
+      Epilogue::Bias,
+    );
     let mut base = 0;
     for lane in lanes {
       let rows = lane.rows;
@@ -558,18 +569,14 @@ impl Lm {
       (None, None) => {}
     }
     if let (Some(scales), Some(prefill_kv)) = (scales, b.prefill_kv.as_ref()) {
-      p.pack_at(qkv, [q, stride], prefill_kv, 0, rows, kv, [rows, 0]);
+      p.pack_at(qkv, (prefill_kv, 0), PackArgs { src: [q, stride], rows, d: kv, cache: [rows, 0] });
       p.attend_rows_at(
         qkv,
-        prefill_kv,
-        0,
+        (prefill_kv, 0),
         (&b.part, b.part_len),
         att,
-        [rows, rows],
         [rows, stride],
-        c.heads,
-        c.hd,
-        group,
+        AttendArgs { cache: [rows, rows], heads: [c.heads, c.hd, group] },
       );
       p.q3b_pack_q8(
         qkv,
@@ -585,18 +592,18 @@ impl Lm {
       );
     } else {
       let kv_off = lane * b.cols * kv;
-      p.pack_at(qkv, [q, stride], cache, kv_off, rows, kv, [b.cols, pos]);
+      p.pack_at(
+        qkv,
+        (cache, kv_off),
+        PackArgs { src: [q, stride], rows, d: kv, cache: [b.cols, pos] },
+      );
       p.attend_rows_at(
         qkv,
-        cache,
-        kv_off,
+        (cache, kv_off),
         (&b.part, b.part_len),
         att,
-        [pos + rows, b.cols],
         [rows, stride],
-        c.heads,
-        c.hd,
-        group,
+        AttendArgs { cache: [pos + rows, b.cols], heads: [c.heads, c.hd, group] },
       );
     }
   }
@@ -627,9 +634,15 @@ impl Lm {
         }
       }
       let group = c.heads / c.kv_heads;
-      p.attend(&b.qkv, cache, &b.part, &b.att, pos + 1, b.cols, c.heads, c.hd, group);
+      p.attend(
+        &b.qkv,
+        cache,
+        &b.part,
+        &b.att,
+        AttendArgs { cache: [pos + 1, b.cols], heads: [c.heads, c.hd, group] },
+      );
       p.gemv(&b.att, &l.out, &b.x, Epilogue::Residual(1.0), 0);
-      p.gemv_rms(&b.x, &l.norm_ffn, &l.up, &b.h, c.eps, true, 0);
+      p.gemv_rms(&b.x, &l.norm_ffn, &l.up, &b.h, 0, GemvRmsArgs { eps: c.eps, swiglu: true });
       p.gemv(&b.h, &l.down, &b.x, Epilogue::Residual(1.0), 0);
     }
     p.rms_norm(&b.x, &self.norm, &b.y, None, RmsNormArgs { rows: 1, cols: d, eps: c.eps });
@@ -668,7 +681,12 @@ impl Lm {
     }
     for (i, l) in self.layers.iter().enumerate() {
       p.rms_norm(&b.x, &l.norm_attn, &b.y, None, RmsNormArgs { rows: lanes, cols: d, eps: c.eps });
-      p.gemv_batch_stacked(&b.y, &l.qkv, &b.qkv, stride, &b.qkv_scratch, lanes, Epilogue::Bias);
+      p.gemv_batch_stacked(
+        &b.y,
+        &l.qkv,
+        StackedOut { dst: &b.qkv, scratch: &b.qkv_scratch, stride, rows: lanes },
+        Epilogue::Bias,
+      );
       for (lane, &pos) in positions.iter().enumerate().take(lanes) {
         let kv_off = lane * b.cols * kv;
         let cache = &b.cache[i];
@@ -689,24 +707,29 @@ impl Lm {
           p.rope_heads(&b.qkv, 1, [stride, lane * stride, c.heads, c.hd], (&b.rope, pos));
           p.rope_heads(&b.qkv, 1, [stride, lane * stride + q, c.kv_heads, c.hd], (&b.rope, pos));
         }
-        p.pack_at(&b.qkv, [lane * stride + q, stride], cache, kv_off, 1, kv, [b.cols, pos]);
-        p.attend_lane(
+        p.pack_at(
           &b.qkv,
-          lane,
-          cache,
-          kv_off,
+          (cache, kv_off),
+          PackArgs { src: [lane * stride + q, stride], rows: 1, d: kv, cache: [b.cols, pos] },
+        );
+        p.attend_lane(
+          (&b.qkv, lane),
+          (cache, kv_off),
           &b.part,
           &b.att,
-          pos + 1,
-          b.cols,
-          c.heads,
-          c.hd,
-          group,
           stride,
+          AttendArgs { cache: [pos + 1, b.cols], heads: [c.heads, c.hd, group] },
         );
       }
       p.gemv_batch(&b.att, &l.out, &b.x, lanes, Epilogue::Residual(1.0));
-      p.gemv_batch_rms(&b.x, &l.norm_ffn, &l.up, &b.f, lanes, c.eps, true);
+      p.gemv_batch_rms(
+        &b.x,
+        &l.norm_ffn,
+        &l.up,
+        &b.f,
+        lanes,
+        GemvRmsArgs { eps: c.eps, swiglu: true },
+      );
       p.gemv_batch(&b.f, &l.down, &b.x, lanes, Epilogue::Residual(1.0));
     }
     p.rms_norm(&b.x, &self.norm, &b.y, None, RmsNormArgs { rows: lanes, cols: d, eps: c.eps });
@@ -743,10 +766,7 @@ impl Lm {
         &b.x,
         &l.norm_attn,
         &l.qkv,
-        &b.qkv,
-        stride,
-        &b.qkv_scratch,
-        n_active,
+        StackedOut { dst: &b.qkv, scratch: &b.qkv_scratch, stride, rows: n_active },
         c.eps,
       );
       // Without learned head norms the kernel rotates only; its weight binding is ignored, so
@@ -787,7 +807,14 @@ impl Lm {
         },
       );
       p.gemv_batch(&b.att, &l.out, &b.x, n_active, Epilogue::Residual(1.0));
-      p.gemv_batch_rms(&b.x, &l.norm_ffn, &l.up, &b.f, n_active, c.eps, true);
+      p.gemv_batch_rms(
+        &b.x,
+        &l.norm_ffn,
+        &l.up,
+        &b.f,
+        n_active,
+        GemvRmsArgs { eps: c.eps, swiglu: true },
+      );
       p.gemv_batch(&b.f, &l.down, &b.x, n_active, Epilogue::Residual(1.0));
     }
     p.rms_norm(&b.x, &self.norm, &b.y, None, RmsNormArgs { rows: n_active, cols: c.d, eps: c.eps });
