@@ -52,6 +52,8 @@ pub(crate) const FRAME_MS: u32 = 80;
 pub(crate) const SUBSAMPLING: usize = 8;
 /// Default speaker activity threshold matching NeMo's `SpeakerTaggedASR`.
 pub(crate) const ACTIVITY_THRESHOLD: f32 = 0.5;
+/// Soft speaker activity threshold for additive overlap-retry mode.
+pub(crate) const OVERLAP_ACTIVITY_THRESHOLD: f32 = 0.3;
 /// Default cache-gating buffer size in chunks (NeMo's `cache_gating_buffer_size = 2`).
 pub(crate) const CACHE_GATING_CHUNKS: usize = 2;
 /// Maximum active speakers batched together into one shared chunk pass (`4 * 14 = 56 <= 64`).
@@ -336,6 +338,96 @@ pub(crate) fn align_sortformer_10ms_to_80ms(
   Ok((out, t_80))
 }
 
+/// Borrowed 80 ms diarization probability matrix `[t_diar][n_spk]`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Diarization<'a> {
+  pub probs_80ms: &'a [f32],
+  pub t_diar: usize,
+  pub n_spk: usize,
+}
+
+/// Options controlling speaker-activity masking and optional inactive-span token gating.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct MaskOptions {
+  /// Probability threshold in `(0.0, 1.0)` for active speakers, background union, and chunk
+  /// gating.
+  pub activity_threshold: f32,
+  /// Optional margin (ms) around target-active 80 ms frames for suppressing leaked tokens.
+  /// `None` keeps unfiltered decoding behavior.
+  pub inactive_token_margin_ms: Option<u32>,
+}
+
+impl Default for MaskOptions {
+  fn default() -> Self {
+    Self { activity_threshold: ACTIVITY_THRESHOLD, inactive_token_margin_ms: None }
+  }
+}
+
+impl MaskOptions {
+  /// Overlap-retry configuration using [`OVERLAP_ACTIVITY_THRESHOLD`] (`0.3`).
+  pub(crate) const fn overlap_retry(inactive_token_margin_ms: Option<u32>) -> Self {
+    Self { activity_threshold: OVERLAP_ACTIVITY_THRESHOLD, inactive_token_margin_ms }
+  }
+
+  pub(crate) fn validate(&self) -> Result<()> {
+    validate_activity_threshold(self.activity_threshold)
+  }
+}
+
+/// Validates that an activity threshold is finite and strictly inside `(0.0, 1.0)`.
+fn validate_activity_threshold(threshold: f32) -> Result<()> {
+  if !threshold.is_finite() || threshold <= 0.0 || threshold >= 1.0 {
+    bail!("activity threshold must be finite and in (0.0, 1.0), got {threshold}");
+  }
+  Ok(())
+}
+
+/// Per-frame target probabilities and binarized background union for one speaker.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SpeakerMask {
+  pub spk_raw: Vec<f32>,
+  pub bg_union: Vec<f32>,
+  pub threshold: f32,
+}
+
+impl SpeakerMask {
+  pub(crate) fn from_diar(
+    diar: Diarization<'_>,
+    active: &[usize],
+    target_speaker: usize,
+    threshold: f32,
+  ) -> Result<Self> {
+    let (spk_raw, bg_union) = build_speaker_supervision(
+      diar.probs_80ms,
+      diar.t_diar,
+      diar.n_spk,
+      active,
+      target_speaker,
+      threshold,
+    )?;
+    Ok(Self { spk_raw, bg_union, threshold })
+  }
+
+  pub(crate) fn chunk_is_active(
+    &self,
+    chunk_idx: usize,
+    chunk_enc: usize,
+    buffer_chunks: usize,
+  ) -> bool {
+    chunk_is_active(&self.spk_raw, chunk_idx, chunk_enc, buffer_chunks, self.threshold)
+  }
+
+  pub(crate) fn push_chunk(
+    &self,
+    spk_buf: &mut Vec<f32>,
+    bg_buf: &mut Vec<f32>,
+    t_enc0: usize,
+    n_new_enc: usize,
+  ) {
+    push_chunk_masks(spk_buf, bg_buf, &self.spk_raw, &self.bg_union, t_enc0, n_new_enc);
+  }
+}
+
 /// Validates and builds `(spk_raw, bg_union)` per-frame supervision vectors for `target_speaker`
 /// from `[t_diar][n_speakers]` 80 ms probabilities. `spk_raw` keeps raw sigmoids; `bg_union` is
 /// the binarized union (`> threshold`) of the other *active* speaker slots (avoiding NeMo's
@@ -348,6 +440,7 @@ pub(crate) fn build_speaker_supervision(
   target_speaker: usize,
   threshold: f32,
 ) -> Result<(Vec<f32>, Vec<f32>)> {
+  validate_activity_threshold(threshold)?;
   if n_speakers == 0 || t_diar == 0 {
     bail!("empty diarization mask: t_diar={t_diar}, n_speakers={n_speakers}");
   }
@@ -399,6 +492,121 @@ pub(crate) fn chunk_is_active(
     return false;
   }
   spk_raw[begin..end].iter().any(|&p| p > threshold)
+}
+
+/// Target-speaker diarizer probability summary over a decoded token or utterance span.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ActivityScore {
+  /// Mean target-speaker probability over overlapping 80 ms frames.
+  pub mean: f32,
+  /// Maximum target-speaker probability over overlapping 80 ms frames.
+  pub max: f32,
+  /// Number of valid 80 ms frames covered by the span.
+  pub frames: usize,
+}
+
+/// Decoded token paired with its target-speaker probability over `[start_ms, start_ms + FRAME_MS)`.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ScoredToken {
+  pub token: Token,
+  pub activity: Option<ActivityScore>,
+}
+
+/// Transcript paired with per-token and utterance-level target-speaker activity scores so
+/// additive merge callers can rank speakers when suppressing cross-speaker leakage.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ScoredTranscript {
+  pub transcript: Transcript,
+  pub tokens: Vec<ScoredToken>,
+  pub activity: Option<ActivityScore>,
+}
+
+/// Returns the slice of 80 ms frames in `spk_raw` overlapping `[start_ms - margin_ms,
+/// end_ms + margin_ms)`.
+fn span_frame_slice(spk_raw: &[f32], start_ms: u32, end_ms: u32, margin_ms: u32) -> Option<&[f32]> {
+  if spk_raw.is_empty() || end_ms <= start_ms {
+    return None;
+  }
+  let lo = start_ms.saturating_sub(margin_ms);
+  let hi = end_ms.saturating_add(margin_ms);
+  let f0 = (lo / FRAME_MS) as usize;
+  let f1 = (hi.div_ceil(FRAME_MS) as usize).min(spk_raw.len());
+  (f0 < f1).then(|| &spk_raw[f0..f1])
+}
+
+/// Summarizes `spk_raw` probabilities over the 80 ms encoder frames overlapping `[start_ms,
+/// end_ms)`. Returns `None` when the span is empty or falls outside `spk_raw`.
+pub(crate) fn score_span_activity(
+  spk_raw: &[f32],
+  start_ms: u32,
+  end_ms: u32,
+) -> Option<ActivityScore> {
+  let slice = span_frame_slice(spk_raw, start_ms, end_ms, 0)?;
+  let mut sum = 0.0f64;
+  let mut max = f32::NEG_INFINITY;
+  for &p in slice {
+    sum += p as f64;
+    max = max.max(p);
+  }
+  let frames = slice.len();
+  Some(ActivityScore { mean: (sum / frames as f64) as f32, max, frames })
+}
+
+fn score_tokens_with_bounds(
+  tokens: &[Token],
+  spk_raw: &[f32],
+) -> (Vec<ScoredToken>, Option<(u32, u32)>) {
+  let mut scored = Vec::with_capacity(tokens.len());
+  let mut bounds: Option<(u32, u32)> = None;
+  for tok in tokens {
+    bounds = Some(match bounds {
+      None => (tok.start_ms, tok.start_ms),
+      Some((lo, hi)) => (lo.min(tok.start_ms), hi.max(tok.start_ms)),
+    });
+    scored.push(ScoredToken {
+      token: tok.clone(),
+      activity: score_span_activity(spk_raw, tok.start_ms, tok.start_ms.saturating_add(FRAME_MS)),
+    });
+  }
+  (scored, bounds)
+}
+
+/// Attaches target-speaker activity scores over `[start_ms, start_ms + FRAME_MS)` to each token.
+pub(crate) fn score_tokens(tokens: &[Token], spk_raw: &[f32]) -> Vec<ScoredToken> {
+  score_tokens_with_bounds(tokens, spk_raw).0
+}
+
+/// Attaches per-token and utterance-level target-speaker activity scores to `transcript`.
+pub(crate) fn score_transcript(transcript: Transcript, spk_raw: &[f32]) -> ScoredTranscript {
+  let (tokens, bounds) = score_tokens_with_bounds(&transcript.tokens, spk_raw);
+  let activity =
+    bounds.and_then(|(lo, hi)| score_span_activity(spk_raw, lo, hi.saturating_add(FRAME_MS)));
+  ScoredTranscript { transcript, tokens, activity }
+}
+
+/// Filters `(token_id, enc_frame)` pairs to those whose `[start_ms, start_ms + FRAME_MS)` span,
+/// expanded by `margin_ms` on both sides, overlaps at least one frame with `p > threshold`.
+pub(crate) fn filter_inactive_tokens(
+  raw: &[(u32, u32)],
+  spk_raw: &[f32],
+  threshold: f32,
+  margin_ms: u32,
+) -> Result<Vec<(u32, u32)>> {
+  validate_activity_threshold(threshold)?;
+  Ok(
+    raw
+      .iter()
+      .copied()
+      .filter(|&(_, frame)| {
+        let Some(start_ms) = frame.checked_mul(FRAME_MS) else {
+          return false;
+        };
+        let end_ms = start_ms.saturating_add(FRAME_MS);
+        span_frame_slice(spk_raw, start_ms, end_ms, margin_ms)
+          .is_some_and(|slice| slice.iter().any(|&p| p > threshold))
+      })
+      .collect(),
+  )
 }
 
 /// Pure-Rust CPU reference of a 2-layer bias+ReLU speaker kernel `W3 · relu(W0 · (x * m) + b0) +
@@ -798,6 +1006,12 @@ struct ChunkMeta {
   len: usize,
   t_enc0: usize,
   t_q: usize,
+}
+
+struct PreparedRun {
+  active: Vec<usize>,
+  mel: Vec<f32>,
+  grid: Vec<ChunkWindow>,
 }
 
 struct ChunkBatch<'a> {
@@ -1457,6 +1671,39 @@ impl MultiTalkerModel {
     Ok(self.tokens_to_transcript(&slot.dec.tokens))
   }
 
+  fn prepare_run(
+    &self,
+    diar: Diarization<'_>,
+    pcm: &[f32],
+    opts: MaskOptions,
+  ) -> Result<Option<PreparedRun>> {
+    opts.validate()?;
+    let active = active_speakers(diar.probs_80ms, diar.t_diar, diar.n_spk, opts.activity_threshold);
+    if active.is_empty() {
+      return Ok(None);
+    }
+    let n_frames = pcm.len() / HOP + 1;
+    let mel = self.frontend.log_mel(pcm, 0..n_frames);
+    let grid = chunk_grid(&self.cfg, n_frames);
+    Ok(Some(PreparedRun { active, mel, grid }))
+  }
+
+  fn finish_speaker_transcript(
+    &self,
+    raw: &[(u32, u32)],
+    mask: &SpeakerMask,
+    opts: MaskOptions,
+  ) -> Result<Transcript> {
+    match opts.inactive_token_margin_ms {
+      None => Ok(self.tokens_to_transcript(raw)),
+      Some(margin_ms) => {
+        let filtered =
+          filter_inactive_tokens(raw, &mask.spk_raw, opts.activity_threshold, margin_ms)?;
+        Ok(self.tokens_to_transcript(&filtered))
+      }
+    }
+  }
+
   /// Runs multitalker kernel mode over `pcm` and 80 ms diarization probabilities `[t_diar][n_spk]`,
   /// sequentially reusing a single `SpeakerGpuState` slot across all active speakers, overlapping
   /// CPU RNN-T decoding with GPU execution.
@@ -1469,37 +1716,44 @@ impl MultiTalkerModel {
     n_spk: usize,
     pcm: &[f32],
   ) -> Result<Vec<(usize, Transcript)>> {
-    let active = active_speakers(probs_80ms, t_diar, n_spk, ACTIVITY_THRESHOLD);
-    if active.is_empty() {
+    self.transcribe_multitalker_sequential_with_options(
+      gpu,
+      scratch,
+      Diarization { probs_80ms, t_diar, n_spk },
+      pcm,
+      MaskOptions::default(),
+    )
+  }
+
+  /// Runs sequential multitalker kernel mode with explicit [`MaskOptions`].
+  pub(crate) fn transcribe_multitalker_sequential_with_options(
+    &self,
+    gpu: &Gpu,
+    scratch: &ChunkScratch,
+    diar: Diarization<'_>,
+    pcm: &[f32],
+    opts: MaskOptions,
+  ) -> Result<Vec<(usize, Transcript)>> {
+    let Some(PreparedRun { active, mel, grid }) = self.prepare_run(diar, pcm, opts)? else {
       return Ok(Vec::new());
-    }
-    let n_frames = pcm.len() / HOP + 1;
-    let mel = self.frontend.log_mel(pcm, 0..n_frames);
-    let grid = chunk_grid(&self.cfg, n_frames);
+    };
     let mut slot = SpeakerGpuState::new(gpu, self);
     let mut results = Vec::with_capacity(active.len());
     let mut spk_buf = Vec::with_capacity(self.cfg.chunk_enc());
     let mut bg_buf = Vec::with_capacity(self.cfg.chunk_enc());
     let mut abs_frames = Vec::with_capacity(self.cfg.chunk_enc());
     for &s in &active {
-      let (spk_all, bg_all) =
-        build_speaker_supervision(probs_80ms, t_diar, n_spk, &active, s, ACTIVITY_THRESHOLD)?;
+      let mask = SpeakerMask::from_diar(diar, &active, s, opts.activity_threshold)?;
       slot.reset(gpu, self, scratch);
       let mut pending: Option<(Vec<f32>, usize, usize, usize)> = None;
       for w in &grid {
-        if !chunk_is_active(
-          &spk_all,
-          w.chunk_idx,
-          self.cfg.chunk_enc(),
-          CACHE_GATING_CHUNKS,
-          ACTIVITY_THRESHOLD,
-        ) {
+        if !mask.chunk_is_active(w.chunk_idx, self.cfg.chunk_enc(), CACHE_GATING_CHUNKS) {
           continue;
         }
         let chunk_mel = &mel[w.c0_feed * MELS..w.c1 * MELS];
         spk_buf.clear();
         bg_buf.clear();
-        push_chunk_masks(&mut spk_buf, &mut bg_buf, &spk_all, &bg_all, w.t_enc0, w.n_new_enc);
+        mask.push_chunk(&mut spk_buf, &mut bg_buf, w.t_enc0, w.n_new_enc);
         let (rec, width) = self.record_chunk_single(
           gpu,
           scratch,
@@ -1523,7 +1777,7 @@ impl MultiTalkerModel {
         self.decoder.step_chunk(&mut slot.dec, &enc, pw, &abs_frames);
         slot.fed_frames.extend_from_slice(&abs_frames);
       }
-      results.push((s, self.tokens_to_transcript(&slot.dec.tokens)));
+      results.push((s, self.finish_speaker_transcript(&slot.dec.tokens, &mask, opts)?));
     }
     Ok(results)
   }
@@ -1540,20 +1794,32 @@ impl MultiTalkerModel {
     n_spk: usize,
     pcm: &[f32],
   ) -> Result<Vec<(usize, Transcript)>> {
-    let active = active_speakers(probs_80ms, t_diar, n_spk, ACTIVITY_THRESHOLD);
-    if active.is_empty() {
+    self.transcribe_multitalker_concurrent_with_options(
+      gpu,
+      scratch,
+      Diarization { probs_80ms, t_diar, n_spk },
+      pcm,
+      MaskOptions::default(),
+    )
+  }
+
+  /// Runs concurrent multitalker kernel mode with explicit [`MaskOptions`].
+  pub(crate) fn transcribe_multitalker_concurrent_with_options(
+    &self,
+    gpu: &Gpu,
+    scratch: &ChunkScratch,
+    diar: Diarization<'_>,
+    pcm: &[f32],
+    opts: MaskOptions,
+  ) -> Result<Vec<(usize, Transcript)>> {
+    let Some(PreparedRun { active, mel, grid }) = self.prepare_run(diar, pcm, opts)? else {
       return Ok(Vec::new());
-    }
-    let n_frames = pcm.len() / HOP + 1;
-    let mel = self.frontend.log_mel(pcm, 0..n_frames);
-    let grid = chunk_grid(&self.cfg, n_frames);
+    };
     let mut states: Vec<SpeakerGpuState> =
       active.iter().map(|_| SpeakerGpuState::new(gpu, self)).collect();
-    let sups: Vec<(Vec<f32>, Vec<f32>)> = active
+    let masks: Vec<SpeakerMask> = active
       .iter()
-      .map(|&s| {
-        build_speaker_supervision(probs_80ms, t_diar, n_spk, &active, s, ACTIVITY_THRESHOLD)
-      })
+      .map(|&s| SpeakerMask::from_diar(diar, &active, s, opts.activity_threshold))
       .collect::<Result<_>>()?;
     let chunk_enc = self.cfg.chunk_enc();
     let mut spk_buf = Vec::with_capacity(MAX_BATCH * chunk_enc);
@@ -1563,9 +1829,8 @@ impl MultiTalkerModel {
     let mut pending: Option<(Vec<f32>, usize, ChunkMeta)> = None;
     for w in &grid {
       active_in_chunk.clear();
-      for (i, (spk_all, _)) in sups.iter().enumerate() {
-        if chunk_is_active(spk_all, w.chunk_idx, chunk_enc, CACHE_GATING_CHUNKS, ACTIVITY_THRESHOLD)
-        {
+      for (i, mask) in masks.iter().enumerate() {
+        if mask.chunk_is_active(w.chunk_idx, chunk_enc, CACHE_GATING_CHUNKS) {
           active_in_chunk.push(i);
         }
       }
@@ -1579,8 +1844,7 @@ impl MultiTalkerModel {
         let mut speakers = [0usize; MAX_BATCH];
         for (b, &si) in grp.iter().enumerate() {
           speakers[b] = si;
-          let (spk_all, bg_all) = &sups[si];
-          push_chunk_masks(&mut spk_buf, &mut bg_buf, spk_all, bg_all, w.t_enc0, w.n_new_enc);
+          masks[si].push_chunk(&mut spk_buf, &mut bg_buf, w.t_enc0, w.n_new_enc);
         }
         let (rec, width) = self.record_chunk_batch(
           gpu,
@@ -1611,13 +1875,12 @@ impl MultiTalkerModel {
     if let Some((enc, pw, meta)) = pending.take() {
       self.decode_batch(&mut states, &enc, pw, meta, &mut abs_frames);
     }
-    Ok(
-      active
-        .into_iter()
-        .zip(states)
-        .map(|(s, st)| (s, self.tokens_to_transcript(&st.dec.tokens)))
-        .collect(),
-    )
+    active
+      .into_iter()
+      .zip(states)
+      .zip(masks)
+      .map(|((s, st), mask)| Ok((s, self.finish_speaker_transcript(&st.dec.tokens, &mask, opts)?)))
+      .collect()
   }
 
   fn decode_batch(
@@ -1946,6 +2209,139 @@ mod tests {
     assert!(build_speaker_supervision(&[0.1, 0.2], 2, 2, &[0], 0, 0.5).is_err());
     assert!(build_speaker_supervision(&[0.1, 1.2], 1, 2, &[0], 0, 0.5).is_err());
     assert!(build_speaker_supervision(&[0.1, 0.2], 1, 2, &[0], 2, 0.5).is_err());
+    for bad_thr in [0.0, -0.1, 1.0, 1.5, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+      let bad_diar = Diarization { probs_80ms: &[0.4, 0.2], t_diar: 1, n_spk: 2 };
+      assert!(build_speaker_supervision(bad_diar.probs_80ms, 1, 2, &[0], 0, bad_thr).is_err());
+      assert!(SpeakerMask::from_diar(bad_diar, &[0], 0, bad_thr).is_err());
+      assert!(filter_inactive_tokens(&[(1, 0)], &[0.4], bad_thr, 0).is_err());
+      let opts = MaskOptions { activity_threshold: bad_thr, inactive_token_margin_ms: None };
+      assert!(opts.validate().is_err());
+    }
+  }
+
+  #[test]
+  fn mask_options_threshold_030_vs_050() {
+    assert_eq!(MaskOptions::default().activity_threshold, ACTIVITY_THRESHOLD);
+    assert_eq!(MaskOptions::default().inactive_token_margin_ms, None);
+    let overlap_opts = MaskOptions::overlap_retry(Some(160));
+    assert_eq!(overlap_opts.activity_threshold, OVERLAP_ACTIVITY_THRESHOLD);
+    assert_eq!(overlap_opts.inactive_token_margin_ms, Some(160));
+    assert!(overlap_opts.validate().is_ok());
+
+    // Frame 0: speaker 0 at 0.35 (soft overlap), speaker 1 at 0.25 (below 0.30).
+    // Frame 1: speaker 0 at 0.20, speaker 1 at 0.60 (dominant).
+    let probs = [0.35, 0.25, 0.20, 0.60];
+    let diar = Diarization { probs_80ms: &probs, t_diar: 2, n_spk: 2 };
+
+    let active_050 = active_speakers(&probs, 2, 2, ACTIVITY_THRESHOLD);
+    assert_eq!(active_050, [1]);
+    let m1_050 = SpeakerMask::from_diar(diar, &active_050, 1, ACTIVITY_THRESHOLD).unwrap();
+    assert_eq!(m1_050.spk_raw, [0.25, 0.60]);
+    assert_eq!(m1_050.bg_union, [0.0, 0.0]);
+    assert!(!chunk_is_active(&[0.35, 0.20], 0, 2, CACHE_GATING_CHUNKS, ACTIVITY_THRESHOLD));
+
+    let active_030 = active_speakers(&probs, 2, 2, OVERLAP_ACTIVITY_THRESHOLD);
+    assert_eq!(active_030, [0, 1]);
+    let m0_030 = SpeakerMask::from_diar(diar, &active_030, 0, OVERLAP_ACTIVITY_THRESHOLD).unwrap();
+    let m1_030 = SpeakerMask::from_diar(diar, &active_030, 1, OVERLAP_ACTIVITY_THRESHOLD).unwrap();
+    assert_eq!(m0_030.spk_raw, [0.35, 0.20]);
+    assert_eq!(m0_030.bg_union, [0.0, 1.0]);
+    assert_eq!(m1_030.bg_union, [1.0, 0.0]);
+    assert!(m0_030.chunk_is_active(0, 2, CACHE_GATING_CHUNKS));
+
+    let (mut spk_buf, mut bg_buf) = (Vec::new(), Vec::new());
+    m0_030.push_chunk(&mut spk_buf, &mut bg_buf, 0, 2);
+    assert_eq!(spk_buf, [0.35, 0.20]);
+    assert_eq!(bg_buf, [0.0, 1.0]);
+
+    // Exact threshold boundary stays excluded (strict `>`).
+    let exact = [0.30, 0.25];
+    let exact_diar = Diarization { probs_80ms: &exact, t_diar: 1, n_spk: 2 };
+    assert!(active_speakers(&exact, 1, 2, OVERLAP_ACTIVITY_THRESHOLD).is_empty());
+    let me = SpeakerMask::from_diar(exact_diar, &[0, 1], 1, OVERLAP_ACTIVITY_THRESHOLD).unwrap();
+    assert_eq!(me.bg_union, [0.0]);
+    assert!(!me.chunk_is_active(0, 1, CACHE_GATING_CHUNKS));
+  }
+
+  #[test]
+  fn speaker_activity_scoring_ranks_owner_above_leaked_background() {
+    let target_probs = [0.92, 0.88, 0.05, 0.02, 0.40, 0.80];
+    let other_probs = [0.08, 0.12, 0.95, 0.98, 0.60, 0.20];
+
+    let tok_owned = Token { id: 1, piece: "yes".into(), start_ms: 0 };
+    let tok_leaked = Token { id: 2, piece: "wait".into(), start_ms: 160 };
+    let tok_partial = Token { id: 3, piece: "ok".into(), start_ms: 360 };
+    let tok_oob = Token { id: 4, piece: "tail".into(), start_ms: 800 };
+
+    let tr = Transcript {
+      text: "yes wait".into(),
+      tokens: vec![tok_owned.clone(), tok_leaked.clone()],
+      language: None,
+      ..Default::default()
+    };
+    let scored_target = score_transcript(tr.clone(), &target_probs);
+    let scored_other = score_transcript(tr, &other_probs);
+
+    // Token 0 covers frame 0 only.
+    assert!((scored_target.tokens[0].activity.unwrap().mean - 0.92).abs() < 1e-6);
+    assert!((scored_target.tokens[0].activity.unwrap().max - 0.92).abs() < 1e-6);
+    assert_eq!(scored_target.tokens[0].activity.unwrap().frames, 1);
+    assert!((scored_other.tokens[0].activity.unwrap().mean - 0.08).abs() < 1e-6);
+
+    // Token 1 (start_ms=160) covers frame 2 only: target is silent, other owns it.
+    assert!((scored_target.tokens[1].activity.unwrap().mean - 0.05).abs() < 1e-6);
+    assert!((scored_other.tokens[1].activity.unwrap().mean - 0.95).abs() < 1e-6);
+
+    // Utterance span covers frames 0..3 ([0, 240)).
+    let target_utt = scored_target.activity.unwrap();
+    assert_eq!(target_utt.frames, 3);
+    assert!((target_utt.mean - ((0.92 + 0.88 + 0.05) / 3.0)).abs() < 1e-6);
+    assert!((target_utt.max - 0.92).abs() < 1e-6);
+
+    // Half-frame offset token [360, 440) spans frames 4 and 5.
+    let partial = score_tokens(&[tok_partial, tok_oob], &target_probs);
+    let ps = partial[0].activity.unwrap();
+    assert_eq!(ps.frames, 2);
+    assert!((ps.mean - 0.60).abs() < 1e-6);
+    assert!((ps.max - 0.80).abs() < 1e-6);
+    assert_eq!(partial[1].activity, None);
+
+    // Empty transcript / empty probabilities / inverted spans return None.
+    assert_eq!(score_transcript(Transcript::default(), &target_probs).activity, None);
+    assert_eq!(score_span_activity(&[], 0, 80), None);
+    assert_eq!(score_span_activity(&target_probs, 160, 160), None);
+    assert_eq!(score_span_activity(&target_probs, 240, 160), None);
+  }
+
+  #[test]
+  fn filter_inactive_tokens_respects_threshold_and_boundary_margin() {
+    // Active for target only at frame 5 ([400, 480), p=0.45 > 0.30).
+    let mut probs = vec![0.05f32; 12];
+    probs[5] = 0.45;
+    // Frame 1: leaked well before active window.
+    // Frame 4: immediately before active window (gap 0 ms).
+    // Frame 5: directly active.
+    // Frame 7: 80 ms after active window (within 160 ms margin, outside 0 ms margin).
+    // Frame 8: 160 ms after active window (half-open boundary, excluded at 160 ms margin).
+    // Frame 10: leaked well after active window.
+    // Frame 20: past probs length.
+    // u32::MAX: frame * FRAME_MS overflow guard.
+    let raw = vec![(10, 1), (11, 4), (12, 5), (13, 7), (14, 8), (15, 10), (16, 20), (17, u32::MAX)];
+
+    // Zero margin keeps only the strictly active frame.
+    let strict = filter_inactive_tokens(&raw, &probs, OVERLAP_ACTIVITY_THRESHOLD, 0).unwrap();
+    assert_eq!(strict, [(12, 5)]);
+
+    // 160 ms margin keeps boundary tokens within 160 ms while dropping distant leaks.
+    let margined = filter_inactive_tokens(&raw, &probs, OVERLAP_ACTIVITY_THRESHOLD, 160).unwrap();
+    assert_eq!(margined, [(11, 4), (12, 5), (13, 7)]);
+
+    // Higher threshold (0.50) drops everything since peak is 0.45.
+    let high = filter_inactive_tokens(&raw, &probs, ACTIVITY_THRESHOLD, 160).unwrap();
+    assert!(high.is_empty());
+
+    // Empty probability vector drops all tokens safely.
+    assert!(filter_inactive_tokens(&raw, &[], OVERLAP_ACTIVITY_THRESHOLD, 160).unwrap().is_empty());
   }
 
   #[test]
