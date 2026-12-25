@@ -9,7 +9,7 @@ mod cpu;
 mod encoder;
 mod frontend;
 
-use std::sync::{Mutex, PoisonError};
+use std::cell::Cell;
 
 use encoder::Encoder;
 use frontend::Frontend;
@@ -19,7 +19,7 @@ use crate::conformer::{Attention, Config as EncConfig};
 use crate::cpu::argmax;
 use crate::error::{Error, Result, bail};
 use crate::gguf::Gguf;
-use crate::gpu::{Buffer, ConvNorm, Gpu, Groups, Recorded};
+use crate::gpu::{ArenaSlot, Buffer, ConvNorm, Gpu, Groups, Recorded};
 use crate::qwen3::cpu as on_cpu;
 use crate::qwen3::lm::{self, Lm};
 use crate::transformer::rope_table;
@@ -52,7 +52,7 @@ pub struct CanaryQwen {
 struct OnGpu {
   encoder: Encoder,
   lm: Lm,
-  arena: Mutex<Option<Arena>>,
+  arena: ArenaSlot<Arena>,
 }
 
 struct OnCpu {
@@ -153,7 +153,7 @@ impl CanaryQwen {
         Ok(OnGpu {
           encoder: Encoder::load(gpu, g, cfg.enc, cfg.ch, cfg.proj, cfg.proj_bias)?,
           lm: Lm::load(gpu, g, cfg.lm, cfg.vocab)?,
-          arena: Mutex::new(None),
+          arena: ArenaSlot::new(),
         })
       };
       let cpu = || {
@@ -293,17 +293,20 @@ impl CanaryQwen {
     let tail = frames + s - 1;
     let cols = (prompt_len + budget).next_multiple_of(256).min(self.context);
     let (rows, len) = (p.max(tail), p + s + AHEAD);
-    let mut arena = on.arena.lock().unwrap_or_else(PoisonError::into_inner);
-    let a = match arena.take() {
-      Some(a) if a.rows >= rows && a.cols >= cols && a.len >= len => arena.insert(a),
-      old => {
-        let fit = |n: usize, old: Option<usize>| n.max(old.unwrap_or(0));
-        let fit_rows = fit(rows, old.as_ref().map(|a| a.rows));
-        let fit_cols = fit(cols, old.as_ref().map(|a| a.cols)).min(self.context);
-        let fit_len = fit(len, old.as_ref().map(|a| a.len));
-        drop(old);
+    // Record the old arena's sizes before `ArenaSlot` drops it so buffers only grow.
+    let held = Cell::new((0, 0, 0));
+    let mut arena = on.arena.get_or_rebuild(
+      |a| {
+        held.set((a.rows, a.cols, a.len));
+        a.rows >= rows && a.cols >= cols && a.len >= len
+      },
+      || {
+        let (hrows, hcols, hlen) = held.get();
+        let fit_rows = rows.max(hrows);
+        let fit_cols = cols.max(hcols).min(self.context);
+        let fit_len = len.max(hlen);
         let table = rope_table(self.theta, self.hd, fit_cols);
-        arena.insert(Arena {
+        Arena {
           rows: fit_rows,
           cols: fit_cols,
           len: fit_len,
@@ -315,9 +318,10 @@ impl CanaryQwen {
           step_groups: Groups::new(),
           prefix_cached: false,
           bits: Vec::new(),
-        })
-      }
-    };
+        }
+      },
+    );
+    let a = arena.as_mut().expect("the arena is built when missing");
     a.bits.clear();
     a.bits.extend(self.prefix.iter().chain(&self.suffix).map(|&id| f32::from_bits(id)));
     gpu.write(&a.ids, &a.bits);

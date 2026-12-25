@@ -913,20 +913,15 @@ impl CpuModel {
     let cols = prompt.len() + max_new;
     let (rope_swa, rope_full) = self.tables(cols);
     let mut state = self.new_state(cols);
-    let mut out = Vec::new();
     let prefill = prompt.len();
-    let mut next = self.forward_rows(&mut state, prompt, 0, &rope_swa, &rope_full, true);
-    for step in 0..max_new {
-      if self.cfg.is_stop(next) {
-        break;
-      }
-      out.push(next);
-      if step + 1 == max_new {
-        break;
-      }
-      next = self.forward_rows(&mut state, &[next], prefill + step, &rope_swa, &rope_full, true);
-    }
-    out
+    let first = self.forward_rows(&mut state, prompt, 0, &rope_swa, &rope_full, true);
+    super::greedy(
+      first,
+      prefill,
+      max_new,
+      |id| self.cfg.is_stop(id),
+      |tok, pos| self.forward_rows(&mut state, &[tok], pos, &rope_swa, &rope_full, true),
+    )
   }
 }
 

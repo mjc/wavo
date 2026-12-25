@@ -549,20 +549,15 @@ impl CpuModel {
   /// Greedy decode from `prompt`, stopping at `<eos>` or `<end_of_turn>`.
   pub fn generate(&self, prompt: &[u32], max_new: usize, rope: &[f32]) -> Vec<u32> {
     let mut state = self.new_state(prompt.len() + max_new + 1);
-    let mut out = Vec::new();
     let prefill = prompt.len();
-    let mut next = self.forward_rows(&mut state, prompt, 0, rope, true);
-    for step in 0..max_new {
-      if self.cfg.is_stop(next) {
-        break;
-      }
-      out.push(next);
-      if step + 1 == max_new {
-        break;
-      }
-      next = self.forward_rows(&mut state, &[next], prefill + step, rope, true);
-    }
-    out
+    let first = self.forward_rows(&mut state, prompt, 0, rope, true);
+    super::greedy(
+      first,
+      prefill,
+      max_new,
+      |id| self.cfg.is_stop(id),
+      |tok, pos| self.forward_rows(&mut state, &[tok], pos, rope, true),
+    )
   }
 }
 

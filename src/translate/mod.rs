@@ -1261,37 +1261,149 @@ pub(crate) fn format_riva(
   out
 }
 
+/// Single-lane greedy decode: takes the first generated token `first`, then repeatedly calls
+/// `step(token, pos)` until `is_stop(token)` or `max_new` tokens are collected.
+pub(super) fn greedy(
+  first: u32,
+  prefill: usize,
+  max_new: usize,
+  is_stop: impl Fn(u32) -> bool,
+  mut step: impl FnMut(u32, usize) -> u32,
+) -> Vec<u32> {
+  let mut out = Vec::new();
+  let mut next = first;
+  for step_idx in 0..max_new {
+    if is_stop(next) {
+      break;
+    }
+    out.push(next);
+    if step_idx + 1 == max_new {
+      break;
+    }
+    next = step(next, prefill + step_idx);
+  }
+  out
+}
+
 enum OnGpu {
-  Dense(Box<GpuLm>),
-  Qwen35(Box<qwen35::GpuModel>),
-  Gemma3(Box<gemma3::GpuModel>),
-  Gemma4(Box<gemma4::GpuModel>),
+  Dense {
+    lm: Box<GpuLm>,
+    rope: Vec<f32>,
+    prefix: Mutex<PrefixSlot<GpuBuffers>>,
+  },
+  Qwen35 {
+    lm: Box<qwen35::GpuModel>,
+    rope: Vec<f32>,
+  },
+  Gemma3 {
+    lm: Box<gemma3::GpuModel>,
+    rope: Vec<f32>,
+    prefix: Mutex<PrefixSlot<gemma3::GpuBuffers>>,
+  },
+  Gemma4 {
+    lm: Box<gemma4::GpuModel>,
+    prefix: Mutex<PrefixSlot<()>>,
+  },
 }
 
 enum OnCpu {
-  Dense(CpuLm),
-  Qwen35(qwen35::CpuModel),
-  Gemma3(Box<gemma3::CpuModel>),
+  Dense { lm: CpuLm, rope: Vec<f32>, prefix: Box<Mutex<PrefixSlot<crate::qwen3::cpu::Cache>>> },
+  Qwen35 { lm: qwen35::CpuModel, rope: Vec<f32> },
+  Gemma3 { lm: Box<gemma3::CpuModel>, rope: Vec<f32> },
   Gemma4(gemma4::CpuModel),
 }
 
-/// Prefix KV reuse state, kept behind a mutex so `Translator` stays `Sync`: the buffers and the
-/// cache hold the KV of the last committed prompt, which only one call may use at a time.
-struct PrefixState {
+/// Prefix KV reuse state paired with its own reusable buffer type, kept behind a mutex so
+/// `Translator` stays `Sync` and the session and KV cache are always locked together.
+struct PrefixSlot<B> {
   session: prefix::SessionPrefix,
-  /// The GPU buffers of the last `Dense` run, whose KV cache holds `session`'s prefix.
-  gpu_dense: Option<GpuBuffers>,
-  /// The GPU buffers of the last `Gemma3` run, reused when its rows and columns still fit.
-  gpu_gemma3: Option<gemma3::GpuBuffers>,
-  /// The CPU cache of the last `Dense` run, holding `session`'s prefix.
-  cpu_dense: Option<crate::qwen3::cpu::Cache>,
+  bufs: Option<B>,
+}
+
+impl<B> PrefixSlot<B> {
+  fn new(budget: prefix::KvBudget) -> Self {
+    Self { session: prefix::SessionPrefix::new(budget), bufs: None }
+  }
+}
+
+/// Holds a [`PrefixSlot`] lock for one translation run.
+///
+/// Clears the session on drop unless [`Self::commit`] succeeded with a prefix key, so early
+/// returns, errors, keyless runs, and panics can never leave stale KV validity metadata behind.
+struct PrefixRun<'a, B> {
+  slot: MutexGuard<'a, PrefixSlot<B>>,
+  key: Option<&'a prefix::PrefixKey>,
+  prompt: &'a [u32],
+  committed: bool,
+}
+
+impl<'a, B> PrefixRun<'a, B> {
+  fn begin(
+    slot: &'a Mutex<PrefixSlot<B>>,
+    key: Option<&'a prefix::PrefixKey>,
+    prompt: &'a [u32],
+  ) -> Self {
+    let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    Self { slot: guard, key, prompt, committed: false }
+  }
+
+  /// Maximum reusable prefix length, clamped to exclude the final prompt token whose logits depend
+  /// on its own input token.
+  fn plan(&self, last_slot: usize) -> usize {
+    match self.key {
+      Some(k) => self.slot.session.plan(k, self.prompt).prefill_from.min(last_slot),
+      None => 0,
+    }
+  }
+
+  /// Takes the cached buffer if `fits` accepts it at the planned reuse length, else builds a fresh
+  /// one and resets reuse to `0`. Always rolls the session back to the retained prefix.
+  fn take_or_build(
+    &mut self,
+    last_slot: usize,
+    fits: impl FnOnce(&B, usize) -> bool,
+    build: impl FnOnce() -> B,
+  ) -> (usize, B) {
+    let mut reuse = self.plan(last_slot);
+    let bufs = match self.slot.bufs.take() {
+      Some(b) if fits(&b, reuse) => b,
+      _ => {
+        reuse = 0;
+        build()
+      }
+    };
+    self.slot.session.rollback(reuse);
+    (reuse, bufs)
+  }
+
+  fn rollback(&mut self, reuse: usize) {
+    self.slot.session.rollback(reuse);
+  }
+
+  fn restore(&mut self, bufs: B) {
+    self.slot.bufs = Some(bufs);
+  }
+
+  /// Marks the full prompt prefix valid when this run has a prefix key; keyless runs clear on drop.
+  fn commit(mut self) {
+    if let Some(k) = self.key {
+      self.slot.session.commit(k.clone(), self.prompt);
+      self.committed = true;
+    }
+  }
+}
+
+impl<B> Drop for PrefixRun<'_, B> {
+  fn drop(&mut self) {
+    if !self.committed {
+      self.slot.session.clear();
+    }
+  }
 }
 
 pub(crate) struct Engine {
   geom: ModelGeom,
   family: FamilyTok,
-  rope: Option<Vec<f32>>,
-  prefix: Mutex<PrefixState>,
   backend: DeviceBackend<OnGpu, OnCpu>,
 }
 
@@ -1299,54 +1411,7 @@ impl Engine {
   pub fn load(g: &Gguf, target: Target) -> Result<Self> {
     let cfg = Config::load(g)?;
     let max_ctx = cfg.geom.max_pos.min(MAX_CTX);
-    let rope = match &cfg.family {
-      FamilyConfig::Gemma4(_) => None,
-      _ => Some(rope_table(cfg.geom.rope_theta, cfg.geom.rope_dim, max_ctx)),
-    };
-    let (tok_res, backend) = std::thread::scope(|s| {
-      let tok = s.spawn(|| Tok::load(g, &cfg.family));
-      let backend = DeviceBackend::new(
-        target,
-        |gpu| match &cfg.family {
-          FamilyConfig::Gemma4(mcfg) => {
-            Ok(OnGpu::Gemma4(Box::new(gemma4::GpuModel::load(gpu, g, mcfg.clone())?)))
-          }
-          FamilyConfig::Gemma3(mcfg) => {
-            Ok(OnGpu::Gemma3(Box::new(gemma3::GpuModel::load(gpu, g, mcfg.clone())?)))
-          }
-          FamilyConfig::Qwen35(qcfg) => {
-            Ok(OnGpu::Qwen35(Box::new(qwen35::GpuModel::load(gpu, g, qcfg.clone())?)))
-          }
-          FamilyConfig::Dense(dcfg) => Ok(OnGpu::Dense(Box::new(GpuLm::load_with_head(
-            gpu,
-            g,
-            cfg.geom.lm_config(dcfg),
-            cfg.geom.vocab_size,
-            "token_embd.weight",
-            Some("output.weight"),
-            "output_norm.weight",
-            lm_layer_name,
-          )?))),
-        },
-        || match &cfg.family {
-          FamilyConfig::Gemma4(mcfg) => Ok(OnCpu::Gemma4(gemma4::CpuModel::load(g, mcfg.clone())?)),
-          FamilyConfig::Gemma3(mcfg) => {
-            Ok(OnCpu::Gemma3(Box::new(gemma3::CpuModel::load(g, mcfg.clone())?)))
-          }
-          FamilyConfig::Qwen35(qcfg) => Ok(OnCpu::Qwen35(qwen35::CpuModel::load(g, qcfg.clone())?)),
-          FamilyConfig::Dense(dcfg) => Ok(OnCpu::Dense(CpuLm::load_with(
-            g,
-            cfg.geom.lm_config(dcfg),
-            cfg.geom.vocab_size,
-            "token_embd.weight",
-            "output_norm.weight",
-            lm_layer_name,
-          )?)),
-        },
-      );
-      (tok.join().unwrap(), backend)
-    });
-    let family = tok_res?.into_family(cfg.family)?;
+    let make_rope = || rope_table(cfg.geom.rope_theta, cfg.geom.rope_dim, max_ctx);
     // The KV cache is F16 on both the GPU and the CPU, so `element_bytes` is 2.
     let budget = prefix::KvBudget {
       layers: cfg.geom.layers,
@@ -1355,25 +1420,70 @@ impl Engine {
       head_dim: cfg.geom.head_dim,
       element_bytes: 2,
     };
-    let prefix = Mutex::new(PrefixState {
-      session: prefix::SessionPrefix::new(budget),
-      gpu_dense: None,
-      gpu_gemma3: None,
-      cpu_dense: None,
+    let (tok_res, backend) = std::thread::scope(|s| {
+      let tok = s.spawn(|| Tok::load(g, &cfg.family));
+      let backend = DeviceBackend::new(
+        target,
+        |gpu| match &cfg.family {
+          FamilyConfig::Gemma4(mcfg) => Ok(OnGpu::Gemma4 {
+            lm: Box::new(gemma4::GpuModel::load(gpu, g, mcfg.clone())?),
+            prefix: Mutex::new(PrefixSlot::new(budget)),
+          }),
+          FamilyConfig::Gemma3(mcfg) => Ok(OnGpu::Gemma3 {
+            lm: Box::new(gemma3::GpuModel::load(gpu, g, mcfg.clone())?),
+            rope: make_rope(),
+            prefix: Mutex::new(PrefixSlot::new(budget)),
+          }),
+          FamilyConfig::Qwen35(qcfg) => Ok(OnGpu::Qwen35 {
+            lm: Box::new(qwen35::GpuModel::load(gpu, g, qcfg.clone())?),
+            rope: make_rope(),
+          }),
+          FamilyConfig::Dense(dcfg) => Ok(OnGpu::Dense {
+            lm: Box::new(GpuLm::load_with_head(
+              gpu,
+              g,
+              cfg.geom.lm_config(dcfg),
+              cfg.geom.vocab_size,
+              "token_embd.weight",
+              Some("output.weight"),
+              "output_norm.weight",
+              lm_layer_name,
+            )?),
+            rope: make_rope(),
+            prefix: Mutex::new(PrefixSlot::new(budget)),
+          }),
+        },
+        || match &cfg.family {
+          FamilyConfig::Gemma4(mcfg) => Ok(OnCpu::Gemma4(gemma4::CpuModel::load(g, mcfg.clone())?)),
+          FamilyConfig::Gemma3(mcfg) => Ok(OnCpu::Gemma3 {
+            lm: Box::new(gemma3::CpuModel::load(g, mcfg.clone())?),
+            rope: make_rope(),
+          }),
+          FamilyConfig::Qwen35(qcfg) => {
+            Ok(OnCpu::Qwen35 { lm: qwen35::CpuModel::load(g, qcfg.clone())?, rope: make_rope() })
+          }
+          FamilyConfig::Dense(dcfg) => Ok(OnCpu::Dense {
+            lm: CpuLm::load_with(
+              g,
+              cfg.geom.lm_config(dcfg),
+              cfg.geom.vocab_size,
+              "token_embd.weight",
+              "output_norm.weight",
+              lm_layer_name,
+            )?,
+            rope: make_rope(),
+            prefix: Box::new(Mutex::new(PrefixSlot::new(budget))),
+          }),
+        },
+      );
+      (tok.join().unwrap(), backend)
     });
-    Ok(Self { geom: cfg.geom, family, rope, prefix, backend: backend? })
-  }
-
-  fn rope(&self) -> &[f32] {
-    self.rope.as_deref().expect("non-Gemma4 model initialized with rope table")
+    let family = tok_res?.into_family(cfg.family)?;
+    Ok(Self { geom: cfg.geom, family, backend: backend? })
   }
 
   pub fn device(&self) -> &Device {
     self.backend.device()
-  }
-
-  fn prefix_state(&self) -> MutexGuard<'_, PrefixState> {
-    self.prefix.lock().unwrap_or_else(|e| e.into_inner())
   }
 
   /// The identity of the KV prefix a translation may share with the previous one. An empty
@@ -1456,15 +1566,6 @@ impl Engine {
       bail!("translation prompt ({} tokens) exceeds context limit ({cols})", ids.len());
     }
     let limit = max_new.min(cols - ids.len());
-    // `Qwen35` mixes Gated DeltaNet recurrence into its state: its cache is not an append-only
-    // KV prefix, so it always runs from token 0. Dense supports prefix reuse on both GPU and CPU;
-    // Gemma 3 and Gemma 4 support it on GPU.
-    let key = if prefix_reuse_supported(matches!(self.backend, DeviceBackend::Gpu(_)), &self.family)
-    {
-      key
-    } else {
-      None
-    };
     let out_ids = match &self.backend {
       DeviceBackend::Gpu(g) => self.run_gpu(&g.0, &g.1, &ids, limit, key)?,
       DeviceBackend::Cpu(on) => self.run_cpu(on, &ids, limit, key),
@@ -1516,34 +1617,28 @@ impl Engine {
     }
     if let DeviceBackend::Gpu(g) = &self.backend {
       match &g.1 {
-        OnGpu::Qwen35(lm) => {
+        OnGpu::Qwen35 { lm, rope } => {
           let cols = self.geom.max_pos.min(MAX_CTX);
           let items = self.encode_batch_prompts(prompts, cols)?;
           // `generate_batch_stream` schedules longest-first itself and returns caller order.
           let refs: Vec<&[u32]> = items.iter().map(|(ids, _)| ids.as_slice()).collect();
           let caps: Vec<usize> =
             items.iter().map(|(ids, cap)| (*cap).min(cols.saturating_sub(ids.len() + 1))).collect();
-          let outs = lm.generate_batch_stream(
-            &g.0,
-            &refs,
-            &caps,
-            32,
-            |id| self.family.is_stop(id),
-            self.rope(),
-          )?;
+          let outs =
+            lm.generate_batch_stream(&g.0, &refs, &caps, 32, |id| self.family.is_stop(id), rope)?;
           return Ok(self.decode_all(&outs));
         }
-        OnGpu::Dense(lm) => {
+        OnGpu::Dense { lm, rope, .. } => {
           // The batched step handles a model with or without learned Q/K head norms (the kernel
           // skips them and rotates interleaved pairs); the Q8_0 KV pack needs hd %32 == 0.
           if prompts.len() >= 2
             && self.geom.head_dim.is_multiple_of(32)
             && self.geom.head_dim <= 128
           {
-            return self.translate_dense_batched(&g.0, lm, prompts);
+            return self.translate_dense_batched(&g.0, lm, rope, prompts);
           }
         }
-        OnGpu::Gemma3(lm) => {
+        OnGpu::Gemma3 { lm, rope, .. } => {
           let cols = self.geom.max_pos.min(MAX_CTX);
           let items = self.encode_batch_prompts(prompts, cols)?;
           let refs: Vec<&[u32]> = items.iter().map(|(ids, _)| ids.as_slice()).collect();
@@ -1555,11 +1650,11 @@ impl Engine {
             &caps,
             lanes,
             |id| self.family.is_stop(id),
-            self.rope(),
+            rope,
           )?;
           return Ok(self.decode_all(&outs));
         }
-        OnGpu::Gemma4(lm) => {
+        OnGpu::Gemma4 { lm, .. } => {
           let cols = self.geom.max_pos.min(MAX_CTX);
           let items = self.encode_batch_prompts(prompts, cols)?;
           let lanes = dense_batch_lanes(&self.geom, items.len());
@@ -1578,6 +1673,7 @@ impl Engine {
     &self,
     gpu: &Gpu,
     lm: &GpuLm,
+    rope: &[f32],
     prompts: &[(&FormattedPrompt, usize)],
   ) -> Result<Vec<String>> {
     let cols = self.geom.max_pos.min(MAX_CTX);
@@ -1590,7 +1686,7 @@ impl Engine {
       .max()
       .unwrap_or(1);
     let buf_cols = max_need.min(cols);
-    let bufs = lm.batch_buffers_q8(gpu, max_prompt_all, buf_cols, lanes, self.rope());
+    let bufs = lm.batch_buffers_q8(gpu, max_prompt_all, buf_cols, lanes, rope);
     let vocab = self.geom.vocab_size;
 
     let mut state = DenseBatchLoop {
@@ -1631,57 +1727,39 @@ impl Engine {
   ) -> Vec<u32> {
     match on {
       // Gated DeltaNet keeps recurrent state, not an append-only KV cache: no prefix reuse.
-      OnCpu::Qwen35(lm) => lm.generate(prompt, max_new, self.rope()),
-      OnCpu::Gemma3(lm) => lm.generate(prompt, max_new, self.rope()),
+      OnCpu::Qwen35 { lm, rope } => lm.generate(prompt, max_new, rope),
+      OnCpu::Gemma3 { lm, rope } => lm.generate(prompt, max_new, rope),
       OnCpu::Gemma4(lm) => lm.generate(prompt, max_new),
-      OnCpu::Dense(lm) => {
+      OnCpu::Dense { lm, rope, prefix } => {
         let prefill = prompt.len();
         let last_slot = prefill - 1;
         // Without a key the run is independent: leave the session's cache untouched.
-        let mut state = key.map(|_| self.prefix_state());
-        let plan = match (state.as_ref(), key) {
-          (Some(s), Some(k)) => s.session.plan(k, prompt),
-          _ => prefix::PrefixReusePlan::default(),
-        };
-        // The final position is always computed fresh, since its logits depend on its token.
-        let mut reuse = plan.prefill_from.min(last_slot);
+        let mut run = key.map(|k| PrefixRun::begin(prefix, Some(k), prompt));
         // `Cache::ensure` grows it, so only the reused positions must already be stored.
-        let cached = state.as_mut().and_then(|s| s.cpu_dense.take());
-        let mut cache = match cached {
-          Some(c) if reuse == 0 || c.cols() >= reuse => c,
-          _ => {
-            reuse = 0;
-            lm.cache(prefill + max_new)
-          }
+        let (reuse, mut cache) = match run.as_mut() {
+          Some(r) => r.take_or_build(
+            last_slot,
+            |c, reuse| reuse == 0 || c.cols() >= reuse,
+            || lm.cache(prefill + max_new),
+          ),
+          None => (0, lm.cache(prefill + max_new)),
         };
-        if let Some(s) = state.as_mut() {
-          // Only the exact common prefix stays valid: the suffix is rewritten now, and a cache
-          // that could not be reused leaves nothing behind.
-          s.session.rollback(reuse);
-        }
         let mut scratch = lm.scratch();
-        let mut out = Vec::new();
         if prefill - 1 > reuse {
           let x = lm.embed(&prompt[reuse..last_slot]);
-          lm.rows(&mut cache, x, reuse, self.rope(), false);
+          lm.rows(&mut cache, x, reuse, rope, false);
         }
-        let mut next =
-          lm.step_argmax(&mut cache, &mut scratch, prompt[last_slot], last_slot, self.rope());
-        for step in 0..max_new {
-          if self.family.is_stop(next) {
-            break;
-          }
-          out.push(next);
-          if step + 1 == max_new {
-            break;
-          }
-          next = lm.step_argmax(&mut cache, &mut scratch, next, prefill + step, self.rope());
-        }
-        if let Some(s) = state.as_mut() {
-          if let Some(k) = key {
-            s.session.commit(k.clone(), prompt);
-          }
-          s.cpu_dense = Some(cache);
+        let first = lm.step_argmax(&mut cache, &mut scratch, prompt[last_slot], last_slot, rope);
+        let out = greedy(
+          first,
+          prefill,
+          max_new,
+          |id| self.family.is_stop(id),
+          |tok, pos| lm.step_argmax(&mut cache, &mut scratch, tok, pos, rope),
+        );
+        if let Some(mut r) = run {
+          r.restore(cache);
+          r.commit();
         }
         out
       }
@@ -1783,32 +1861,21 @@ impl Engine {
     };
 
     match on {
-      OnGpu::Dense(lm) => {
+      OnGpu::Dense { lm, rope, prefix } => {
         // Without a key the run is independent: leave the session's buffers untouched.
-        let mut state = key.map(|_| self.prefix_state());
-        let plan = match (state.as_ref(), key) {
-          (Some(s), Some(k)) => s.session.plan(k, prompt),
-          _ => prefix::PrefixReusePlan::default(),
-        };
-        // The final position is always computed fresh, since its logits depend on its token.
-        let mut reuse = plan.prefill_from.min(last_slot);
+        let mut run = key.map(|k| PrefixRun::begin(prefix, Some(k), prompt));
         // `Buffers` are reusable only while they still cover this call: `x`, `y`, `qkv`, ... are
         // sized from the `rows` given at creation and the KV cache from `cols`, so reusing a
         // smaller one would write out of bounds. Dropping it also drops its KV, so no prefix is
         // reused then: the run starts at token 0.
-        let cached = state.as_mut().and_then(|s| s.gpu_dense.take());
-        let bufs: GpuBuffers = match cached {
-          Some(b) if b.rows >= (last_slot - reuse).max(1) && b.cols >= prefill + limit => b,
-          _ => {
-            reuse = 0;
-            lm.buffers(gpu, prefill.max(1), cols, self.rope())
-          }
+        let (reuse, bufs): (usize, GpuBuffers) = match run.as_mut() {
+          Some(r) => r.take_or_build(
+            last_slot,
+            |b, reuse| b.rows >= (last_slot - reuse).max(1) && b.cols >= prefill + limit,
+            || lm.buffers(gpu, prefill.max(1), cols, rope),
+          ),
+          None => (0, lm.buffers(gpu, prefill.max(1), cols, rope)),
         };
-        if let Some(s) = state.as_mut() {
-          // Only the exact common prefix stays valid: the suffix is rewritten now, and a buffer
-          // set that could not be reused leaves nothing behind.
-          s.session.rollback(reuse);
-        }
         let prefill_rows = last_slot - reuse;
         let out = decode(
           &|pass| {
@@ -1821,24 +1888,17 @@ impl Engine {
             lm.record_step(pass, &bufs, (&id_buf, slot), slot);
             pass.argmax(&bufs.logits, (&id_buf, slot + 1), vocab);
           },
-        );
-        if let Some(s) = state.as_mut() {
-          match &out {
-            Ok(_) => {
-              if let Some(k) = key {
-                s.session.commit(k.clone(), prompt);
-              }
-              // A failed run may leave partial rows in the cache, so keep it only on success.
-              s.gpu_dense = Some(bufs);
-            }
-            Err(_) => s.session.clear(),
-          }
+        )?;
+        if let Some(mut r) = run {
+          // A failed run may leave partial rows in the cache, so keep it only on success.
+          r.restore(bufs);
+          r.commit();
         }
-        out
+        Ok(out)
       }
       // Gated DeltaNet keeps recurrent state, not an append-only KV cache: no prefix reuse.
-      OnGpu::Qwen35(lm) => {
-        let bufs = lm.buffers(gpu, prefill.max(1), cols, self.rope());
+      OnGpu::Qwen35 { lm, rope } => {
+        let bufs = lm.buffers(gpu, prefill.max(1), cols, rope);
         decode(
           &|pass| {
             lm.record_embed(pass, &bufs, (&id_buf, 0), last_slot, 0);
@@ -1852,23 +1912,14 @@ impl Engine {
       }
       // Sliding-window KV is an append-only cache: older rows stay valid while attention masks
       // each layer's window, so exact common-prefix reuse works the same as `OnGpu::Dense`. Always
-      // lock `prefix_state()` so keyless calls keep reusing buffers and clear stale prefix state.
-      OnGpu::Gemma3(lm) => {
-        let mut state = self.prefix_state();
-        let plan = match key {
-          Some(k) => state.session.plan(k, prompt),
-          None => prefix::PrefixReusePlan::default(),
-        };
-        let mut reuse = plan.prefill_from.min(last_slot);
-        let cached = state.gpu_gemma3.take();
-        let bufs = match cached {
-          Some(b) if b.rows >= (last_slot - reuse).max(1) && b.cols >= prefill + limit => b,
-          _ => {
-            reuse = 0;
-            lm.buffers(gpu, prefill.max(1), cols, self.rope())
-          }
-        };
-        state.session.rollback(reuse);
+      // lock `prefix` so keyless calls keep reusing buffers and clear stale prefix state.
+      OnGpu::Gemma3 { lm, rope, prefix } => {
+        let mut run = PrefixRun::begin(prefix, key, prompt);
+        let (reuse, bufs) = run.take_or_build(
+          last_slot,
+          |b, reuse| b.rows >= (last_slot - reuse).max(1) && b.cols >= prefill + limit,
+          || lm.buffers(gpu, prefill.max(1), cols, rope),
+        );
         let prefill_rows = last_slot - reuse;
         let out = decode(
           &|pass| {
@@ -1882,61 +1933,49 @@ impl Engine {
             pass.argmax(&bufs.logits, (&id_buf, slot + 1), vocab);
           },
         );
-        match (&out, key) {
-          (Ok(_), Some(k)) => state.session.commit(k.clone(), prompt),
-          _ => state.session.clear(),
-        }
-        // A failed run may leave partial rows in the cache, but `clear()` prevents reading them:
+        // A failed run may leave partial rows in the cache, but dropping `run` clears the session:
         // keep the buffers either way.
-        state.gpu_gemma3 = Some(bufs);
-        out
+        run.restore(bufs);
+        let out = out?;
+        run.commit();
+        Ok(out)
       }
-      // Sliding-window KV is append-only; lock `prefix_state()` before `lm.cache` so even a
-      // direction-less call clears stale session bookkeeping when it overwrites the shared cache.
-      OnGpu::Gemma4(lm) => {
-        let mut state = self.prefix_state();
-        let plan = match key {
-          Some(k) => state.session.plan(k, prompt),
-          None => prefix::PrefixReusePlan::default(),
-        };
-        let requested_reuse = plan.prefill_from.min(last_slot);
+      // Sliding-window KV is append-only; lock `prefix` before `lm.cache` so even a direction-less
+      // call clears stale session bookkeeping when it overwrites the shared cache.
+      OnGpu::Gemma4 { lm, prefix } => {
+        let mut run = PrefixRun::begin(prefix, key, prompt);
+        let requested_reuse = run.plan(last_slot);
         let (mut guard, reused) =
           lm.cache_reused(gpu, (last_slot - requested_reuse).max(1), prefill.max(1), cols);
         let reuse = if reused { requested_reuse } else { 0 };
-        state.session.rollback(reuse);
+        run.rollback(reuse);
         let gemma4::GpuCache { buffers, pre_groups, step_groups, ple } = guard.as_mut().unwrap();
         let bufs: &gemma4::GpuBuffers = buffers;
-        let run = (|| -> Result<Vec<u32>> {
-          let mut tokens = Vec::with_capacity(limit);
-          let prefill_rows = last_slot - reuse;
-          if prefill_rows > 0 {
-            lm.fill_ple_tok(gpu, bufs, &prompt[reuse..last_slot], ple);
-            let _ = gpu.run(pre_groups, &id_buf, &read_buf, 1, |pass| {
-              lm.record_rows(pass, bufs, (&id_buf, reuse), prefill_rows, reuse);
-            })?;
-          }
-          let mut cur = prompt[last_slot];
-          for i in 0..limit {
-            let slot = last_slot + i;
-            lm.fill_ple_tok(gpu, bufs, &[cur], ple);
-            let got = gpu.run(step_groups, &id_buf, &read_buf, slot + 2, |pass| {
-              lm.record_step(pass, bufs, (&id_buf, slot), slot);
-              pass.argmax(&bufs.logits, (&id_buf, slot + 1), vocab);
-            })?;
-            let next = got[slot + 1].to_bits();
-            if self.family.is_stop(next) {
-              break;
-            }
-            tokens.push(next);
-            cur = next;
-          }
-          Ok(tokens)
-        })();
-        match (&run, key) {
-          (Ok(_), Some(k)) => state.session.commit(k.clone(), prompt),
-          _ => state.session.clear(),
+        let mut tokens = Vec::with_capacity(limit);
+        let prefill_rows = last_slot - reuse;
+        if prefill_rows > 0 {
+          lm.fill_ple_tok(gpu, bufs, &prompt[reuse..last_slot], ple);
+          let _ = gpu.run(pre_groups, &id_buf, &read_buf, 1, |pass| {
+            lm.record_rows(pass, bufs, (&id_buf, reuse), prefill_rows, reuse);
+          })?;
         }
-        run
+        let mut cur = prompt[last_slot];
+        for i in 0..limit {
+          let slot = last_slot + i;
+          lm.fill_ple_tok(gpu, bufs, &[cur], ple);
+          let got = gpu.run(step_groups, &id_buf, &read_buf, slot + 2, |pass| {
+            lm.record_step(pass, bufs, (&id_buf, slot), slot);
+            pass.argmax(&bufs.logits, (&id_buf, slot + 1), vocab);
+          })?;
+          let next = got[slot + 1].to_bits();
+          if self.family.is_stop(next) {
+            break;
+          }
+          tokens.push(next);
+          cur = next;
+        }
+        run.commit();
+        Ok(tokens)
       }
     }
   }
@@ -2197,13 +2236,6 @@ thread_local! {
   };
 }
 
-fn prefix_reuse_supported(is_gpu: bool, family: &FamilyTok) -> bool {
-  matches!(
-    (is_gpu, family),
-    (_, FamilyTok::Dense(..)) | (true, FamilyTok::Gemma3(..) | FamilyTok::Gemma4(..))
-  )
-}
-
 fn client_scope() -> String {
   // During thread teardown the scope is already gone; an empty scope disables reuse, never
   // panics.
@@ -2244,5 +2276,129 @@ mod client_scope_tests {
     assert!(!here.is_empty());
     let other = std::thread::spawn(client_scope).join().unwrap();
     assert_ne!(here, other);
+  }
+}
+
+#[cfg(test)]
+mod refactor_invariant_tests {
+  use std::sync::Mutex;
+
+  use super::{PrefixRun, PrefixSlot, greedy, prefix};
+
+  fn test_key() -> prefix::PrefixKey {
+    prefix::PrefixKey {
+      model_id: "m".into(),
+      adapter_digest: None,
+      template_id: "t".into(),
+      source_lang: Some("en".into()),
+      target_lang: "de".into(),
+      backend: "Cpu".into(),
+      precision: "f16".into(),
+      client_scope: "scope-1".into(),
+    }
+  }
+
+  fn test_budget() -> prefix::KvBudget {
+    prefix::KvBudget { layers: 1, max_tokens: 16, kv_heads: 1, head_dim: 4, element_bytes: 2 }
+  }
+
+  #[test]
+  fn prefix_run_commits_and_reuses_then_clears_on_drop_and_unwind() {
+    let slot = Mutex::new(PrefixSlot::<usize>::new(test_budget()));
+    let key = test_key();
+
+    // First run builds buffers and commits the prompt.
+    let mut r = PrefixRun::begin(&slot, Some(&key), &[1, 2, 3, 4]);
+    let (reuse, buf) = r.take_or_build(3, |&cap, _| cap >= 4, || 8);
+    assert_eq!((reuse, buf), (0, 8));
+    r.restore(buf);
+    r.commit();
+
+    // Second run with fitting buffer reuses the common prefix excluding the final token.
+    let mut r = PrefixRun::begin(&slot, Some(&key), &[1, 2, 3, 4, 5]);
+    let (reuse, buf) = r.take_or_build(4, |&cap, _| cap >= 5, || 16);
+    assert_eq!((reuse, buf), (4, 8));
+    // Early drop without commit clears the session so stale KV is never reused.
+    drop(r);
+    assert_eq!(slot.lock().unwrap().session.plan(&key, &[1, 2, 3, 4, 5]).prefill_from, 0);
+    assert_eq!(slot.lock().unwrap().bufs, None);
+
+    // Re-seed, then confirm a smaller cached buffer forces rebuild with reuse = 0.
+    let mut r = PrefixRun::begin(&slot, Some(&key), &[10, 20, 30]);
+    let (_, buf) = r.take_or_build(2, |_, _| false, || 4);
+    r.restore(buf);
+    r.commit();
+
+    let mut r = PrefixRun::begin(&slot, Some(&key), &[10, 20, 30, 40]);
+    let (reuse, buf) = r.take_or_build(3, |&cap, _| cap >= 10, || 12);
+    assert_eq!((reuse, buf), (0, 12));
+    r.restore(buf);
+    r.commit();
+
+    // Panic while holding the guard still clears the session on unwind.
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+      let mut r = PrefixRun::begin(&slot, Some(&key), &[10, 20, 99, 100]);
+      let (reuse, _) = r.take_or_build(3, |&cap, _| cap >= 4, || 12);
+      assert_eq!(reuse, 2);
+      panic!("simulated failure");
+    }));
+    assert!(panicked.is_err());
+    let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    assert_eq!(guard.session.plan(&key, &[10, 20, 30, 40]).prefill_from, 0);
+    drop(guard);
+
+    // Keyless commit clears instead of preserving an older session.
+    let mut r = PrefixRun::begin(&slot, Some(&key), &[7, 8, 9]);
+    let (_, buf) = r.take_or_build(2, |_, _| false, || 8);
+    r.restore(buf);
+    r.commit();
+
+    let mut r = PrefixRun::begin(&slot, None, &[1, 2]);
+    let (reuse, buf) = r.take_or_build(1, |&cap, _| cap >= 2, || 8);
+    assert_eq!((reuse, buf), (0, 8));
+    r.restore(buf);
+    r.commit();
+    let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    assert_eq!(guard.session.plan(&key, &[7, 8, 9]).prefill_from, 0);
+    assert_eq!(guard.bufs, Some(8));
+  }
+
+  #[test]
+  fn greedy_stops_on_eos_and_respects_budget_without_extra_step() {
+    let mut calls = Vec::new();
+    let out = greedy(
+      10,
+      5,
+      4,
+      |id| id == 99,
+      |tok, pos| {
+        calls.push((tok, pos));
+        match tok {
+          10 => 11,
+          11 => 99,
+          _ => 12,
+        }
+      },
+    );
+    assert_eq!(out, vec![10, 11]);
+    assert_eq!(calls, vec![(10, 5), (11, 6)]);
+
+    let mut calls = Vec::new();
+    let capped = greedy(
+      1,
+      3,
+      2,
+      |id| id == 99,
+      |tok, pos| {
+        calls.push((tok, pos));
+        tok + 1
+      },
+    );
+    assert_eq!(capped, vec![1, 2]);
+    // After accepting the final token allowed by max_new, `step` is not called again.
+    assert_eq!(calls, vec![(1, 3)]);
+
+    assert!(greedy(1, 3, 0, |_| false, |_, _| panic!("must not step")).is_empty());
+    assert!(greedy(99, 3, 4, |id| id == 99, |_, _| panic!("must not step")).is_empty());
   }
 }
