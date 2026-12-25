@@ -350,6 +350,8 @@ pub use error::{Error, Result};
 #[doc(hidden)]
 pub use gguf::{ModelHeader, model_header};
 pub use gpu::{Api, Device, DeviceKind, Kernels};
+#[doc(hidden)]
+pub use redimnet::SpanReservoir;
 pub use redimnet::{SpeakerEmbedder, SpeakerMember, SpeakerProfile};
 pub use speakers::{AcousticEvent, Turn, Utterance};
 pub use split::split;
@@ -706,6 +708,34 @@ impl Stream {
   /// The samples pushed so far, cut or not.
   pub fn total_samples(&self) -> usize {
     self.total
+  }
+
+  /// Like [`Self::finish`], also returning any captured [`SpanReservoir`] from streaming MOSS.
+  /// Not part of wavo's public API.
+  #[doc(hidden)]
+  pub fn _finish_with_reservoir(
+    self,
+    model: &Model,
+  ) -> Result<(Transcript, Vec<usize>, Option<SpanReservoir>)> {
+    match (self.inner, &model.family) {
+      (StreamInner::Moss(s), Family::Moss(m)) => s.finish_with_reservoir(m),
+      (StreamInner::Moss(_), _) => {
+        Err(Error::Model("stream used with a different model family".into()))
+      }
+      (StreamInner::Pieces(p), _) => {
+        let (t, starts) = p.finish(model)?;
+        Ok((t, starts, None))
+      }
+      (StreamInner::Buffered { options, pcm }, _) => {
+        let (mut starts, mut tokens) = (Vec::new(), 0);
+        let transcript = model.transcribe_long(&pcm, &options, |piece| {
+          starts.push(tokens);
+          tokens += piece.transcript.tokens.len();
+          ControlFlow::Continue(())
+        })?;
+        Ok((transcript, starts, None))
+      }
+    }
   }
 
   /// Transcribes what is left and returns the transcript with the first token index of each
@@ -1317,6 +1347,14 @@ impl Model {
   /// pushed, without keeping the whole audio. Not part of wavo's public API.
   #[doc(hidden)]
   pub fn _stream(&self, options: &Options) -> Result<Stream> {
+    self._stream_with_reservoir(options, false)
+  }
+
+  /// Like [`Self::_stream`], enabling bounded per-speaker clean-span capture on MOSS so callers
+  /// can run speaker clustering and voice profiles after streaming without buffering full PCM.
+  /// Not part of wavo's public API.
+  #[doc(hidden)]
+  pub fn _stream_with_reservoir(&self, options: &Options, capture_spans: bool) -> Result<Stream> {
     if options.vad.is_some() {
       let inner = StreamInner::Buffered { options: options.clone(), pcm: Vec::new() };
       return Ok(Stream { inner, total: 0 });
@@ -1334,7 +1372,8 @@ impl Model {
         None => None,
       };
       let auto = options.window_ms.is_none() && m.gpu_batched();
-      let s = moss::long::Stream::new(m, window, lang, &options.hotwords, auto);
+      let s =
+        moss::long::Stream::with_reservoir(m, window, lang, &options.hotwords, auto, capture_spans);
       return Ok(Stream { inner: StreamInner::Moss(s), total: 0 });
     }
 
