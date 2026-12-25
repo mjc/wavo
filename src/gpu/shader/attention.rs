@@ -5,8 +5,8 @@ use super::emit::{
   PV_OUT_STRUCT, ReduceOp, STORE_FP, emit_attn_params, emit_ops_params, emit_pv_acc, emit_reduce,
 };
 use super::{
-  ACTIVATIONS, FLASH_SG_TILE, HALF, HALF_PACK4, LANE_REDUCE8, OPS_NORM_CONV, ROPE, Reduction,
-  assemble,
+  ACTIVATIONS, ARGMAX, FLASH_SG_TILE, HALF, HALF_PACK4, LANE_REDUCE8, OPS_NORM_CONV, ROPE,
+  Reduction, assemble,
 };
 
 const ATTENTION_BODY: &str = include_str!("../attention.wgsl");
@@ -106,9 +106,9 @@ pub(in crate::gpu) fn spatial_source() -> String {
 
 pub(in crate::gpu) fn ops_source(reduction: Reduction) -> String {
   let r256 = emit_reduce("reduce", 256, "red", ReduceOp::Dynamic, reduction);
-  assemble(&[], &[emit_ops_params(true), OPS_NORM_CONV, OPS_BODY, ACTIVATIONS, ROPE, &r256])
+  assemble(&[], &[emit_ops_params(true), OPS_NORM_CONV, OPS_BODY, ACTIVATIONS, ARGMAX, ROPE, &r256])
 }
 
 pub(in crate::gpu) fn ops_fast_source() -> String {
-  assemble(&[], &[emit_ops_params(false), OPS_NORM_CONV, OPS_FAST_BODY, ACTIVATIONS])
+  assemble(&[], &[emit_ops_params(false), OPS_NORM_CONV, OPS_FAST_BODY, ACTIVATIONS, ROPE])
 }

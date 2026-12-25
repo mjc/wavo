@@ -194,10 +194,7 @@ fn flash_causal(
     let mask_b = (keys <= vec4(qb_pos)) & (keys < vec4(max_key));
     let x0 = select(vec4(-3.0e38), s0 * ls, mask_a);
     let x1 = select(vec4(-3.0e38), s1 * ls, mask_b);
-    let row_max = vec2(
-      max(max(x0.x, x0.y), max(x0.z, x0.w)),
-      max(max(x1.x, x1.y), max(x1.z, x1.w)),
-    );
+    let row_max = vec2(vec4_max(x0), vec4_max(x1));
     let top = max(m, max_lanes(row_max));
     let alpha = select(vec2(1.0), exp2(m - top), top > m);
     m = top;

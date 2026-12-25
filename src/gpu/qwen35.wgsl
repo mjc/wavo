@@ -141,6 +141,70 @@ fn gdn_prep(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
 @group(0) @binding(2) var<storage, read_write> gr_state: array<f32>;
 @group(0) @binding(3) var<storage, read_write> gr_out: array<f32>;
 
+fn gdn_step_128(
+  m_in: vec4<f32>,
+  q_base: u32,
+  k_base: u32,
+  v_val: f32,
+  dec: f32,
+  beta: f32,
+  out_idx: u32,
+  scale: f32,
+  lid: u32,
+) -> vec4<f32> {
+  var m = m_in * dec;
+  let k0 = gr_qkv[k_base + lid];
+  let k1 = gr_qkv[k_base + lid + 32u];
+  let k2 = gr_qkv[k_base + lid + 64u];
+  let k3 = gr_qkv[k_base + lid + 96u];
+  let pred = group_sum(m.x * k0 + m.y * k1 + m.z * k2 + m.w * k3, lid);
+  let delta = (v_val - pred) * beta;
+  m += vec4(k0, k1, k2, k3) * delta;
+  let q0 = gr_qkv[q_base + lid];
+  let q1 = gr_qkv[q_base + lid + 32u];
+  let q2 = gr_qkv[q_base + lid + 64u];
+  let q3 = gr_qkv[q_base + lid + 96u];
+  let out_val = group_sum(m.x * q0 + m.y * q1 + m.z * q2 + m.w * q3, lid) * scale;
+  if (lid == 0u) {
+    gr_out[out_idx] = out_val;
+  }
+  return m;
+}
+
+fn gdn_step_generic(
+  state_base: u32,
+  q_base: u32,
+  k_base: u32,
+  v_val: f32,
+  hd: u32,
+  dec: f32,
+  beta: f32,
+  out_idx: u32,
+  scale: f32,
+  zero_prev: bool,
+  lid: u32,
+) {
+  var pred_part = 0.0;
+  for (var i = lid; i < hd; i += 32u) {
+    let prev = select(gr_state[state_base + i], 0.0, zero_prev);
+    let mv = prev * dec;
+    gr_state[state_base + i] = mv;
+    pred_part += mv * gr_qkv[k_base + i];
+  }
+  let pred = group_sum(pred_part, lid);
+  let delta = (v_val - pred) * beta;
+  var out_part = 0.0;
+  for (var i = lid; i < hd; i += 32u) {
+    let mv = gr_state[state_base + i] + delta * gr_qkv[k_base + i];
+    gr_state[state_base + i] = mv;
+    out_part += mv * gr_qkv[q_base + i];
+  }
+  let out_val = group_sum(out_part, lid) * scale;
+  if (lid == 0u) {
+    gr_out[out_idx] = out_val;
+  }
+}
+
 @compute @workgroup_size(32)
 fn gdn_recur(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
   let rows = p.a & 0x7fffffffu;
@@ -161,75 +225,52 @@ fn gdn_recur(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_ind
   let state_base = ((lane * num_v_heads + hv) * hd + j) * hd;
 
   if (hd == 128u) {
-    var m0 = select(gr_state[state_base + lid], 0.0, reset);
-    var m1 = select(gr_state[state_base + lid + 32u], 0.0, reset);
-    var m2 = select(gr_state[state_base + lid + 64u], 0.0, reset);
-    var m3 = select(gr_state[state_base + lid + 96u], 0.0, reset);
+    var m = vec4(
+      select(gr_state[state_base + lid], 0.0, reset),
+      select(gr_state[state_base + lid + 32u], 0.0, reset),
+      select(gr_state[state_base + lid + 64u], 0.0, reset),
+      select(gr_state[state_base + lid + 96u], 0.0, reset),
+    );
     for (var ri = 0u; ri < rows; ri++) {
       let r = start_row + ri;
       let row_qkv = r * conv_dim;
-      let q_base = row_qkv + hk * 128u;
-      let k_base = row_qkv + key_dim + hk * 128u;
-      let v_val = gr_qkv[row_qkv + 2u * key_dim + hv * 128u + j];
-      let dec = exp(gr_ba[r * ba_stride + ba_off + hv]);
-      let beta = gr_ba[r * ba_stride + ba_off + num_v_heads + hv];
-      m0 *= dec;
-      m1 *= dec;
-      m2 *= dec;
-      m3 *= dec;
-      let k0 = gr_qkv[k_base + lid];
-      let k1 = gr_qkv[k_base + lid + 32u];
-      let k2 = gr_qkv[k_base + lid + 64u];
-      let k3 = gr_qkv[k_base + lid + 96u];
-      let pred = group_sum(m0 * k0 + m1 * k1 + m2 * k2 + m3 * k3, lid);
-      let delta = (v_val - pred) * beta;
-      m0 += delta * k0;
-      m1 += delta * k1;
-      m2 += delta * k2;
-      m3 += delta * k3;
-      let q0 = gr_qkv[q_base + lid];
-      let q1 = gr_qkv[q_base + lid + 32u];
-      let q2 = gr_qkv[q_base + lid + 64u];
-      let q3 = gr_qkv[q_base + lid + 96u];
-      let out_val = group_sum(m0 * q0 + m1 * q1 + m2 * q2 + m3 * q3, lid) * scale;
-      if (lid == 0u) {
-        gr_out[(r * num_v_heads + hv) * 128u + j] = out_val;
-      }
+      let ba_row = r * ba_stride + ba_off;
+      m = gdn_step_128(
+        m,
+        row_qkv + hk * 128u,
+        row_qkv + key_dim + hk * 128u,
+        gr_qkv[row_qkv + 2u * key_dim + hv * 128u + j],
+        exp(gr_ba[ba_row + hv]),
+        gr_ba[ba_row + num_v_heads + hv],
+        (r * num_v_heads + hv) * 128u + j,
+        scale,
+        lid,
+      );
     }
-    gr_state[state_base + lid] = m0;
-    gr_state[state_base + lid + 32u] = m1;
-    gr_state[state_base + lid + 64u] = m2;
-    gr_state[state_base + lid + 96u] = m3;
+    gr_state[state_base + lid] = m.x;
+    gr_state[state_base + lid + 32u] = m.y;
+    gr_state[state_base + lid + 64u] = m.z;
+    gr_state[state_base + lid + 96u] = m.w;
     return;
   }
 
   for (var ri = 0u; ri < rows; ri++) {
     let r = start_row + ri;
     let row_qkv = r * conv_dim;
-    let q_base = row_qkv + hk * hd;
-    let k_base = row_qkv + key_dim + hk * hd;
-    let v_val = gr_qkv[row_qkv + 2u * key_dim + hv * hd + j];
-    let dec = exp(gr_ba[r * ba_stride + ba_off + hv]);
-    let beta = gr_ba[r * ba_stride + ba_off + num_v_heads + hv];
-    var pred_part = 0.0;
-    for (var i = lid; i < hd; i += 32u) {
-      let prev = select(gr_state[state_base + i], 0.0, reset && ri == 0u);
-      let mv = prev * dec;
-      gr_state[state_base + i] = mv;
-      pred_part += mv * gr_qkv[k_base + i];
-    }
-    let pred = group_sum(pred_part, lid);
-    let delta = (v_val - pred) * beta;
-    var out_part = 0.0;
-    for (var i = lid; i < hd; i += 32u) {
-      let mv = gr_state[state_base + i] + delta * gr_qkv[k_base + i];
-      gr_state[state_base + i] = mv;
-      out_part += mv * gr_qkv[q_base + i];
-    }
-    let out_val = group_sum(out_part, lid) * scale;
-    if (lid == 0u) {
-      gr_out[(r * num_v_heads + hv) * hd + j] = out_val;
-    }
+    let ba_row = r * ba_stride + ba_off;
+    gdn_step_generic(
+      state_base,
+      row_qkv + hk * hd,
+      row_qkv + key_dim + hk * hd,
+      gr_qkv[row_qkv + 2u * key_dim + hv * hd + j],
+      hd,
+      exp(gr_ba[ba_row + hv]),
+      gr_ba[ba_row + num_v_heads + hv],
+      (r * num_v_heads + hv) * hd + j,
+      scale,
+      reset && ri == 0u,
+      lid,
+    );
   }
 }
 
@@ -581,53 +622,42 @@ fn gdn_recur_b(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_i
   let beta = gr_ba[lane * ba_stride + ba_off + num_v_heads + hv];
 
   if (hd == 128u) {
-    var m0 = gr_state[state_base + lid] * dec;
-    var m1 = gr_state[state_base + lid + 32u] * dec;
-    var m2 = gr_state[state_base + lid + 64u] * dec;
-    var m3 = gr_state[state_base + lid + 96u] * dec;
-    let k0 = gr_qkv[k_base + lid];
-    let k1 = gr_qkv[k_base + lid + 32u];
-    let k2 = gr_qkv[k_base + lid + 64u];
-    let k3 = gr_qkv[k_base + lid + 96u];
-    let pred = group_sum(m0 * k0 + m1 * k1 + m2 * k2 + m3 * k3, lid);
-    let delta = (v_val - pred) * beta;
-    m0 += delta * k0;
-    m1 += delta * k1;
-    m2 += delta * k2;
-    m3 += delta * k3;
-    let q0 = gr_qkv[q_base + lid];
-    let q1 = gr_qkv[q_base + lid + 32u];
-    let q2 = gr_qkv[q_base + lid + 64u];
-    let q3 = gr_qkv[q_base + lid + 96u];
-    let out_val = group_sum(m0 * q0 + m1 * q1 + m2 * q2 + m3 * q3, lid) * scale;
-    gr_state[state_base + lid] = m0;
-    gr_state[state_base + lid + 32u] = m1;
-    gr_state[state_base + lid + 64u] = m2;
-    gr_state[state_base + lid + 96u] = m3;
-    if (lid == 0u) {
-      gr_out[(lane * num_v_heads + hv) * 128u + j] = out_val;
-    }
+    let m = gdn_step_128(
+      vec4(
+        gr_state[state_base + lid],
+        gr_state[state_base + lid + 32u],
+        gr_state[state_base + lid + 64u],
+        gr_state[state_base + lid + 96u],
+      ),
+      q_base,
+      k_base,
+      v_val,
+      dec,
+      beta,
+      (lane * num_v_heads + hv) * 128u + j,
+      scale,
+      lid,
+    );
+    gr_state[state_base + lid] = m.x;
+    gr_state[state_base + lid + 32u] = m.y;
+    gr_state[state_base + lid + 64u] = m.z;
+    gr_state[state_base + lid + 96u] = m.w;
     return;
   }
 
-  var pred_part = 0.0;
-  for (var i = lid; i < hd; i += 32u) {
-    let mv = gr_state[state_base + i] * dec;
-    gr_state[state_base + i] = mv;
-    pred_part += mv * gr_qkv[k_base + i];
-  }
-  let pred = group_sum(pred_part, lid);
-  let delta = (v_val - pred) * beta;
-  var out_part = 0.0;
-  for (var i = lid; i < hd; i += 32u) {
-    let mv = gr_state[state_base + i] + delta * gr_qkv[k_base + i];
-    gr_state[state_base + i] = mv;
-    out_part += mv * gr_qkv[q_base + i];
-  }
-  let out_val = group_sum(out_part, lid) * scale;
-  if (lid == 0u) {
-    gr_out[(lane * num_v_heads + hv) * hd + j] = out_val;
-  }
+  gdn_step_generic(
+    state_base,
+    q_base,
+    k_base,
+    v_val,
+    hd,
+    dec,
+    beta,
+    (lane * num_v_heads + hv) * hd + j,
+    scale,
+    false,
+    lid,
+  );
 }
 
 @group(0) @binding(4) var<storage, read> ab_pos: array<u32>;
@@ -701,28 +731,6 @@ fn attend_gated_b(
 @group(0) @binding(0) var<storage, read> ambp_x: array<f32>;
 @group(0) @binding(1) var<storage, read_write> ambp_out: array<u32>;
 
-var<workgroup> amb_v: array<f32, 256>;
-var<workgroup> amb_i: array<u32, 256>;
-
-fn argmax_reduce(best_v: f32, best_i: u32, lid: u32) {
-  amb_v[lid] = best_v;
-  amb_i[lid] = best_i;
-  workgroupBarrier();
-  for (var h = 128u; h > 0u; h >>= 1u) {
-    if (lid < h) {
-      let rv = amb_v[lid + h];
-      let ri = amb_i[lid + h];
-      let lv = amb_v[lid];
-      let li = amb_i[lid];
-      if (rv > lv || (rv == lv && ri < li)) {
-        amb_v[lid] = rv;
-        amb_i[lid] = ri;
-      }
-    }
-    workgroupBarrier();
-  }
-}
-
 // a: n, b: stride, c: active_mask, d: parts. Grid: (parts, batch, 1).
 @compute @workgroup_size(256)
 fn argmax_b_part(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
@@ -764,11 +772,11 @@ fn argmax_b_part(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation
       best_i = i;
     }
   }
-  argmax_reduce(best_v, best_i, lid);
+  argmax_reduce256(best_v, best_i, lid);
   if (lid == 0u) {
     let o = (lane * parts + part) * 2u;
-    ambp_out[o] = bitcast<u32>(amb_v[0]);
-    ambp_out[o + 1u] = amb_i[0];
+    ambp_out[o] = bitcast<u32>(am_v[0]);
+    ambp_out[o + 1u] = am_i[0];
   }
 }
 
@@ -794,9 +802,9 @@ fn argmax_b_merge(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocatio
       best_i = idx;
     }
   }
-  argmax_reduce(best_v, best_i, lid);
+  argmax_reduce256(best_v, best_i, lid);
   if (lid == 0u) {
-    ambm_out[p.a + lane] = select(0u, amb_i[0], amb_i[0] != 0xffffffffu);
+    ambm_out[p.a + lane] = select(0u, am_i[0], am_i[0] != 0xffffffffu);
   }
 }
 

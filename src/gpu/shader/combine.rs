@@ -18,47 +18,112 @@ pub(super) fn emit_lane_phys(bits: u32) -> String {
   )
 }
 
-/// 8-wide unrolled F16 pair K dot product over workgroup `q_buf` and storage `kv_buf`.
-pub(super) fn emit_kv_dot_k(name: &str, q_buf: &str, kv_buf: &str, transposed: bool) -> String {
+/// 8-wide unrolled F16 pair K dot product over workgroup `q_buf` (or paired `q0_buf`/`q1_buf`)
+/// and storage `kv_buf`.
+fn emit_kv_dot_k_impl(
+  name: &str,
+  q0_buf: &str,
+  q1_buf: Option<&str>,
+  kv_buf: &str,
+  transposed: bool,
+) -> String {
+  use std::fmt::Write as _;
+  let ret = if q1_buf.is_some() { "vec2<f32>" } else { "f32" };
   let (sig, idx) = if transposed {
-    (format!("fn {name}(kp: u32, cols: u32, pairs: u32) -> f32"), " * cols")
+    (format!("fn {name}(kp: u32, cols: u32, pairs: u32) -> {ret}"), " * cols")
   } else {
-    (format!("fn {name}(kp: u32, pairs: u32) -> f32"), "")
+    (format!("fn {name}(kp: u32, pairs: u32) -> {ret}"), "")
   };
   let mut loads = String::new();
-  let mut macs = String::new();
+  let mut macs0 = String::new();
+  let mut macs1 = String::new();
   for i in 0..8usize {
     let off = if i == 0 { "i".to_string() } else { format!("(i + {i}u)") };
-    let _ = std::fmt::Write::write_fmt(
-      &mut loads,
-      format_args!("    let kv{i} = unpack2x16float({kv_buf}[kp + {off}{idx}]);\n"),
-    );
+    let _ = writeln!(loads, "    let kv{i} = unpack2x16float({kv_buf}[kp + {off}{idx}]);");
     let q0 = if i == 0 { "2u * i".to_string() } else { format!("2u * i + {}u", 2 * i) };
     let q1 = format!("2u * i + {}u", 2 * i + 1);
-    let _ = std::fmt::Write::write_fmt(
-      &mut macs,
-      format_args!("    acc += {q_buf}[{q0}] * kv{i}.x + {q_buf}[{q1}] * kv{i}.y;\n"),
-    );
+    let _ = writeln!(macs0, "    acc0 += {q0_buf}[{q0}] * kv{i}.x + {q0_buf}[{q1}] * kv{i}.y;");
+    if let Some(q1_buf) = q1_buf {
+      let _ = writeln!(macs1, "    acc1 += {q1_buf}[{q0}] * kv{i}.x + {q1_buf}[{q1}] * kv{i}.y;");
+    }
   }
-  format!(
-    "{sig} {{\n\
-  var acc = 0.0;\n\
+  if let Some(q1_buf) = q1_buf {
+    format!(
+      "{sig} {{\n\
+  var acc0 = 0.0;\n\
+  var acc1 = 0.0;\n\
   var i = 0u;\n\
   for (; i + 7u < pairs; i += 8u) {{\n\
-{loads}{macs}  }}\n\
+{loads}{macs0}{macs1}  }}\n\
   for (; i < pairs; i++) {{\n\
     let k = unpack2x16float({kv_buf}[kp + i{idx}]);\n\
-    acc += {q_buf}[2u * i] * k.x + {q_buf}[2u * i + 1u] * k.y;\n\
+    acc0 += {q0_buf}[2u * i] * k.x + {q0_buf}[2u * i + 1u] * k.y;\n\
+    acc1 += {q1_buf}[2u * i] * k.x + {q1_buf}[2u * i + 1u] * k.y;\n\
   }}\n\
-  return acc;\n\
+  return vec2(acc0, acc1);\n\
 }}\n"
-  )
+    )
+  } else {
+    format!(
+      "{sig} {{\n\
+  var acc0 = 0.0;\n\
+  var i = 0u;\n\
+  for (; i + 7u < pairs; i += 8u) {{\n\
+{loads}{macs0}  }}\n\
+  for (; i < pairs; i++) {{\n\
+    let k = unpack2x16float({kv_buf}[kp + i{idx}]);\n\
+    acc0 += {q0_buf}[2u * i] * k.x + {q0_buf}[2u * i + 1u] * k.y;\n\
+  }}\n\
+  return acc0;\n\
+}}\n"
+    )
+  }
 }
 
-/// 4-wide unrolled F16 V weighted accumulation over workgroup scores `s_buf` and storage `kv_buf`.
-pub(super) fn emit_kv_v_acc(name: &str, s_buf: &str, kv_buf: &str) -> String {
-  format!(
-    "fn {name}(vp: u32, v_stride: u32, g: u32, step: u32, n: u32) -> vec2<f32> {{\n\
+/// 8-wide unrolled F16 pair K dot product over workgroup `q_buf` and storage `kv_buf`.
+pub(super) fn emit_kv_dot_k(name: &str, q_buf: &str, kv_buf: &str, transposed: bool) -> String {
+  emit_kv_dot_k_impl(name, q_buf, None, kv_buf, transposed)
+}
+
+/// Paired 8-wide unrolled F16 K dot product sharing each KV load across two query heads.
+pub(super) fn emit_kv_dot_k_pair(
+  name: &str,
+  q0_buf: &str,
+  q1_buf: &str,
+  kv_buf: &str,
+  transposed: bool,
+) -> String {
+  emit_kv_dot_k_impl(name, q0_buf, Some(q1_buf), kv_buf, transposed)
+}
+
+/// 4-wide unrolled F16 V weighted accumulation over workgroup scores `s0_buf` (or paired
+/// `s0_buf`/`s1_buf`) and storage `kv_buf`.
+fn emit_kv_v_acc_impl(name: &str, s0_buf: &str, s1_buf: Option<&str>, kv_buf: &str) -> String {
+  if let Some(s1_buf) = s1_buf {
+    format!(
+      "fn {name}(vp: u32, v_stride: u32, g: u32, step: u32, n: u32) -> vec4<f32> {{\n\
+  var o0 = vec2(0.0);\n\
+  var o1 = vec2(0.0);\n\
+  var j = g;\n\
+  for (; j + 3u * step < n; j += 4u * step) {{\n\
+    let w0 = unpack2x16float({kv_buf}[vp + j * v_stride]);\n\
+    let w1 = unpack2x16float({kv_buf}[vp + (j + step) * v_stride]);\n\
+    let w2 = unpack2x16float({kv_buf}[vp + (j + 2u * step) * v_stride]);\n\
+    let w3 = unpack2x16float({kv_buf}[vp + (j + 3u * step) * v_stride]);\n\
+    o0 += {s0_buf}[j] * w0 + {s0_buf}[j + step] * w1 + {s0_buf}[j + 2u * step] * w2 + {s0_buf}[j + 3u * step] * w3;\n\
+    o1 += {s1_buf}[j] * w0 + {s1_buf}[j + step] * w1 + {s1_buf}[j + 2u * step] * w2 + {s1_buf}[j + 3u * step] * w3;\n\
+  }}\n\
+  for (; j < n; j += step) {{\n\
+    let wv = unpack2x16float({kv_buf}[vp + j * v_stride]);\n\
+    o0 += {s0_buf}[j] * wv;\n\
+    o1 += {s1_buf}[j] * wv;\n\
+  }}\n\
+  return vec4(o0, o1);\n\
+}}\n"
+    )
+  } else {
+    format!(
+      "fn {name}(vp: u32, v_stride: u32, g: u32, step: u32, n: u32) -> vec2<f32> {{\n\
   var o = vec2(0.0);\n\
   var j = g;\n\
   for (; j + 3u * step < n; j += 4u * step) {{\n\
@@ -66,14 +131,25 @@ pub(super) fn emit_kv_v_acc(name: &str, s_buf: &str, kv_buf: &str) -> String {
     let w1 = unpack2x16float({kv_buf}[vp + (j + step) * v_stride]);\n\
     let w2 = unpack2x16float({kv_buf}[vp + (j + 2u * step) * v_stride]);\n\
     let w3 = unpack2x16float({kv_buf}[vp + (j + 3u * step) * v_stride]);\n\
-    o += {s_buf}[j] * w0 + {s_buf}[j + step] * w1 + {s_buf}[j + 2u * step] * w2 + {s_buf}[j + 3u * step] * w3;\n\
+    o += {s0_buf}[j] * w0 + {s0_buf}[j + step] * w1 + {s0_buf}[j + 2u * step] * w2 + {s0_buf}[j + 3u * step] * w3;\n\
   }}\n\
   for (; j < n; j += step) {{\n\
-    o += {s_buf}[j] * unpack2x16float({kv_buf}[vp + j * v_stride]);\n\
+    o += {s0_buf}[j] * unpack2x16float({kv_buf}[vp + j * v_stride]);\n\
   }}\n\
   return o;\n\
 }}\n"
-  )
+    )
+  }
+}
+
+/// 4-wide unrolled F16 V weighted accumulation over workgroup scores `s_buf` and storage `kv_buf`.
+pub(super) fn emit_kv_v_acc(name: &str, s_buf: &str, kv_buf: &str) -> String {
+  emit_kv_v_acc_impl(name, s_buf, None, kv_buf)
+}
+
+/// Paired 4-wide unrolled F16 V accumulation sharing each V load across two query heads.
+pub(super) fn emit_kv_v_acc_pair(name: &str, s0_buf: &str, s1_buf: &str, kv_buf: &str) -> String {
+  emit_kv_v_acc_impl(name, s0_buf, Some(s1_buf), kv_buf)
 }
 
 pub(super) struct CombineSpec<'a> {

@@ -251,3 +251,60 @@ fn portable_sources_contain_no_subgroup_ops() {
     }
   }
 }
+
+#[test]
+fn pass3_shared_helpers_and_tiger_templates_are_wired() {
+  let ops = ops_source(Reduction::Portable);
+  let q35 = qwen35_source(Reduction::Portable);
+  for (label, src) in [("ops", &ops), ("qwen35", &q35)] {
+    assert_eq!(src.matches("fn argmax_step(").count(), 1, "{label}: argmax_step");
+    assert_eq!(src.matches("fn argmax_reduce256(").count(), 1, "{label}: argmax_reduce256");
+    assert!(!src.contains("amb_v"), "{label}: stale amb_v declaration");
+  }
+  assert!(ops_fast_source().contains("rope_rot("), "ops_fast should reuse rope_rot");
+  assert!(ops.contains("rope_rot("), "ops should reuse rope_rot");
+
+  let q3b = qwen3_batch_source(Reduction::Portable);
+  for sig in [
+    "fn kv_dot_k_pair(",
+    "fn kv_v_acc_pair(",
+    "fn q8_dot8_pair(",
+    "fn q8_dot8_single(",
+    "fn load_q4(",
+    "fn load_vsc(",
+  ] {
+    assert_eq!(q3b.matches(sig).count(), 1, "qwen3_batch: expected 1 `{sig}`");
+  }
+  for (label, src) in [("flash_sg", flash_sg_source()), ("relative_f16", relative_f16_source())] {
+    assert_eq!(src.matches("online_softmax_exp2(").count(), 2, "{label}: def + call");
+  }
+  assert_eq!(
+    attention_source().matches("online_softmax_fx(").count(),
+    3,
+    "attention: def + flash + relative"
+  );
+
+  let tiger = tiger_source();
+  for entry in [
+    "fn glob_ln(",
+    "fn dw_pass1_stats(",
+    "fn dw_conv_norm(",
+    "fn dw_conv_norm_pair(",
+    "fn dw_conv_norm_ims(",
+    "fn avg_pool5(",
+    "fn avg_pool_add(",
+    "fn concat_transpose(",
+    "fn add_pack_res(",
+    "fn qkv_post_tiled(",
+    "fn qkv_post(",
+    "fn softmax_rows(",
+    "fn scatter_ctx(",
+    "fn out_proj_post(",
+    "fn ln_add_res_transpose(",
+    "fn ln_add_res_inplace(",
+    "fn ln_add_res_pack(",
+  ] {
+    assert_eq!(tiger.matches(entry).count(), 1, "tiger: expected 1 `{entry}`");
+  }
+  assert_eq!(tiger.matches("zero_qkv_pad(").count(), 3, "tiger: def + 2 calls");
+}

@@ -13,6 +13,7 @@ mod gemv_b8;
 mod models;
 #[cfg(test)]
 mod tests;
+mod tiger;
 
 pub(super) use attention::{
   attention_fast_source, attention_source, flash_causal_source, flash_coop8_source,
@@ -29,8 +30,9 @@ pub(super) use gemm::{
 };
 pub(super) use models::{
   cohere_source, decode_source, gemma3_source, gemma4_source, qwen3_batch_source, qwen35_source,
-  tiger_source, zap_source,
+  zap_source,
 };
+pub(super) use tiger::tiger_source;
 
 /// Reduction strategy selected from adapter subgroup capabilities.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,6 +62,7 @@ pub(super) enum FastStage {
 
 pub(super) const WEIGHTS: &str = include_str!("../wgsl/weights.wgsl");
 pub(super) const ACTIVATIONS: &str = include_str!("../wgsl/activations.wgsl");
+pub(super) const ARGMAX: &str = include_str!("../wgsl/argmax.wgsl");
 pub(super) const HALF: &str = include_str!("../wgsl/half.wgsl");
 pub(super) const HALF_PACK4: &str = include_str!("../wgsl/half_pack4.wgsl");
 pub(super) const PARAMS: &str = include_str!("../wgsl/params.wgsl");

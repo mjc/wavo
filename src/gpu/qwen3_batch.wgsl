@@ -2,7 +2,7 @@
 // Batched single-step Qwen3/MOSS decoder kernels over a contiguous `[lanes][cols][kv]` F16 KV
 // cache, with per-lane `pos_buf[lane]` and `active_mask` skipping stopped lanes.
 // Portable WGSL (no subgroup ops here): on adapters with `wgpu::Features::SUBGROUP`,
-// `reduce256`/`reduce128`/`sum64` are shader.rs's subgroup versions.
+// `reduce256`/`reduce128`/`sum64` are shader/emit.rs's subgroup versions.
 
 var<workgroup> red: array<f32, 256>;
 var<workgroup> red2: array<f32, 256>;
@@ -287,44 +287,9 @@ fn attend_b(
       var x0 = -3.0e38;
       var x1 = -3.0e38;
       if (lid < n) {
-        var acc0 = 0.0;
-        var acc1 = 0.0;
-        let kp = k0 + j0 + lid;
-        var i = 0u;
-        for (; i + 7u < pairs; i += 8u) {
-          let kv0 = unpack2x16float(at_kv[kp + i * cols]);
-          let kv1 = unpack2x16float(at_kv[kp + (i + 1u) * cols]);
-          let kv2 = unpack2x16float(at_kv[kp + (i + 2u) * cols]);
-          let kv3 = unpack2x16float(at_kv[kp + (i + 3u) * cols]);
-          let kv4 = unpack2x16float(at_kv[kp + (i + 4u) * cols]);
-          let kv5 = unpack2x16float(at_kv[kp + (i + 5u) * cols]);
-          let kv6 = unpack2x16float(at_kv[kp + (i + 6u) * cols]);
-          let kv7 = unpack2x16float(at_kv[kp + (i + 7u) * cols]);
-          let d = 2u * i;
-          acc0 += q0[d] * kv0.x + q0[d + 1u] * kv0.y
-            + q0[d + 2u] * kv1.x + q0[d + 3u] * kv1.y
-            + q0[d + 4u] * kv2.x + q0[d + 5u] * kv2.y
-            + q0[d + 6u] * kv3.x + q0[d + 7u] * kv3.y
-            + q0[d + 8u] * kv4.x + q0[d + 9u] * kv4.y
-            + q0[d + 10u] * kv5.x + q0[d + 11u] * kv5.y
-            + q0[d + 12u] * kv6.x + q0[d + 13u] * kv6.y
-            + q0[d + 14u] * kv7.x + q0[d + 15u] * kv7.y;
-          acc1 += q1[d] * kv0.x + q1[d + 1u] * kv0.y
-            + q1[d + 2u] * kv1.x + q1[d + 3u] * kv1.y
-            + q1[d + 4u] * kv2.x + q1[d + 5u] * kv2.y
-            + q1[d + 6u] * kv3.x + q1[d + 7u] * kv3.y
-            + q1[d + 8u] * kv4.x + q1[d + 9u] * kv4.y
-            + q1[d + 10u] * kv5.x + q1[d + 11u] * kv5.y
-            + q1[d + 12u] * kv6.x + q1[d + 13u] * kv6.y
-            + q1[d + 14u] * kv7.x + q1[d + 15u] * kv7.y;
-        }
-        for (; i < pairs; i++) {
-          let k = unpack2x16float(at_kv[kp + i * cols]);
-          acc0 += q0[2u * i] * k.x + q0[2u * i + 1u] * k.y;
-          acc1 += q1[2u * i] * k.x + q1[2u * i + 1u] * k.y;
-        }
-        x0 = acc0 * scale;
-        x1 = acc1 * scale;
+        let xs = kv_dot_k_pair(k0 + j0 + lid, cols, pairs) * scale;
+        x0 = xs.x;
+        x1 = xs.y;
       }
 
       let mv = reduce256_pair(x0, x1, lid, true);
@@ -341,22 +306,9 @@ fn attend_b(
       var o0 = vec2(0.0);
       var o1 = vec2(0.0);
       if (g < groups) {
-        let vp = v0 + j0 * kv_pairs + c;
-        var j = g;
-        let step = groups;
-        for (; j + 3u * step < n; j += 4u * step) {
-          let w0 = unpack2x16float(at_kv[vp + j * kv_pairs]);
-          let w1 = unpack2x16float(at_kv[vp + (j + step) * kv_pairs]);
-          let w2 = unpack2x16float(at_kv[vp + (j + 2u * step) * kv_pairs]);
-          let w3 = unpack2x16float(at_kv[vp + (j + 3u * step) * kv_pairs]);
-          o0 += s0[j] * w0 + s0[j + step] * w1 + s0[j + 2u * step] * w2 + s0[j + 3u * step] * w3;
-          o1 += s1[j] * w0 + s1[j + step] * w1 + s1[j + 2u * step] * w2 + s1[j + 3u * step] * w3;
-        }
-        for (; j < n; j += step) {
-          let wv = unpack2x16float(at_kv[vp + j * kv_pairs]);
-          o0 += s0[j] * wv;
-          o1 += s1[j] * wv;
-        }
+        let oo = kv_v_acc_pair(v0 + j0 * kv_pairs + c, kv_pairs, g, groups, n);
+        o0 = oo.xy;
+        o1 = oo.zw;
       }
 
       if (t == 0u) {
@@ -677,6 +629,63 @@ var<workgroup> vsc: array<vec2<u32>, 256>;
 var<workgroup> rv0q: array<vec4<f32>, 256>;
 var<workgroup> rv1q: array<vec4<f32>, 256>;
 
+fn load_q4(qb: u32, lid: u32) -> vec4<f32> {
+  let d = 4u * lid;
+  return half4(vec4(at_q[qb + d], at_q[qb + d + 1u], at_q[qb + d + 2u], at_q[qb + d + 3u]));
+}
+
+fn load_vsc(vs0: u32, key_idx: u32, vs_stride: u32, sc_pairs: u32) -> vec2<u32> {
+  let vsp = vs0 + key_idx * vs_stride;
+  let vs01 = at_sc[vsp];
+  var vs23 = 0u;
+  if (sc_pairs > 1u) {
+    vs23 = at_sc[vsp + 1u];
+  }
+  return vec2(vs01, vs23);
+}
+
+fn q8_dot8_pair(kp: u32, cols: u32, q_base: u32) -> vec2<f32> {
+  let k0w = vec4<f32>(unpack4xI8(at_kv[kp + q_base * cols]));
+  let k1w = vec4<f32>(unpack4xI8(at_kv[kp + (q_base + 1u) * cols]));
+  let k2w = vec4<f32>(unpack4xI8(at_kv[kp + (q_base + 2u) * cols]));
+  let k3w = vec4<f32>(unpack4xI8(at_kv[kp + (q_base + 3u) * cols]));
+  let k4w = vec4<f32>(unpack4xI8(at_kv[kp + (q_base + 4u) * cols]));
+  let k5w = vec4<f32>(unpack4xI8(at_kv[kp + (q_base + 5u) * cols]));
+  let k6w = vec4<f32>(unpack4xI8(at_kv[kp + (q_base + 6u) * cols]));
+  let k7w = vec4<f32>(unpack4xI8(at_kv[kp + (q_base + 7u) * cols]));
+  let b0 = dot(q0v[q_base], k0w) + dot(q0v[q_base + 1u], k1w)
+    + dot(q0v[q_base + 2u], k2w) + dot(q0v[q_base + 3u], k3w)
+    + dot(q0v[q_base + 4u], k4w) + dot(q0v[q_base + 5u], k5w)
+    + dot(q0v[q_base + 6u], k6w) + dot(q0v[q_base + 7u], k7w);
+  let b1 = dot(q1v[q_base], k0w) + dot(q1v[q_base + 1u], k1w)
+    + dot(q1v[q_base + 2u], k2w) + dot(q1v[q_base + 3u], k3w)
+    + dot(q1v[q_base + 4u], k4w) + dot(q1v[q_base + 5u], k5w)
+    + dot(q1v[q_base + 6u], k6w) + dot(q1v[q_base + 7u], k7w);
+  return vec2(b0, b1);
+}
+
+fn q8_dot8_single(kp: u32, cols: u32, q_base: u32) -> f32 {
+  var b = 0.0;
+  for (var i = 0u; i < 8u; i++) {
+    b += dot(q0v[q_base + i], vec4<f32>(unpack4xI8(at_kv[kp + (q_base + i) * cols])));
+  }
+  return b;
+}
+
+fn write_head_o4(base: u32, t: vec4<f32>, inv: f32) {
+  at_o[base] = t.x * inv;
+  at_o[base + 1u] = t.y * inv;
+  at_o[base + 2u] = t.z * inv;
+  at_o[base + 3u] = t.w * inv;
+}
+
+fn write_head_p4(base: u32, t: vec4<f32>) {
+  at_part[base] = t.x;
+  at_part[base + 1u] = t.y;
+  at_part[base + 2u] = t.z;
+  at_part[base + 3u] = t.w;
+}
+
 // GQA-paired batched attention over per-32-element Q8_0 KV cache (47% less KV bandwidth and VRAM
 // than F16). Writes the same `at_part`/`at_o` layout as `attend_b` so `combine_b` is reused, its
 // softmax in the log2 domain (`exp2`, as `flash_sg.wgsl`) and its stored max back in the natural
@@ -730,9 +739,8 @@ fn attend_b_q8(
     let qb0 = lane * stride + h0 * hd;
     let qb1 = lane * stride + h1 * hd;
     if (lid < quads) {
-      let d = 4u * lid;
-      q0v[lid] = half4(vec4(at_q[qb0 + d], at_q[qb0 + d + 1u], at_q[qb0 + d + 2u], at_q[qb0 + d + 3u]));
-      q1v[lid] = half4(vec4(at_q[qb1 + d], at_q[qb1 + d + 1u], at_q[qb1 + d + 2u], at_q[qb1 + d + 3u]));
+      q0v[lid] = load_q4(qb0, lid);
+      q1v[lid] = load_q4(qb1, lid);
     }
     workgroupBarrier();
 
@@ -759,58 +767,19 @@ fn attend_b_q8(
         for (var sp = 0u; sp < sc_pairs; sp++) {
           let ks = unpack2x16float(at_sc[ksp + sp * cols]);
           let q_lo = sp * 16u;
-          var b0 = 0.0;
-          var b1 = 0.0;
-          let k0w = vec4<f32>(unpack4xI8(at_kv[kp + q_lo * cols]));
-          let k1w = vec4<f32>(unpack4xI8(at_kv[kp + (q_lo + 1u) * cols]));
-          let k2w = vec4<f32>(unpack4xI8(at_kv[kp + (q_lo + 2u) * cols]));
-          let k3w = vec4<f32>(unpack4xI8(at_kv[kp + (q_lo + 3u) * cols]));
-          let k4w = vec4<f32>(unpack4xI8(at_kv[kp + (q_lo + 4u) * cols]));
-          let k5w = vec4<f32>(unpack4xI8(at_kv[kp + (q_lo + 5u) * cols]));
-          let k6w = vec4<f32>(unpack4xI8(at_kv[kp + (q_lo + 6u) * cols]));
-          let k7w = vec4<f32>(unpack4xI8(at_kv[kp + (q_lo + 7u) * cols]));
-          b0 = dot(q0v[q_lo], k0w) + dot(q0v[q_lo + 1u], k1w)
-            + dot(q0v[q_lo + 2u], k2w) + dot(q0v[q_lo + 3u], k3w)
-            + dot(q0v[q_lo + 4u], k4w) + dot(q0v[q_lo + 5u], k5w)
-            + dot(q0v[q_lo + 6u], k6w) + dot(q0v[q_lo + 7u], k7w);
-          b1 = dot(q1v[q_lo], k0w) + dot(q1v[q_lo + 1u], k1w)
-            + dot(q1v[q_lo + 2u], k2w) + dot(q1v[q_lo + 3u], k3w)
-            + dot(q1v[q_lo + 4u], k4w) + dot(q1v[q_lo + 5u], k5w)
-            + dot(q1v[q_lo + 6u], k6w) + dot(q1v[q_lo + 7u], k7w);
-          acc0 += b0 * ks.x;
-          acc1 += b1 * ks.x;
+          let lo = q8_dot8_pair(kp, cols, q_lo);
+          acc0 += lo.x * ks.x;
+          acc1 += lo.y * ks.x;
           if (q_lo + 8u < quads) {
-            let q_hi = q_lo + 8u;
-            let h0w = vec4<f32>(unpack4xI8(at_kv[kp + q_hi * cols]));
-            let h1w = vec4<f32>(unpack4xI8(at_kv[kp + (q_hi + 1u) * cols]));
-            let h2w = vec4<f32>(unpack4xI8(at_kv[kp + (q_hi + 2u) * cols]));
-            let h3w = vec4<f32>(unpack4xI8(at_kv[kp + (q_hi + 3u) * cols]));
-            let h4w = vec4<f32>(unpack4xI8(at_kv[kp + (q_hi + 4u) * cols]));
-            let h5w = vec4<f32>(unpack4xI8(at_kv[kp + (q_hi + 5u) * cols]));
-            let h6w = vec4<f32>(unpack4xI8(at_kv[kp + (q_hi + 6u) * cols]));
-            let h7w = vec4<f32>(unpack4xI8(at_kv[kp + (q_hi + 7u) * cols]));
-            let c0 = dot(q0v[q_hi], h0w) + dot(q0v[q_hi + 1u], h1w)
-              + dot(q0v[q_hi + 2u], h2w) + dot(q0v[q_hi + 3u], h3w)
-              + dot(q0v[q_hi + 4u], h4w) + dot(q0v[q_hi + 5u], h5w)
-              + dot(q0v[q_hi + 6u], h6w) + dot(q0v[q_hi + 7u], h7w);
-            let c1 = dot(q1v[q_hi], h0w) + dot(q1v[q_hi + 1u], h1w)
-              + dot(q1v[q_hi + 2u], h2w) + dot(q1v[q_hi + 3u], h3w)
-              + dot(q1v[q_hi + 4u], h4w) + dot(q1v[q_hi + 5u], h5w)
-              + dot(q1v[q_hi + 6u], h6w) + dot(q1v[q_hi + 7u], h7w);
-            acc0 += c0 * ks.y;
-            acc1 += c1 * ks.y;
+            let hi = q8_dot8_pair(kp, cols, q_lo + 8u);
+            acc0 += hi.x * ks.y;
+            acc1 += hi.y * ks.y;
           }
         }
         x0 = acc0 * scale;
         x1 = acc1 * scale;
 
-        let vsp = vs0 + (j0 + lid) * vs_stride;
-        let vs01 = at_sc[vsp];
-        var vs23 = 0u;
-        if (sc_pairs > 1u) {
-          vs23 = at_sc[vsp + 1u];
-        }
-        vsc[lid] = vec2(vs01, vs23);
+        vsc[lid] = load_vsc(vs0, j0 + lid, vs_stride, sc_pairs);
       }
 
       let mv = reduce256_pair(x0, x1, lid, true);
@@ -894,27 +863,11 @@ fn attend_b_q8(
         t1 += rv1q[k * quads + lid];
       }
       if (parts == 1u) {
-        let o_base0 = (lane * heads + h0) * hd + 4u * lid;
-        let o_base1 = (lane * heads + h1) * hd + 4u * lid;
-        let inv0 = 1.0 / l0;
-        let inv1 = 1.0 / l1;
-        at_o[o_base0] = t0.x * inv0;
-        at_o[o_base0 + 1u] = t0.y * inv0;
-        at_o[o_base0 + 2u] = t0.z * inv0;
-        at_o[o_base0 + 3u] = t0.w * inv0;
-        at_o[o_base1] = t1.x * inv1;
-        at_o[o_base1 + 1u] = t1.y * inv1;
-        at_o[o_base1 + 2u] = t1.z * inv1;
-        at_o[o_base1 + 3u] = t1.w * inv1;
+        write_head_o4((lane * heads + h0) * hd + 4u * lid, t0, 1.0 / l0);
+        write_head_o4((lane * heads + h1) * hd + 4u * lid, t1, 1.0 / l1);
       } else {
-        at_part[p0 + 4u * lid] = t0.x;
-        at_part[p0 + 4u * lid + 1u] = t0.y;
-        at_part[p0 + 4u * lid + 2u] = t0.z;
-        at_part[p0 + 4u * lid + 3u] = t0.w;
-        at_part[p1 + 4u * lid] = t1.x;
-        at_part[p1 + 4u * lid + 1u] = t1.y;
-        at_part[p1 + 4u * lid + 2u] = t1.z;
-        at_part[p1 + 4u * lid + 3u] = t1.w;
+        write_head_p4(p0 + 4u * lid, t0);
+        write_head_p4(p1 + 4u * lid, t1);
       }
     }
     if (lid == 0u) {
@@ -931,8 +884,7 @@ fn attend_b_q8(
     let h = kv * group + qh;
     let qb = lane * stride + h * hd;
     if (lid < quads) {
-      let d = 4u * lid;
-      q0v[lid] = half4(vec4(at_q[qb + d], at_q[qb + d + 1u], at_q[qb + d + 2u], at_q[qb + d + 3u]));
+      q0v[lid] = load_q4(qb, lid);
     }
     workgroupBarrier();
     var m = -3.0e38;
@@ -952,28 +904,13 @@ fn attend_b_q8(
         for (var sp = 0u; sp < sc_pairs; sp++) {
           let ks = unpack2x16float(at_sc[ksp + sp * cols]);
           let q_lo = sp * 16u;
-          var b0 = 0.0;
-          for (var i = 0u; i < 8u; i++) {
-            b0 += dot(q0v[q_lo + i], vec4<f32>(unpack4xI8(at_kv[kp + (q_lo + i) * cols])));
-          }
-          acc += b0 * ks.x;
+          acc += q8_dot8_single(kp, cols, q_lo) * ks.x;
           if (q_lo + 8u < quads) {
-            let q_hi = q_lo + 8u;
-            var b1 = 0.0;
-            for (var i = 0u; i < 8u; i++) {
-              b1 += dot(q0v[q_hi + i], vec4<f32>(unpack4xI8(at_kv[kp + (q_hi + i) * cols])));
-            }
-            acc += b1 * ks.y;
+            acc += q8_dot8_single(kp, cols, q_lo + 8u) * ks.y;
           }
         }
         x = acc * scale;
-        let vsp = vs0 + (j0 + lid) * vs_stride;
-        let vs01 = at_sc[vsp];
-        var vs23 = 0u;
-        if (sc_pairs > 1u) {
-          vs23 = at_sc[vsp + 1u];
-        }
-        vsc[lid] = vec2(vs01, vs23);
+        vsc[lid] = load_vsc(vs0, j0 + lid, vs_stride, sc_pairs);
       }
       let mt = reduce256(x, lid, true);
       let e = select(0.0, exp2(x - mt), lid < n);
@@ -1013,17 +950,9 @@ fn attend_b_q8(
         t_sum += rv0q[k * quads + lid];
       }
       if (parts == 1u) {
-        let at = (lane * heads + h) * hd + 4u * lid;
-        let inv = 1.0 / l;
-        at_o[at] = t_sum.x * inv;
-        at_o[at + 1u] = t_sum.y * inv;
-        at_o[at + 2u] = t_sum.z * inv;
-        at_o[at + 3u] = t_sum.w * inv;
+        write_head_o4((lane * heads + h) * hd + 4u * lid, t_sum, 1.0 / l);
       } else {
-        at_part[part + 4u * lid] = t_sum.x;
-        at_part[part + 4u * lid + 1u] = t_sum.y;
-        at_part[part + 4u * lid + 2u] = t_sum.z;
-        at_part[part + 4u * lid + 3u] = t_sum.w;
+        write_head_p4(part + 4u * lid, t_sum);
       }
     }
     if (lid == 0u) {

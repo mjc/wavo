@@ -20,21 +20,27 @@ fn q5_word(x: u32) -> u32 {
   return word >> (bit & 7u);
 }
 
+fn codes4(g: u32) -> vec4<f32> {
+  return vec4(f32(g & 31u), f32((g >> 5u) & 31u), f32((g >> 10u) & 31u), f32((g >> 15u) & 31u));
+}
+
 fn q5_codes4(x: u32) -> vec4<f32> {
-  let packed = q5_word(x);
-  return vec4(f32(packed & 31u), f32((packed >> 5u) & 31u), f32((packed >> 10u) & 31u), f32((packed >> 15u) & 31u));
+  return codes4(q5_word(x));
 }
 
 fn q5_4(x: u32) -> vec4<f32> {
   return (q5_codes4(x) - 16.0) * scale(x / 32u);
 }
 
+fn nibbles4(bits: u32) -> vec4<f32> {
+  return vec4(f32(bits & 15u), f32((bits >> 4u) & 15u), f32((bits >> 8u) & 15u), f32((bits >> 12u) & 15u));
+}
+
 fn q4_codes4(x: u32) -> vec4<f32> {
   let block = x / 32u;
   let local = x % 32u;
   let word = w[block * 4u + local / 8u];
-  let bits = (word >> ((local % 8u) * 4u)) & 0xFFFFu;
-  return vec4(f32(bits & 15u), f32((bits >> 4u) & 15u), f32((bits >> 8u) & 15u), f32((bits >> 12u) & 15u));
+  return nibbles4((word >> ((local % 8u) * 4u)) & 0xFFFFu);
 }
 
 fn q4_4(x: u32) -> vec4<f32> {
@@ -98,8 +104,7 @@ fn packed_at(row: u32, col: u32, src_k: u32) -> vec4<f32> {
 }
 
 fn q4k_codes4(x: u32) -> vec4<f32> {
-  let bits = (w[x >> 3u] >> ((x & 4u) << 2u)) & 0xFFFFu;
-  return vec4(f32(bits & 15u), f32((bits >> 4u) & 15u), f32((bits >> 8u) & 15u), f32((bits >> 12u) & 15u));
+  return nibbles4((w[x >> 3u] >> ((x & 4u) << 2u)) & 0xFFFFu);
 }
 
 fn q4k_dm(x: u32) -> vec2<f32> {

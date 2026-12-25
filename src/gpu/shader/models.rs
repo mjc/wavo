@@ -3,123 +3,21 @@
 //! `gemma4`, `tiger`, `qwen35`, and `qwen3_batch`).
 
 use super::combine::{
-  CombineSpec, emit_combine, emit_combine_decls, emit_kv_dot_k, emit_kv_v_acc, emit_lane_phys,
+  CombineSpec, emit_combine, emit_combine_decls, emit_kv_dot_k, emit_kv_dot_k_pair, emit_kv_v_acc,
+  emit_kv_v_acc_pair, emit_lane_phys,
 };
 use super::emit::{
   PortableGroupSum, ReduceOp, emit_group_sum, emit_max32, emit_reduce, emit_reduce256_pair,
 };
-use super::{ACTIVATIONS, HALF, PARAMS, ROPE, Reduction, assemble};
+use super::{ACTIVATIONS, ARGMAX, HALF, PARAMS, ROPE, Reduction, assemble};
 
 const DECODE_BODY: &str = include_str!("../decode.wgsl");
 const ZAP_BODY: &str = include_str!("../zap.wgsl");
 const COHERE_BODY: &str = include_str!("../cohere.wgsl");
 const GEMMA3_BODY: &str = include_str!("../gemma3.wgsl");
 const GEMMA4_BODY: &str = include_str!("../gemma4.wgsl");
-const TIGER_BODY: &str = include_str!("../tiger.wgsl");
 const QWEN35_BODY: &str = include_str!("../qwen35.wgsl");
 const QWEN3_BATCH_BODY: &str = include_str!("../qwen3_batch.wgsl");
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TigerLnResKind {
-  OutProj,
-  Transpose,
-  Inplace,
-  Pack,
-}
-
-/// Generates `tiger.wgsl`'s four 64-thread LayerNorm4D(eps=1e-5) + residual kernels from one
-/// template while preserving exact binding layouts, arithmetic order, and entry-point names.
-fn emit_tiger_ln_res(kind: TigerLnResKind) -> String {
-  let (entry, pfx, has_res, prelu, dst_mode) = match kind {
-    TigerLnResKind::OutProj => ("out_proj_post", "op", false, true, "inplace"),
-    TigerLnResKind::Transpose => ("ln_add_res_transpose", "lt", true, false, "transpose"),
-    TigerLnResKind::Inplace => ("ln_add_res_inplace", "li", false, false, "inplace"),
-    TigerLnResKind::Pack => ("ln_add_res_pack", "lp", true, false, "pack"),
-  };
-  let mut decls = format!("@group(0) @binding(0) var<storage, read> {pfx}_src: array<f32>;\n");
-  let mut bi = 1;
-  if has_res {
-    decls
-      .push_str(&format!("@group(0) @binding({bi}) var<storage, read> {pfx}_res: array<f32>;\n"));
-    bi += 1;
-  }
-  decls.push_str(&format!(
-    "@group(0) @binding({bi}) var<storage, read> {pfx}_nw: array<f32>;\n\
-@group(0) @binding({}) var<storage, read> {pfx}_nb: array<f32>;\n\
-@group(0) @binding({}) var<storage, read_write> {pfx}_dst: array<f32>;\n",
-    bi + 1,
-    bi + 2
-  ));
-  let header = match kind {
-    TigerLnResKind::OutProj => {
-      "  let row = wg.y * 65535u + wg.x;\n  let valid = row < p.a;\n  let d = p.b;\n  let d_n = p.c;\n  let d_k = p.d;\n  let alpha = bitcast<f32>(p.e);\n  let inv_d = 1.0 / f32(d);\n  let s_base = row * d_n;\n  let r_base = row * d_k;"
-    }
-    TigerLnResKind::Transpose => {
-      "  let j = wg.x;\n  let i = wg.y;\n  let d0 = p.a;\n  let d1 = p.b;\n  let d = p.c;\n  let d_k = p.d;\n  let inv_d = 1.0 / f32(d);\n  let s_base = (i * d1 + j) * d_k;\n  let d_base = (j * d0 + i) * d_k;"
-    }
-    TigerLnResKind::Inplace => {
-      "  let row = wg.y * 65535u + wg.x;\n  let valid = row < p.a;\n  let d = p.b;\n  let d_k = p.c;\n  let inv_d = 1.0 / f32(d);\n  let s_base = row * d_k;\n  let r_base = s_base;"
-    }
-    TigerLnResKind::Pack => {
-      "  let row = wg.y * 65535u + wg.x;\n  let valid = row < p.a;\n  let d = p.b;\n  let d_k = p.c;\n  let inv_d = 1.0 / f32(d);\n  let s_base = row * d_k;\n  let d_base = row * d;"
-    }
-  };
-  let val = |ch: &str| {
-    if prelu {
-      format!("prelu_val({pfx}_src[s_base + {ch}], alpha)")
-    } else {
-      format!("{pfx}_src[s_base + {ch}]")
-    }
-  };
-  let guard_open = if kind == TigerLnResKind::Transpose { "" } else { "  if (valid) {\n" };
-  let guard_close = if kind == TigerLnResKind::Transpose { "" } else { "  }\n" };
-  let write_body = match dst_mode {
-    "inplace" => format!(
-      "    for (var ch = lid; ch < d_k; ch += 64u) {{\n\
-      if (ch < d) {{\n\
-        let v = {};\n\
-        {pfx}_dst[r_base + ch] += (v - mean) * rstd * {pfx}_nw[ch] + {pfx}_nb[ch];\n\
-      }} else {{\n\
-        {pfx}_dst[r_base + ch] = 0.0;\n\
-      }}\n\
-    }}\n",
-      val("ch")
-    ),
-    "transpose" => format!(
-      "  for (var ch = lid; ch < d_k; ch += 64u) {{\n\
-    var v = 0.0;\n\
-    if (ch < d) {{\n\
-      v = {pfx}_res[s_base + ch] + ({} - mean) * rstd * {pfx}_nw[ch] + {pfx}_nb[ch];\n\
-    }}\n\
-    {pfx}_dst[d_base + ch] = v;\n\
-  }}\n",
-      val("ch")
-    ),
-    _ => format!(
-      "    for (var ch = lid; ch < d; ch += 64u) {{\n\
-      {pfx}_dst[d_base + ch] = {pfx}_res[s_base + ch] + ({} - mean) * rstd * {pfx}_nw[ch] + {pfx}_nb[ch];\n\
-    }}\n",
-      val("ch")
-    ),
-  };
-  format!(
-    "{decls}\n@compute @workgroup_size(64)\n\
-fn {entry}(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {{\n\
-{header}\n\
-  var s = 0.0;\n\
-{guard_open}    for (var ch = lid; ch < d; ch += 64u) {{ s += {}; }}\n{guard_close}\
-  let mean = sum64(s, lid) * inv_d;\n\
-  var sq = 0.0;\n\
-{guard_open}    for (var ch = lid; ch < d; ch += 64u) {{\n\
-      let diff = {} - mean;\n\
-      sq += diff * diff;\n\
-    }}\n{guard_close}\
-  let rstd = inverseSqrt(sum64(sq, lid) * inv_d + 1e-5);\n\
-{guard_open}{write_body}{guard_close}}}\n",
-    val("ch"),
-    val("ch")
-  )
-}
 
 pub(in crate::gpu) fn decode_source(reduction: Reduction) -> String {
   let r256 = emit_reduce("reduce", 256, "red", ReduceOp::Dynamic, reduction);
@@ -184,20 +82,6 @@ pub(in crate::gpu) fn gemma3_source() -> String {
   )
 }
 
-pub(in crate::gpu) fn tiger_source() -> String {
-  let s256 = emit_reduce("sum256", 256, "red", ReduceOp::Sum, Reduction::Portable);
-  let m256 = emit_reduce("max256", 256, "red", ReduceOp::Max, Reduction::Portable);
-  let s64 = emit_reduce("sum64", 64, "red", ReduceOp::Sum, Reduction::Portable);
-  let ln = [
-    TigerLnResKind::OutProj,
-    TigerLnResKind::Transpose,
-    TigerLnResKind::Inplace,
-    TigerLnResKind::Pack,
-  ]
-  .map(emit_tiger_ln_res);
-  assemble(&[], &[PARAMS, TIGER_BODY, &s256, &m256, &s64, &ln[0], &ln[1], &ln[2], &ln[3]])
-}
-
 pub(in crate::gpu) fn qwen35_source(reduction: Reduction) -> String {
   let gs = emit_group_sum(PortableGroupSum::WholeGroup, reduction);
   let t64 = emit_reduce("total", 64, "red", ReduceOp::Sum, reduction);
@@ -236,6 +120,7 @@ pub(in crate::gpu) fn qwen35_source(reduction: Reduction) -> String {
       QWEN35_BODY,
       HALF,
       ACTIVATIONS,
+      ARGMAX,
       ROPE,
       &lp,
       &gs,
@@ -264,7 +149,9 @@ pub(in crate::gpu) fn qwen3_batch_source(reduction: Reduction) -> String {
   let r128 = emit_reduce("reduce128", 128, "red", ReduceOp::Dynamic, reduction);
   let lp = emit_lane_phys(16);
   let dot_k = emit_kv_dot_k("kv_dot_k", "q0", "at_kv", true);
+  let dot_k_pair = emit_kv_dot_k_pair("kv_dot_k_pair", "q0", "q1", "at_kv", true);
   let v_acc = emit_kv_v_acc("kv_v_acc", "s0", "at_kv");
+  let v_acc_pair = emit_kv_v_acc_pair("kv_v_acc_pair", "s0", "s1", "at_kv");
   let cb = emit_combine(&CombineSpec {
     entry: "combine_b",
     wg: 128,
@@ -291,7 +178,9 @@ pub(in crate::gpu) fn qwen3_batch_source(reduction: Reduction) -> String {
       &r256p,
       &r128,
       &dot_k,
+      &dot_k_pair,
       &v_acc,
+      &v_acc_pair,
       emit_combine_decls(false),
       &cb,
     ],

@@ -49,12 +49,13 @@ fn layer_norm(
   for (var i = sl; i < p.ch; i += 32u) {
     let d = i % p.head_dim;
     let f = d % half;
+    let cs = rope[t * p.head_dim + f];
     let sn = rope[t * p.head_dim + half + f];
-    var vr = normalized(t, i, st) * rope[t * p.head_dim + f];
+    var vr: f32;
     if (d < half) {
-      vr -= normalized(t, i + half, st) * sn;
+      vr = rope_rot(normalized(t, i, st), normalized(t, i + half, st), cs, sn).x;
     } else {
-      vr += normalized(t, i - half, st) * sn;
+      vr = rope_rot(normalized(t, i - half, st), normalized(t, i, st), cs, sn).y;
     }
     norm_yr[t * p.ch + i] = vr;
   }

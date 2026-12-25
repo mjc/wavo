@@ -491,11 +491,6 @@ fn q5_groups8(x: u32) -> vec2<u32> {
   return vec2(lo & 0xFFFFFu, ((lo >> 20u) | (hi << 12u)) & 0xFFFFFu);
 }
 
-// The four 5-bit codes of one 20-bit group.
-fn codes4(g: u32) -> vec4<f32> {
-  return vec4(f32(g & 31u), f32((g >> 5u) & 31u), f32((g >> 10u) & 31u), f32((g >> 15u) & 31u));
-}
-
 // Loads 8 contiguous weights of `row` at 8-weight index `j` through `w2` (no `w` alias).
 fn load_w8(row: u32, j: u32) -> W8 {
   let x = row * p.k + 8u * j;
