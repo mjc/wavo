@@ -139,6 +139,7 @@ struct Reply {
 
 /// What a rolling transcription was started with, to reject trailing form fields that would
 /// change it.
+#[derive(Debug, PartialEq, Eq)]
 struct Used {
   model_name: String,
   language: Option<String>,
@@ -147,31 +148,6 @@ struct Used {
   window: Window,
   clean: bool,
   diarize: bool,
-}
-
-/// A transcription computed while its upload streamed.
-struct Rolled {
-  model: Arc<Loaded>,
-  transcript: wavo::Transcript,
-  starts: Vec<usize>,
-  total: usize,
-  used: Used,
-  reservoir: Option<wavo::SpanReservoir>,
-}
-
-/// The model and options a rolling transcription starts with.
-struct StreamStart {
-  model: Arc<Loaded>,
-  options: wavo::Options,
-  used: Used,
-  capture_spans: bool,
-  validated_context: Option<Arc<wavo::ValidatedDictionary>>,
-}
-
-/// Whether an upload streams window-by-window or buffers the full PCM before transcribing.
-enum UploadMode {
-  Stream(StreamStart),
-  Buffer(Option<Arc<wavo::ValidatedDictionary>>),
 }
 
 /// Returns the standard 404 response when a model is not present locally.
@@ -740,6 +716,7 @@ mod tests {
   use super::route::*;
   use super::slots::*;
   use super::speaker_context::*;
+  use super::transcribe::*;
   use super::translate::*;
   use super::upload::*;
   use super::*;
@@ -761,6 +738,380 @@ mod tests {
     assert!(!is_speech_model(hub::lookup("gigaam-vad").unwrap()));
     assert!(!is_speech_model(hub::lookup("index-translate-2b").unwrap()));
     assert!(is_speech_model(hub::lookup("moss-transcribe").unwrap()));
+  }
+
+  #[test]
+  fn route_covers_explicit_language_missing_roles_and_diarize() {
+    let whisper = hub::lookup("whisper-tiny").unwrap();
+    let parakeet = hub::lookup("parakeet-v3").unwrap();
+    let gigaam = hub::lookup("gigaam-v3").unwrap();
+    let cohere = hub::lookup("cohere-v2").unwrap();
+    let vad = hub::lookup("gigaam-vad").unwrap();
+    let embed = hub::lookup("redimnet2-plus").unwrap();
+    let translator = hub::lookup("index-translate-2b").unwrap();
+
+    let empty: [String; 0] = [];
+    let he_langs = vec!["en".to_string(), "he".to_string()];
+    let given_whisper = [GivenModel { info: whisper, langs: &empty }];
+    let given_cohere = [GivenModel { info: cohere, langs: &empty }];
+    let given_finetune = [GivenModel { info: gigaam, langs: &he_langs }];
+    let catalog: Vec<&'static ModelInfo> = hub::MODELS.iter().collect();
+
+    // Explicit speech model: in `given` returns `Given`, otherwise `Model` with its request name.
+    assert_eq!(
+      route(&given_whisper, &[], &[], Some(whisper), "whisper-tiny", Some("en"), false),
+      Route::Given { index: 0, info: whisper, check_language: true }
+    );
+    assert_eq!(
+      route(&given_whisper, &[], &[], Some(gigaam), "gigaam-v3-e2e-rnnt", Some("ru"), false),
+      Route::Model { info: gigaam, name: "gigaam-v3-e2e-rnnt", check_language: true }
+    );
+    // Explicit model incompatible with diarization returns `NeedsDiarize` (and `info()` is `None`).
+    let needs_diarize =
+      route(&given_whisper, &[], &[], Some(cohere), "cohere-v2", Some("en"), true);
+    assert_eq!(needs_diarize, Route::NeedsDiarize(cohere));
+    assert_eq!(needs_diarize.info(), None);
+
+    // Non-speech roles are excluded both as explicit targets and from language candidate pools.
+    for non_speech in [vad, embed, translator] {
+      assert_eq!(
+        route(
+          &given_whisper,
+          &[non_speech],
+          &[non_speech],
+          Some(non_speech),
+          non_speech.name,
+          None,
+          false,
+        ),
+        Route::Given { index: 0, info: whisper, check_language: false }
+      );
+      assert_eq!(
+        route(
+          &[],
+          &[non_speech],
+          &[non_speech],
+          Some(non_speech),
+          non_speech.name,
+          Some("en"),
+          false
+        ),
+        Route::UnsupportedLanguage { code: "en" }
+      );
+    }
+
+    // Default with no language selects `given[0]`, enforces diarization, and handles empty `given`.
+    assert_eq!(
+      route(&given_whisper, &[], &[], None, "", None, false),
+      Route::Given { index: 0, info: whisper, check_language: false }
+    );
+    assert_eq!(
+      route(&given_cohere, &[], &[], None, "whisper-1", None, true),
+      Route::NeedsDiarize(cohere)
+    );
+    assert_eq!(route(&[], &[], &[], None, "", None, false), Route::NoModels);
+
+    // Language routing: default/alias prefers `given`; `auto` picks lowest-WER downloaded model.
+    assert_eq!(
+      route(&given_whisper, &[parakeet], &catalog, None, "whisper-1", Some("en"), false),
+      Route::Given { index: 0, info: whisper, check_language: true }
+    );
+    assert_eq!(
+      route(&given_whisper, &[parakeet], &catalog, None, "auto", Some("en"), false),
+      Route::Model { info: parakeet, name: parakeet.name, check_language: true }
+    );
+    // Fine-tune GGUF language cache allows routing without re-checking language.
+    assert_eq!(
+      route(&given_finetune, &[], &catalog, None, "", Some("he"), false),
+      Route::Given { index: 0, info: gigaam, check_language: false }
+    );
+
+    // Diarization falls back to a compatible model, or reports `NeedsDiarize` when only an
+    // incompatible model supports the language.
+    assert_eq!(
+      route(&given_cohere, &[whisper], &catalog, None, "", Some("en"), true),
+      Route::Model { info: whisper, name: whisper.name, check_language: true }
+    );
+    assert_eq!(
+      route(&given_cohere, &[], &catalog, None, "", Some("en"), true),
+      Route::NeedsDiarize(cohere)
+    );
+
+    // Missing downloaded model suggests pulling from the catalog; unknown language is unsupported.
+    let missing = route(&[], &[], &[parakeet, whisper], None, "auto", Some("en"), false);
+    assert!(matches!(missing, Route::NotDownloaded { code: "en", .. }));
+    assert_eq!(
+      route(&given_whisper, &[parakeet], &[whisper], None, "", Some("zz"), false),
+      Route::UnsupportedLanguage { code: "zz" }
+    );
+  }
+
+  #[test]
+  fn upload_state_transitions_and_late_fields() {
+    let used = Used {
+      model_name: "whisper-tiny".into(),
+      language: Some("en".into()),
+      hotwords: None,
+      window: Window::Auto,
+      clean: false,
+      diarize: false,
+    };
+    let make_used = || Used {
+      model_name: used.model_name.clone(),
+      language: used.language.clone(),
+      hotwords: used.hotwords.clone(),
+      window: used.window,
+      clean: used.clean,
+      diarize: used.diarize,
+    };
+
+    // Buffering stays under cap, transitions atomically into Rolling once exceeded, preserves
+    // chunk order without duplicating `pending`, and finishes with model + Used settings.
+    let mut upload: Upload<&'static str, Vec<f32>> = Upload::buffering(Some(4));
+    let mut started = 0usize;
+    let cf = upload.push(
+      &[1.0, 2.0, 3.0],
+      || {
+        started += 1;
+        Ok(UploadStart::Stream {
+          model: "m",
+          stream: Vec::new(),
+          used: make_used(),
+          stream_context: None,
+        })
+      },
+      |_, st, owned| {
+        st.extend(owned);
+        Ok(())
+      },
+      |_, st, chunk| {
+        st.extend_from_slice(chunk);
+        Ok(())
+      },
+    );
+    assert!(cf.is_continue());
+    assert_eq!(started, 0);
+    assert!(
+      matches!(upload, Upload::Buffering { ref pending, cap: Some(4), .. } if pending.len() == 3)
+    );
+
+    let cf = upload.push(
+      &[4.0, 5.0],
+      || {
+        started += 1;
+        Ok(UploadStart::Stream {
+          model: "m",
+          stream: Vec::new(),
+          used: make_used(),
+          stream_context: None,
+        })
+      },
+      |_, st, owned| {
+        st.extend(owned);
+        Ok(())
+      },
+      |_, st, chunk| {
+        st.extend_from_slice(chunk);
+        Ok(())
+      },
+    );
+    assert!(cf.is_continue());
+    assert_eq!(started, 1);
+    assert!(matches!(upload, Upload::Rolling { model: "m", .. }));
+
+    let cf = upload.push(
+      &[6.0],
+      || unreachable!("already rolling"),
+      |_, _, _| unreachable!("already rolling"),
+      |_, st, chunk| {
+        st.extend_from_slice(chunk);
+        Ok(())
+      },
+    );
+    assert!(cf.is_continue());
+    let finished = upload
+      .finish(|model, stream| {
+        assert_eq!(*model, "m");
+        assert_eq!(stream, vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+        Ok((wavo::Transcript::default(), vec![0], stream.len(), None))
+      })
+      .unwrap();
+    match finished {
+      FinishedUpload::Rolled(r) => {
+        assert_eq!(r.model, "m");
+        assert_eq!(r.total, 6);
+        assert_eq!(r.used, used);
+      }
+      FinishedUpload::Buffered { .. } => panic!("expected rolled upload"),
+    }
+
+    // Start returning Buffer disables the cap and keeps accumulating into Buffered.
+    let mut upload: Upload<&'static str, Vec<f32>> = Upload::buffering(Some(2));
+    let _ = upload.push(
+      &[1.0, 2.0, 3.0],
+      || Ok(UploadStart::Buffer(None)),
+      |_, _, _| unreachable!(),
+      |_, _, _| unreachable!(),
+    );
+    assert!(matches!(upload, Upload::Buffering { cap: None, .. }));
+    let _ = upload.push(
+      &[4.0, 5.0],
+      || unreachable!("cap cleared after Buffer decision"),
+      |_, _, _| unreachable!(),
+      |_, _, _| unreachable!(),
+    );
+    match upload.finish(|_, _| unreachable!("buffered upload never finishes a stream")).unwrap() {
+      FinishedUpload::Buffered { pcm, stream_context } => {
+        assert_eq!(pcm, vec![1.0, 2.0, 3.0, 4.0, 5.0]);
+        assert!(stream_context.is_none());
+      }
+      FinishedUpload::Rolled(_) => panic!("expected buffered upload"),
+    }
+
+    // Failure during `push_owned` in Buffering->Rolling drops model and stream immediately.
+    let model = Arc::new("m");
+    let weak = Arc::downgrade(&model);
+    let mut upload: Upload<Arc<&'static str>, Vec<f32>> = Upload::buffering(Some(1));
+    let cf = upload.push(
+      &[1.0, 2.0],
+      || {
+        Ok(UploadStart::Stream {
+          model,
+          stream: Vec::new(),
+          used: make_used(),
+          stream_context: None,
+        })
+      },
+      |_, _, _| Err(fail(500, "owned push failed")),
+      |_, _, _| unreachable!(),
+    );
+    assert!(cf.is_break());
+    assert!(weak.upgrade().is_none(), "failed start must drop model immediately");
+    assert!(matches!(upload, Upload::Failed(ref e) if e.status == 500));
+
+    // Failure during Rolling transitions to Failed, drops model/stream, and skips finish_stream.
+    let mut upload: Upload<&'static str, Vec<f32>> = Upload::buffering(Some(1));
+    let _ = upload.push(
+      &[1.0, 2.0],
+      || {
+        Ok(UploadStart::Stream {
+          model: "m",
+          stream: Vec::new(),
+          used: make_used(),
+          stream_context: None,
+        })
+      },
+      |_, st, owned| {
+        st.extend(owned);
+        Ok(())
+      },
+      |_, st, chunk| {
+        st.extend_from_slice(chunk);
+        Ok(())
+      },
+    );
+    let cf = upload.push(
+      &[3.0],
+      || unreachable!(),
+      |_, _, _| unreachable!(),
+      |_, _, _| Err(fail(500, "stream push failed")),
+    );
+    assert!(cf.is_break());
+    assert!(matches!(upload, Upload::Failed(ref e) if e.status == 500));
+    let cf = upload.push(
+      &[4.0],
+      || unreachable!("failed upload must ignore chunks"),
+      |_, _, _| unreachable!(),
+      |_, _, _| unreachable!(),
+    );
+    assert!(cf.is_break());
+    let err = match upload.finish(|_, _| unreachable!("failed upload never finishes a stream")) {
+      Ok(_) => panic!("expected upload error"),
+      Err(e) => e,
+    };
+    assert_eq!((err.status, err.message), (500, "stream push failed".into()));
+
+    // Start error and WholeFile finish cleanly without panics.
+    let mut upload: Upload<&'static str, Vec<f32>> = Upload::buffering(Some(1));
+    let cf = upload.push(
+      &[1.0, 2.0],
+      || Err(fail(400, "bad speaker_context")),
+      |_, _, _| unreachable!(),
+      |_, _, _| unreachable!(),
+    );
+    assert!(cf.is_break());
+    let err = match upload.finish(|_, _| unreachable!()) {
+      Ok(_) => panic!("expected start error"),
+      Err(e) => e,
+    };
+    assert_eq!((err.status, err.message), (400, "bad speaker_context".into()));
+
+    let whole: Upload<&'static str, Vec<f32>> = Upload::whole_file(vec![7.0, 8.0]);
+    match whole.finish(|_, _| unreachable!()).unwrap() {
+      FinishedUpload::Buffered { pcm, stream_context } => {
+        assert_eq!(pcm, vec![7.0, 8.0]);
+        assert!(stream_context.is_none());
+      }
+      FinishedUpload::Rolled(_) => panic!("expected buffered upload from whole file"),
+    }
+
+    // Early/late multipart fields: fields matching the stream succeed; late conflicting fields
+    // fail.
+    let whisper = hub::lookup("whisper-tiny").unwrap();
+    let whisper_langs: Vec<String> = whisper.langs.iter().map(|&s| s.to_string()).collect();
+    let early = TranscribeRequest::from_form_pre_file(
+      &[("model".into(), b"whisper-tiny".to_vec()), ("language".into(), b"en".to_vec())],
+      RequestDefaults::default(),
+    )
+    .unwrap();
+    let mut early_with_late_match = TranscribeRequest::from_form(
+      &[
+        ("model".into(), b"whisper-tiny".to_vec()),
+        ("language".into(), b"en".to_vec()),
+        ("response_format".into(), b"text".to_vec()),
+      ],
+      RequestDefaults::default(),
+      false,
+      false,
+    )
+    .unwrap();
+    assert_eq!(early.model, "whisper-tiny");
+    assert_eq!(early_with_late_match.format, ResponseFormat::Text);
+    let routed = route(
+      &[GivenModel { info: whisper, langs: &[] }],
+      &[],
+      &[],
+      Some(whisper),
+      &early_with_late_match.model,
+      early_with_late_match.language.as_deref(),
+      false,
+    );
+    assert!(
+      check_streamed_effective(
+        &used,
+        whisper,
+        false,
+        true,
+        &whisper_langs,
+        &early_with_late_match,
+        routed.info()
+      )
+      .is_ok()
+    );
+
+    early_with_late_match.language = Some("fr".into());
+    let err = check_streamed_effective(
+      &used,
+      whisper,
+      false,
+      true,
+      &whisper_langs,
+      &early_with_late_match,
+      Some(whisper),
+    )
+    .unwrap_err();
+    assert_eq!(err.status, 400);
+    assert!(err.message.contains("after the audio"));
   }
 
   #[test]

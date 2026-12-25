@@ -12,6 +12,7 @@ use super::options::{
   query_value, stream_options, upload_needs_full_audio,
 };
 use super::reply::{finish_reply, reply_transcript_with_matches, reply_transcript_with_profiles};
+use super::route::Route;
 use super::slots::{Loaded, load_translator_in};
 use super::speaker_context::{
   check_speaker_context_opts, cluster_transcript_reservoir, match_validated_profiles,
@@ -22,8 +23,7 @@ use super::upload::{
   extend_capped, stream_audio, stream_audio_into, stream_form_audio, stream_form_audio_into,
 };
 use super::{
-  MAX_BODY, MAX_SPEAKER_CONTEXT, Reply, Rolled, SPEAKER_CONTEXT_FIELD, Server, StreamStart,
-  UploadMode, Used, not_downloaded,
+  MAX_BODY, MAX_SPEAKER_CONTEXT, Reply, SPEAKER_CONTEXT_FIELD, Server, Used, not_downloaded,
 };
 use crate::http::{self, Fail, Head, Res, fail};
 use crate::{audio, output, split, translate};
@@ -71,6 +71,188 @@ pub(super) fn transcribe_error(e: wavo::Error) -> Fail {
   }
 }
 
+/// A transcription computed while its upload streamed.
+pub(super) struct Rolled<M = Arc<Loaded>> {
+  pub(super) model: M,
+  pub(super) transcript: wavo::Transcript,
+  pub(super) starts: Vec<usize>,
+  pub(super) total: usize,
+  pub(super) used: Used,
+  pub(super) reservoir: Option<wavo::SpanReservoir>,
+  pub(super) stream_context: Option<Arc<wavo::ValidatedDictionary>>,
+}
+
+/// Decision returned when a buffered upload reaches its window cap and attempts to stream.
+pub(super) enum UploadStart<M = Arc<Loaded>, S = wavo::Stream> {
+  /// Rolling transcription started; model, stream, settings, and context travel together.
+  Stream { model: M, stream: S, used: Used, stream_context: Option<Arc<wavo::ValidatedDictionary>> },
+  /// Streaming is not possible for this request; keep buffering the full PCM.
+  Buffer(Option<Arc<wavo::ValidatedDictionary>>),
+}
+
+/// Explicit state machine for a multipart audio upload in `POST /v1/audio/transcriptions`.
+pub(super) enum Upload<M = Arc<Loaded>, S = wavo::Stream> {
+  /// Buffering decoded mono PCM before deciding whether to start a rolling stream.
+  Buffering {
+    pending: Vec<f32>,
+    /// Sample cap before calling `start`; `None` once streaming is ruled out for this upload.
+    cap: Option<usize>,
+    stream_context: Option<Arc<wavo::ValidatedDictionary>>,
+  },
+  /// Rolling transcription is active; model, stream, and settings always exist together.
+  Rolling {
+    model: M,
+    stream: S,
+    used: Used,
+    stream_context: Option<Arc<wavo::ValidatedDictionary>>,
+  },
+  /// Channel selection requires decoding the whole interleaved file before inference.
+  WholeFile { pcm: Vec<f32> },
+  /// Terminal error state; drops any prior buffers, stream, or model immediately.
+  Failed(Fail),
+}
+
+/// Completed outcome of a multipart upload after the `file` part finishes.
+pub(super) enum FinishedUpload<M = Arc<Loaded>> {
+  Buffered { pcm: Vec<f32>, stream_context: Option<Arc<wavo::ValidatedDictionary>> },
+  Rolled(Box<Rolled<M>>),
+}
+
+impl<M, S> Upload<M, S> {
+  pub(super) fn buffering(cap: Option<usize>) -> Self {
+    Self::Buffering { pending: Vec::new(), cap, stream_context: None }
+  }
+
+  pub(super) fn whole_file(pcm: Vec<f32>) -> Self {
+    Self::WholeFile { pcm }
+  }
+
+  /// Accepts the next decoded PCM chunk, transitioning `Buffering -> Rolling` once `cap` is
+  /// exceeded (or `-> Failed` on error, dropping prior buffers/model/stream immediately).
+  pub(super) fn push(
+    &mut self,
+    samples: &[f32],
+    start: impl FnOnce() -> Res<UploadStart<M, S>>,
+    push_owned: impl FnOnce(&M, &mut S, Vec<f32>) -> Res<()>,
+    push_chunk: impl FnOnce(&M, &mut S, &[f32]) -> Res<()>,
+  ) -> ControlFlow<()> {
+    match self {
+      Self::WholeFile { pcm } => {
+        pcm.extend_from_slice(samples);
+        ControlFlow::Continue(())
+      }
+      Self::Failed(_) => ControlFlow::Break(()),
+      Self::Rolling { model, stream, .. } => {
+        if let Err(e) = push_chunk(model, stream, samples) {
+          *self = Self::Failed(e);
+          return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+      }
+      Self::Buffering { pending, cap, stream_context } => {
+        let Some(limit) = *cap else {
+          pending.extend_from_slice(samples);
+          return ControlFlow::Continue(());
+        };
+        if pending.len().saturating_add(samples.len()) <= limit {
+          extend_capped(pending, samples, Some(limit));
+          return ControlFlow::Continue(());
+        }
+        // Past two windows: call `start` first and move `pending` into the stream before
+        // appending `samples` so the staging buffer never doubles to 2x `limit`.
+        match start() {
+          Ok(UploadStart::Stream { model, mut stream, used, stream_context: ctx }) => {
+            let taken = std::mem::take(pending);
+            if let Err(e) = push_owned(&model, &mut stream, taken) {
+              *self = Self::Failed(e);
+              return ControlFlow::Break(());
+            }
+            if let Err(e) = push_chunk(&model, &mut stream, samples) {
+              *self = Self::Failed(e);
+              return ControlFlow::Break(());
+            }
+            *self = Self::Rolling { model, stream, used, stream_context: ctx };
+            ControlFlow::Continue(())
+          }
+          Ok(UploadStart::Buffer(ctx)) => {
+            if ctx.is_some() {
+              *stream_context = ctx;
+            }
+            *cap = None;
+            pending.extend_from_slice(samples);
+            ControlFlow::Continue(())
+          }
+          Err(e) => {
+            *self = Self::Failed(e);
+            ControlFlow::Break(())
+          }
+        }
+      }
+    }
+  }
+
+  /// Finalizes the upload once the `file` part ends, running `finish_stream` only for `Rolling`.
+  pub(super) fn finish(
+    self,
+    finish_stream: impl FnOnce(
+      &M,
+      S,
+    ) -> Res<(
+      wavo::Transcript,
+      Vec<usize>,
+      usize,
+      Option<wavo::SpanReservoir>,
+    )>,
+  ) -> Res<FinishedUpload<M>> {
+    match self {
+      Self::Buffering { pending, stream_context, .. } => {
+        Ok(FinishedUpload::Buffered { pcm: pending, stream_context })
+      }
+      Self::WholeFile { pcm } => Ok(FinishedUpload::Buffered { pcm, stream_context: None }),
+      Self::Rolling { model, stream, used, stream_context } => {
+        let (transcript, starts, total, reservoir) = finish_stream(&model, stream)?;
+        Ok(FinishedUpload::Rolled(Box::new(Rolled {
+          model,
+          transcript,
+          starts,
+          total,
+          used,
+          reservoir,
+          stream_context,
+        })))
+      }
+      Self::Failed(e) => Err(e),
+    }
+  }
+}
+
+/// Metadata and finalized upload state returned by the multipart `file` callback.
+struct FileOutcome {
+  upload: FinishedUpload,
+  pre: Option<TranscribeRequest>,
+  pre_field_count: usize,
+  embeddings_before_file: bool,
+  context_before_file: bool,
+}
+
+/// Reuses an already-validated `speaker_context` dictionary from streaming, or validates `raw`.
+fn resolve_speaker_context(
+  raw: Option<&str>,
+  existing: Option<Arc<wavo::ValidatedDictionary>>,
+) -> Res<Option<Arc<wavo::ValidatedDictionary>>> {
+  match raw {
+    Some(raw) => match existing {
+      Some(dict) => Ok(Some(dict)),
+      None => Ok(Some(Arc::new(validate_speaker_context(
+        raw,
+        output::clusterer_pin(),
+        wavo::_SPEAKER_EMB_DIM,
+      )?))),
+    },
+    None => Ok(None),
+  }
+}
+
 impl Server {
   /// `POST /v1/audio/transcriptions` with OpenAI's form: `file`, `model`, `language`,
   /// `response_format`, and wavo's `hotwords`, which replace `--hotwords`, `clean`, `vad`,
@@ -89,16 +271,6 @@ impl Server {
     let channel = parse_channel(query_channel)?;
     let mut fields = Vec::new();
 
-    // What streaming the file decided while the upload arrived.
-    let mut buffered: Option<Vec<f32>> = None;
-    let mut rolled: Option<Rolled> = None;
-    let mut stream_context: Option<Arc<wavo::ValidatedDictionary>> = None;
-    let mut pre_req: Option<TranscribeRequest> = None;
-    let mut pre_field_count = 0usize;
-    let mut embeddings_before_file = false;
-    let mut context_before_file = false;
-    let mut failure: Option<Fail> = None;
-
     let found = http::multipart_stream_with_limits(
       r,
       w,
@@ -108,128 +280,59 @@ impl Server {
       &[(SPEAKER_CONTEXT_FIELD, MAX_SPEAKER_CONTEXT)],
       &mut fields,
       |filename, reader, seen| {
-        embeddings_before_file = seen.iter().any(|(name, _)| name == "include_embeddings");
-        context_before_file = seen.iter().any(|(name, _)| name == SPEAKER_CONTEXT_FIELD);
+        let embeddings_before_file = seen.iter().any(|(name, _)| name == "include_embeddings");
+        let context_before_file = seen.iter().any(|(name, _)| name == SPEAKER_CONTEXT_FIELD);
         let ext = extension(filename);
-        if channel != audio::ChannelMode::Mix {
+        let (upload, pre, pre_field_count) = if channel != audio::ChannelMode::Mix {
           // Channel selection needs the whole interleaved track.
           let mut pcm = Vec::new();
           stream_audio(reader, ext, false, channel, &mut pcm)?;
-          buffered = Some(pcm);
-          return Ok(());
-        }
-
-        let pre = TranscribeRequest::from_form_pre_file(seen, defaults)?;
-        let cap = self.buffer_cap(&pre)?;
-        pre_field_count = seen.len();
-        let mut pending: Vec<f32> = Vec::new();
-        let mut rolling_model: Option<Arc<Loaded>> = None;
-        let mut rolling: Option<wavo::Stream> = None;
-        let mut used: Option<Used> = None;
-        let mut give_up = cap.is_none();
-
-        stream_audio_into(reader, ext, false, channel, &mut |samples| {
-          if let Some(st) = rolling.as_mut() {
-            if let Err(e) = st.push(&rolling_model.as_ref().unwrap().model, samples) {
-              failure = Some(transcribe_error(e));
-              return ControlFlow::Break(());
-            }
-            return ControlFlow::Continue(());
-          }
-          let Some(limit) = cap else {
-            pending.extend_from_slice(samples);
-            return ControlFlow::Continue(());
-          };
-          if give_up || pending.len().saturating_add(samples.len()) <= limit {
-            extend_capped(&mut pending, samples, (!give_up).then_some(limit));
-            return ControlFlow::Continue(());
-          }
-
-          // Past two windows: hand `pending` off before appending `samples` so the staging
-          // buffer stays within `limit` instead of doubling to 2x `limit`.
-          match self.stream_start(&pre) {
-            Ok(UploadMode::Stream(start)) => {
-              stream_context = start.validated_context;
-              rolling_model = Some(start.model);
-              let model = &rolling_model.as_ref().unwrap().model;
-              let mut stream =
-                match model._stream_with_reservoir(&start.options, start.capture_spans) {
-                  Ok(stream) => stream,
-                  Err(e) => {
-                    failure = Some(transcribe_error(e));
-                    return ControlFlow::Break(());
-                  }
-                };
-              if let Err(e) = stream.push_owned(model, std::mem::take(&mut pending)) {
-                failure = Some(transcribe_error(e));
-                return ControlFlow::Break(());
-              }
-              if let Err(e) = stream.push(model, samples) {
-                failure = Some(transcribe_error(e));
-                return ControlFlow::Break(());
-              }
-              rolling = Some(stream);
-              used = Some(start.used);
-            }
-            Ok(UploadMode::Buffer(ctx)) => {
-              if ctx.is_some() {
-                stream_context = ctx;
-              }
-              give_up = true;
-              pending.extend_from_slice(samples);
-            }
-            Err(e) => {
-              failure = Some(e);
-              return ControlFlow::Break(());
-            }
-          }
-          ControlFlow::Continue(())
+          (Upload::whole_file(pcm), None, 0)
+        } else {
+          let pre = TranscribeRequest::from_form_pre_file(seen, defaults)?;
+          let cap = self.buffer_cap(&pre)?;
+          let mut upload = Upload::buffering(cap);
+          stream_audio_into(reader, ext, false, channel, &mut |samples| {
+            upload.push(
+              samples,
+              || self.stream_start(&pre),
+              |model, stream, owned| {
+                stream.push_owned(&model.model, owned).map_err(transcribe_error)
+              },
+              |model, stream, chunk| stream.push(&model.model, chunk).map_err(transcribe_error),
+            )
+          })?;
+          (upload, Some(pre), seen.len())
+        };
+        let upload = upload.finish(|model, stream| {
+          let total = stream.total_samples();
+          let (transcript, starts, reservoir) =
+            stream._finish_with_reservoir(&model.model).map_err(transcribe_error)?;
+          Ok((transcript, starts, total, reservoir))
         })?;
-        pre_req = Some(pre);
-
-        if failure.is_some() {
-          return Ok(());
-        }
-        match rolling.take() {
-          Some(stream) => {
-            let model = rolling_model.take().expect("a started stream has its model");
-            let total = stream.total_samples();
-            match stream._finish_with_reservoir(&model.model) {
-              Ok((transcript, starts, reservoir)) => {
-                rolled = Some(Rolled {
-                  model,
-                  transcript,
-                  starts,
-                  total,
-                  used: used.expect("a started stream has its settings"),
-                  reservoir,
-                });
-              }
-              Err(e) => failure = Some(transcribe_error(e)),
-            }
-          }
-          None => buffered = Some(pending),
-        }
-        Ok(())
+        Ok(FileOutcome {
+          upload,
+          pre,
+          pre_field_count,
+          embeddings_before_file,
+          context_before_file,
+        })
       },
     )?;
-    if found.is_none() {
+    let Some(outcome) = found else {
       return Err(fail(400, "send the audio in the form field file"));
-    }
-    if let Some(e) = failure {
-      return Err(e);
-    }
+    };
 
-    let req = match pre_req {
-      Some(pre) if fields.len() == pre_field_count => {
-        pre.finalize_form(embeddings_before_file, context_before_file)?;
+    let req = match outcome.pre {
+      Some(pre) if fields.len() == outcome.pre_field_count => {
+        pre.finalize_form(outcome.embeddings_before_file, outcome.context_before_file)?;
         pre
       }
       _ => TranscribeRequest::from_form(
         &fields,
         defaults,
-        embeddings_before_file,
-        context_before_file,
+        outcome.embeddings_before_file,
+        outcome.context_before_file,
       )?,
     };
     if query_channel.is_none() && req.channel != audio::ChannelMode::Mix {
@@ -239,65 +342,61 @@ impl Server {
 
     let diarize = req.speakers.is_diarized();
     let include_embeddings = req.speakers.include_embeddings();
-    let speaker_context = match req.speakers.speaker_context() {
-      Some(raw) => match stream_context {
-        Some(dict) => Some(dict),
-        None => Some(Arc::new(validate_speaker_context(
-          raw,
-          output::clusterer_pin(),
-          wavo::_SPEAKER_EMB_DIM,
-        )?)),
-      },
-      None => None,
+    let (pcm, speaker_context) = match outcome.upload {
+      // The audio streamed through: only the fields after the file still wait to be applied.
+      FinishedUpload::Rolled(mut rolled) => {
+        let speaker_context =
+          resolve_speaker_context(req.speakers.speaker_context(), rolled.stream_context)?;
+        let speakers = rolled.model.model.has_speakers();
+        let takes_language = rolled.model.model.takes_language();
+        let langs = rolled.model.model.languages();
+        self.check_streamed(
+          &rolled.used,
+          rolled.model.info,
+          speakers,
+          takes_language,
+          langs,
+          &req,
+        )?;
+        let mut options = wavo::Options::default();
+        options.language = req.language;
+        let profiles = match (
+          diarize && (self.cluster_default || include_embeddings),
+          rolled.reservoir.as_ref(),
+        ) {
+          (true, Some(reservoir)) => {
+            let clusterer = self.clusterer()?;
+            cluster_transcript_reservoir(
+              &mut rolled.transcript,
+              reservoir,
+              rolled.total,
+              &clusterer,
+              include_embeddings,
+            )?
+          }
+          _ => None,
+        };
+        let matches = match_validated_profiles(speaker_context.as_deref(), profiles.as_deref())?;
+        return Ok(reply_transcript_with_matches(
+          &rolled.model,
+          &rolled.transcript,
+          &rolled.starts,
+          (rolled.total / 16) as u32,
+          req.format,
+          diarize,
+          None,
+          &options,
+          profiles.as_deref(),
+          matches.as_deref(),
+        ));
+      }
+      FinishedUpload::Buffered { pcm, stream_context } => {
+        let speaker_context =
+          resolve_speaker_context(req.speakers.speaker_context(), stream_context)?;
+        (pcm, speaker_context)
+      }
     };
 
-    // The audio streamed through: only the fields after the file still wait to be applied.
-    if let Some(mut rolled) = rolled {
-      let speakers = rolled.model.model.has_speakers();
-      let takes_language = rolled.model.model.takes_language();
-      let langs = rolled.model.model.languages();
-      self.check_streamed(
-        &rolled.used,
-        rolled.model.info,
-        speakers,
-        takes_language,
-        langs,
-        &req,
-      )?;
-      let mut options = wavo::Options::default();
-      options.language = req.language;
-      let profiles = match (
-        diarize && (self.cluster_default || include_embeddings),
-        rolled.reservoir.as_ref(),
-      ) {
-        (true, Some(reservoir)) => {
-          let clusterer = self.clusterer()?;
-          cluster_transcript_reservoir(
-            &mut rolled.transcript,
-            reservoir,
-            rolled.total,
-            &clusterer,
-            include_embeddings,
-          )?
-        }
-        _ => None,
-      };
-      let matches = match_validated_profiles(speaker_context.as_deref(), profiles.as_deref())?;
-      return Ok(reply_transcript_with_matches(
-        &rolled.model,
-        &rolled.transcript,
-        &rolled.starts,
-        (rolled.total / 16) as u32,
-        req.format,
-        diarize,
-        None,
-        &options,
-        profiles.as_deref(),
-        matches.as_deref(),
-      ));
-    }
-
-    let pcm = buffered.unwrap_or_default();
     if req.vad && req.window.is_whole() {
       return Err(fail(
         400,
@@ -510,13 +609,15 @@ impl Server {
       Window::Ms(ms) => ms.get(),
       Window::Auto => {
         let diarize = pre.speakers.is_diarized();
-        match self.choose_model_info(&pre.model, pre.language.as_deref(), diarize) {
-          Some(info) => self
-            .pick_info(info, if pre.model.is_empty() { info.name } else { &pre.model })?
-            .model
-            .max_audio_ms()
-            .unwrap_or(60_000),
-          None => 60_000,
+        match self.route_request(&pre.model, pre.language.as_deref(), diarize) {
+          Route::Given { index, .. } => self.given(index)?.model.max_audio_ms().unwrap_or(60_000),
+          Route::Model { info, name, .. } => {
+            self.pick_info(info, name)?.model.max_audio_ms().unwrap_or(60_000)
+          }
+          Route::NeedsDiarize(_)
+          | Route::NotDownloaded { .. }
+          | Route::UnsupportedLanguage { .. }
+          | Route::NoModels => 60_000,
         }
       }
     };
@@ -526,9 +627,9 @@ impl Server {
   /// Whether an upload can stream through window-by-window, or must buffer the full PCM before
   /// transcribing (VAD, non-`Mix` channel, single-window, speaker clustering, or diarization by a
   /// model without native speakers).
-  fn stream_start(&self, pre: &TranscribeRequest) -> Res<UploadMode> {
+  fn stream_start(&self, pre: &TranscribeRequest) -> Res<UploadStart> {
     if upload_needs_full_audio(pre) {
-      return Ok(UploadMode::Buffer(None));
+      return Ok(UploadStart::Buffer(None));
     }
 
     let mut options = pre.to_options(&self.hotwords);
@@ -552,7 +653,7 @@ impl Server {
     if !model.model.has_speakers()
       && (diarize || explicit_embeddings || has_context || self.cluster_default)
     {
-      return Ok(UploadMode::Buffer(validated_context));
+      return Ok(UploadStart::Buffer(validated_context));
     }
 
     let used = Used {
@@ -566,6 +667,8 @@ impl Server {
     let capture_spans =
       model.model.has_speakers() && (self.cluster_default || explicit_embeddings || has_context);
     let options = stream_options(&model, &options, pre.window);
-    Ok(UploadMode::Stream(StreamStart { model, options, used, capture_spans, validated_context }))
+    let stream =
+      model.model._stream_with_reservoir(&options, capture_spans).map_err(transcribe_error)?;
+    Ok(UploadStart::Stream { model, stream, used, stream_context: validated_context })
   }
 }
