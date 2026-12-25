@@ -454,6 +454,32 @@ fn auto_center_selection_and_fallbacks() {
   let sel = select_auto_center(&dirty_center, &dirty_mix, &layout, sr).unwrap();
   assert!(sel.pcm.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)));
   assert_eq!(sel.pcm.len(), dirty_center.len());
+
+  // Correlated bleed/reverb across FL/FR/SL/SR (0.25x each, sum == 1.0x center) stays on center.
+  let mut bleed = vec![vec![0.0f32; len]; 6];
+  let center_sig = sine(len, sr, 1000.0, 0.4);
+  bleed[2].copy_from_slice(&center_sig);
+  for ch in [0, 1, 4, 5] {
+    for (dst, &s) in bleed[ch].iter_mut().zip(&center_sig) {
+      *dst = 0.25 * s;
+    }
+  }
+  let sel =
+    select_channels(&interleave_tracks(&bleed), &layout, sr, ChannelMode::AutoCenter).unwrap();
+  assert_eq!(sel.selection.selected_source, SelectedSource::FrontCenter);
+  assert_eq!(sel.selection.fallback_windows, 0);
+
+  // Uncorrelated loud off-axis voice over quiet center ambience still recovers HybridCenterMix.
+  let mut off_over_amb = vec![vec![0.0f32; len]; 6];
+  off_over_amb[2] = sine(len, sr, 420.0, 0.04);
+  let off_voice = sine(sr, sr, 1150.0, 0.25);
+  off_over_amb[0][sr..2 * sr].copy_from_slice(&off_voice);
+  let sel =
+    select_channels(&interleave_tracks(&off_over_amb), &layout, sr, ChannelMode::AutoCenter)
+      .unwrap();
+  assert_eq!(sel.selection.selected_source, SelectedSource::HybridCenterMix);
+  assert_eq!(sel.selection.fallback_reason, Some(FallbackReason::OffAxisDialogue));
+  assert_eq!(sel.selection.fallback_spans, 1);
 }
 
 #[test]

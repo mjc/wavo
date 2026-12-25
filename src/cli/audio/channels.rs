@@ -646,6 +646,7 @@ struct WindowStats {
   mix_sb: f32,
   mix_ratio: f32,
   residual_sb: f32,
+  residual_perp_sb: f32,
   residual_ratio: f32,
 }
 
@@ -730,7 +731,8 @@ pub(super) fn auto_center_owned(
   for start in (0..center.len()).step_by(win) {
     let end = (start + win).min(center.len());
     let len = (end - start) as f64;
-    let (mut c_sb, mut m_sb, mut m_full, mut r_sb, mut r_full) = (0.0f64, 0.0, 0.0, 0.0, 0.0);
+    let (mut c_sb, mut m_sb, mut m_full, mut r_sb, mut r_full, mut cr_dot) =
+      (0.0f64, 0.0, 0.0, 0.0, 0.0, 0.0);
     for i in start..end {
       let c = sanitize(center[i]);
       let m = sanitize(mix[i]);
@@ -746,17 +748,23 @@ pub(super) fn auto_center_owned(
       m_full += (m as f64) * (m as f64);
       r_sb += rs * rs;
       r_full += (r as f64) * (r as f64);
+      cr_dot += cs * rs;
     }
     let m_full_rms = (m_full / len).sqrt() as f32;
     let m_sb_rms = (m_sb / len).sqrt() as f32;
     let r_full_rms = (r_full / len).sqrt() as f32;
     let r_sb_rms = (r_sb / len).sqrt() as f32;
+    // Project out non-negative correlated center bleed/reverb so shared center energy in the
+    // non-center sum does not trigger false off-axis fallbacks.
+    let bleed_gain = if c_sb > 1e-12 { (cr_dot / c_sb).max(0.0) } else { 0.0 };
+    let r_perp_e = (r_sb - 2.0 * bleed_gain * cr_dot + bleed_gain * bleed_gain * c_sb).max(0.0);
     windows.push(WindowStats {
       range: start..end,
       center_sb: (c_sb / len).sqrt() as f32,
       mix_sb: m_sb_rms,
       mix_ratio: if m_full_rms > SILENCE_FLOOR { m_sb_rms / m_full_rms } else { 0.0 },
       residual_sb: r_sb_rms,
+      residual_perp_sb: (r_perp_e / len).sqrt() as f32,
       residual_ratio: if r_full_rms > SILENCE_FLOOR { r_sb_rms / r_full_rms } else { 0.0 },
     });
   }
@@ -779,17 +787,20 @@ pub(super) fn auto_center_owned(
     return Ok(finish(center, Selection::Center));
   }
 
-  // Hysteresis scan across 100 ms windows.
+  // Hysteresis scan across 100 ms windows. Normalize the orthogonal residual by sqrt(N - 1) so
+  // summing N - 1 non-center channels compares on a per-channel RMS basis against center.
+  let res_norm = (scale - 1.0).max(1.0).sqrt();
   let mut flagged = vec![false; windows.len()];
   let mut in_fallback = false;
   let mut quiet_streak = 0usize;
   for (i, w) in windows.iter().enumerate() {
-    let enter = w.residual_sb > ENTER_SPEECH_FLOOR
+    let r_rel = w.residual_perp_sb / res_norm;
+    let enter = w.residual_perp_sb > ENTER_SPEECH_FLOOR
       && w.residual_ratio >= ENTER_SPEECH_RATIO
-      && (w.center_sb < CENTER_QUIET_FLOOR || w.residual_sb >= ENTER_REL_RATIO * w.center_sb);
-    let stay = w.residual_sb > EXIT_SPEECH_FLOOR
+      && (w.center_sb < CENTER_QUIET_FLOOR || r_rel >= ENTER_REL_RATIO * w.center_sb);
+    let stay = w.residual_perp_sb > EXIT_SPEECH_FLOOR
       && w.residual_ratio >= EXIT_SPEECH_RATIO
-      && (w.center_sb < CENTER_QUIET_FLOOR || w.residual_sb >= EXIT_REL_RATIO * w.center_sb);
+      && (w.center_sb < CENTER_QUIET_FLOOR || r_rel >= EXIT_REL_RATIO * w.center_sb);
     if !in_fallback {
       if enter {
         flagged[i] = true;
