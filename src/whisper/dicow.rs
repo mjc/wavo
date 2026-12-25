@@ -25,7 +25,7 @@ use super::encoder::{self, Encoder};
 use super::frontend::Frontend;
 use super::search::{self, Ids};
 use super::tokenizer::{self, Tokenizer};
-use super::{FRAMES, LOGPROB, NO_SPEECH, SAMPLES, best};
+use super::{FRAMES, LOGPROB, NO_SPEECH, SAMPLES};
 use crate::ane::{Compute, Target};
 use crate::cpu::gemm::gemm as cpu_gemm;
 use crate::cpu::ops::{attention as cpu_attention, im2col as cpu_im2col, layer_norm as cpu_ln};
@@ -141,8 +141,7 @@ impl StnoMask {
     start_ms: u32,
     frames: usize,
   ) -> Result<Self> {
-    let scored: Vec<ScoredTurn> = turns.iter().copied().map(ScoredTurn::from).collect();
-    Self::from_scored_turns(&scored, target_speaker, start_ms, frames)
+    Self::from_turn_iter(turns.iter().map(|&turn| (turn, 1.0)), target_speaker, start_ms, frames)
   }
 
   /// Builds an STNO mask from `ScoredTurn` intervals, using `confidence.unwrap_or(1.0)` as soft
@@ -153,17 +152,29 @@ impl StnoMask {
     start_ms: u32,
     frames: usize,
   ) -> Result<Self> {
+    Self::from_turn_iter(
+      turns.iter().map(|st| (st.turn, st.confidence.unwrap_or(1.0))),
+      target_speaker,
+      start_ms,
+      frames,
+    )
+  }
+
+  fn from_turn_iter(
+    turns: impl Iterator<Item = (Turn, f32)>,
+    target_speaker: u32,
+    start_ms: u32,
+    frames: usize,
+  ) -> Result<Self> {
     if frames == 0 {
       bail!("stno mask has 0 frames");
     }
     let mut by_speaker: BTreeMap<u32, Vec<f32>> = BTreeMap::new();
     let base_f = start_ms as f64 / FRAME_MS;
-    for st in turns {
-      let t = st.turn;
+    for (t, conf) in turns {
       if t.end_ms <= t.start_ms {
         continue;
       }
-      let conf = st.confidence.unwrap_or(1.0);
       if !conf.is_finite() || !(0.0..=1.0).contains(&conf) {
         bail!("turn confidence {conf} must be finite and in [0.0, 1.0]");
       }
@@ -194,25 +205,67 @@ impl StnoMask {
   /// `window_frames` encoder frames (20 ms), padding any trailing frames with silence (`S = 1.0`),
   /// matching `generation.py:prepare_kwargs_for_generate`.
   pub(crate) fn slice_window(&self, seek_mel_frame: usize, window_frames: usize) -> Result<Self> {
+    let mut data = vec![0.0f32; STNO_CHANNELS * window_frames];
+    self.slice_window_into(seek_mel_frame, window_frames, &mut data)?;
+    Ok(Self { frames: window_frames, data })
+  }
+
+  /// Writes the sliced window into `dst` (`4 * window_frames` floats), padding trailing frames with
+  /// silence (`S = 1.0`).
+  pub(crate) fn slice_window_into(
+    &self,
+    seek_mel_frame: usize,
+    window_frames: usize,
+    dst: &mut [f32],
+  ) -> Result<()> {
+    let seek_vad = Self::validate_window(seek_mel_frame, window_frames)?;
+    let expected = STNO_CHANNELS * window_frames;
+    if dst.len() != expected {
+      bail!("stno window buffer has {} values, expected {expected}", dst.len());
+    }
+    let avail = self.frames.saturating_sub(seek_vad).min(window_frames);
+    dst.fill(0.0);
+    for ch in 0..STNO_CHANNELS {
+      if avail > 0 {
+        let src = &self.data[ch * self.frames + seek_vad..ch * self.frames + seek_vad + avail];
+        dst[ch * window_frames..ch * window_frames + avail].copy_from_slice(src);
+      }
+    }
+    if avail < window_frames {
+      dst[avail..window_frames].fill(1.0);
+    }
+    Ok(())
+  }
+
+  /// Whether any frame in the mask has nonzero target or overlap activity (channels 1 or 3).
+  pub(crate) fn has_target_activity(&self) -> bool {
+    self.channel(1).iter().any(|&v| v > 0.0) || self.channel(3).iter().any(|&v| v > 0.0)
+  }
+
+  /// Whether any frame in the window starting at `seek_mel_frame` has nonzero target or overlap
+  /// activity (channels 1 or 3).
+  pub(crate) fn window_has_target_activity(
+    &self,
+    seek_mel_frame: usize,
+    window_frames: usize,
+  ) -> Result<bool> {
+    let seek_vad = Self::validate_window(seek_mel_frame, window_frames)?;
+    let avail = self.frames.saturating_sub(seek_vad).min(window_frames);
+    if avail == 0 {
+      return Ok(false);
+    }
+    let active = |ch| self.channel(ch)[seek_vad..seek_vad + avail].iter().any(|&v| v > 0.0);
+    Ok(active(1) || active(3))
+  }
+
+  fn validate_window(seek_mel_frame: usize, window_frames: usize) -> Result<usize> {
     if !seek_mel_frame.is_multiple_of(2) {
       bail!("seek mel frame {seek_mel_frame} must be even for 50 Hz STNO alignment");
     }
     if window_frames == 0 {
       bail!("window_frames must be nonzero");
     }
-    let seek_vad = seek_mel_frame / 2;
-    let avail = self.frames.saturating_sub(seek_vad).min(window_frames);
-    let mut data = vec![0.0f32; STNO_CHANNELS * window_frames];
-    for ch in 0..STNO_CHANNELS {
-      if avail > 0 {
-        let src = &self.data[ch * self.frames + seek_vad..ch * self.frames + seek_vad + avail];
-        data[ch * window_frames..ch * window_frames + avail].copy_from_slice(src);
-      }
-    }
-    if avail < window_frames {
-      data[avail..window_frames].fill(1.0);
-    }
-    Ok(Self { frames: window_frames, data })
+    Ok(seek_mel_frame / 2)
   }
 }
 
@@ -223,19 +276,9 @@ struct FddtCpu {
 }
 
 impl FddtCpu {
+  #[cfg(test)]
   fn apply(&self, x: &mut [f32], mask: &StnoMask, t: usize, d: usize) {
-    let (m0, m1, m2, m3) = (mask.channel(0), mask.channel(1), mask.channel(2), mask.channel(3));
-    for f in 0..t {
-      let (s, tg, n, o) = (m0[f], m1[f], m2[f], m3[f]);
-      let row = &mut x[f * d..(f + 1) * d];
-      for (c, slot) in row.iter_mut().enumerate() {
-        let v = *slot;
-        *slot = s * (v * self.w[c] + self.b[c])
-          + tg * (v * self.w[d + c] + self.b[d + c])
-          + n * (v * self.w[2 * d + c] + self.b[2 * d + c])
-          + o * (v * self.w[3 * d + c] + self.b[3 * d + c]);
-      }
-    }
+    apply_fddt_slice(self, x, mask.as_slice(), t, d);
   }
 }
 
@@ -323,13 +366,23 @@ enum Run<'a> {
 
 struct Arena {
   enc: encoder::Buffers,
+  conv1_cache: Option<Buffer>,
   stno: Buffer,
   dec: Steps,
   ids: Buffer,
   read: Buffer,
+  enc_read: Option<Buffer>,
+  chunk: Vec<f32>,
+  win_mask: Vec<f32>,
   window: Groups,
   steps: Groups,
   next: Option<(usize, Recorded)>,
+}
+
+enum Conv1Mode {
+  Uncached,
+  Store,
+  Reuse,
 }
 
 impl DiCoW {
@@ -339,22 +392,44 @@ impl DiCoW {
     let d = m.enc.d;
     let cfg = || encoder::Config { mels: m.mels, frames: FRAMES };
     let gpu = |gpu: &Gpu| {
-      let encoder = Encoder::load(gpu, g, cfg(), m.enc)?;
       let load_one = |name: &str| {
         let (w, b) = load_fddt_pair(g, name, d)?;
         Ok::<_, crate::Error>(FddtGpu { w: gpu.upload(&w)?, b: gpu.upload(&b)? })
       };
-      let initial_fddt = meta.use_pre_pos_fddt.then(|| load_one("enc.initial_fddt")).transpose()?;
-      let fddts = (0..meta.fddt_layers)
-        .map(|i| load_one(&format!("enc.blocks.{i}.fddt")))
-        .collect::<Result<Vec<_>>>()?;
-      let decoder = Decoder::load(gpu, g, m.dec, m.vocab, m.context)?;
+      let ((encoder, enc), (decoder, dec), (initial_fddt, fddts)) = std::thread::scope(|s| {
+        let enc_task = s.spawn(|| {
+          let encoder = Encoder::load(gpu, g, cfg(), m.enc)?;
+          let enc = encoder.buffers(gpu);
+          Ok::<_, crate::Error>((encoder, enc))
+        });
+        let fddt_task = s.spawn(|| {
+          let initial_fddt =
+            meta.use_pre_pos_fddt.then(|| load_one("enc.initial_fddt")).transpose()?;
+          let fddts = (0..meta.fddt_layers)
+            .map(|i| load_one(&format!("enc.blocks.{i}.fddt")))
+            .collect::<Result<Vec<_>>>()?;
+          Ok::<_, crate::Error>((initial_fddt, fddts))
+        });
+        let decoder = Decoder::load(gpu, g, m.dec, m.vocab, m.context)?;
+        let dec = decoder.steps(gpu, FRAMES);
+        fn join<T>(h: std::thread::ScopedJoinHandle<'_, Result<T>>) -> Result<T> {
+          match h.join() {
+            Ok(r) => r,
+            Err(p) => std::panic::resume_unwind(p),
+          }
+        }
+        Ok::<_, crate::Error>((join(enc_task)?, (decoder, dec), join(fddt_task)?))
+      })?;
       let arena = Arena {
-        enc: encoder.buffers(gpu),
+        enc,
+        conv1_cache: None,
         stno: gpu.buffer(STNO_CHANNELS * FRAMES),
-        dec: decoder.steps(gpu, FRAMES),
+        dec,
         ids: gpu.buffer(2),
         read: gpu.readback(m.vocab),
+        enc_read: None,
+        chunk: vec![0.0; 2 * FRAMES * m.mels],
+        win_mask: vec![0.0; STNO_CHANNELS * FRAMES],
         window: Groups::new(),
         steps: Groups::new(),
         next: None,
@@ -403,65 +478,144 @@ impl DiCoW {
   }
 
   /// Transcribes `pcm` conditioned on `mask` (50 Hz STNO mask aligned to sample 0 of `pcm`).
+  /// Windows with zero target and zero overlap activity are skipped without running the encoder or
+  /// decoder.
   pub(crate) fn transcribe(
     &self,
     pcm: &[f32],
     mask: &StnoMask,
-    mut language: Option<usize>,
+    language: Option<usize>,
   ) -> Result<(Transcript, Option<usize>)> {
+    let (mut transcripts, lang) =
+      self.transcribe_speakers(pcm, std::slice::from_ref(mask), language)?;
+    Ok((transcripts.pop().unwrap_or_default(), lang))
+  }
+
+  /// Transcribes `pcm` for multiple target-speaker STNO masks, computing log-mel features once and
+  /// sharing the mask-independent convolutional stem (`conv0 + conv1`) across speakers aligned on
+  /// the same 30 s window.
+  pub(crate) fn transcribe_speakers(
+    &self,
+    pcm: &[f32],
+    masks: &[StnoMask],
+    language: Option<usize>,
+  ) -> Result<(Vec<Transcript>, Option<usize>)> {
+    if masks.is_empty() {
+      return Ok((Vec::new(), language));
+    }
+    if !masks.iter().any(StnoMask::has_target_activity) {
+      let empty = (0..masks.len()).map(|_| Transcript::default()).collect();
+      return Ok((empty, language));
+    }
     let (mels, window) = (self.mels, 2 * FRAMES);
     let mel = self.frontend.compute(pcm);
     let total = mel.len() / mels;
+    struct State<'a> {
+      mask: &'a StnoMask,
+      seek: usize,
+      language: Option<usize>,
+      text: Vec<u8>,
+      tokens: Vec<Token>,
+    }
+    let mut states: Vec<State<'_>> = masks
+      .iter()
+      .map(|mask| State { mask, seek: 0, language, text: Vec::new(), tokens: Vec::new() })
+      .collect();
     let mut a = self.lock();
-    let mut seek = 0;
-    let (mut out_text, mut out_tokens) = (Vec::new(), Vec::new());
-    while seek < total {
-      let frames = (total - seek).min(window);
-      let mut chunk = mel[seek * mels..(seek + frames) * mels].to_vec();
-      chunk.resize(window * mels, 0.0);
-      let win_mask = mask.slice_window(seek, FRAMES)?;
-      let sot = self.window(&mut a, &chunk, &win_mask)?;
-      let no_speech = search::probability(&sot, self.no_speech);
-      let prompt = if !self.languages.is_empty() {
-        let i = *language.get_or_insert_with(|| {
-          let lang_logits: Vec<f32> = self.languages.iter().map(|&id| sot[id]).collect();
-          best(&lang_logits)
-        });
-        vec![self.sot, self.languages[i], self.transcribe]
-      } else {
-        vec![self.sot]
-      };
-      let logits = if prompt.len() > 1 { Self::steps(&mut a, &prompt[1..], 1)? } else { sot };
-      let (generated, logprob) = search::decode_with_options(
-        &self.ids,
-        self.context,
-        logits,
-        prompt.len(),
-        no_speech > NO_SPEECH,
-        self.allow_eos_at_start,
-        |token, pos| Self::steps(&mut a, &[token], pos),
-      )?;
-      if no_speech > NO_SPEECH && logprob < LOGPROB {
-        seek += frames;
-        continue;
+    let mut cpu_conv1_cache = Vec::new();
+    let mut win_mask_buf = vec![0.0f32; STNO_CHANNELS * FRAMES];
+    let mut chunk_buf = vec![0.0f32; window * mels];
+    let mut active_indices = Vec::with_capacity(states.len());
+    loop {
+      let mut min_seek = usize::MAX;
+      for st in &mut states {
+        while st.seek < total && !st.mask.window_has_target_activity(st.seek, FRAMES)? {
+          st.seek += (total - st.seek).min(window);
+        }
+        if st.seek < total {
+          min_seek = min_seek.min(st.seek);
+        }
       }
-      let (segments, advance) = search::retrieve(&self.ids, &generated, frames);
-      for s in segments {
-        let pieces = text::pieces(|id| self.tok.bytes(id), &s.text);
-        if tokenizer::trim(&pieces.concat()).is_empty() {
+      if min_seek == usize::MAX {
+        break;
+      }
+      active_indices.clear();
+      for (idx, st) in states.iter().enumerate() {
+        if st.seek == min_seek {
+          active_indices.push(idx);
+        }
+      }
+      let frames = (total - min_seek).min(window);
+      let chunk = window_mel_slice(&mel, mels, window, min_seek, frames, &mut chunk_buf);
+      let shared = active_indices.len() > 1;
+      for (pos_in_group, &idx) in active_indices.iter().enumerate() {
+        let conv1_mode = if !shared {
+          Conv1Mode::Uncached
+        } else if pos_in_group == 0 {
+          Conv1Mode::Store
+        } else {
+          Conv1Mode::Reuse
+        };
+        let st = &mut states[idx];
+        let win_mask = match &mut a {
+          Run::Gpu(_, _, arena) => {
+            st.mask.slice_window_into(min_seek, FRAMES, &mut arena.win_mask)?;
+            &[]
+          }
+          Run::Cpu(_, _) => {
+            st.mask.slice_window_into(min_seek, FRAMES, &mut win_mask_buf)?;
+            &win_mask_buf[..]
+          }
+        };
+        let sot = self.window_cached(&mut a, chunk, win_mask, conv1_mode, &mut cpu_conv1_cache)?;
+        let no_speech = search::probability(&sot, self.no_speech);
+        let prompt = if !self.languages.is_empty() {
+          let i = *st.language.get_or_insert_with(|| self.best_language(&sot));
+          [self.sot, self.languages[i], self.transcribe]
+        } else {
+          [self.sot, 0, 0]
+        };
+        let prompt_len = if self.languages.is_empty() { 1 } else { 3 };
+        let logits =
+          if prompt_len > 1 { Self::steps(&mut a, &prompt[1..prompt_len], 1)? } else { sot };
+        let (generated, logprob) = search::decode_with_options(
+          &self.ids,
+          self.context,
+          logits,
+          prompt_len,
+          no_speech > NO_SPEECH,
+          self.allow_eos_at_start,
+          |token, pos| Self::steps(&mut a, &[token], pos),
+        )?;
+        if no_speech > NO_SPEECH && logprob < LOGPROB {
+          st.seek += frames;
           continue;
         }
-        let start_ms = (seek * 10 + s.start * 20) as u32;
-        let token = |(&id, piece): (&usize, String)| Token { id: id as u32, piece, start_ms };
-        out_tokens.extend(s.text.iter().zip(pieces).map(token));
+        let (segments, advance) = search::retrieve(&self.ids, &generated, frames);
+        for s in segments {
+          let pieces = text::pieces(|id| self.tok.bytes(id), &s.text);
+          if tokenizer::trim(&pieces.concat()).is_empty() {
+            continue;
+          }
+          let start_ms = (min_seek * 10 + s.start * 20) as u32;
+          let token = |(&id, piece): (&usize, String)| Token { id: id as u32, piece, start_ms };
+          st.tokens.extend(s.text.iter().zip(pieces).map(token));
+        }
+        st.text.extend(
+          generated.iter().filter(|&&id| id < self.ids.eot).flat_map(|&id| self.tok.bytes(id)),
+        );
+        st.seek += if advance == 0 { frames } else { advance };
       }
-      out_text.extend(
-        generated.iter().filter(|&&id| id < self.ids.eot).flat_map(|&id| self.tok.bytes(id)),
-      );
-      seek += if advance == 0 { frames } else { advance };
     }
-    let text = tokenizer::trim(&String::from_utf8_lossy(&out_text)).to_string();
-    Ok((Transcript { text, tokens: out_tokens, language: None, ..Default::default() }, language))
+    let resolved_lang = language.or_else(|| states.iter().find_map(|s| s.language));
+    let transcripts = states
+      .into_iter()
+      .map(|st| {
+        let text = tokenizer::trim(&String::from_utf8_lossy(&st.text)).to_string();
+        Transcript { text, tokens: st.tokens, language: None, ..Default::default() }
+      })
+      .collect();
+    Ok((transcripts, resolved_lang))
   }
 
   /// Convenience wrapper constructing a binary STNO mask from `turns` for `target_speaker`.
@@ -480,20 +634,27 @@ impl DiCoW {
   /// Returns encoder output `[FRAMES][d]` for direct comparison against PyTorch reference dumps.
   pub(crate) fn encode_window(&self, pcm: &[f32], mask: &StnoMask) -> Result<Vec<f32>> {
     let (mels, window) = (self.mels, 2 * FRAMES);
-    let mut mel = self.frontend.compute(&pcm[..pcm.len().min(SAMPLES)]);
-    mel.resize(window * mels, 0.0);
-    let win_mask = mask.slice_window(0, FRAMES)?;
+    let mel = self.frontend.compute(&pcm[..pcm.len().min(SAMPLES)]);
+    let frames = (mel.len() / mels).min(window);
     let mut run = self.lock();
     match &mut run {
-      Run::Cpu(on, _) => Ok(encode_cpu(on, &mel, &win_mask)),
+      Run::Cpu(on, _) => {
+        let mut chunk_buf = vec![0.0f32; window * mels];
+        let chunk = window_mel_slice(&mel, mels, window, 0, frames, &mut chunk_buf);
+        let win_mask = mask.slice_window(0, FRAMES)?;
+        let mut conv1_cache = Vec::new();
+        Ok(encode_cpu(on, chunk, win_mask.as_slice(), Conv1Mode::Uncached, &mut conv1_cache))
+      }
       Run::Gpu(gpu, on, a) => {
-        let Arena { enc, stno, window, .. } = &mut **a;
+        let Arena { enc, stno, enc_read, chunk, win_mask, window: win_groups, .. } = &mut **a;
         let d = on.encoder.blocks.cfg.d;
-        let read = gpu.readback(FRAMES * d);
-        gpu.write(&enc.mel, &mel);
-        gpu.write(stno, win_mask.as_slice());
-        gpu.run(window, &enc.t.y, &read, FRAMES * d, |p| {
-          record_encoder_gpu(p, on, enc, stno, FRAMES);
+        let read = enc_read.get_or_insert_with(|| gpu.readback(FRAMES * d));
+        let mel_slice = window_mel_slice(&mel, mels, window, 0, frames, chunk);
+        mask.slice_window_into(0, FRAMES, win_mask)?;
+        gpu.write(&enc.mel, mel_slice);
+        gpu.write(stno, win_mask);
+        gpu.run(win_groups, &enc.t.y, read, FRAMES * d, |p| {
+          record_encoder_gpu(p, on, enc, stno, None, FRAMES);
         })
       }
     }
@@ -505,21 +666,56 @@ impl DiCoW {
     self.languages.iter().position(|&id| self.tok.bytes(id) == target.as_bytes())
   }
 
-  fn window(&self, run: &mut Run<'_>, mel: &[f32], mask: &StnoMask) -> Result<Vec<f32>> {
+  fn best_language(&self, sot: &[f32]) -> usize {
+    let mut best_idx = 0;
+    let mut best_logit = sot[self.languages[0]];
+    for (i, &id) in self.languages.iter().enumerate().skip(1) {
+      let logit = sot[id];
+      if logit > best_logit {
+        best_logit = logit;
+        best_idx = i;
+      }
+    }
+    best_idx
+  }
+
+  fn window_cached(
+    &self,
+    run: &mut Run<'_>,
+    mel: &[f32],
+    cpu_mask: &[f32],
+    conv1_mode: Conv1Mode,
+    cpu_conv1_cache: &mut Vec<f32>,
+  ) -> Result<Vec<f32>> {
     let (gpu, on, a) = match run {
       Run::Gpu(gpu, on, a) => (gpu, on, &mut **a),
       Run::Cpu(on, cache) => {
-        let enc = encode_cpu(on, mel, mask);
+        let enc = encode_cpu(on, mel, cpu_mask, conv1_mode, cpu_conv1_cache);
         let c = cache.insert(on.decoder.cache(&enc, FRAMES));
         return Ok(on.decoder.step(c, self.sot, 0, None, true));
       }
     };
-    let Arena { enc, stno, dec, ids, read, window, .. } = a;
-    gpu.write(&enc.mel, mel);
-    gpu.write(stno, mask.as_slice());
+    let Arena { enc, conv1_cache, stno, dec, ids, read, win_mask, window, next, .. } = a;
+    *next = None;
+    let cache = if on.initial_fddt.is_some() {
+      match conv1_mode {
+        Conv1Mode::Uncached => None,
+        Conv1Mode::Store => {
+          let buf = conv1_cache.get_or_insert_with(|| gpu.buffer(FRAMES * on.encoder.blocks.cfg.d));
+          Some((&*buf, false))
+        }
+        Conv1Mode::Reuse => conv1_cache.as_ref().map(|buf| (buf, true)),
+      }
+    } else {
+      None
+    };
+    if !matches!(cache, Some((_, true))) {
+      gpu.write(&enc.mel, mel);
+    }
+    gpu.write(stno, win_mask);
     gpu.write(ids, &[f32::from_bits(self.sot as u32)]);
     gpu.run(window, &dec.logits, read, on.decoder.vocab, |p| {
-      record_encoder_gpu(p, on, enc, stno, FRAMES);
+      record_encoder_gpu(p, on, enc, stno, cache, FRAMES);
       on.decoder.record_cross(p, dec, &enc.t.y, &enc.t.h, FRAMES);
       on.decoder.record_step(
         p,
@@ -536,7 +732,8 @@ impl DiCoW {
         let c = cache.as_mut().expect("a window before its steps");
         let mut logits = Vec::new();
         for (i, &token) in tokens.iter().enumerate() {
-          logits = on.decoder.step(c, token, pos + i, None, true);
+          let emit_logits = i + 1 == tokens.len();
+          logits = on.decoder.step(c, token, pos + i, None, emit_logits);
         }
         return Ok(logits);
       }
@@ -548,7 +745,13 @@ impl DiCoW {
           on.decoder.record_step(
             p,
             dec,
-            StepArgs { token: (ids, i), pos: pos + i, frames: FRAMES, rope: None, logits: true },
+            StepArgs {
+              token: (ids, i),
+              pos: pos + i,
+              frames: FRAMES,
+              rope: None,
+              logits: i + 1 == n,
+            },
           );
         }
       })
@@ -557,8 +760,12 @@ impl DiCoW {
       Some((at, r)) if at == pos && tokens.len() == 1 => r,
       _ => record(steps, pos, tokens.len()),
     };
-    let bits: Vec<f32> = tokens.iter().map(|&t| f32::from_bits(t as u32)).collect();
-    gpu.write(ids, &bits);
+    debug_assert!(tokens.len() <= 2, "dicow steps supports at most 2 prompt tokens");
+    let mut bits = [0.0f32; 2];
+    for (slot, &t) in bits.iter_mut().zip(tokens) {
+      *slot = f32::from_bits(t as u32);
+    }
+    gpu.write(ids, &bits[..tokens.len()]);
     let after = pos + tokens.len();
     gpu.finish(r, || {
       if after < on.decoder.context {
@@ -568,21 +775,56 @@ impl DiCoW {
   }
 }
 
-fn record_encoder_gpu(p: &mut Pass, on: &OnGpu, b: &encoder::Buffers, stno: &Buffer, t: usize) {
+fn window_mel_slice<'a>(
+  mel: &'a [f32],
+  mels: usize,
+  window: usize,
+  seek: usize,
+  frames: usize,
+  scratch: &'a mut [f32],
+) -> &'a [f32] {
+  let start = seek * mels;
+  let len = frames * mels;
+  if frames == window {
+    &mel[start..start + len]
+  } else {
+    scratch[..len].copy_from_slice(&mel[start..start + len]);
+    scratch[len..window * mels].fill(0.0);
+    &scratch[..window * mels]
+  }
+}
+
+fn record_encoder_gpu(
+  p: &mut Pass,
+  on: &OnGpu,
+  b: &encoder::Buffers,
+  stno: &Buffer,
+  conv1_cache: Option<(&Buffer, bool)>,
+  t: usize,
+) {
   let enc = &on.encoder;
   let (d, heads, hd, mels) =
     (enc.blocks.cfg.d, enc.blocks.cfg.heads, enc.blocks.cfg.head_dim(), enc.cfg.mels);
   let a = &b.t;
   p.copy_rows(&enc.pos_buf, &a.x, &[(0, 0, t)], d);
-  p.im2col(&b.mel, &a.qkv, 2 * t, mels, [3, 1, 1]);
-  p.gemm(&a.qkv, &enc.conv0, &a.h, 2 * t, Epilogue::Gelu);
-  p.im2col(&a.h, &a.qkv, 2 * t, d, [3, 2, 1]);
+  if let Some((cache, true)) = conv1_cache {
+    p.copy_rows(cache, &a.y, &[(0, 0, t)], d);
+  } else {
+    p.im2col(&b.mel, &a.qkv, 2 * t, mels, [3, 1, 1]);
+    p.gemm(&a.qkv, &enc.conv0, &a.h, 2 * t, Epilogue::Gelu);
+    p.im2col(&a.h, &a.qkv, 2 * t, d, [3, 2, 1]);
+    if on.initial_fddt.is_some() {
+      p.gemm(&a.qkv, &enc.conv1, &a.y, t, Epilogue::Gelu);
+      if let Some((cache, false)) = conv1_cache {
+        p.copy_rows(&a.y, cache, &[(0, 0, t)], d);
+      }
+    } else {
+      p.gemm(&a.qkv, &enc.conv1, &a.x, t, Epilogue::GeluResidual);
+    }
+  }
   if let Some(init) = &on.initial_fddt {
-    p.gemm(&a.qkv, &enc.conv1, &a.y, t, Epilogue::Gelu);
     p.fddt(&a.y, &init.w, &init.b, stno, t, d);
     p.add_inplace(&a.x, &a.y, t, d);
-  } else {
-    p.gemm(&a.qkv, &enc.conv1, &a.x, t, Epilogue::GeluResidual);
   }
   p.layers_range(enc.blocks.blocks.len(), |p, i| {
     if let Some(f) = on.fddts.get(i) {
@@ -607,20 +849,54 @@ fn record_encoder_gpu(p: &mut Pass, on: &OnGpu, b: &encoder::Buffers, stno: &Buf
   p.layer_norm(&a.x, &enc.blocks.norm, &a.y, t, d, None);
 }
 
-fn encode_cpu(on: &OnCpu, mel: &[f32], mask: &StnoMask) -> Vec<f32> {
+fn apply_fddt_slice(fddt: &FddtCpu, x: &mut [f32], mask: &[f32], t: usize, d: usize) {
+  let (m0, rest) = mask.split_at(t);
+  let (m1, rest) = rest.split_at(t);
+  let (m2, m3) = rest.split_at(t);
+  for f in 0..t {
+    let (s, tg, n, o) = (m0[f], m1[f], m2[f], m3[f]);
+    let row = &mut x[f * d..(f + 1) * d];
+    for (c, slot) in row.iter_mut().enumerate() {
+      let v = *slot;
+      *slot = s * (v * fddt.w[c] + fddt.b[c])
+        + tg * (v * fddt.w[d + c] + fddt.b[d + c])
+        + n * (v * fddt.w[2 * d + c] + fddt.b[2 * d + c])
+        + o * (v * fddt.w[3 * d + c] + fddt.b[3 * d + c]);
+    }
+  }
+}
+
+fn encode_cpu(
+  on: &OnCpu,
+  mel: &[f32],
+  mask: &[f32],
+  conv1_mode: Conv1Mode,
+  conv1_cache: &mut Vec<f32>,
+) -> Vec<f32> {
   let enc = &on.encoder;
   let (t, d, mels, heads) = (enc.cfg.frames, enc.blocks.cfg.d, enc.cfg.mels, enc.blocks.cfg.heads);
-  let mut h = vec![0.0f32; 2 * t * d];
-  cpu_gemm(&cpu_im2col(mel, 2 * t, mels, [3, 1, 1]), &enc.conv0, &mut h, 2 * t, Epilogue::Gelu);
   let mut x = enc.positions.clone();
   if let Some(init) = &on.initial_fddt {
-    let mut conv_out = vec![0.0f32; t * d];
-    cpu_gemm(&cpu_im2col(&h, 2 * t, d, [3, 2, 1]), &enc.conv1, &mut conv_out, t, Epilogue::Gelu);
-    init.apply(&mut conv_out, mask, t, d);
+    let mut conv_out = if matches!(conv1_mode, Conv1Mode::Reuse) {
+      conv1_cache.clone()
+    } else {
+      let mut h = vec![0.0f32; 2 * t * d];
+      cpu_gemm(&cpu_im2col(mel, 2 * t, mels, [3, 1, 1]), &enc.conv0, &mut h, 2 * t, Epilogue::Gelu);
+      let mut out = vec![0.0f32; t * d];
+      cpu_gemm(&cpu_im2col(&h, 2 * t, d, [3, 2, 1]), &enc.conv1, &mut out, t, Epilogue::Gelu);
+      if matches!(conv1_mode, Conv1Mode::Store) {
+        conv1_cache.clear();
+        conv1_cache.extend_from_slice(&out);
+      }
+      out
+    };
+    apply_fddt_slice(init, &mut conv_out, mask, t, d);
     for (dst, src) in x.iter_mut().zip(&conv_out) {
       *dst += src;
     }
   } else {
+    let mut h = vec![0.0f32; 2 * t * d];
+    cpu_gemm(&cpu_im2col(mel, 2 * t, mels, [3, 1, 1]), &enc.conv0, &mut h, 2 * t, Epilogue::Gelu);
     cpu_gemm(&cpu_im2col(&h, 2 * t, d, [3, 2, 1]), &enc.conv1, &mut x, t, Epilogue::GeluResidual);
   }
   let mut y = vec![0.0f32; t * d];
@@ -628,7 +904,7 @@ fn encode_cpu(on: &OnCpu, mel: &[f32], mask: &StnoMask) -> Vec<f32> {
   let mut ff = vec![0.0f32; t * enc.blocks.cfg.d_ff];
   for (i, k) in enc.blocks.blocks.iter().enumerate() {
     if let Some(f) = on.fddts.get(i) {
-      f.apply(&mut x, mask, t, d);
+      apply_fddt_slice(f, &mut x, mask, t, d);
     }
     cpu_ln(&x, (&k.norm_attn.0, &k.norm_attn.1), &mut y, None);
     cpu_gemm(&y, &k.qkv, &mut qkv, t, Epilogue::Bias);
@@ -735,6 +1011,47 @@ mod tests {
     assert_eq!(win.channel(3), &[0.0, 0.0, 0.0, 0.0]);
     assert!(full.slice_window(3, 4).is_err());
     assert!(full.slice_window(0, 0).is_err());
+
+    let mut dst = vec![0.0; 7];
+    assert!(full.slice_window_into(0, 4, &mut dst).is_err());
+  }
+
+  #[test]
+  fn stno_mask_target_activity_checks_target_and_overlap_only() {
+    let silence = StnoMask::from_turns(&[], 0, 0, 4).unwrap();
+    assert!(!silence.has_target_activity());
+    assert!(!silence.window_has_target_activity(0, 4).unwrap());
+
+    // Non-target speech only: target and overlap remain zero.
+    let non_target =
+      StnoMask::from_turns(&[Turn { speaker: 1, start_ms: 0, end_ms: 80 }], 0, 0, 4).unwrap();
+    assert!(!non_target.has_target_activity());
+    assert!(!non_target.window_has_target_activity(0, 4).unwrap());
+
+    // Soft overlap-only activity still counts as target activity.
+    let soft_ovl = StnoMask::new(
+      2,
+      vec![
+        0.9, 0.0, // S
+        0.0, 0.0, // T
+        0.1, 0.99, // N
+        0.0, 0.01, // O
+      ],
+    )
+    .unwrap();
+    assert!(soft_ovl.has_target_activity());
+    assert!(soft_ovl.window_has_target_activity(0, 2).unwrap());
+    assert!(!soft_ovl.window_has_target_activity(4, 2).unwrap());
+
+    // Target active only in window 1 (frame 2..4 -> seek mel frame 4).
+    let turns = [Turn { speaker: 0, start_ms: 40, end_ms: 80 }];
+    let win1 = StnoMask::from_turns(&turns, 0, 0, 4).unwrap();
+    assert!(win1.has_target_activity());
+    assert!(!win1.window_has_target_activity(0, 2).unwrap());
+    assert!(win1.window_has_target_activity(4, 2).unwrap());
+    assert!(!win1.window_has_target_activity(8, 2).unwrap());
+    assert!(win1.window_has_target_activity(1, 2).is_err());
+    assert!(win1.window_has_target_activity(0, 0).is_err());
   }
 
   #[test]

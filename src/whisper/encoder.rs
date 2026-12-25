@@ -35,13 +35,26 @@ impl Encoder {
       let bias = g.tensor(&format!("{name}.bias"), &[d])?.to_f32()?;
       gpu.conv(g.tensor(&format!("{name}.weight"), &[3, ch, d])?, &bias)
     };
-    let conv0 = conv("enc.conv.0", cfg.mels)?;
-    let conv1 = conv("enc.conv.1", d)?;
-    let positions = g.tensor("enc.pos_emb.weight", &[d, cfg.frames])?.to_f32()?;
-    debug_assert_eq!(positions.len(), cfg.frames * d);
-    let blocks = Blocks::load(gpu, g, blocks, "enc.final_norm")?;
-    let pos_buf = gpu.buffer(positions.len());
-    gpu.write(&pos_buf, &positions);
+    let (conv0, conv1, pos_buf, blocks) = std::thread::scope(|s| {
+      let conv0 = s.spawn(|| conv("enc.conv.0", cfg.mels));
+      let conv1 = s.spawn(|| conv("enc.conv.1", d));
+      let pos_buf = s.spawn(|| {
+        let positions = g.tensor("enc.pos_emb.weight", &[d, cfg.frames])?.to_f32()?;
+        debug_assert_eq!(positions.len(), cfg.frames * d);
+        let pos_buf = gpu.buffer(positions.len());
+        gpu.write(&pos_buf, &positions);
+        Ok::<_, crate::Error>(pos_buf)
+      });
+      let blocks = Blocks::load(gpu, g, blocks, "enc.final_norm");
+      fn join<T>(h: std::thread::ScopedJoinHandle<'_, Result<T>>) -> Result<T> {
+        match h.join() {
+          Ok(r) => r,
+          Err(p) => std::panic::resume_unwind(p),
+        }
+      }
+      let (conv0, conv1, pos_buf) = (join(conv0)?, join(conv1)?, join(pos_buf)?);
+      Ok::<_, crate::Error>((conv0, conv1, pos_buf, blocks?))
+    })?;
     Ok(Self { cfg, conv0, conv1, pos_buf, blocks })
   }
 
