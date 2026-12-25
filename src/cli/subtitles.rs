@@ -315,7 +315,7 @@ fn width(text: &str) -> usize {
 }
 
 /// Whether `c` is as wide as two characters: Chinese, Japanese, Korean and their punctuation.
-fn wide(c: char) -> bool {
+pub fn wide(c: char) -> bool {
   matches!(c, '\u{1100}'..='\u{115f}' | '\u{2e80}'..='\u{a4cf}' | '\u{ac00}'..='\u{d7a3}'
     | '\u{f900}'..='\u{faff}' | '\u{fe30}'..='\u{fe4f}' | '\u{ff00}'..='\u{ff60}'
     | '\u{ffe0}'..='\u{ffe6}' | '\u{20000}'..='\u{3fffd}')
@@ -488,6 +488,10 @@ pub mod tests {
     assert_eq!(lines("東京で Tower を見た"), "東京で Tower を見た");
     let t = tokens(&[("東京", 0), (" ", 0), ("大学", 0), ("で", 0)]);
     assert_eq!(cues(&t, &[], 1000, false)[0].text, "東京 大学で");
+    // Subtitle width counts line breaks as one column (unlike metrics::readability's width).
+    assert_eq!(width("a\nb"), 3);
+    assert_eq!(width("a\r\nb"), 4);
+    assert_eq!(width("漢\n字"), 5);
   }
 
   #[test]

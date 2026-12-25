@@ -629,28 +629,75 @@ fn load_translator(path: &Path, backend: Backend) -> Result<wavo::Translator> {
   wavo::Translator::load_with(path, on).with_context(|| format!("loading {}", path.display()))
 }
 
+/// Options shared by `run`, `translate` and `bench`: `--backend`, `--device`, and (for `run` and
+/// `translate`) `--glossary` and `-y`/`--yes`.
+struct CommonOpts<'a> {
+  backend: Backend,
+  device: Option<&'a str>,
+  download: Download,
+  glossary: Vec<(String, String)>,
+}
+
+impl Default for CommonOpts<'_> {
+  fn default() -> Self {
+    Self { backend: Backend::Auto, device: None, download: Download::Ask, glossary: Vec::new() }
+  }
+}
+
+impl<'a> CommonOpts<'a> {
+  /// Consumes `--backend` or `--device`, returning `Ok(true)` when handled.
+  fn parse_backend(&mut self, arg: &str, args: &mut std::slice::Iter<'_, &'a str>) -> Result<bool> {
+    match arg {
+      "--backend" => self.backend = backend(args.next())?,
+      "--device" => self.device = Some(device(args.next())?),
+      _ => return Ok(false),
+    }
+    Ok(true)
+  }
+
+  /// Consumes `--backend`, `--device`, `--glossary` or `-y`/`--yes`, returning `Ok(true)` when
+  /// handled.
+  fn parse_run_or_translate(
+    &mut self,
+    arg: &str,
+    args: &mut std::slice::Iter<'_, &'a str>,
+  ) -> Result<bool> {
+    if self.parse_backend(arg, args)? {
+      return Ok(true);
+    }
+    match arg {
+      "--glossary" => {
+        let raw = args.next().context("--glossary takes SRC=DST pairs or @FILE")?;
+        translate::parse_glossary(raw, &mut self.glossary)?;
+      }
+      "-y" | "--yes" => self.download = Download::Yes,
+      _ => return Ok(false),
+    }
+    Ok(true)
+  }
+
+  fn target(&self) -> Result<Backend> {
+    target(self.backend, self.device)
+  }
+}
+
 fn translate_cmd(args: &[&str]) -> Result<()> {
   const USAGE: &str = "usage: wavo translate [TEXT...] [--to CODE] [--from CODE] [--model MODEL] \
                        [--context TEXT] [--glossary TERMS|@FILE] [--backend B] [--device D] [-y]";
   wavo::cli_user_initiated_qos();
   let (mut model, mut from, mut to, mut context) = (models::DEFAULT_TRANSLATOR, None, "en", None);
-  let (mut glossary, mut download, mut on, mut gpu) =
-    (Vec::new(), Download::Ask, Backend::Auto, None);
+  let mut common = CommonOpts::default();
   let mut parts = Vec::new();
   let mut args = args.iter();
   while let Some(&arg) = args.next() {
+    if common.parse_run_or_translate(arg, &mut args)? {
+      continue;
+    }
     match arg {
       "--model" => model = args.next().context("--model takes a name or .gguf path")?,
       "--from" => from = Some(*args.next().context("--from takes a language code")?),
       "--to" => to = args.next().context("--to takes a language code")?,
       "--context" => context = Some(*args.next().context("--context takes text")?),
-      "--glossary" => {
-        let raw = args.next().context("--glossary takes SRC=DST pairs or @FILE")?;
-        translate::parse_glossary(raw, &mut glossary)?;
-      }
-      "--backend" => on = backend(args.next())?,
-      "--device" => gpu = Some(device(args.next())?),
-      "-y" | "--yes" => download = Download::Yes,
       _ if arg.starts_with('-') => bail!("unknown option {arg}\n{USAGE}"),
       _ => parts.push(arg),
     }
@@ -662,7 +709,7 @@ fn translate_cmd(args: &[&str]) -> Result<()> {
   } else {
     parts.join(" ")
   };
-  let on = target(on, gpu)?;
+  let on = common.target()?;
   ensure!(
     on != Backend::NeuralEngine,
     "translation models run on the GPU or CPU, not --backend ane"
@@ -670,9 +717,9 @@ fn translate_cmd(args: &[&str]) -> Result<()> {
   if text.trim().is_empty() {
     return Ok(());
   }
-  let path = model_path(model, download, on)?;
+  let path = model_path(model, common.download, on)?;
   let tr = load_translator(&path, on)?;
-  let mut opts = wavo::TranslateOptions::new(to).glossary(glossary);
+  let mut opts = wavo::TranslateOptions::new(to).glossary(common.glossary);
   if let Some(s) = from {
     opts = opts.source(s);
   }
@@ -745,8 +792,8 @@ fn eval_translation_cmd(args: &[&str]) -> Result<()> {
       out!("combined chrF: {:.2}", s.combined)?;
     }
     Some(pred) => {
-      let fixtures = read_tsv(&fixture)?;
-      let predictions = read_tsv(pred)?;
+      let fixtures = translate::read_tsv(&fixture)?;
+      let predictions = translate::read_tsv(pred)?;
       let rows = matched_rows(&fixtures, &predictions)?;
       if parsed.metrics {
         let ru_en: Vec<(&str, &str)> = rows.iter().map(|r| (r.en_ref, r.en_pred)).collect();
@@ -773,30 +820,6 @@ fn eval_translation_cmd(args: &[&str]) -> Result<()> {
     out!("{}", readability_summary(&eval_cli::readability_from_srt(&[], &srt)))?;
   }
   Ok(())
-}
-
-/// A `id\tru\ten` TSV as `translate.rs` reads it, id -> (ru, en).
-fn read_tsv(path: &Path) -> Result<TsvRows> {
-  let text =
-    std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-  let mut lines = text.lines();
-  let header = lines.next().context("empty TSV file")?;
-  ensure!(header.trim_end_matches('\r') == "id\tru\ten", "expected columns id, ru, en");
-  let mut rows = TsvRows::new();
-  for (idx, line) in lines.enumerate() {
-    let line = line.trim_end_matches('\r');
-    if line.is_empty() {
-      continue;
-    }
-    let cols: Vec<&str> = line.split('\t').collect();
-    ensure!(cols.len() == 3, "line {}: expected three tab-separated fields", idx + 2);
-    let id = cols[0];
-    ensure!(!id.is_empty(), "line {}: missing id", idx + 2);
-    ensure!(!rows.contains_key(id), "line {}: duplicate id {id:?}", idx + 2);
-    rows.insert(id.to_string(), (cols[1].to_string(), cols[2].to_string()));
-  }
-  ensure!(!rows.is_empty(), "fixture has no examples");
-  Ok(rows)
 }
 
 /// One matched row: the fixture's references and the prediction's hypotheses.
@@ -902,21 +925,20 @@ fn run(args: &[&str]) -> Result<()> {
 
   wavo::cli_user_initiated_qos();
 
-  let (mut format, mut segment, mut download, mut rest) = (None, None, Download::Ask, Vec::new());
+  let mut common = CommonOpts::default();
+  let (mut format, mut segment, mut rest) = (None, None, Vec::new());
   let (mut diarize, mut cluster_speakers, mut vad) = (false, false, false);
-  let (mut translate_to, mut translate_model, mut glossary) =
-    (None::<String>, models::DEFAULT_TRANSLATOR.to_string(), Vec::new());
+  let (mut translate_to, mut translate_model) =
+    (None::<String>, models::DEFAULT_TRANSLATOR.to_string());
   let mut options = wavo::Options::default();
-  let (mut on, mut gpu) = (Backend::Auto, None);
 
   let mut args = args.iter();
   while let Some(&arg) = args.next() {
+    if common.parse_run_or_translate(arg, &mut args)? {
+      continue;
+    }
     match arg {
       HOTWORDS => hotwords(args.next(), &mut options.hotwords)?,
-      "--glossary" => {
-        let raw = args.next().context("--glossary takes SRC=DST pairs or @FILE")?;
-        translate::parse_glossary(raw, &mut glossary)?;
-      }
       "--translate-to" if translate_to.is_none() => {
         let code = args.next().context("--translate-to takes a code such as en or ru")?;
         translate_to = Some(code.to_string());
@@ -925,8 +947,6 @@ fn run(args: &[&str]) -> Result<()> {
         let m = args.next().context("--translate-model takes a model name or .gguf path")?;
         translate_model = m.to_string();
       }
-      "--backend" => on = backend(args.next())?,
-      "--device" => gpu = Some(device(args.next())?),
 
       "--json" | "--srt" if format.is_none() => format = Some(arg),
       "--json" | "--srt" if format != Some(arg) => bail!("--json and --srt: choose one"),
@@ -941,7 +961,6 @@ fn run(args: &[&str]) -> Result<()> {
         options.language = Some(code.to_string());
       }
 
-      "-y" | "--yes" => download = Download::Yes,
       "--clean" if !options.clean => options.clean = true,
       "--diarize" if !diarize => diarize = true,
       "--cluster-speakers" if !cluster_speakers => cluster_speakers = true,
@@ -967,7 +986,8 @@ fn run(args: &[&str]) -> Result<()> {
   };
 
   // Before anything is asked or downloaded.
-  let on = target(on, gpu)?;
+  let on = common.target()?;
+  let download = common.download;
   let meta = match std::fs::metadata(audio) {
     Err(e) if e.kind() == std::io::ErrorKind::NotFound => bail!("no such file: {audio}"),
     meta => meta.with_context(|| format!("reading {audio}"))?,
@@ -1133,7 +1153,7 @@ fn run(args: &[&str]) -> Result<()> {
       &tr,
       target_lang,
       options.language.as_deref(),
-      &glossary,
+      &common.glossary,
     )?;
     bar.finish_and_clear();
     let mut t_out = transcript.clone();
@@ -1470,22 +1490,23 @@ fn bench_translation_lines() -> Vec<&'static str> {
 
 /// Load time, first call and warm median/min over `-n` calls (10), in milliseconds.
 fn bench(model: &str, audio: Option<&str>, opts: &[&str]) -> Result<()> {
-  let (mut n, mut batch, mut on, mut gpu, mut opts) =
-    (10, BenchBatch::One, Backend::Auto, None, opts.iter());
+  let mut common = CommonOpts::default();
+  let (mut n, mut batch, mut opts) = (10, BenchBatch::One, opts.iter());
   while let Some(&opt) = opts.next() {
+    if common.parse_backend(opt, &mut opts)? {
+      continue;
+    }
     match opt {
       "-n" => {
         let calls = opts.next().and_then(|n| n.parse().ok()).filter(|&n| n > 0);
         n = calls.context("-n takes a whole number of calls, at least 1")?;
       }
       "--batch" => batch = parse_bench_batch(opts.next())?,
-      "--backend" => on = backend(opts.next())?,
-      "--device" => gpu = Some(device(opts.next())?),
       _ => bail!(BENCH),
     }
   }
 
-  let on = target(on, gpu)?;
+  let on = common.target()?;
   let known_translation =
     Hub::new().lookup(model).ok().is_some_and(|m| m._role() == models::ModelRole::Translation)
       || models::role(Path::new(model)) == models::ModelRole::Translation;
@@ -1831,7 +1852,7 @@ mod tests {
   fn eval_tsv_validates_rows() {
     let path = std::env::temp_dir().join(format!("wavo-eval-{}.tsv", std::process::id()));
     std::fs::write(&path, "id\tru\ten\n1\tПривет\tHello\n\n2\tМир\tWorld\n").unwrap();
-    let rows = read_tsv(&path).unwrap();
+    let rows = translate::read_tsv(&path).unwrap();
     assert_eq!(rows.len(), 2);
     assert_eq!(rows["2"], ("Мир".to_string(), "World".to_string()));
 
@@ -1842,9 +1863,43 @@ mod tests {
       ("id\tru\ten\n1\ta\tb\n1\tc\td\n", "line 3: duplicate id \"1\""),
     ] {
       std::fs::write(&path, text).unwrap();
-      assert_eq!(read_tsv(&path).unwrap_err().to_string(), message);
+      assert_eq!(translate::read_tsv(&path).unwrap_err().to_string(), message);
     }
     std::fs::remove_file(&path).unwrap();
+  }
+
+  #[test]
+  fn shared_common_opts_preserve_command_rules() {
+    // bench accepts --backend/--device only, rejecting -y and --glossary.
+    assert_eq!(error("bench gigaam-v3 talk.wav -y"), BENCH);
+    assert_eq!(error("bench gigaam-v3 talk.wav --glossary a=b"), BENCH);
+
+    let mut common = CommonOpts::default();
+    let args = ["--backend", "gpu", "--device", "0", "--glossary", "a=b", "-y"];
+    let mut iter = args.iter();
+    while let Some(&arg) = iter.next() {
+      assert!(common.parse_run_or_translate(arg, &mut iter).unwrap());
+    }
+    assert_eq!(common.backend, Backend::Gpu);
+    assert_eq!(common.device, Some("0"));
+    assert_eq!(common.glossary, vec![("a".into(), "b".into())]);
+    assert!(common.download == Download::Yes);
+
+    let mut bench_common = CommonOpts::default();
+    let bench_args = ["--glossary", "--backend", "cpu"];
+    let mut iter = bench_args.iter();
+    assert!(!bench_common.parse_backend(iter.next().unwrap(), &mut iter).unwrap());
+    assert!(bench_common.parse_backend(iter.next().unwrap(), &mut iter).unwrap());
+    assert_eq!(bench_common.backend, Backend::Cpu);
+
+    // Missing option values keep their exact messages across commands.
+    assert_eq!(error("translate hi --backend"), "--backend takes auto, gpu, ane or cpu");
+    assert_eq!(
+      error("translate hi --device"),
+      "--device takes auto, a number from wavo devices or part of a GPU's name"
+    );
+    assert_eq!(error("translate hi --glossary"), "--glossary takes SRC=DST pairs or @FILE");
+    assert_eq!(error("run talk.wav --glossary"), "--glossary takes SRC=DST pairs or @FILE");
   }
 
   #[test]

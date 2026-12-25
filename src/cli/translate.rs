@@ -553,6 +553,59 @@ where
   Ok(out)
 }
 
+struct Line<'a> {
+  start_ms: u32,
+  end_ms: u32,
+  speaker: Option<u32>,
+  text: &'a str,
+}
+
+fn translate_lines<'a, F>(
+  lines: impl IntoIterator<Item = Line<'a>>,
+  target: &str,
+  source_hint: Option<&str>,
+  glossary: &[(String, String)],
+  translate: &mut F,
+) -> Result<Vec<(usize, String)>>
+where
+  F: FnMut(&[(&str, &TranslateOptions)]) -> Result<Vec<String>>,
+{
+  let lines: Vec<Line<'a>> = lines.into_iter().collect();
+  let mut prev_speaker_lang: HashMap<Option<u32>, &'static str> = HashMap::new();
+  let mut pending: Vec<(usize, TranslateOptions)> = Vec::new();
+  let mut history: Vec<String> = Vec::new();
+  let mut prev_end_ms: Option<u32> = None;
+  for (i, line) in lines.iter().enumerate() {
+    if let Some(prev_end) = prev_end_ms
+      && line.start_ms.saturating_sub(prev_end) > SCENE_GAP_MS
+    {
+      history.clear();
+      prev_speaker_lang.clear();
+    }
+    prev_end_ms = Some(line.end_ms);
+    let prev = prev_speaker_lang.get(&line.speaker).copied();
+    let res = lid::classify_utterance(line.text, prev);
+    if let Some(code) = confident_lang(&res) {
+      prev_speaker_lang.insert(line.speaker, code);
+    }
+    if let Some(source) = decide_from_lid(&res, line.text, target, source_hint) {
+      pending.push((i, build_options(line.text, target, source, glossary, &history)));
+    }
+    push_history(&mut history, line.speaker, line.text);
+  }
+  if pending.is_empty() {
+    return Ok(Vec::new());
+  }
+  let batch: Vec<(&str, &TranslateOptions)> =
+    pending.iter().map(|(i, opts)| (lines[*i].text, opts)).collect();
+  let translated = translate_pending_with(&batch, translate)?;
+  Ok(pending.into_iter().map(|(i, _)| i).zip(translated).collect())
+}
+
+fn join_non_empty<'a>(items: impl Iterator<Item = &'a str>) -> String {
+  items.map(str::trim).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ")
+}
+
 /// Translates only non-target utterances or cues in `transcript`, preserving speaker IDs, start/end
 /// timestamps, acoustic events (kept on `transcript.events`), and untimed fallback entries without
 /// inventing translated word timestamps. Each utterance's language comes from
@@ -566,45 +619,19 @@ pub fn transcript(
   source_hint: Option<&str>,
   glossary: &[(String, String)],
 ) -> Result<Translated> {
-  let mut prev_speaker_lang: HashMap<Option<u32>, &'static str> = HashMap::new();
+  let mut batch = |b: &[(&str, &TranslateOptions)]| Ok(translator.translate_batch_options(b)?);
   if !transcript.utterances.is_empty() {
     let mut out_utts: Vec<Utterance> = transcript.utterances.to_vec();
-    let mut pending: Vec<(usize, TranslateOptions)> = Vec::new();
-    let mut history: Vec<String> = Vec::new();
-    let mut prev_end_ms: Option<u32> = None;
-    for (i, u) in transcript.utterances.iter().enumerate() {
-      if let Some(prev_end) = prev_end_ms
-        && u.start_ms.saturating_sub(prev_end) > SCENE_GAP_MS
-      {
-        history.clear();
-        prev_speaker_lang.clear();
-      }
-      prev_end_ms = Some(u.end_ms);
-      let prev = prev_speaker_lang.get(&u.speaker).copied();
-      let res = lid::classify_utterance(&u.text, prev);
-      if let Some(code) = confident_lang(&res) {
-        prev_speaker_lang.insert(u.speaker, code);
-      }
-      if let Some(source) = decide_from_lid(&res, &u.text, target, source_hint) {
-        pending.push((i, build_options(&u.text, target, source, glossary, &history)));
-      }
-      push_history(&mut history, u.speaker, &u.text);
+    let lines = transcript.utterances.iter().map(|u| Line {
+      start_ms: u.start_ms,
+      end_ms: u.end_ms,
+      speaker: u.speaker,
+      text: &u.text,
+    });
+    for (i, text) in translate_lines(lines, target, source_hint, glossary, &mut batch)? {
+      out_utts[i].text = text;
     }
-    if !pending.is_empty() {
-      let batch: Vec<(&str, &TranslateOptions)> =
-        pending.iter().map(|(i, opts)| (transcript.utterances[*i].text.as_str(), opts)).collect();
-      let translated =
-        translate_pending_with(&batch, &mut |b| Ok(translator.translate_batch_options(b)?))?;
-      for ((i, _), text) in pending.into_iter().zip(translated) {
-        out_utts[i].text = text;
-      }
-    }
-    let text = out_utts
-      .iter()
-      .map(|u| u.text.trim())
-      .filter(|s| !s.is_empty())
-      .collect::<Vec<_>>()
-      .join(" ");
+    let text = join_non_empty(out_utts.iter().map(|u| u.text.as_str()));
     let cues = subtitles::utterance_cues(&out_utts);
     return Ok(Translated { text, utterances: out_utts, cues });
   }
@@ -619,41 +646,18 @@ pub fn transcript(
       words: c.words.clone(),
     })
     .collect();
-  let mut pending: Vec<(usize, TranslateOptions)> = Vec::new();
-  let mut history: Vec<String> = Vec::new();
-  let mut prev_end_ms: Option<u32> = None;
-  for (i, c) in input_cues.iter().enumerate() {
-    if let Some(prev_end) = prev_end_ms
-      && c.start.saturating_sub(prev_end) > SCENE_GAP_MS
-    {
-      history.clear();
-      prev_speaker_lang.clear();
-    }
-    prev_end_ms = Some(c.end);
-    let speaker: Option<u32> = None;
-    let prev = prev_speaker_lang.get(&speaker).copied();
-    let res = lid::classify_utterance(&c.text, prev);
-    if let Some(code) = confident_lang(&res) {
-      prev_speaker_lang.insert(speaker, code);
-    }
-    if let Some(source) = decide_from_lid(&res, &c.text, target, source_hint) {
-      pending.push((i, build_options(&c.text, target, source, glossary, &history)));
-    }
-    push_history(&mut history, None, &c.text);
+  let lines = input_cues.iter().map(|c| Line {
+    start_ms: c.start,
+    end_ms: c.end,
+    speaker: None,
+    text: &c.text,
+  });
+  for (i, text) in translate_lines(lines, target, source_hint, glossary, &mut batch)? {
+    out_cues[i].text = text;
+    // Never invent word timestamps for translated text.
+    out_cues[i].words.clear();
   }
-  if !pending.is_empty() {
-    let batch: Vec<(&str, &TranslateOptions)> =
-      pending.iter().map(|(i, opts)| (input_cues[*i].text.as_str(), opts)).collect();
-    let translated =
-      translate_pending_with(&batch, &mut |b| Ok(translator.translate_batch_options(b)?))?;
-    for ((i, _), text) in pending.into_iter().zip(translated) {
-      out_cues[i].text = text;
-      // Never invent word timestamps for translated text.
-      out_cues[i].words.clear();
-    }
-  }
-  let text =
-    out_cues.iter().map(|c| c.text.trim()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
+  let text = join_non_empty(out_cues.iter().map(|c| c.text.as_str()));
   Ok(Translated { text, utterances: Vec::new(), cues: out_cues })
 }
 
@@ -678,6 +682,12 @@ pub fn check_fixture(path: &Path) -> Result<usize> {
 }
 
 /// Computes corpus chrF for `predictions_path` against `fixture_path`.
+///
+/// Intentionally kept separate from [`crate::metrics::corpus_chrf`]: this classic
+/// `wavo eval-translation` scorer pools n-gram matches and denominators across all orders 1..=6
+/// (including prediction n-grams from orders longer than the reference) before computing precision
+/// and recall, and uses a smaller NFC table in [`compose_pair`]; `metrics::corpus_chrf` follows
+/// Popović/SacreBLEU by averaging precision and recall per order that has reference n-grams.
 pub fn score_chrf(fixture_path: &Path, predictions_path: &Path) -> Result<ChrfScore> {
   let fixture = read_tsv(fixture_path)?;
   let predictions = read_tsv(predictions_path)?;
@@ -708,7 +718,7 @@ pub fn score_chrf(fixture_path: &Path, predictions_path: &Path) -> Result<ChrfSc
   })
 }
 
-fn read_tsv(path: &Path) -> Result<HashMap<String, (String, String)>> {
+pub(crate) fn read_tsv(path: &Path) -> Result<HashMap<String, (String, String)>> {
   let text =
     std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
   let mut lines = text.lines();
@@ -859,6 +869,65 @@ mod tests {
 
     // Decomposed Cyrillic matches composed Cyrillic exactly.
     assert_eq!(normalize_chrf("и\u{0306} е\u{0308}"), vec!['й', 'ё']);
+
+    // Classic score_chrf pools counts across orders 1..=6 (including prediction n-grams past the
+    // reference length), so it intentionally differs from metrics::corpus_chrf's per-order
+    // Popović/SacreBLEU average on unequal-length pairs.
+    let mut pooled = [0u64; 3];
+    add_counts(&mut pooled, &normalize_chrf("aaa"), &normalize_chrf("aaaaa"));
+    let classic = chrf_from_counts(pooled);
+    let standard =
+      crate::metrics::corpus_chrf(&[("aaa", "aaaaa")], crate::metrics::ChrfConfig::default());
+    assert!((classic - 1000.0 / 13.0).abs() < 1e-9, "{classic}");
+    assert!((standard - 100.0 * 215.0 / 262.0).abs() < 1e-9, "{standard}");
+    assert!((classic - standard).abs() > 5.0);
+  }
+
+  #[test]
+  fn translate_lines_tracks_history_resets_scenes_and_skips_target() {
+    let lines = [
+      Line {
+        start_ms: 0,
+        end_ms: 1000,
+        speaker: Some(0),
+        text: "The meeting starts at nine in the morning.",
+      },
+      Line {
+        start_ms: 1200,
+        end_ms: 2200,
+        speaker: Some(1),
+        text: "Поезд отправляется с платформы 12.",
+      },
+      Line {
+        start_ms: 15_000,
+        end_ms: 16_000,
+        speaker: Some(1),
+        text: "Привет, как дела? Что ты делаешь сегодня вечером?",
+      },
+    ];
+    let mut seen: Vec<(String, Option<String>, Option<String>)> = Vec::new();
+    let out = translate_lines(lines, "en", None, &[], &mut |batch| {
+      seen.extend(batch.iter().map(|(t, o)| (t.to_string(), o.source.clone(), o.context.clone())));
+      Ok(
+        batch
+          .iter()
+          .enumerate()
+          .map(|(idx, _)| if idx == 0 { "Train departs at 12." } else { "Rain expected tomorrow." })
+          .map(str::to_string)
+          .collect(),
+      )
+    })
+    .unwrap();
+
+    assert_eq!(out.iter().map(|(i, _)| *i).collect::<Vec<_>>(), vec![1, 2]);
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0].1.as_deref(), Some("ru"));
+    assert_eq!(seen[0].2.as_deref(), Some("[S01] The meeting starts at nine in the morning."));
+    // Gap from 2200 ms to 15000 ms exceeds SCENE_GAP_MS, so prior context is cleared.
+    assert_eq!(seen[1].1.as_deref(), Some("ru"));
+    assert_eq!(seen[1].2, None);
+    assert_eq!(out[0].1, "Train departs at 12.");
+    assert_eq!(out[1].1, "Rain expected tomorrow.");
   }
 
   fn decide(
