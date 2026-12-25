@@ -309,6 +309,9 @@ mod canary_qwen;
 mod cohere;
 mod conformer;
 mod cpu;
+// Standalone CPU reference prototype; not yet wired into the public API or CLI.
+#[allow(dead_code)]
+mod dbs_tiger;
 mod error;
 mod fft;
 mod gguf;
