@@ -14,91 +14,138 @@ use crate::subtitles::{Cue, time};
 /// `"utterances": [{"speaker", "start_ms", "end_ms", "text"}, ...]` follow; speakers count from 1,
 /// `null` when unknown.
 pub fn json(t: &Transcript, utterances: Option<&[Utterance]>) -> String {
-  let language = t.language.as_deref().map(|l| format!("\"language\": {}, ", quote(l)));
-  let mut out =
-    format!("{{\"text\": {}, {}\"tokens\": [", quote(&t.text), language.unwrap_or_default());
+  let mut out = String::with_capacity(t.text.len() + t.tokens.len().saturating_mul(48) + 64);
+  out.push_str("{\"text\": ");
+  push_quoted(&mut out, &t.text);
+  if let Some(l) = t.language.as_deref() {
+    out.push_str(", \"language\": ");
+    push_quoted(&mut out, l);
+  }
+  out.push_str(", \"tokens\": [");
   for (i, token) in t.tokens.iter().enumerate() {
-    let (sep, id, piece, start) =
-      (if i == 0 { "" } else { "," }, token.id, quote(&token.piece), token.start_ms);
-    write!(out, "{sep}\n  {{\"id\": {id}, \"piece\": {piece}, \"start_ms\": {start}}}").unwrap();
+    if i > 0 {
+      out.push(',');
+    }
+    write!(out, "\n  {{\"id\": {}, \"piece\": ", token.id).unwrap();
+    push_quoted(&mut out, &token.piece);
+    write!(out, ", \"start_ms\": {}}}", token.start_ms).unwrap();
   }
 
-  out += if t.tokens.is_empty() { "]" } else { "\n]" };
+  out.push_str(if t.tokens.is_empty() { "]" } else { "\n]" });
   if let Some(utterances) = utterances {
-    out += ", \"utterances\": [";
+    out.push_str(", \"utterances\": [");
     for (i, u) in utterances.iter().enumerate() {
-      let speaker = u.speaker.map_or("null".into(), |s| (s + 1).to_string());
-      let (sep, start, end, text) =
-        (if i == 0 { "" } else { "," }, u.start_ms, u.end_ms, quote(&u.text));
-      write!(
-        out,
-        "{sep}\n  {{\"speaker\": {speaker}, \"start_ms\": {start}, \"end_ms\": {end}, \"text\": {text}}}"
-      )
-      .unwrap();
+      if i > 0 {
+        out.push(',');
+      }
+      out.push_str("\n  {\"speaker\": ");
+      write_speaker_num(&mut out, u.speaker);
+      write!(out, ", \"start_ms\": {}, \"end_ms\": {}, \"text\": ", u.start_ms, u.end_ms).unwrap();
+      push_quoted(&mut out, &u.text);
+      out.push('}');
     }
-    out += if utterances.is_empty() { "]" } else { "\n]" };
+    out.push_str(if utterances.is_empty() { "]" } else { "\n]" });
   }
 
   if !t.events.is_empty() {
-    out += ", \"events\": [";
+    out.push_str(", \"events\": [");
     for (i, e) in t.events.iter().enumerate() {
-      let speaker = e.speaker.map_or("null".into(), |s| (s + 1).to_string());
-      let (sep, start, end, label) =
-        (if i == 0 { "" } else { "," }, e.start_ms, e.end_ms, quote(&e.label));
-      write!(
-        out,
-        "{sep}\n  {{\"speaker\": {speaker}, \"start_ms\": {start}, \"end_ms\": {end}, \"label\": {label}}}"
-      )
-      .unwrap();
+      if i > 0 {
+        out.push(',');
+      }
+      out.push_str("\n  {\"speaker\": ");
+      write_speaker_num(&mut out, e.speaker);
+      write!(out, ", \"start_ms\": {}, \"end_ms\": {}, \"label\": ", e.start_ms, e.end_ms).unwrap();
+      push_quoted(&mut out, &e.label);
+      out.push('}');
     }
-    out += "\n]";
+    out.push_str("\n]");
   }
 
-  out + "}"
+  out.push('}');
+  out
 }
 
 /// `Speaker 1: text` per utterance, one per line.
 pub fn by_speaker(utterances: &[Utterance]) -> String {
-  utterances.iter().map(|u| format!("{}: {}\n", label(u.speaker), u.text)).collect()
+  let mut out = String::new();
+  for u in utterances {
+    write_label(&mut out, u.speaker);
+    out.push_str(": ");
+    out.push_str(&u.text);
+    out.push('\n');
+  }
+  out
 }
 
-fn label(speaker: Option<u32>) -> String {
-  speaker.map_or("Speaker ?".into(), |s| format!("Speaker {}", s + 1))
+fn write_speaker_num(out: &mut String, speaker: Option<u32>) {
+  match speaker {
+    Some(s) => write!(out, "{}", s + 1).unwrap(),
+    None => out.push_str("null"),
+  }
+}
+
+fn write_label(out: &mut String, speaker: Option<u32>) {
+  match speaker {
+    Some(s) => write!(out, "Speaker {}", s + 1).unwrap(),
+    None => out.push_str("Speaker ?"),
+  }
 }
 
 /// A diarization model's turns: `00:00:00.320 --> 00:00:02.400  Speaker 1` per line, or with
 /// `json` `{"turns": [{"speaker", "start_ms", "end_ms"}, ...]}` (speakers from 1).
 pub fn turns(turns: &[Turn], json: bool) -> String {
+  let mut out = String::new();
   if !json {
-    let line = |t: &Turn| {
+    for t in turns {
       let (start, end) = (time(t.start_ms, '.'), time(t.end_ms, '.'));
-      format!("{start} --> {end}  {}\n", label(Some(t.speaker)))
-    };
-    return turns.iter().map(line).collect();
+      write!(out, "{start} --> {end}  ").unwrap();
+      write_label(&mut out, Some(t.speaker));
+      out.push('\n');
+    }
+    return out;
   }
 
-  let turns: Vec<String> = (turns.iter())
-    .map(|t| {
-      let (s, a, b) = (t.speaker + 1, t.start_ms, t.end_ms);
-      format!("\n  {{\"speaker\": {s}, \"start_ms\": {a}, \"end_ms\": {b}}}")
-    })
-    .collect();
-  let end = if turns.is_empty() { "" } else { "\n" };
-  format!("{{\"turns\": [{}{end}]}}\n", turns.join(","))
+  out.push_str("{\"turns\": [");
+  for (i, t) in turns.iter().enumerate() {
+    if i > 0 {
+      out.push(',');
+    }
+    write!(
+      out,
+      "\n  {{\"speaker\": {}, \"start_ms\": {}, \"end_ms\": {}}}",
+      t.speaker + 1,
+      t.start_ms,
+      t.end_ms
+    )
+    .unwrap();
+  }
+  out.push_str(if turns.is_empty() { "]}\n" } else { "\n]}\n" });
+  out
 }
 
-/// A JSON string.
-pub fn quote(s: &str) -> String {
-  let mut out = String::from("\"");
+/// Appends `s` as a JSON-quoted string to `out`.
+pub fn push_quoted(out: &mut String, s: &str) {
+  out.push('"');
   for c in s.chars() {
     match c {
-      '"' | '\\' => write!(out, "\\{c}").unwrap(),
-      '\n' => out += "\\n",
+      '"' | '\\' => {
+        out.push('\\');
+        out.push(c);
+      }
+      '\n' => out.push_str("\\n"),
       c if c < ' ' => write!(out, "\\u{:04x}", c as u32).unwrap(),
       c => out.push(c),
     }
   }
-  out + "\""
+  out.push('"');
+}
+
+/// A JSON string.
+pub fn quote(s: &str) -> String {
+  let mut out = String::with_capacity(s.len() + 2);
+  push_quoted(&mut out, s);
+  out
 }
 
 /// Stem RMS values and energy shares computed from `[music, sfx, speech]`.
@@ -159,18 +206,17 @@ pub struct VerboseMeta<'a> {
   pub separation: Option<&'a SeparationMeta>,
 }
 
-fn format_separation(sep: &SeparationMeta) -> String {
-  format!(
-    "{{\"model\": {}, \"sample_rate\": {}, \"duration_ms\": {}, \
+fn write_separation(out: &mut String, sep: &SeparationMeta) {
+  out.push_str("{\"model\": ");
+  push_quoted(out, &sep.model);
+  write!(
+    out,
+    ", \"sample_rate\": {}, \"duration_ms\": {}, \
      \"stems\": [\"music\", \"sfx\", \"speech\"], \
      \"music_rms\": {:.6}, \"sfx_rms\": {:.6}, \"speech_rms\": {:.6}}}",
-    quote(&sep.model),
-    sep.sample_rate,
-    sep.duration_ms,
-    sep.stats.rms[0],
-    sep.stats.rms[1],
-    sep.stats.rms[2],
+    sep.sample_rate, sep.duration_ms, sep.stats.rms[0], sep.stats.rms[1], sep.stats.rms[2],
   )
+  .unwrap();
 }
 
 /// OpenAI's `verbose_json`: the text, the cues as segments and, from token times, the words, with
@@ -206,43 +252,66 @@ pub fn verbose_json_meta(
   task: &str,
   meta: VerboseMeta<'_>,
 ) -> String {
-  let (task, language, duration, text) =
-    (quote(task), quote(language), secs(audio_ms), quote(text));
-  let mut out = format!(
-    "{{\"task\": {task}, \"language\": {language}, \"duration\": {duration}, \
-     \"text\": {text}, \"segments\": ["
-  );
+  let mut out = String::with_capacity(text.len() + cues.len().saturating_mul(128) + 128);
+  out.push_str("{\"task\": ");
+  push_quoted(&mut out, task);
+  out.push_str(", \"language\": ");
+  push_quoted(&mut out, language);
+  out.push_str(", \"duration\": ");
+  write_secs(&mut out, audio_ms);
+  out.push_str(", \"text\": ");
+  push_quoted(&mut out, text);
+  out.push_str(", \"segments\": [");
   for (i, c) in cues.iter().enumerate() {
-    let ids: Vec<String> = tokens[c.tokens.clone()].iter().map(|t| t.id.to_string()).collect();
-    let (sep, start, end, text) =
-      (if i == 0 { "" } else { "," }, secs(c.start), secs(c.end), quote(&c.text));
-    write!(
-      out,
-      "{sep}\n  {{\"id\": {i}, \"seek\": 0, \"start\": {start}, \"end\": {end}, \"text\": {text}, \
-       \"tokens\": [{}], \"temperature\": 0.0}}",
-      ids.join(", ")
-    )
-    .unwrap();
+    if i > 0 {
+      out.push(',');
+    }
+    write!(out, "\n  {{\"id\": {i}, \"seek\": 0, \"start\": ").unwrap();
+    write_secs(&mut out, c.start);
+    out.push_str(", \"end\": ");
+    write_secs(&mut out, c.end);
+    out.push_str(", \"text\": ");
+    push_quoted(&mut out, &c.text);
+    out.push_str(", \"tokens\": [");
+    for (j, token) in tokens[c.tokens.clone()].iter().enumerate() {
+      if j > 0 {
+        out.push_str(", ");
+      }
+      write!(out, "{}", token.id).unwrap();
+    }
+    out.push_str("], \"temperature\": 0.0}");
   }
 
-  out += if cues.is_empty() { "]" } else { "\n]" };
-  let words: Vec<&(u32, u32, String)> = cues.iter().flat_map(|c| &c.words).collect();
-  if !words.is_empty() {
-    out += ", \"words\": [";
-    for (i, (start, end, word)) in words.into_iter().enumerate() {
-      let (sep, start, end, word) =
-        (if i == 0 { "" } else { "," }, secs(*start), secs(*end), quote(word));
-      write!(out, "{sep}\n  {{\"word\": {word}, \"start\": {start}, \"end\": {end}}}").unwrap();
+  out.push_str(if cues.is_empty() { "]" } else { "\n]" });
+  let mut has_words = false;
+  for (start, end, word) in cues.iter().flat_map(|c| &c.words) {
+    if !has_words {
+      out.push_str(", \"words\": [");
+      has_words = true;
+    } else {
+      out.push(',');
     }
-    out += "\n]";
+    out.push_str("\n  {\"word\": ");
+    push_quoted(&mut out, word);
+    out.push_str(", \"start\": ");
+    write_secs(&mut out, *start);
+    out.push_str(", \"end\": ");
+    write_secs(&mut out, *end);
+    out.push('}');
+  }
+  if has_words {
+    out.push_str("\n]");
   }
   if let Some(sel) = meta.channel_selection {
-    write!(out, ", \"channel_selection\": {}", format_channel_selection(sel)).unwrap();
+    out.push_str(", \"channel_selection\": ");
+    write_channel_selection(&mut out, sel);
   }
   if let Some(sep) = meta.separation {
-    write!(out, ", \"separation\": {}", format_separation(sep)).unwrap();
+    out.push_str(", \"separation\": ");
+    write_separation(&mut out, sep);
   }
-  out + "}"
+  out.push('}');
+  out
 }
 
 /// Utterances of a model without word times (Whisper) end where the next starts, the last at
@@ -252,13 +321,20 @@ pub fn stretch(utterances: &mut [Utterance], audio_ms: u32) {
   utterances.iter_mut().zip(nexts).for_each(|(u, next)| u.end_ms = next.max(u.start_ms));
 }
 
-/// Speaker tag for `diarized_json`: `S1`, `S2`, … (1-based, consistent past 26 speakers), or
-/// `S?` when unattributed.
-fn speaker_tag(speaker: Option<u32>) -> String {
+/// Writes speaker tag for `diarized_json`: `S1`, `S2`, … (1-based, consistent past 26 speakers),
+/// or `S?` when unattributed.
+fn write_speaker_tag(out: &mut String, speaker: Option<u32>) {
   match speaker {
-    Some(id) => format!("S{}", id + 1),
-    None => "S?".into(),
+    Some(id) => write!(out, "S{}", id + 1).unwrap(),
+    None => out.push_str("S?"),
   }
+}
+
+#[cfg(test)]
+fn speaker_tag(speaker: Option<u32>) -> String {
+  let mut out = String::new();
+  write_speaker_tag(&mut out, speaker);
+  out
 }
 
 /// Inputs for OpenAI's `diarized_json` response format.
@@ -274,28 +350,33 @@ pub struct Diarized<'a> {
   pub separation: Option<&'a SeparationMeta>,
 }
 
-fn format_channel_selection(sel: &crate::audio::ChannelSelection) -> String {
-  format!(
-    "{{\"mode\": {}, \"selected_source\": {}, \"fallback_reason\": {}, \
-     \"fallback_windows\": {}, \"fallback_spans\": {}, \"whole_track_fallback\": {}}}",
-    quote(sel.mode.as_str()),
-    quote(sel.selected_source.as_str()),
-    format_opt_str(sel.fallback_reason.map(crate::audio::FallbackReason::as_str)),
-    sel.fallback_windows,
-    sel.fallback_spans,
-    sel.whole_track_fallback,
+fn write_channel_selection(out: &mut String, sel: &crate::audio::ChannelSelection) {
+  out.push_str("{\"mode\": ");
+  push_quoted(out, sel.mode.as_str());
+  out.push_str(", \"selected_source\": ");
+  push_quoted(out, sel.selected_source.as_str());
+  out.push_str(", \"fallback_reason\": ");
+  write_opt_str(out, sel.fallback_reason.map(crate::audio::FallbackReason::as_str));
+  write!(
+    out,
+    ", \"fallback_windows\": {}, \"fallback_spans\": {}, \"whole_track_fallback\": {}}}",
+    sel.fallback_windows, sel.fallback_spans, sel.whole_track_fallback,
   )
+  .unwrap();
 }
 
-fn format_opt_f64(val: Option<f64>) -> String {
+fn write_opt_f64(out: &mut String, val: Option<f64>) {
   match val {
-    Some(c) if c.is_finite() => format!("{c:.4}"),
-    _ => "null".into(),
+    Some(c) if c.is_finite() => write!(out, "{c:.4}").unwrap(),
+    _ => out.push_str("null"),
   }
 }
 
-fn format_opt_str(val: Option<&str>) -> String {
-  val.map_or_else(|| "null".into(), quote)
+fn write_opt_str(out: &mut String, val: Option<&str>) {
+  match val {
+    Some(s) => push_quoted(out, s),
+    None => out.push_str("null"),
+  }
 }
 
 /// Returns the catalog embedding pin for wavo's speaker clusterer.
@@ -304,7 +385,7 @@ pub(crate) fn clusterer_pin() -> wavo::EmbeddingPin<'static> {
   wavo::EmbeddingPin::new(model.name, model.revision())
 }
 
-fn format_match(m: &wavo::ProfileMatch) -> String {
+fn write_match(out: &mut String, m: &wavo::ProfileMatch) {
   match &m.outcome {
     wavo::MatchOutcome::Matched {
       voice_id,
@@ -314,84 +395,118 @@ fn format_match(m: &wavo::ProfileMatch) -> String {
       character_id,
       character_name,
       association_status,
-    } => format!(
-      "{{\"voice_id\": {}, \"cosine\": {}, \"second_cosine\": {}, \"margin\": {}, \
-       \"abstain_reason\": null, \"character_id\": {}, \"name\": {}, \"association_status\": {}}}",
-      quote(voice_id),
-      format_opt_f64(Some(*cosine)),
-      format_opt_f64(*second_cosine),
-      format_opt_f64(*margin),
-      format_opt_str(character_id.as_deref()),
-      format_opt_str(character_name.as_deref()),
-      format_opt_str(association_status.map(wavo::AssociationStatus::as_str)),
-    ),
-    wavo::MatchOutcome::Abstained { reason, cosine, second_cosine, margin } => format!(
-      "{{\"voice_id\": null, \"cosine\": {}, \"second_cosine\": {}, \"margin\": {}, \
-       \"abstain_reason\": {}, \"character_id\": null, \"name\": null, \"association_status\": null}}",
-      format_opt_f64(*cosine),
-      format_opt_f64(*second_cosine),
-      format_opt_f64(*margin),
-      quote(reason.as_str()),
-    ),
+    } => {
+      out.push_str("{\"voice_id\": ");
+      push_quoted(out, voice_id);
+      out.push_str(", \"cosine\": ");
+      write_opt_f64(out, Some(*cosine));
+      out.push_str(", \"second_cosine\": ");
+      write_opt_f64(out, *second_cosine);
+      out.push_str(", \"margin\": ");
+      write_opt_f64(out, *margin);
+      out.push_str(", \"abstain_reason\": null, \"character_id\": ");
+      write_opt_str(out, character_id.as_deref());
+      out.push_str(", \"name\": ");
+      write_opt_str(out, character_name.as_deref());
+      out.push_str(", \"association_status\": ");
+      write_opt_str(out, association_status.map(wavo::AssociationStatus::as_str));
+      out.push('}');
+    }
+    wavo::MatchOutcome::Abstained { reason, cosine, second_cosine, margin } => {
+      out.push_str("{\"voice_id\": null, \"cosine\": ");
+      write_opt_f64(out, *cosine);
+      out.push_str(", \"second_cosine\": ");
+      write_opt_f64(out, *second_cosine);
+      out.push_str(", \"margin\": ");
+      write_opt_f64(out, *margin);
+      out.push_str(", \"abstain_reason\": ");
+      push_quoted(out, reason.as_str());
+      out.push_str(", \"character_id\": null, \"name\": null, \"association_status\": null}");
+    }
     _ => unreachable!("unhandled MatchOutcome variant"),
   }
 }
 
-fn format_proposed_updates(
+fn write_proposed_updates(
+  out: &mut String,
   profiles: &[wavo::SpeakerProfile],
   matches: &[wavo::ProfileMatch],
-) -> String {
-  let parts: Vec<String> = profiles
+) {
+  out.push('[');
+  let mut first = true;
+  for (p, m) in profiles
     .iter()
     .zip(matches)
     .filter(|(_, m)| m.enroll_action == wavo::EnrollAction::AddObservation)
-    .filter_map(|(p, m)| {
-      let wavo::MatchOutcome::Matched { voice_id, cosine, margin, .. } = &m.outcome else {
-        return None;
-      };
-      Some(format!(
-        "\n  {{\"speaker\": \"{}\", \"voice_id\": {}, \"action\": \"{}\", \"reason\": \"{}\", \
-         \"clean_ms\": {}, \"min_pair_cos\": {}, \"cosine\": {}, \"margin\": {}}}",
-        speaker_tag(Some(p.id)),
-        quote(voice_id),
-        m.enroll_action.as_str(),
-        m.enroll_reason.as_str(),
-        p.clean_ms,
-        format_opt_f64(p.min_pair_cos),
-        format_opt_f64(Some(*cosine)),
-        format_opt_f64(*margin),
-      ))
-    })
-    .collect();
-  if parts.is_empty() { "[]".into() } else { format!("[{}\n]", parts.join(",")) }
+  {
+    let wavo::MatchOutcome::Matched { voice_id, cosine, margin, .. } = &m.outcome else {
+      continue;
+    };
+    if !first {
+      out.push(',');
+    }
+    first = false;
+    out.push_str("\n  {\"speaker\": \"");
+    write_speaker_tag(out, Some(p.id));
+    out.push_str("\", \"voice_id\": ");
+    push_quoted(out, voice_id);
+    write!(
+      out,
+      ", \"action\": \"{}\", \"reason\": \"{}\", \"clean_ms\": {}, \"min_pair_cos\": ",
+      m.enroll_action.as_str(),
+      m.enroll_reason.as_str(),
+      p.clean_ms,
+    )
+    .unwrap();
+    write_opt_f64(out, p.min_pair_cos);
+    out.push_str(", \"cosine\": ");
+    write_opt_f64(out, Some(*cosine));
+    out.push_str(", \"margin\": ");
+    write_opt_f64(out, *margin);
+    out.push('}');
+  }
+  out.push_str(if first { "]" } else { "\n]" });
 }
 
-fn format_embedding(vec: Option<&[f32]>) -> String {
+fn write_embedding(out: &mut String, vec: Option<&[f32]>) {
   match vec {
     Some(v) if v.iter().all(|x| x.is_finite()) => {
-      let nums: Vec<String> = v.iter().map(|x| format!("{x:.6}")).collect();
-      format!("[{}]", nums.join(", "))
+      out.push('[');
+      for (i, x) in v.iter().enumerate() {
+        if i > 0 {
+          out.push_str(", ");
+        }
+        write!(out, "{x:.6}").unwrap();
+      }
+      out.push(']');
     }
-    _ => "null".into(),
+    _ => out.push_str("null"),
   }
 }
 
-fn format_members(members: &[wavo::SpeakerMember]) -> String {
-  let parts: Vec<String> = members
-    .iter()
-    .map(|m| {
-      let spans: Vec<String> =
-        m.spans.iter().map(|&(a, b)| format!("[{}, {}]", secs(a), secs(b))).collect();
-      format!(
-        "{{\"speech_ms\": {}, \"clean_ms\": {}, \"spans\": [{}], \"embedding\": {}}}",
-        m.speech_ms,
-        m.clean_ms,
-        spans.join(", "),
-        format_embedding(m.embedding.as_deref())
-      )
-    })
-    .collect();
-  format!("[{}]", parts.join(", "))
+fn write_members(out: &mut String, members: &[wavo::SpeakerMember]) {
+  out.push('[');
+  for (i, m) in members.iter().enumerate() {
+    if i > 0 {
+      out.push_str(", ");
+    }
+    write!(out, "{{\"speech_ms\": {}, \"clean_ms\": {}, \"spans\": [", m.speech_ms, m.clean_ms)
+      .unwrap();
+    for (j, &(a, b)) in m.spans.iter().enumerate() {
+      if j > 0 {
+        out.push_str(", ");
+      }
+      out.push('[');
+      write_secs(out, a);
+      out.push_str(", ");
+      write_secs(out, b);
+      out.push(']');
+    }
+    out.push_str("], \"embedding\": ");
+    write_embedding(out, m.embedding.as_deref());
+    out.push('}');
+  }
+  out.push(']');
 }
 
 /// OpenAI's `diarized_json`: the text, and the utterances as segments with times in seconds and
@@ -400,85 +515,111 @@ fn format_members(members: &[wavo::SpeakerMember]) -> String {
 /// clusterer's catalog pin), and, when `matches` is `Some`, `"match"` on each speaker entry plus
 /// top-level `"proposed_updates"`.
 pub fn diarized_json(d: &Diarized<'_>) -> String {
-  let (task, duration, text) = (quote(d.task), secs(d.audio_ms), quote(d.text));
-  let mut out =
-    format!("{{\"task\": {task}, \"duration\": {duration}, \"text\": {text}, \"segments\": [");
+  let mut out = String::with_capacity(d.text.len() + d.utterances.len().saturating_mul(128) + 128);
+  out.push_str("{\"task\": ");
+  push_quoted(&mut out, d.task);
+  out.push_str(", \"duration\": ");
+  write_secs(&mut out, d.audio_ms);
+  out.push_str(", \"text\": ");
+  push_quoted(&mut out, d.text);
+  out.push_str(", \"segments\": [");
   for (i, u) in d.utterances.iter().enumerate() {
-    let speaker = speaker_tag(u.speaker);
-    let (sep, start, end, text) =
-      (if i == 0 { "" } else { "," }, secs(u.start_ms), secs(u.end_ms), quote(&u.text));
-    write!(
-      out,
-      "{sep}\n  {{\"type\": \"transcript.text.segment\", \"id\": \"seg_{i}\", \"start\": {start}, \
-       \"end\": {end}, \"text\": {text}, \"speaker\": \"{speaker}\"}}"
-    )
-    .unwrap();
+    if i > 0 {
+      out.push(',');
+    }
+    write!(out, "\n  {{\"type\": \"transcript.text.segment\", \"id\": \"seg_{i}\", \"start\": ")
+      .unwrap();
+    write_secs(&mut out, u.start_ms);
+    out.push_str(", \"end\": ");
+    write_secs(&mut out, u.end_ms);
+    out.push_str(", \"text\": ");
+    push_quoted(&mut out, &u.text);
+    out.push_str(", \"speaker\": \"");
+    write_speaker_tag(&mut out, u.speaker);
+    out.push_str("\"}");
   }
 
-  out += if d.utterances.is_empty() { "]" } else { "\n]" };
+  out.push_str(if d.utterances.is_empty() { "]" } else { "\n]" });
   if !d.events.is_empty() {
-    out += ", \"events\": [";
+    out.push_str(", \"events\": [");
     for (i, e) in d.events.iter().enumerate() {
-      let speaker = speaker_tag(e.speaker);
-      let (sep, start, end, label) =
-        (if i == 0 { "" } else { "," }, secs(e.start_ms), secs(e.end_ms), quote(&e.label));
-      write!(
-        out,
-        "{sep}\n  {{\"speaker\": \"{speaker}\", \"start\": {start}, \"end\": {end}, \
-         \"label\": {label}}}"
-      )
-      .unwrap();
+      if i > 0 {
+        out.push(',');
+      }
+      out.push_str("\n  {\"speaker\": \"");
+      write_speaker_tag(&mut out, e.speaker);
+      out.push_str("\", \"start\": ");
+      write_secs(&mut out, e.start_ms);
+      out.push_str(", \"end\": ");
+      write_secs(&mut out, e.end_ms);
+      out.push_str(", \"label\": ");
+      push_quoted(&mut out, &e.label);
+      out.push('}');
     }
-    out += "\n]";
+    out.push_str("\n]");
   }
   if let Some(profiles) = d.profiles {
     let pin = clusterer_pin();
-    write!(
-      out,
-      ", \"embedding_model\": {}, \"embedding_revision\": {}, \"speakers\": [",
-      quote(pin.model),
-      quote(pin.revision)
-    )
-    .unwrap();
+    out.push_str(", \"embedding_model\": ");
+    push_quoted(&mut out, pin.model);
+    out.push_str(", \"embedding_revision\": ");
+    push_quoted(&mut out, pin.revision);
+    out.push_str(", \"speakers\": [");
     for (i, p) in profiles.iter().enumerate() {
-      let sep = if i == 0 { "" } else { "," };
-      let id = speaker_tag(Some(p.id));
-      let min_cos = format_opt_f64(p.min_pair_cos);
-      let emb = format_embedding(p.embedding.as_deref());
-      let members = format_members(&p.members);
-      let match_field = match d.matches.and_then(|ms| ms.get(i)) {
-        Some(m) => format!(", \"match\": {}", format_match(m)),
-        None => String::new(),
-      };
+      if i > 0 {
+        out.push(',');
+      }
+      out.push_str("\n  {\"id\": \"");
+      write_speaker_tag(&mut out, Some(p.id));
       write!(
         out,
-        "{sep}\n  {{\"id\": \"{id}\", \"speech_ms\": {}, \"clean_ms\": {}, \"merged_from\": {}, \
-         \"min_pair_cos\": {min_cos}, \"embedding\": {emb}, \"members\": {members}{match_field}}}",
+        "\", \"speech_ms\": {}, \"clean_ms\": {}, \"merged_from\": {}, \"min_pair_cos\": ",
         p.speech_ms, p.clean_ms, p.merged_from
       )
       .unwrap();
+      write_opt_f64(&mut out, p.min_pair_cos);
+      out.push_str(", \"embedding\": ");
+      write_embedding(&mut out, p.embedding.as_deref());
+      out.push_str(", \"members\": ");
+      write_members(&mut out, &p.members);
+      if let Some(m) = d.matches.and_then(|ms| ms.get(i)) {
+        out.push_str(", \"match\": ");
+        write_match(&mut out, m);
+      }
+      out.push('}');
     }
-    out += if profiles.is_empty() { "]" } else { "\n]" };
+    out.push_str(if profiles.is_empty() { "]" } else { "\n]" });
     if let Some(matches) = d.matches {
-      write!(out, ", \"proposed_updates\": {}", format_proposed_updates(profiles, matches))
-        .unwrap();
+      out.push_str(", \"proposed_updates\": ");
+      write_proposed_updates(&mut out, profiles, matches);
     }
   }
   if let Some(sel) = d.channel_selection {
-    write!(out, ", \"channel_selection\": {}", format_channel_selection(sel)).unwrap();
+    out.push_str(", \"channel_selection\": ");
+    write_channel_selection(&mut out, sel);
   }
   if let Some(sep) = d.separation {
-    write!(out, ", \"separation\": {}", format_separation(sep)).unwrap();
+    out.push_str(", \"separation\": ");
+    write_separation(&mut out, sep);
   }
 
-  out + "}"
+  out.push('}');
+  out
 }
 
-/// Milliseconds as exact decimal seconds: `1.5`, `0.04`, `2.0`.
-fn secs(ms: u32) -> String {
-  let frac = format!("{:03}", ms % 1000);
-  let frac = frac.trim_end_matches('0');
-  format!("{}.{}", ms / 1000, if frac.is_empty() { "0" } else { frac })
+/// Appends milliseconds as exact decimal seconds: `1.5`, `0.04`, `2.0`.
+fn write_secs(out: &mut String, ms: u32) {
+  write!(out, "{}.", ms / 1000).unwrap();
+  let frac = ms % 1000;
+  if frac == 0 {
+    out.push('0');
+  } else if frac.is_multiple_of(100) {
+    write!(out, "{}", frac / 100).unwrap();
+  } else if frac.is_multiple_of(10) {
+    write!(out, "{:02}", frac / 10).unwrap();
+  } else {
+    write!(out, "{frac:03}").unwrap();
+  }
 }
 
 #[cfg(test)]

@@ -1,4 +1,5 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
+use std::borrow::Cow;
 use std::io::{BufRead, Write};
 use std::ops::ControlFlow;
 use std::sync::Arc;
@@ -61,15 +62,20 @@ pub(super) fn separate_pcm(
   let input = if sep_rate == SEPARATION_SAMPLE_RATE {
     pcm
   } else {
-    audio::resample_mono(&pcm, SEPARATION_SAMPLE_RATE, sep_rate)
-      .map_err(|e| fail(500, format!("resampling for separation: {e:#}")))?
+    let resampled = audio::resample_mono(&pcm, SEPARATION_SAMPLE_RATE, sep_rate)
+      .map_err(|e| fail(500, format!("resampling for separation: {e:#}")))?;
+    drop(pcm);
+    resampled
   };
   let t0 = Instant::now();
   let stems = separator.separate(&input);
   let sep_ms = t0.elapsed().as_secs_f64() * 1e3;
+  drop(input);
   eprintln!("{}", output::separation_summary(&stems, sep_ms, separator.device()));
   let stats = output::stem_stats(&stems);
-  let speech = audio::resample_mono(&stems[2], sep_rate, 16_000)
+  let [music, sfx, speech] = stems;
+  drop((music, sfx));
+  let speech = audio::resample_mono(&speech, sep_rate, 16_000)
     .map_err(|e| fail(500, format!("resampling separated speech: {e:#}")))?;
   let meta = output::SeparationMeta {
     model: model_name.to_string(),
@@ -293,7 +299,7 @@ struct ShortConfig {
   format: ResponseFormat,
   speakers: Speakers,
   channel_selection: Option<audio::ChannelSelection>,
-  separator: Option<(Arc<wavo::Separator>, &'static str)>,
+  separator: Option<(Arc<wavo::Separator>, Cow<'static, str>)>,
 }
 
 /// Metadata and finalized upload state returned by the multipart `file` callback.
@@ -375,9 +381,8 @@ impl Server {
           || effective_separate
         {
           // Channel selection and soundtrack separation both need the full track before inference.
-          let mut pcm = Vec::new();
-          let selection =
-            stream_audio_at_rate(reader, ext, false, effective_channel, target_rate, &mut pcm)?;
+          let (pcm, selection) =
+            stream_audio_at_rate(reader, ext, false, effective_channel, target_rate)?;
           (Upload::whole_file(pcm, selection), None, 0)
         } else {
           let pre = TranscribeRequest::from_form_pre_file(seen, defaults)?;
@@ -518,7 +523,7 @@ impl Server {
     };
     let speakers = Speakers::from_parts(diarize, has_speakers, diarizer, cluster);
     let separator =
-      if final_separate { Some((self.separator()?, self.separator.name)) } else { None };
+      if final_separate { Some((self.separator()?, self.separator.name.clone())) } else { None };
     self.run_short(
       model,
       pcm,
@@ -568,7 +573,7 @@ impl Server {
       self.batch.run_value(model.info, samples, move |_| {
         let (pcm, separation) = match separator {
           Some((sep, sep_name)) => {
-            let (speech, meta) = separate_pcm(&sep, sep_name, pcm)?;
+            let (speech, meta) = separate_pcm(&sep, &sep_name, pcm)?;
             (speech, Some(meta))
           }
           None => (pcm, None),
@@ -703,7 +708,7 @@ impl Server {
     };
     let speakers = Speakers::from_parts(diarize, has_speakers, diarizer, cluster);
     let separator =
-      if req.separate { Some((self.separator()?, self.separator.name)) } else { None };
+      if req.separate { Some((self.separator()?, self.separator.name.clone())) } else { None };
     match translate_to.as_deref() {
       Some(target) => {
         let translator = Arc::clone(&self.translator);

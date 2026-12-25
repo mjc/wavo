@@ -25,6 +25,7 @@ mod transcribe;
 mod translate;
 mod upload;
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -302,13 +303,13 @@ pub fn serve(args: &[&str]) -> Result<()> {
   if clusterer.is_some() {
     names.push(crate::CLUSTERER);
   }
-  let sep_name: &'static str = match separator_path.as_deref() {
-    Some(path) => Box::leak(separator_display_name(path).into_boxed_str()),
-    None => "dbs-tiger",
+  let sep_name: Cow<'static, str> = match separator_path.as_deref() {
+    Some(path) => Cow::Owned(separator_display_name(path)),
+    None => Cow::Borrowed("dbs-tiger"),
   };
-  let separator = Slot::new(sep_name, None);
   let sep_note =
     if separator_path.is_some() { format!(", separator {sep_name} (lazy)") } else { String::new() };
+  let separator = Slot::new(sep_name, None);
   eprintln!("{} on {device}{sep_note}\nlistening on http://{addr}", names.join(", "));
 
   let models = models.into_iter().zip(paths).map(|(m, path)| {
@@ -321,9 +322,9 @@ pub fn serve(args: &[&str]) -> Result<()> {
   let speakers = Slot::new(crate::DIARIZER, speakers);
   let detector = Slot::new(crate::DETECTOR, detector);
   let clusterer = Slot::new(crate::CLUSTERER, clusterer);
-  let tr_name: &'static str = match hub::lookup(&translate_model) {
-    Ok(m) => m.name,
-    Err(_) => Box::leak(translate_model.clone().into_boxed_str()),
+  let tr_name: Cow<'static, str> = match hub::lookup(&translate_model) {
+    Ok(m) => Cow::Borrowed(m.name),
+    Err(_) => Cow::Owned(translate_model.clone()),
   };
   let translator = Arc::new(Slot::new(tr_name, None));
   let open = AtomicUsize::new(0);
@@ -531,7 +532,7 @@ impl Server {
       .chain(separator_loaded)
       .collect();
     let warning = device.warning();
-    let separator = self.separator_path.is_some().then_some(self.separator.name);
+    let separator = self.separator_path.is_some().then_some(self.separator.name.as_ref());
     health(&device.to_string(), &names, warning.as_deref(), separator)
   }
 
@@ -545,7 +546,7 @@ impl Server {
   fn models(&self) -> Reply {
     let default = self.models.first().map(|m| m.info.name);
     let available = Hub::new().resolve(&self.translate_model).is_ok();
-    let translate = available.then_some(translate_name(self.translator.name));
+    let translate = available.then_some(translate_name(&self.translator.name));
     Reply {
       content_type: JSON,
       body: wavo_models_json(&self.downloaded(), default, translate),

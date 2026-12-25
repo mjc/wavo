@@ -102,14 +102,13 @@ pub(super) fn stream_form_audio_at_rate<R: BufRead + Send + Sync>(
   target_rate: usize,
   fields: &mut Vec<(String, Vec<u8>)>,
 ) -> Res<(Vec<f32>, Option<audio::ChannelSelection>)> {
-  let mut pcm = Vec::new();
   let found = http::multipart_stream(r, w, head, MAX_BODY, field, fields, |filename, reader| {
-    stream_audio_at_rate(reader, extension(filename), raw, channel, target_rate, &mut pcm)
+    stream_audio_at_rate(reader, extension(filename), raw, channel, target_rate)
   })?;
-  let Some(selection) = found else {
+  let Some(audio) = found else {
     return Err(fail(400, format!("send the audio in the form field {field}")));
   };
-  Ok((pcm, selection))
+  Ok(audio)
 }
 
 /// Streams the multipart form's audio field `field` into `out` as it decodes, collecting small
@@ -134,7 +133,27 @@ pub(super) fn stream_form_audio_into<R: BufRead + Send + Sync>(
   Ok(())
 }
 
-/// Reads a request's audio part into `pcm` at `target_rate` Hz, streaming it: `raw` 16 kHz mono
+/// Decodes a non-`Mix` upload into an owned [`audio::SelectedAudio`] without buffering a second
+/// PCM copy.
+fn decode_selected_channel<R: BufRead + Send + Sync>(
+  reader: &mut http::FileReader<'_, '_, R>,
+  ext: Option<&str>,
+  channel: audio::ChannelMode,
+  target_rate: usize,
+) -> Res<audio::SelectedAudio> {
+  // Channel selection needs the whole interleaved track: hold the upload, not a temp file.
+  let mut bytes = Vec::new();
+  reader.read_to_end(&mut bytes).map_err(|e| fail(400, format!("reading the audio: {e}")))?;
+  let selected = audio::decode_bytes_channel_at_rate(bytes, ext, MAX_AUDIO, channel, target_rate)
+    .map_err(decode_error)?;
+  // Retry counts go to the request log; auto-center metadata also attaches to JSON formats.
+  if let Some(note) = selected.selection.fallback_note() {
+    eprintln!("channel {note}");
+  }
+  Ok(selected)
+}
+
+/// Reads a request's audio part at `target_rate` Hz, returning owned PCM: `raw` 16 kHz mono
 /// 16-bit PCM (resampled when `target_rate != 16_000`), or a file `ext` names the format of.
 /// Returns `ChannelSelection` only for `AutoCenter`.
 pub(super) fn stream_audio_at_rate<R: BufRead + Send + Sync>(
@@ -143,12 +162,49 @@ pub(super) fn stream_audio_at_rate<R: BufRead + Send + Sync>(
   raw: bool,
   channel: audio::ChannelMode,
   target_rate: usize,
-  pcm: &mut Vec<f32>,
-) -> Res<Option<audio::ChannelSelection>> {
-  stream_audio_into_at_rate(reader, ext, raw, channel, target_rate, &mut |samples| {
-    pcm.extend_from_slice(samples);
+) -> Res<(Vec<f32>, Option<audio::ChannelSelection>)> {
+  if raw && target_rate != 16_000 {
+    let mut pcm_16k = Vec::new();
+    stream_raw_pcm16(reader, &mut |samples| {
+      pcm_16k.extend_from_slice(samples);
+      ControlFlow::Continue(())
+    })?;
+    let resampled = audio::resample_mono(&pcm_16k, 16_000, target_rate).map_err(decode_error)?;
+    return Ok((resampled, None));
+  }
+  if !raw && channel != audio::ChannelMode::Mix {
+    let selected = decode_selected_channel(reader, ext, channel, target_rate)?;
+    let selection = (channel == audio::ChannelMode::AutoCenter).then_some(selected.selection);
+    return Ok((selected.pcm, selection));
+  }
+  let mut pcm = Vec::new();
+  let selection = stream_audio_into_at_rate(reader, ext, raw, channel, target_rate, &mut |s| {
+    pcm.extend_from_slice(s);
     ControlFlow::Continue(())
-  })
+  })?;
+  Ok((pcm, selection))
+}
+
+fn stream_raw_pcm16<R: BufRead + Send + Sync>(
+  reader: &mut http::FileReader<'_, '_, R>,
+  out: &mut impl FnMut(&[f32]) -> ControlFlow<()>,
+) -> Res<()> {
+  let (mut carry, mut total, mut buf, mut samples) = (None, 0usize, [0u8; 8192], Vec::new());
+  loop {
+    let n = reader.read(&mut buf).map_err(|e| fail(400, format!("reading the audio: {e}")))?;
+    if n == 0 {
+      return Ok(());
+    }
+    samples.clear();
+    pcm16(&buf[..n], &mut carry, &mut samples);
+    total = total.saturating_add(samples.len());
+    if total > MAX_AUDIO * 16_000 {
+      return Err(fail(400, format!("the audio is over {} hours", MAX_AUDIO / 3600)));
+    }
+    if out(&samples).is_break() {
+      return Ok(());
+    }
+  }
 }
 
 /// Reads a request's audio part, handing 16 kHz mono chunks to `out` as they decode. Returning
@@ -174,42 +230,23 @@ pub(super) fn stream_audio_into_at_rate<R: BufRead + Send + Sync>(
   out: &mut impl FnMut(&[f32]) -> ControlFlow<()>,
 ) -> Res<Option<audio::ChannelSelection>> {
   if raw {
-    let (mut carry, mut total, mut buf, mut samples) = (None, 0usize, [0u8; 8192], Vec::new());
-    let mut pcm_16k = (target_rate != 16_000).then(Vec::new);
-    loop {
-      let n = reader.read(&mut buf).map_err(|e| fail(400, format!("reading the audio: {e}")))?;
-      if n == 0 {
-        if let Some(raw_pcm) = pcm_16k {
-          let resampled =
-            audio::resample_mono(&raw_pcm, 16_000, target_rate).map_err(decode_error)?;
-          let _ = out(&resampled);
-        }
-        return Ok(None);
-      }
-      samples.clear();
-      pcm16(&buf[..n], &mut carry, &mut samples);
-      total = total.saturating_add(samples.len());
-      if total > MAX_AUDIO * 16_000 {
-        return Err(fail(400, format!("the audio is over {} hours", MAX_AUDIO / 3600)));
-      }
-      if let Some(raw_pcm) = pcm_16k.as_mut() {
-        raw_pcm.extend_from_slice(&samples);
-      } else if out(&samples).is_break() {
-        return Ok(None);
-      }
+    if target_rate == 16_000 {
+      stream_raw_pcm16(reader, out)?;
+    } else {
+      let mut pcm_16k = Vec::new();
+      stream_raw_pcm16(reader, &mut |samples| {
+        pcm_16k.extend_from_slice(samples);
+        ControlFlow::Continue(())
+      })?;
+      let resampled = audio::resample_mono(&pcm_16k, 16_000, target_rate).map_err(decode_error)?;
+      drop(pcm_16k);
+      let _ = out(&resampled);
     }
+    return Ok(None);
   }
 
   if channel != audio::ChannelMode::Mix {
-    // Channel selection needs the whole interleaved track: hold the upload, not a temp file.
-    let mut bytes = Vec::new();
-    reader.read_to_end(&mut bytes).map_err(|e| fail(400, format!("reading the audio: {e}")))?;
-    let selected = audio::decode_bytes_channel_at_rate(bytes, ext, MAX_AUDIO, channel, target_rate)
-      .map_err(decode_error)?;
-    // Retry counts go to the request log; auto-center metadata also attaches to JSON formats.
-    if let Some(note) = selected.selection.fallback_note() {
-      eprintln!("channel {note}");
-    }
+    let selected = decode_selected_channel(reader, ext, channel, target_rate)?;
     let _ = out(&selected.pcm);
     return Ok((channel == audio::ChannelMode::AutoCenter).then_some(selected.selection));
   }
