@@ -204,6 +204,9 @@ pub(crate) fn apply_speaker_map_slice(
   dense
 }
 
+#[cfg(test)]
+pub(crate) mod uncertain;
+
 /// Per speaker, the milliseconds of `turns` that overlap `start..end`, in first-seen order:
 /// speakers with no overlap are left out.
 fn overlaps(turns: &[Turn], start: u32, end: u32) -> Vec<(u32, u32)> {
@@ -216,7 +219,7 @@ fn overlaps(turns: &[Turn], start: u32, end: u32) -> Vec<(u32, u32)> {
     }
 
     match by.iter_mut().find(|b| b.0 == t.speaker) {
-      Some(b) => b.1 += ms,
+      Some(b) => b.1 = b.1.saturating_add(ms),
       None => by.push((t.speaker, ms)),
     }
   }
@@ -224,13 +227,19 @@ fn overlaps(turns: &[Turn], start: u32, end: u32) -> Vec<(u32, u32)> {
   by
 }
 
+/// The speaker from `by` (precomputed [`overlaps`]) with the most overlap (lower ID on a tie),
+/// else the speaker of the turn nearest to `start..end`.
+fn speaker_from_overlaps(turns: &[Turn], by: &[(u32, u32)], start: u32, end: u32) -> Option<u32> {
+  let gap = |t: &Turn| t.start_ms.saturating_sub(end).max(start.saturating_sub(t.end_ms));
+  let best = by.iter().min_by_key(|b| (std::cmp::Reverse(b.1), b.0));
+  best.map(|b| b.0).or_else(|| turns.iter().min_by_key(|t| (gap(t), t.speaker)).map(|t| t.speaker))
+}
+
 /// The speaker whose turns overlap `start..end` most (the lower one on a tie), else the speaker of
 /// the nearest turn.
 fn speaker(turns: &[Turn], start: u32, end: u32) -> Option<u32> {
-  let gap = |t: &Turn| t.start_ms.saturating_sub(end).max(start.saturating_sub(t.end_ms));
   let by = overlaps(turns, start, end);
-  let best = by.iter().min_by_key(|b| (std::cmp::Reverse(b.1), b.0));
-  best.map(|b| b.0).or_else(|| turns.iter().min_by_key(|t| (gap(t), t.speaker)).map(|t| t.speaker))
+  speaker_from_overlaps(turns, &by, start, end)
 }
 
 #[cfg(test)]
