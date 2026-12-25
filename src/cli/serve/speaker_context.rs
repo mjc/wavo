@@ -1,6 +1,7 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
 use std::time::Instant;
 
+use super::options::ResponseFormat;
 use crate::http::{Res, fail};
 
 pub(super) const MAX_CONTEXT_VOICES: usize = 256;
@@ -8,11 +9,11 @@ const MAX_CONTEXT_CHARACTERS: usize = 512;
 const MAX_CONTEXT_ASSOCIATIONS: usize = 512;
 
 pub(super) fn check_speaker_context_opts(
-  format: &str,
+  format: ResponseFormat,
   explicit_embeddings: Option<bool>,
   before_file: bool,
 ) -> Res<()> {
-  if format != "diarized_json" {
+  if !format.is_diarized() {
     return Err(fail(400, "speaker_context requires response_format=diarized_json"));
   }
   if !before_file {

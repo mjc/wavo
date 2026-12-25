@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, PoisonError, mpsc};
 
 use wavo::hub::ModelInfo;
 
+use super::options::{ResponseFormat, Speakers, Window};
 use super::reply::{reply, reply_transcript};
 use super::slots::Loaded;
 use super::transcribe::transcribe_error;
@@ -34,7 +35,7 @@ pub(super) struct ClipJob {
   pub(super) model: Arc<Loaded>,
   pub(super) pcm: Vec<f32>,
   pub(super) options: wavo::Options,
-  pub(super) format: String,
+  pub(super) format: ResponseFormat,
   pub(super) diarize: bool,
 }
 
@@ -265,19 +266,9 @@ fn run_single_clip(clip: ClipJob) -> Res<Reply> {
 }
 
 fn run_single_clip_ref(clip: &ClipJob) -> Res<Reply> {
+  let speakers = if clip.diarize { Speakers::Native { cluster: None } } else { Speakers::None };
   catch_unwind(AssertUnwindSafe(|| {
-    reply(
-      &clip.model,
-      &clip.pcm,
-      &clip.options,
-      None,
-      &clip.format,
-      clip.diarize,
-      None,
-      None,
-      false,
-      None,
-    )
+    reply(&clip.model, &clip.pcm, &clip.options, Window::Auto, clip.format, &speakers, None)
   }))
   .unwrap_or_else(|_| Err(fail(500, "wavo panicked")))
 }
@@ -302,7 +293,7 @@ fn run_batch_clips(batch: &[ClipJob]) -> Vec<Res<Reply>> {
             &t,
             &[0],
             (job.pcm.len() / 16) as u32,
-            &job.format,
+            job.format,
             job.diarize,
             None,
             &job.options,

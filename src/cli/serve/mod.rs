@@ -39,7 +39,7 @@ use wavo::Backend;
 use wavo::hub::{self, Hub};
 
 use self::batch::{SHORT_BATCH, ShortBatcher, batch_short};
-use self::options::{duration, extension};
+use self::options::{Window, duration, extension};
 use self::route::{is_speech_model, openai_models_json, translate_name, wavo_models_json};
 use self::slots::{Extra, Given, Loaded, Slot, free_entry, load, load_diarizer};
 use self::upload::{stream_audio_into, stream_form_audio};
@@ -144,7 +144,7 @@ struct Used {
   language: Option<String>,
   /// The raw `hotwords` field, `None` when it wasn't sent.
   hotwords: Option<String>,
-  segment_ms: Option<u32>,
+  window: Window,
   clean: bool,
   diarize: bool,
 }
@@ -782,28 +782,29 @@ mod tests {
 
   #[test]
   fn upload_needs_full_audio_buffers_when_required() {
-    let fields = |pairs: &[(&str, &str)]| -> Vec<(String, Vec<u8>)> {
-      pairs.iter().map(|&(k, v)| (k.to_string(), v.as_bytes().to_vec())).collect()
+    let needs = |pairs: &[(&str, &str)], vad_default: bool| -> bool {
+      let fields: Vec<(String, Vec<u8>)> =
+        pairs.iter().map(|&(k, v)| (k.to_string(), v.as_bytes().to_vec())).collect();
+      let req = TranscribeRequest::from_form_pre_file(
+        &fields,
+        RequestDefaults { vad: vad_default, clean: false },
+      )
+      .unwrap();
+      upload_needs_full_audio(&req)
     };
-    assert!(!upload_needs_full_audio(&fields(&[]), false, false).unwrap());
+    assert!(!needs(&[], false));
     // Native-speaker models stream with `--cluster-speakers`, `include_embeddings`, and
     // `speaker_context` via a bounded clean-span reservoir; `stream_start` still buffers
     // models without native speakers.
-    assert!(!upload_needs_full_audio(&fields(&[]), false, true).unwrap());
-    assert!(
-      !upload_needs_full_audio(&fields(&[("model", "moss-transcribe")]), false, true).unwrap()
-    );
-    assert!(upload_needs_full_audio(&fields(&[]), true, false).unwrap());
-    assert!(!upload_needs_full_audio(&fields(&[("vad", "false")]), true, false).unwrap());
-    assert!(upload_needs_full_audio(&fields(&[("window_ms", "0")]), false, false).unwrap());
-    assert!(upload_needs_full_audio(&fields(&[("channel", "center")]), false, false).unwrap());
-    assert!(
-      !upload_needs_full_audio(&fields(&[("include_embeddings", "true")]), false, false).unwrap()
-    );
-    assert!(
-      !upload_needs_full_audio(&fields(&[("include_embeddings", "false")]), false, false).unwrap()
-    );
-    assert!(!upload_needs_full_audio(&fields(&[("speaker_context", "{}")]), false, false).unwrap());
+    assert!(!needs(&[("model", "moss-transcribe")], false));
+    assert!(needs(&[], true));
+    assert!(!needs(&[("vad", "false")], true));
+    assert!(needs(&[("window_ms", "0")], false));
+    assert!(needs(&[("window_ms", "4294967295")], false));
+    assert!(needs(&[("channel", "center")], false));
+    assert!(!needs(&[("include_embeddings", "true")], false));
+    assert!(!needs(&[("include_embeddings", "false")], false));
+    assert!(!needs(&[("speaker_context", "{}")], false));
   }
 
   #[test]
@@ -874,12 +875,20 @@ mod tests {
     assert_eq!(err.status, 400);
     assert!(err.message.contains("embedding dimension 3 does not match expected 192"), "{err:?}");
 
-    assert_eq!(check_speaker_context_opts("json", None, true).unwrap_err().status, 400);
     assert_eq!(
-      check_speaker_context_opts("diarized_json", Some(false), true).unwrap_err().status,
+      check_speaker_context_opts(ResponseFormat::Json, None, true).unwrap_err().status,
       400
     );
-    assert_eq!(check_speaker_context_opts("diarized_json", None, false).unwrap_err().status, 400);
+    assert_eq!(
+      check_speaker_context_opts(ResponseFormat::DiarizedJson, Some(false), true)
+        .unwrap_err()
+        .status,
+      400
+    );
+    assert_eq!(
+      check_speaker_context_opts(ResponseFormat::DiarizedJson, None, false).unwrap_err().status,
+      400
+    );
 
     // Bootstrap empty dictionary passes boundary validation with the server embedding dimension.
     let validated = validate_speaker_context("{}", pin, wavo::_SPEAKER_EMB_DIM).unwrap();
@@ -958,37 +967,21 @@ mod tests {
       model_name: "whisper-tiny".into(),
       language: Some("en".into()),
       hotwords: None,
-      segment_ms: None,
+      window: Window::Auto,
       clean: false,
       diarize: false,
     };
-    let check = |pairs: &[(&str, &str)], routed: Option<&'static ModelInfo>, diarize: bool| {
+    let parse = |pairs: &[(&str, &str)]| {
       let fields: Vec<(String, Vec<u8>)> =
         pairs.iter().map(|&(k, v)| (k.to_string(), v.as_bytes().to_vec())).collect();
-      let field = |name| form_field(&fields, name);
-      let segment_ms =
-        parse_window(field("window_ms").unwrap().as_deref(), field("segment").unwrap().as_deref())
-          .unwrap();
-      let use_vad = parse_bool("vad", field("vad").unwrap().as_deref()).unwrap().unwrap_or(false);
-      let clean = parse_bool("clean", field("clean").unwrap().as_deref()).unwrap().unwrap_or(false);
-      let language = field("language").unwrap().filter(|l| !l.is_empty());
-      let hotwords = form_text(&fields, HOTWORDS_FIELD, MAX_HOTWORDS).unwrap();
-      let name = field("model").unwrap().unwrap_or_default();
-      check_streamed_effective(
-        &used,
-        whisper,
-        false,
-        true,
-        &whisper_langs,
-        use_vad,
-        segment_ms,
-        clean,
-        language.as_deref(),
-        hotwords.as_deref(),
-        routed,
-        &name,
-        diarize,
-      )
+      TranscribeRequest::from_form(&fields, RequestDefaults::default(), true, true).unwrap()
+    };
+    let check = |pairs: &[(&str, &str)], routed: Option<&'static ModelInfo>, diarize: bool| {
+      let mut req = parse(pairs);
+      if diarize && !req.speakers.is_diarized() {
+        req.speakers = SpeakerRequest::Diarize { include_embeddings: false, speaker_context: None };
+      }
+      check_streamed_effective(&used, whisper, false, true, &whisper_langs, &req, routed)
     };
 
     // The same fields, sent before or after the file, are fine.
@@ -998,18 +991,19 @@ mod tests {
     );
     // A default model name or an alias routing to the same model is no contradiction.
     assert_eq!(check(&[("model", "whisper-1"), ("language", "en")], Some(whisper), false), Ok(()));
-    // A shadowed `segment` does not contradict `window_ms` when effective `segment_ms` matches.
+    // A shadowed `segment` does not contradict `window_ms` when effective `window` matches.
     let used_win = Used {
-      segment_ms: Some(15_000),
+      window: Window::from_raw_ms(Some(15_000)),
       ..Used {
         model_name: "whisper-tiny".into(),
         language: None,
         hotwords: None,
-        segment_ms: None,
+        window: Window::Auto,
         clean: false,
         diarize: false,
       }
     };
+    let win_req = parse(&[("model", "whisper-tiny"), ("window_ms", "15000"), ("segment", "5")]);
     assert_eq!(
       check_streamed_effective(
         &used_win,
@@ -1017,14 +1011,8 @@ mod tests {
         false,
         true,
         &whisper_langs,
-        false,
-        Some(15_000),
-        false,
-        None,
-        None,
+        &win_req,
         Some(whisper),
-        "whisper-tiny",
-        false
       ),
       Ok(())
     );
@@ -1046,6 +1034,7 @@ mod tests {
 
     // Diarization after the file needs native speakers.
     assert!(check(&[("language", "en")], Some(whisper), true).is_err());
+    let diarize_req = parse(&[("model", "whisper-tiny"), ("language", "en"), ("diarize", "true")]);
     assert_eq!(
       check_streamed_effective(
         &used,
@@ -1053,14 +1042,8 @@ mod tests {
         true,
         true,
         &whisper_langs,
-        false,
-        None,
-        false,
-        Some("en"),
-        None,
+        &diarize_req,
         Some(whisper),
-        "whisper-tiny",
-        true
       ),
       Ok(())
     );
@@ -1073,10 +1056,11 @@ mod tests {
       model_name: "parakeet-v3".into(),
       language: None,
       hotwords: None,
-      segment_ms: None,
+      window: Window::Auto,
       clean: false,
       diarize: false,
     };
+    let auto_en = parse(&[("model", "parakeet-v3"), ("language", "en")]);
     assert_eq!(
       check_streamed_effective(
         &used_auto,
@@ -1084,17 +1068,12 @@ mod tests {
         false,
         false,
         &parakeet_langs,
-        false,
-        None,
-        false,
-        Some("en"),
-        None,
+        &auto_en,
         Some(parakeet),
-        "parakeet-v3",
-        false
       ),
       Ok(())
     );
+    let auto_ja = parse(&[("model", "parakeet-v3"), ("language", "ja")]);
     assert_eq!(
       check_streamed_effective(
         &used_auto,
@@ -1102,19 +1081,14 @@ mod tests {
         false,
         false,
         &parakeet_langs,
-        false,
-        None,
-        false,
-        Some("ja"),
-        None,
+        &auto_ja,
         Some(parakeet),
-        "parakeet-v3",
-        false
       )
       .unwrap_err()
       .status,
       400
     );
+    let auto_reroute = parse(&[("model", "auto"), ("language", "en")]);
     assert_eq!(
       check_streamed_effective(
         &used_auto,
@@ -1122,19 +1096,267 @@ mod tests {
         false,
         false,
         &parakeet_langs,
-        false,
-        None,
-        false,
-        Some("en"),
-        None,
+        &auto_reroute,
         Some(moonshine),
-        "auto",
-        false
       )
       .unwrap_err()
       .status,
       400
     );
+  }
+
+  #[test]
+  fn response_format_parses_openai_and_asr_strictly() {
+    for (raw, expected) in [
+      (None, ResponseFormat::Json),
+      (Some(""), ResponseFormat::Json),
+      (Some("json"), ResponseFormat::Json),
+      (Some("text"), ResponseFormat::Text),
+      (Some("srt"), ResponseFormat::Srt),
+      (Some("vtt"), ResponseFormat::Vtt),
+      (Some("verbose_json"), ResponseFormat::VerboseJson),
+      (Some("diarized_json"), ResponseFormat::DiarizedJson),
+    ] {
+      assert_eq!(ResponseFormat::parse_openai(raw).unwrap(), expected, "{raw:?}");
+    }
+    let err = ResponseFormat::parse_openai(Some("xml")).unwrap_err();
+    assert_eq!(
+      (err.status, err.message),
+      (
+        400,
+        "response_format \"xml\" is not one of json, text, srt, vtt, verbose_json, diarized_json"
+          .into()
+      )
+    );
+
+    for (raw, expected) in [
+      (None, ResponseFormat::Text),
+      (Some(""), ResponseFormat::Text),
+      (Some("txt"), ResponseFormat::Text),
+      (Some("srt"), ResponseFormat::Srt),
+      (Some("vtt"), ResponseFormat::Vtt),
+      (Some("json"), ResponseFormat::VerboseJson),
+      (Some("verbose_json"), ResponseFormat::VerboseJson),
+      (Some("diarized_json"), ResponseFormat::DiarizedJson),
+    ] {
+      assert_eq!(ResponseFormat::parse_asr(raw).unwrap(), expected, "{raw:?}");
+    }
+    let err = ResponseFormat::parse_asr(Some("text")).unwrap_err();
+    assert_eq!(
+      (err.status, err.message),
+      (
+        400,
+        "output \"text\" is not one of txt, srt, vtt, json, verbose_json, diarized_json".into()
+      )
+    );
+    assert!(ResponseFormat::DiarizedJson.is_diarized());
+    assert!(!ResponseFormat::Json.is_diarized());
+  }
+
+  #[test]
+  fn window_eliminates_zero_and_max_sentinels() {
+    assert_eq!(Window::parse(None, None).unwrap(), Window::Auto);
+    assert_eq!(Window::Auto.segment_ms(), None);
+    assert_eq!(Window::Auto.stream_ms(), None);
+    assert!(!Window::Auto.is_whole());
+    assert!(Window::Auto.fits_single(10_000_000));
+
+    for (wms, seg) in
+      [(Some("0"), None), (Some("4294967295"), None), (None, Some("0")), (None, Some("4294967295"))]
+    {
+      let w = Window::parse(wms, seg).unwrap();
+      assert_eq!(w, Window::Whole, "{wms:?}/{seg:?}");
+      assert!(w.is_whole());
+      assert_eq!(w.segment_ms(), Some(0));
+      assert_eq!(w.stream_ms(), Some(u32::MAX));
+      assert!(w.fits_single(10_000_000));
+    }
+
+    let w = Window::parse(None, Some("15")).unwrap();
+    assert_eq!(w, Window::Ms(std::num::NonZeroU32::new(15_000).unwrap()));
+    assert!(!w.is_whole());
+    assert_eq!(w.segment_ms(), Some(15_000));
+    assert_eq!(w.stream_ms(), Some(15_000));
+    assert!(w.fits_single(15_000 * 16));
+    assert!(!w.fits_single(15_000 * 16 + 1));
+
+    // window_ms takes precedence over segment.
+    assert_eq!(Window::parse(Some("0"), Some("15")).unwrap(), Window::Whole);
+    assert_eq!(Window::parse(Some("8000"), Some("15")).unwrap().segment_ms(), Some(8_000));
+  }
+
+  #[test]
+  fn transcribe_request_form_and_query_parity() {
+    let fields = [
+      ("model", "gigaam-v3"),
+      ("language", "ru"),
+      ("hotwords", "Alpha,Beta"),
+      ("clean", "true"),
+      ("vad", "false"),
+      ("window_ms", "15000"),
+      ("channel", "center"),
+      ("response_format", "verbose_json"),
+      ("diarize", "true"),
+    ]
+    .map(|(k, v)| (k.to_string(), v.as_bytes().to_vec()));
+    let defaults = RequestDefaults { vad: true, clean: false };
+    let from_form = TranscribeRequest::from_form(&fields, defaults, true, true).unwrap();
+    let from_query = TranscribeRequest::from_query(
+      "model=gigaam-v3&language=ru&hotwords=Alpha%2CBeta&clean=true&vad=false&window_ms=15000&channel=center&output=verbose_json&diarize=true",
+      defaults,
+    )
+    .unwrap();
+    assert_eq!(from_form, from_query);
+    assert_eq!(from_form.window, Window::Ms(std::num::NonZeroU32::new(15_000).unwrap()));
+    assert_eq!(from_form.format, ResponseFormat::VerboseJson);
+    assert_eq!(from_form.channel, audio::ChannelMode::Center);
+    assert!(from_form.speakers.is_diarized());
+    assert!(!from_form.speakers.include_embeddings());
+
+    // Explicit empty hotwords overrides server defaults on both form and query.
+    let default_hw = vec!["ServerDefault".to_string()];
+    let empty_form = TranscribeRequest::from_form(
+      &[("hotwords".into(), b"".to_vec())],
+      RequestDefaults::default(),
+      true,
+      true,
+    )
+    .unwrap();
+    let empty_query =
+      TranscribeRequest::from_query("hotwords=", RequestDefaults::default()).unwrap();
+    assert_eq!(empty_form.hotwords, Some(String::new()));
+    assert_eq!(empty_query.hotwords, Some(String::new()));
+    assert!(empty_form.to_options(&default_hw).hotwords.is_empty());
+    assert!(empty_query.to_options(&default_hw).hotwords.is_empty());
+    let omitted = TranscribeRequest::from_query("", RequestDefaults::default()).unwrap();
+    assert_eq!(omitted.to_options(&default_hw).hotwords, default_hw);
+
+    // Query rejects vad=true with Window::Whole (0 or u32::MAX).
+    for raw in ["vad=true&window_ms=0", "vad=true&window_ms=4294967295"] {
+      let err = TranscribeRequest::from_query(raw, RequestDefaults::default()).unwrap_err();
+      assert_eq!(
+        (err.status, err.message),
+        (400, "window_ms=0 runs one pass, and vad=true cuts the audio: drop one of them".into())
+      );
+    }
+
+    // Form and query reject include_embeddings outside diarized_json with endpoint-specific text.
+    let err = TranscribeRequest::from_form(
+      &[("include_embeddings".into(), b"true".to_vec())],
+      RequestDefaults::default(),
+      true,
+      true,
+    )
+    .unwrap_err();
+    assert_eq!(
+      (err.status, err.message),
+      (400, "include_embeddings requires response_format=diarized_json".into())
+    );
+    let err = TranscribeRequest::from_query("include_embeddings=true", RequestDefaults::default())
+      .unwrap_err();
+    assert_eq!(
+      (err.status, err.message),
+      (400, "include_embeddings requires output=diarized_json".into())
+    );
+  }
+
+  #[test]
+  fn speakers_request_variants_and_order_rules() {
+    let defaults = RequestDefaults::default();
+    let pairs = |p: &[(&str, &str)]| -> Vec<(String, Vec<u8>)> {
+      p.iter().map(|&(k, v)| (k.to_string(), v.as_bytes().to_vec())).collect()
+    };
+
+    // Pre-file include_embeddings=true without response_format stays pending until full parse.
+    let pre =
+      TranscribeRequest::from_form_pre_file(&pairs(&[("include_embeddings", "true")]), defaults)
+        .unwrap();
+    assert_eq!(pre.speakers, SpeakerRequest::PendingEmbeddings);
+    assert!(!pre.speakers.is_diarized());
+    assert!(pre.speakers.include_embeddings());
+    assert_eq!(pre.finalize_form(true, true).unwrap_err().status, 400);
+
+    // Full form with response_format=diarized_json arriving after file resolves cleanly.
+    let full = TranscribeRequest::from_form(
+      &pairs(&[("include_embeddings", "true"), ("response_format", "diarized_json")]),
+      defaults,
+      true,
+      true,
+    )
+    .unwrap();
+    assert_eq!(
+      full.speakers,
+      SpeakerRequest::Diarize { include_embeddings: true, speaker_context: None }
+    );
+    // Same fields with include_embeddings sent after file are rejected.
+    let err = TranscribeRequest::from_form(
+      &pairs(&[("response_format", "diarized_json"), ("include_embeddings", "true")]),
+      defaults,
+      false,
+      true,
+    )
+    .unwrap_err();
+    assert_eq!(
+      (err.status, err.message),
+      (400, "include_embeddings must be sent before file".into())
+    );
+
+    // speaker_context implies include_embeddings and conflicts with explicit false.
+    let ctx = TranscribeRequest::from_form(
+      &pairs(&[("response_format", "diarized_json"), ("speaker_context", "{}")]),
+      defaults,
+      false,
+      true,
+    )
+    .unwrap();
+    assert_eq!(
+      ctx.speakers,
+      SpeakerRequest::Diarize { include_embeddings: true, speaker_context: Some("{}".into()) }
+    );
+    let err = TranscribeRequest::from_form(
+      &pairs(&[
+        ("response_format", "diarized_json"),
+        ("speaker_context", "{}"),
+        ("include_embeddings", "false"),
+      ]),
+      defaults,
+      true,
+      true,
+    )
+    .unwrap_err();
+    assert_eq!(
+      (err.status, err.message),
+      (400, "speaker_context conflicts with include_embeddings=false".into())
+    );
+    // format != diarized_json still takes precedence over ordering and include_embeddings=false.
+    let err = TranscribeRequest::from_form(
+      &pairs(&[
+        ("response_format", "json"),
+        ("speaker_context", "{}"),
+        ("include_embeddings", "false"),
+      ]),
+      defaults,
+      true,
+      false,
+    )
+    .unwrap_err();
+    assert_eq!(
+      (err.status, err.message),
+      (400, "speaker_context requires response_format=diarized_json".into())
+    );
+
+    // Speakers resolved pipeline batchability and diarizer invariants.
+    let none = Speakers::from_parts(false, false, None, None);
+    assert!(!none.is_diarized());
+    assert!(none.diarizer().is_none());
+    assert!(none.cluster().is_none());
+    assert!(none.is_batchable());
+
+    let native = Speakers::from_parts(true, true, None, None);
+    assert!(native.is_diarized());
+    assert!(native.diarizer().is_none());
+    assert!(native.cluster().is_none());
+    assert!(native.is_batchable());
   }
 
   #[test]
