@@ -21,6 +21,14 @@ use crate::transformer::parallel;
 const PART: usize = 1 << 24;
 
 #[derive(Clone, Copy)]
+enum KvAlloc {
+  F16,
+  Q8,
+  #[cfg(test)]
+  Prefill,
+}
+
+#[derive(Clone, Copy)]
 struct LayerCtx<'a> {
   cache: &'a Buffer,
   scales: Option<&'a Buffer>,
@@ -83,8 +91,9 @@ pub struct Lm {
   pub vocab: usize,
   layers: Vec<Layer>,
   norm: Channels,
-  /// The token embedding, also the output layer unless `lm_head` is set.
-  embed: Linear,
+  /// The token embedding, also the output layer unless `lm_head` is set; absent when loaded via
+  /// [`load_without_embed`](Self::load_without_embed) for callers that embed on the CPU.
+  embed: Option<Linear>,
   lm_head: Option<Linear>,
 }
 
@@ -198,6 +207,15 @@ impl Lm {
     Self::load_with_head(gpu, g, cfg, vocab, names, layer_name)
   }
 
+  /// Loads a Qwen3 LM without uploading `dec.token_embd.weight` to the GPU (for untied callers
+  /// that embed prompt rows on the CPU, saving the embedding table's VRAM and upload time).
+  #[cfg(test)]
+  pub(crate) fn load_without_embed(gpu: &Gpu, g: &Gguf, cfg: Config, vocab: usize) -> Result<Self> {
+    let names =
+      TensorNames { embed: "dec.token_embd.weight", head: None, norm: "dec.output_norm.weight" };
+    Self::load_inner(gpu, g, cfg, vocab, names, false, |i, n| format!("dec.blocks.{i}.{n}.weight"))
+  }
+
   /// [`load_with`](Self::load_with) with an optional untied output head tensor name.
   pub fn load_with_head(
     gpu: &Gpu,
@@ -205,6 +223,18 @@ impl Lm {
     cfg: Config,
     vocab: usize,
     names: TensorNames<'_>,
+    layer_name: impl Fn(usize, &str) -> String + Sync,
+  ) -> Result<Self> {
+    Self::load_inner(gpu, g, cfg, vocab, names, true, layer_name)
+  }
+
+  fn load_inner(
+    gpu: &Gpu,
+    g: &Gguf,
+    cfg: Config,
+    vocab: usize,
+    names: TensorNames<'_>,
+    load_embed: bool,
     layer_name: impl Fn(usize, &str) -> String + Sync,
   ) -> Result<Self> {
     cfg.check()?;
@@ -233,27 +263,51 @@ impl Lm {
     };
     let (layers, embed, lm_head) = std::thread::scope(|s| {
       let layers = s.spawn(|| parallel(cfg.layers, layer));
-      let embed = gpu.linear(&[g.tensor(names.embed, &[d, vocab])?], &[]);
+      let embed = if load_embed {
+        Some(gpu.linear(&[g.tensor(names.embed, &[d, vocab])?], &[]))
+      } else {
+        None
+      };
       let lm_head = match names.head {
         Some(name) if g.dims(name).is_ok() => {
           Some(gpu.linear(&[g.tensor(name, &[d, vocab])?], &[]))
         }
         _ => None,
       };
+      let embed = embed.transpose()?;
       let lm_head = lm_head.transpose()?;
-      Ok::<_, crate::Error>((layers.join().unwrap()?, embed?, lm_head))
+      Ok::<_, crate::Error>((layers.join().unwrap()?, embed, lm_head))
     })?;
     Ok(Self { layers, norm: channels(names.norm)?, embed, lm_head, vocab, cfg })
   }
 
+  fn embed_buf(&self) -> &Linear {
+    self.embed.as_ref().expect("LM was loaded without a GPU embedding table")
+  }
+
   fn head(&self) -> &Linear {
-    self.lm_head.as_ref().unwrap_or(&self.embed)
+    self.lm_head.as_ref().unwrap_or_else(|| self.embed_buf())
   }
 
   /// Buffers for prompts of up to `rows` rows at a time and `cols` positions, with `table` the
   /// rotary table of the positions (`rope_table`).
   pub fn buffers(&self, gpu: &Gpu, rows: usize, cols: usize, table: &[f32]) -> Buffers {
-    self.alloc(gpu, rows, cols, 1, table, false)
+    self.alloc(gpu, [rows, cols, 1], table, KvAlloc::F16)
+  }
+
+  /// Buffers for a single causal prefill pass (no subsequent decode steps or logits): ping-pongs
+  /// two KV cache buffers across layers so consecutive layers in one GPU submission avoid
+  /// write-after-read stalls while saving `(layers - 2) / layers` KV memory, and shrinks
+  /// decode-only buffers (`logits`, `arg_scratch`, `stack_*`) to 1 element.
+  #[cfg(test)]
+  pub(crate) fn prefill_buffers(
+    &self,
+    gpu: &Gpu,
+    rows: usize,
+    cols: usize,
+    table: &[f32],
+  ) -> Buffers {
+    self.alloc(gpu, [rows, cols, 1], table, KvAlloc::Prefill)
   }
 
   /// Buffers for `lanes` independent sequences decoded together: activations of up to `rows` rows,
@@ -268,7 +322,7 @@ impl Lm {
     lanes: usize,
     table: &[f32],
   ) -> Buffers {
-    self.alloc(gpu, rows.max(lanes), cols, lanes.max(1), table, false)
+    self.alloc(gpu, [rows.max(lanes), cols, lanes.max(1)], table, KvAlloc::F16)
   }
 
   /// Like [`batch_buffers`](Self::batch_buffers), storing the KV cache in per-32-element Q8_0
@@ -286,37 +340,46 @@ impl Lm {
       "batch_buffers_q8 requires hd in {{32, 64, 96, 128}}, got {}",
       self.cfg.hd
     );
-    self.alloc(gpu, rows.max(lanes), cols, lanes.max(1), table, true)
+    self.alloc(gpu, [rows.max(lanes), cols, lanes.max(1)], table, KvAlloc::Q8)
   }
 
   fn alloc(
     &self,
     gpu: &Gpu,
-    rows: usize,
-    cols: usize,
-    lanes: usize,
+    [rows, cols, lanes]: [usize; 3],
     table: &[f32],
-    q8: bool,
+    mode: KvAlloc,
   ) -> Buffers {
     let c = &self.cfg;
     let r = rows.next_multiple_of(64);
+    let q8 = matches!(mode, KvAlloc::Q8);
+    let decode = match mode {
+      KvAlloc::F16 | KvAlloc::Q8 => true,
+      #[cfg(test)]
+      KvAlloc::Prefill => false,
+    };
     // All rows' attention at once up to 64 MB, else in groups that fit it.
     let one_part = attend_len(cols, c.heads, c.hd);
     let part_len = (rows.max(lanes) * one_part).min(PART).max(lanes * one_part);
     let rope = gpu.buffer(cols * c.hd);
     gpu.write(&rope, &table[..cols * c.hd]);
+    // Ping-pong two KV cache buffers for single-pass prefill so consecutive layers inside an
+    // 8-layer discrete-GPU submission avoid WAR/WAW stalls (`C=1` regressed jfk/55s by 4.5/22 ms
+    // on RX 5700 XT; `C=2` matches `C=28` while saving ~208 MiB at 2048 positions).
+    let cache_layers = if decode { c.layers } else { 2.min(c.layers) };
     let (cache, q8_scales, prefill_kv) = if q8 {
       let sc_pairs = (c.hd / 32).div_ceil(2);
-      let cache = (0..c.layers).map(|_| gpu.buffer(lanes * cols * (c.kv() / 2))).collect();
+      let cache = (0..cache_layers).map(|_| gpu.buffer(lanes * cols * (c.kv() / 2))).collect();
       let scales =
-        (0..c.layers).map(|_| gpu.buffer(lanes * 2 * c.kv_heads * sc_pairs * cols)).collect();
+        (0..cache_layers).map(|_| gpu.buffer(lanes * 2 * c.kv_heads * sc_pairs * cols)).collect();
       let prefill = gpu.buffer(rows * c.kv());
       (cache, Some(scales), Some(prefill))
     } else {
-      let cache = (0..c.layers).map(|_| gpu.buffer(lanes * cols * c.kv())).collect();
+      let cache = (0..cache_layers).map(|_| gpu.buffer(lanes * cols * c.kv())).collect();
       (cache, None, None)
     };
     let scratch_w = self.layers.iter().map(|l| l.qkv.scratch_width()).max().unwrap_or(0);
+    let multi = lanes > 1;
     Buffers {
       rows,
       cols,
@@ -325,19 +388,19 @@ impl Lm {
       y: gpu.buffer(r * c.d),
       qkv: gpu.buffer(r * c.qkv()),
       qkv_scratch: gpu.buffer((r * scratch_w).max(1)),
-      stack_qkv: gpu.buffer(rows * c.qkv()),
-      stack_att: gpu.buffer(rows * c.q()),
+      stack_qkv: gpu.buffer(if multi { rows * c.qkv() } else { 1 }),
+      stack_att: gpu.buffer(if multi { rows * c.q() } else { 1 }),
       att: gpu.buffer(r * c.q()),
       h: gpu.buffer(r * 2 * c.d_ff),
       f: gpu.buffer(r * c.d_ff),
       part: gpu.buffer(part_len),
       part_len,
-      logits: gpu.buffer(lanes * self.head().width()),
-      zeros: gpu.buffer(c.d),
+      logits: gpu.buffer(if decode { lanes * self.head().width() } else { 1 }),
+      zeros: gpu.buffer(if decode || self.embed.is_some() { c.d } else { 1 }),
       cache,
       q8_scales,
       prefill_kv,
-      arg_scratch: gpu.buffer(lanes * crate::gpu::Q35_ARGMAX_PARTS * 2),
+      arg_scratch: gpu.buffer(if decode { lanes * crate::gpu::Q35_ARGMAX_PARTS * 2 } else { 1 }),
       rope,
     }
   }
@@ -369,7 +432,7 @@ impl Lm {
     n: usize,
     row: usize,
   ) {
-    p.embed_rows(&self.embed, &b.zeros, (x, row), (ids, i), n, 0);
+    p.embed_rows(self.embed_buf(), &b.zeros, (x, row), (ids, i), n, 0);
   }
 
   /// Records the layers over the first `rows` rows of `b.x`, at positions `pos..`: their K and V
@@ -395,8 +458,17 @@ impl Lm {
       return;
     }
     let c = &self.cfg;
-    let copies: Vec<(usize, usize, usize)> =
-      ts_rows.iter().enumerate().map(|(dst, &src)| (src, dst, 1)).collect();
+    let mut copies: Vec<(usize, usize, usize)> = Vec::with_capacity(ts_rows.len());
+    for (dst, &src) in ts_rows.iter().enumerate() {
+      if let Some(last) = copies.last_mut()
+        && last.0 + last.2 == src
+        && last.1 + last.2 == dst
+      {
+        last.2 += 1;
+      } else {
+        copies.push((src, dst, 1));
+      }
+    }
     p.copy_rows(&b.x, ts_x, &copies, c.d);
     p.rms_norm(
       ts_x,
@@ -451,14 +523,15 @@ impl Lm {
       let lane = lanes[0];
       p.layers_range(self.layers.len(), |p, i| {
         let l = &self.layers[i];
-        let cache = &b.cache[i];
-        let scales = b.q8_scales.as_ref().map(|s| &s[i]);
+        let cache = &b.cache[i % b.cache.len()];
+        let scales = b.q8_scales.as_ref().map(|s| &s[i % s.len()]);
         let ctx = LayerCtx { cache, scales, group, dims };
         self.record_layer_at(p, b, lane, l, ctx);
         lane.x
       });
       return;
     }
+    assert!(b.lanes > 1, "stacked prefill requires multi-lane buffers");
     // Several lanes: stack their rows contiguously so each layer's GEMMs run once. The rows go in
     // `b.y` (the residual stream) and the norm scratch in `b.x`, leaving every lane's own `x`
     // untouched until it is copied back. `b.rows` bounds a stack, so lanes are chunked.
@@ -645,9 +718,10 @@ impl Lm {
   /// Records a step on the token `ids[i]` (u32 bits) at position `pos`, its logits into
   /// `b.logits`.
   pub fn record_step(&self, p: &mut Pass, b: &Buffers, token: (&Buffer, usize), pos: usize) {
+    assert_eq!(b.cache.len(), self.layers.len(), "record_step requires per-layer KV cache");
     let c = &self.cfg;
     let d = c.d;
-    p.embed(&self.embed, &b.zeros, &b.x, token, 0);
+    p.embed(self.embed_buf(), &b.zeros, &b.x, token, 0);
     for (l, cache) in self.layers.iter().zip(&b.cache) {
       p.gemv_rms_stacked(&b.x, &l.norm_attn, &l.qkv, &b.qkv, c.eps);
       match &l.heads {
@@ -699,7 +773,8 @@ impl Lm {
     positions: &[usize],
   ) {
     assert!(
-      lanes >= 1
+      b.cache.len() == self.layers.len()
+        && lanes >= 1
         && lanes <= b.lanes
         && lanes <= b.rows
         && positions.len() >= lanes
@@ -711,7 +786,7 @@ impl Lm {
     let group = c.heads / c.kv_heads;
     for lane in 0..lanes {
       assert!(positions[lane] < b.cols, "lane {lane} position past the cache");
-      p.embed_rows(&self.embed, &b.zeros, (&b.x, lane), (tokens.0, tokens.1[lane]), 1, 0);
+      p.embed_rows(self.embed_buf(), &b.zeros, (&b.x, lane), (tokens.0, tokens.1[lane]), 1, 0);
     }
     for (i, l) in self.layers.iter().enumerate() {
       p.rms_norm(&b.x, &l.norm_attn, &b.y, None, RmsNormArgs { rows: lanes, cols: d, eps: c.eps });
@@ -785,7 +860,11 @@ impl Lm {
   ) {
     let n_active = active_lanes.len();
     assert!(
-      (1..=16).contains(&n_active) && n_active <= b.lanes && n_active <= b.rows && max_pos < b.cols,
+      b.cache.len() == self.layers.len()
+        && (1..=16).contains(&n_active)
+        && n_active <= b.lanes
+        && n_active <= b.rows
+        && max_pos < b.cols,
       "record_batch_step_fast: active {n_active} (buf {}), max_pos {max_pos} (cols {})",
       b.lanes,
       b.cols
@@ -794,7 +873,7 @@ impl Lm {
     let lane_map = LaneMask::from_lanes_max(active_lanes, 16).physical_mask();
     let c = &self.cfg;
     let stride = c.qkv();
-    p.embed_rows(&self.embed, &b.zeros, (&b.x, 0), (tok_buf, tok_off), n_active, 0);
+    p.embed_rows(self.embed_buf(), &b.zeros, (&b.x, 0), (tok_buf, tok_off), n_active, 0);
     for (i, (l, cache)) in self.layers.iter().zip(&b.cache).enumerate() {
       p.gemv_batch_rms_stacked(
         &b.x,
@@ -949,7 +1028,7 @@ mod tests {
       let got = gpu
         .run(&mut Groups::new(), &ids, &read, last + steps + 1, |p| {
           if last > 0 {
-            p.embed_rows(&lm.embed, &b.zeros, (&b.x, 0), (&ids, 0), last, 0);
+            p.embed_rows(lm.embed_buf(), &b.zeros, (&b.x, 0), (&ids, 0), last, 0);
             lm.record_rows(p, &b, last, 0);
           }
           for i in 0..steps {
@@ -983,7 +1062,7 @@ mod tests {
         for (lane, prompt) in prompts.iter().enumerate() {
           let last = prompt.len() - 1;
           if last > 0 {
-            p.embed_rows(&lm.embed, &bb.zeros, (&bb.x, 0), (&ids, lane * cap), last, 0);
+            p.embed_rows(lm.embed_buf(), &bb.zeros, (&bb.x, 0), (&ids, lane * cap), last, 0);
             lm.record_rows_at(p, &bb, last, 0, lane);
           }
         }
@@ -1121,7 +1200,7 @@ mod tests {
         let got = gpu
           .run(&mut Groups::new(), &ids, &read, last + steps + 1, |p| {
             if last > 0 {
-              p.embed_rows(&lm.embed, &b.zeros, (&b.x, 0), (&ids, 0), last, 0);
+              p.embed_rows(lm.embed_buf(), &b.zeros, (&b.x, 0), (&ids, 0), last, 0);
               lm.record_rows(p, &b, last, 0);
             }
             for i in 0..steps {
@@ -1150,7 +1229,7 @@ mod tests {
           for (l, prompt) in prompts.iter().enumerate() {
             let last = prompt.len() - 1;
             if last > 0 {
-              p.embed_rows(&lm.embed, &bb.zeros, (&bb.x, 0), (&pre_ids, l * max_pre), last, 0);
+              p.embed_rows(lm.embed_buf(), &bb.zeros, (&bb.x, 0), (&pre_ids, l * max_pre), last, 0);
               lm.record_rows_at(p, &bb, last, 0, l);
             }
           }
@@ -1283,7 +1362,14 @@ mod tests {
             for (l, prompt) in prompts.iter().enumerate() {
               let last = prompt.len() - 1;
               if last > 0 {
-                p.embed_rows(&lm.embed, &bb.zeros, (&bb.x, 0), (&pre_ids, l * max_pre), last, 0);
+                p.embed_rows(
+                  lm.embed_buf(),
+                  &bb.zeros,
+                  (&bb.x, 0),
+                  (&pre_ids, l * max_pre),
+                  last,
+                  0,
+                );
                 lm.record_rows_at(p, &bb, last, 0, l);
               }
             }
@@ -1423,7 +1509,7 @@ mod tests {
         for (l, prompt) in prompts.iter().enumerate() {
           let last = prompt.len() - 1;
           if last > 0 {
-            p.embed_rows(&lm.embed, &bb.zeros, (&bb.x, 0), (&pre_ids, l * max_pre), last, 0);
+            p.embed_rows(lm.embed_buf(), &bb.zeros, (&bb.x, 0), (&pre_ids, l * max_pre), last, 0);
             lm.record_rows_at(p, &bb, last, 0, l);
           }
         }
@@ -1457,7 +1543,7 @@ mod tests {
     gpu
       .run(&mut Groups::new(), &b.logits, &read, lm.logits_width(), |p| {
         if last > 0 {
-          p.embed_rows(&lm.embed, &b.zeros, (&b.x, 0), (&ids, 0), last, 0);
+          p.embed_rows(lm.embed_buf(), &b.zeros, (&b.x, 0), (&ids, 0), last, 0);
           lm.record_rows(p, &b, last, 0);
         }
         lm.record_step(p, &b, (&ids, last), last);

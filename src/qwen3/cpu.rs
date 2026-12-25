@@ -130,6 +130,7 @@ pub struct Cache {
   kv_heads: usize,
   hd: usize,
   cols: usize,
+  single_layer: bool,
   /// The scratch of `rows`, kept and reused so a warm step allocates nothing.
   scratch: RowScratch,
 }
@@ -172,7 +173,7 @@ impl Cache {
   }
 
   fn head_index(&self, layer: usize, kh: usize) -> usize {
-    layer * self.kv_heads + kh
+    if self.single_layer { kh } else { layer * self.kv_heads + kh }
   }
 }
 
@@ -245,6 +246,24 @@ impl Lm {
       kv_heads: self.cfg.kv_heads,
       hd: self.cfg.hd,
       cols,
+      single_layer: false,
+      scratch: RowScratch::default(),
+    }
+  }
+
+  /// Single-layer KV cache for one-shot causal prefill (`rows_norm_at`), avoiding allocating
+  /// `layers - 1` unused layers of KV memory.
+  #[cfg(test)]
+  pub(crate) fn prefill_cache(&self, cols: usize) -> Cache {
+    let n = self.cfg.kv_heads;
+    let len = cols * self.cfg.hd;
+    Cache {
+      k: (0..n).map(|_| vec![f16::ZERO; len]).collect(),
+      v: (0..n).map(|_| vec![f16::ZERO; len]).collect(),
+      kv_heads: self.cfg.kv_heads,
+      hd: self.cfg.hd,
+      cols,
+      single_layer: true,
       scratch: RowScratch::default(),
     }
   }
@@ -619,6 +638,7 @@ impl Lm {
     pos: usize,
     table: &[f32],
   ) -> u32 {
+    assert!(!c.single_layer, "step_argmax requires per-layer KV cache");
     let cfg = &self.cfg;
     let (q, hd, f, stride) = (cfg.q(), cfg.hd, cfg.d_ff, cfg.qkv());
     c.ensure(pos + 1);
@@ -663,6 +683,7 @@ impl Lm {
 
   /// The logits after `token` at position `pos`.
   pub fn step(&self, c: &mut Cache, token: u32, pos: usize, table: &[f32]) -> Vec<f32> {
+    assert!(!c.single_layer, "step requires per-layer KV cache");
     let mut s = std::mem::take(&mut c.scratch);
     s.x.clear();
     s.x.resize(self.cfg.d, 0.0);
