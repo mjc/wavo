@@ -6,7 +6,7 @@ use std::time::Instant;
 use wavo::hub::ModelInfo;
 
 use super::batch::ShortBatcher;
-use super::options::{query_value, unescape_query};
+use super::options::{ResponseFormat, Speakers, Window, query_value, unescape_query};
 use super::slots::Loaded;
 use super::speaker_context::cluster_transcript;
 use super::transcribe::{diarize_pcm, transcribe_pcm};
@@ -211,28 +211,36 @@ pub(super) fn reply_translate(
   m: Arc<Loaded>,
   pcm: Vec<f32>,
   o: wavo::Options,
-  segment_ms: Option<u32>,
-  format: &'static str,
-  diarize: bool,
-  speakers: Option<Arc<wavo::Diarizer>>,
-  clusterer: Option<Arc<wavo::SpeakerEmbedder>>,
-  include_embeddings: bool,
+  window: Window,
+  format: ResponseFormat,
+  speakers: Speakers,
   translate_info: &'static ModelInfo,
   load: impl FnOnce() -> Res<Arc<wavo::Translator>> + Send + 'static,
   target: &str,
   glossary: &[(String, String)],
 ) -> Res<Reply> {
   let samples = pcm.len();
+  let diarize = speakers.is_diarized();
+  let cluster = speakers.cluster().cloned();
+  let diarizer = match speakers {
+    Speakers::External { diarizer, .. } => Some(diarizer),
+    Speakers::None | Speakers::Native { .. } => None,
+  };
   let (pcm, turns, mut t, starts, asr_ms, m, o) = batch.run_value(m.info, samples, move |_| {
-    let turns = diarize_pcm(speakers.as_deref(), &pcm)?;
+    let turns = diarize_pcm(diarizer.as_deref(), &pcm)?;
     let t_asr = Instant::now();
-    let (t, starts) = transcribe_pcm(&m, &pcm, &o, segment_ms)?;
+    let (t, starts) = transcribe_pcm(&m, &pcm, &o, window)?;
     let asr_ms = t_asr.elapsed().as_millis();
     Ok((pcm, turns, t, starts, asr_ms, m, o))
   })?;
   // CPU clustering runs after the lane is released, before the translator loads.
-  let (clustered, profiles) =
-    cluster_transcript(&mut t, &pcm, turns.as_deref(), clusterer.as_deref(), include_embeddings)?;
+  let (clustered, profiles) = cluster_transcript(
+    &mut t,
+    &pcm,
+    turns.as_deref(),
+    cluster.as_ref().map(|c| c.embedder.as_ref()),
+    cluster.as_ref().is_some_and(|c| c.include_embeddings),
+  )?;
   let turns = if clustered.is_some() { turns } else { None };
   let ms = (pcm.len() / 16) as u32;
   // The audio is no longer needed: free it before the translation model loads.
@@ -265,7 +273,7 @@ pub(super) fn reply_translate_transcript_with_profiles(
   t: wavo::Transcript,
   starts: &[usize],
   ms: u32,
-  format: &str,
+  format: ResponseFormat,
   diarize: bool,
   turns: Option<&[wavo::Turn]>,
   o: &wavo::Options,
@@ -302,13 +310,13 @@ pub(super) fn reply_translate_transcript_with_profiles(
   t_out.text = translated.text.clone();
   t_out.utterances = translated.utterances.clone();
   let (content_type, body) = match format {
-    "text" if diarize && !translated.utterances.is_empty() => {
+    ResponseFormat::Text if diarize && !translated.utterances.is_empty() => {
       (TEXT, output::by_speaker(&translated.utterances))
     }
-    "text" => (TEXT, format!("{}\n", translated.text)),
-    "srt" => (TEXT, subtitles::srt(&translated.cues)),
-    "vtt" => ("text/vtt; charset=utf-8", subtitles::vtt(&translated.cues)),
-    "diarized_json" => (
+    ResponseFormat::Text => (TEXT, format!("{}\n", translated.text)),
+    ResponseFormat::Srt => (TEXT, subtitles::srt(&translated.cues)),
+    ResponseFormat::Vtt => ("text/vtt; charset=utf-8", subtitles::vtt(&translated.cues)),
+    ResponseFormat::DiarizedJson => (
       JSON,
       output::diarized_json_task_with_profiles(
         &translated.text,
@@ -319,7 +327,7 @@ pub(super) fn reply_translate_transcript_with_profiles(
         profiles,
       ) + "\n",
     ),
-    _ => {
+    ResponseFormat::Json | ResponseFormat::VerboseJson => {
       (JSON, output::verbose_json_task(&t_out, &translated.cues, target, ms, "translate") + "\n")
     }
   };

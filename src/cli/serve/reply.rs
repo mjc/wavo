@@ -1,4 +1,5 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
+use super::options::{ResponseFormat, Speakers, Window};
 use super::slots::Loaded;
 use super::speaker_context::{cluster_transcript, match_validated_profiles};
 use super::transcribe::transcribe_pcm;
@@ -7,38 +8,21 @@ use crate::http::Res;
 use crate::output::{self, quote};
 use crate::subtitles;
 
-/// Transcribes `pcm` with `m` into `format`, one of `FORMATS`; `diarized_json` (or `diarize`) by
-/// the speakers of `turns` (or native speakers on MOSS). Callers validate `o.language` with
-/// [`check_language`] first; for a model that detects among several languages itself (Parakeet v3
-/// and ultra), the hint is cleared before calling `split::transcribe` so VAD and hotword setup run
-/// only once.
-#[allow(clippy::too_many_arguments)]
+/// Transcribes `pcm` with `m` into `format`; `diarized_json` (or `diarize`) by the speakers of
+/// `turns` (or native speakers on MOSS). Callers validate `o.language` with [`check_language`]
+/// first; for a model that detects among several languages itself (Parakeet v3 and ultra), the
+/// hint is cleared before calling `split::transcribe` so VAD and hotword setup run only once.
 pub(super) fn reply(
   m: &Loaded,
   pcm: &[f32],
   o: &wavo::Options,
-  segment_ms: Option<u32>,
-  format: &str,
-  diarize: bool,
+  window: Window,
+  format: ResponseFormat,
+  speakers: &Speakers,
   turns: Option<&[wavo::Turn]>,
-  clusterer: Option<&wavo::SpeakerEmbedder>,
-  include_embeddings: bool,
-  speaker_context: Option<&wavo::ValidatedDictionary>,
 ) -> Res<Reply> {
-  let (t, starts) = transcribe_pcm(m, pcm, o, segment_ms)?;
-  finish_reply(
-    m,
-    t,
-    &starts,
-    pcm,
-    o,
-    format,
-    diarize,
-    turns,
-    clusterer,
-    include_embeddings,
-    speaker_context,
-  )
+  let (t, starts) = transcribe_pcm(m, pcm, o, window)?;
+  finish_reply(m, t, &starts, pcm, o, format, speakers, turns)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -48,22 +32,27 @@ pub(super) fn finish_reply(
   starts: &[usize],
   pcm: &[f32],
   o: &wavo::Options,
-  format: &str,
-  diarize: bool,
+  format: ResponseFormat,
+  speakers: &Speakers,
   turns: Option<&[wavo::Turn]>,
-  clusterer: Option<&wavo::SpeakerEmbedder>,
-  include_embeddings: bool,
-  speaker_context: Option<&wavo::ValidatedDictionary>,
 ) -> Res<Reply> {
-  let (turns, profiles) = cluster_transcript(&mut t, pcm, turns, clusterer, include_embeddings)?;
-  let matches = match_validated_profiles(speaker_context, profiles.as_deref())?;
+  let cluster = speakers.cluster();
+  let (turns, profiles) = cluster_transcript(
+    &mut t,
+    pcm,
+    turns,
+    cluster.map(|c| c.embedder.as_ref()),
+    cluster.is_some_and(|c| c.include_embeddings),
+  )?;
+  let matches =
+    match_validated_profiles(cluster.and_then(|c| c.context.as_deref()), profiles.as_deref())?;
   Ok(reply_transcript_with_matches(
     m,
     &t,
     starts,
     (pcm.len() / 16) as u32,
     format,
-    diarize,
+    speakers.is_diarized(),
     turns,
     o,
     profiles.as_deref(),
@@ -77,7 +66,7 @@ pub(super) fn reply_transcript(
   t: &wavo::Transcript,
   starts: &[usize],
   ms: u32,
-  format: &str,
+  format: ResponseFormat,
   diarize: bool,
   turns: Option<&[wavo::Turn]>,
   o: &wavo::Options,
@@ -91,7 +80,7 @@ pub(super) fn reply_transcript_with_profiles(
   t: &wavo::Transcript,
   starts: &[usize],
   ms: u32,
-  format: &str,
+  format: ResponseFormat,
   diarize: bool,
   turns: Option<&[wavo::Turn]>,
   o: &wavo::Options,
@@ -106,7 +95,7 @@ pub(super) fn reply_transcript_with_matches(
   t: &wavo::Transcript,
   starts: &[usize],
   ms: u32,
-  format: &str,
+  format: ResponseFormat,
   diarize: bool,
   turns: Option<&[wavo::Turn]>,
   o: &wavo::Options,
@@ -131,12 +120,12 @@ pub(super) fn reply_transcript_with_matches(
     }
   };
   let (content_type, body) = match format {
-    "json" if diarize => {
+    ResponseFormat::Json if diarize => {
       let utterances = speaker_utterances();
       (JSON, output::json(t, Some(&utterances)) + "\n")
     }
-    "json" => (JSON, format!("{{\"text\": {}}}\n", quote(&t.text))),
-    "text" if diarize => {
+    ResponseFormat::Json => (JSON, format!("{{\"text\": {}}}\n", quote(&t.text))),
+    ResponseFormat::Text if diarize => {
       let utterances = speaker_utterances();
       let body = if utterances.is_empty() {
         format!("{}\n", t.text)
@@ -145,10 +134,10 @@ pub(super) fn reply_transcript_with_matches(
       };
       (TEXT, body)
     }
-    "text" => (TEXT, format!("{}\n", t.text)),
-    "srt" => (TEXT, subtitles::srt(&cues())),
-    "vtt" => ("text/vtt; charset=utf-8", subtitles::vtt(&cues())),
-    "diarized_json" => {
+    ResponseFormat::Text => (TEXT, format!("{}\n", t.text)),
+    ResponseFormat::Srt => (TEXT, subtitles::srt(&cues())),
+    ResponseFormat::Vtt => ("text/vtt; charset=utf-8", subtitles::vtt(&cues())),
+    ResponseFormat::DiarizedJson => {
       let utterances = speaker_utterances();
       (
         JSON,
@@ -156,7 +145,7 @@ pub(super) fn reply_transcript_with_matches(
           + "\n",
       )
     }
-    _ => {
+    ResponseFormat::VerboseJson => {
       // The language the model wrote in, else the one asked for (Parakeet v3 doesn't say).
       let language = t.language.as_deref().or(o.language.as_deref());
       (JSON, output::verbose_json(t, &cues(), language.unwrap_or_default(), ms) + "\n")
