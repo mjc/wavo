@@ -207,20 +207,43 @@ fn format_opt_str(val: Option<&str>) -> String {
   val.map_or_else(|| "null".into(), quote)
 }
 
+/// Returns the catalog embedding pin for wavo's speaker clusterer.
+pub(crate) fn clusterer_pin() -> wavo::EmbeddingPin<'static> {
+  let model = wavo::hub::lookup(crate::CLUSTERER).expect("the clusterer is a catalog model");
+  wavo::EmbeddingPin::new(model.name, model.revision())
+}
+
 fn format_match(m: &wavo::ProfileMatch) -> String {
-  let assoc = m.association_status.map(wavo::AssociationStatus::as_str);
-  format!(
-    "{{\"voice_id\": {}, \"cosine\": {}, \"second_cosine\": {}, \"margin\": {}, \
-     \"abstain_reason\": {}, \"character_id\": {}, \"name\": {}, \"association_status\": {}}}",
-    format_opt_str(m.voice_id.as_deref()),
-    format_opt_f64(m.cosine),
-    format_opt_f64(m.second_cosine),
-    format_opt_f64(m.margin),
-    format_opt_str(m.abstain_reason.map(wavo::AbstainReason::as_str)),
-    format_opt_str(m.character_id.as_deref()),
-    format_opt_str(m.character_name.as_deref()),
-    format_opt_str(assoc),
-  )
+  match &m.outcome {
+    wavo::MatchOutcome::Matched {
+      voice_id,
+      cosine,
+      second_cosine,
+      margin,
+      character_id,
+      character_name,
+      association_status,
+    } => format!(
+      "{{\"voice_id\": {}, \"cosine\": {}, \"second_cosine\": {}, \"margin\": {}, \
+       \"abstain_reason\": null, \"character_id\": {}, \"name\": {}, \"association_status\": {}}}",
+      quote(voice_id),
+      format_opt_f64(Some(*cosine)),
+      format_opt_f64(*second_cosine),
+      format_opt_f64(*margin),
+      format_opt_str(character_id.as_deref()),
+      format_opt_str(character_name.as_deref()),
+      format_opt_str(association_status.map(wavo::AssociationStatus::as_str)),
+    ),
+    wavo::MatchOutcome::Abstained { reason, cosine, second_cosine, margin } => format!(
+      "{{\"voice_id\": null, \"cosine\": {}, \"second_cosine\": {}, \"margin\": {}, \
+       \"abstain_reason\": {}, \"character_id\": null, \"name\": null, \"association_status\": null}}",
+      format_opt_f64(*cosine),
+      format_opt_f64(*second_cosine),
+      format_opt_f64(*margin),
+      quote(reason.as_str()),
+    ),
+    _ => unreachable!("unhandled MatchOutcome variant"),
+  }
 }
 
 fn format_proposed_updates(
@@ -232,18 +255,20 @@ fn format_proposed_updates(
     .zip(matches)
     .filter(|(_, m)| m.enroll_action == wavo::EnrollAction::AddObservation)
     .filter_map(|(p, m)| {
-      let vid = m.voice_id.as_deref()?;
+      let wavo::MatchOutcome::Matched { voice_id, cosine, margin, .. } = &m.outcome else {
+        return None;
+      };
       Some(format!(
         "\n  {{\"speaker\": \"{}\", \"voice_id\": {}, \"action\": \"{}\", \"reason\": \"{}\", \
          \"clean_ms\": {}, \"min_pair_cos\": {}, \"cosine\": {}, \"margin\": {}}}",
         speaker_tag(Some(p.id)),
-        quote(vid),
+        quote(voice_id),
         m.enroll_action.as_str(),
         m.enroll_reason.as_str(),
         p.clean_ms,
         format_opt_f64(p.min_pair_cos),
-        format_opt_f64(m.cosine),
-        format_opt_f64(m.margin),
+        format_opt_f64(Some(*cosine)),
+        format_opt_f64(*margin),
       ))
     })
     .collect();
@@ -334,12 +359,12 @@ pub fn diarized_json_task_with_matches(
     out += "\n]";
   }
   if let Some(profiles) = profiles {
-    let model = wavo::hub::lookup(crate::CLUSTERER).expect("the clusterer is a catalog model");
+    let pin = clusterer_pin();
     write!(
       out,
       ", \"embedding_model\": {}, \"embedding_revision\": {}, \"speakers\": [",
-      quote(model.name),
-      quote(model.revision())
+      quote(pin.model),
+      quote(pin.revision)
     )
     .unwrap();
     for (i, p) in profiles.iter().enumerate() {
@@ -466,11 +491,11 @@ mod tests {
     assert!(diarized_json(&t.text, &none, &[], 6000).contains("\"speaker\": \"S1\""));
     assert!(diarized_json("", &[], &[], 40).ends_with("\"segments\": []}"));
 
-    let model = wavo::hub::lookup(crate::CLUSTERER).unwrap();
+    let pin = clusterer_pin();
     let empty = diarized_json_task_with_profiles("", &[], &[], 40, "translate", Some(&[]));
     let empty: serde_json::Value = serde_json::from_str(&empty).unwrap();
-    assert_eq!(empty["embedding_model"], model.name);
-    assert_eq!(empty["embedding_revision"], model.revision());
+    assert_eq!(empty["embedding_model"], pin.model);
+    assert_eq!(empty["embedding_revision"], pin.revision);
     assert!(empty["speakers"].as_array().unwrap().is_empty());
 
     // Inline speaker profiles keep exact S<N> IDs and handle null embeddings/min_pair_cos.
@@ -493,8 +518,8 @@ mod tests {
     p1.merged_from = 1;
     let with_sp = diarized_json_with_matches(&t.text, &u, &[], 6000, Some(&[p0, p1]), None);
     let parsed: serde_json::Value = serde_json::from_str(&with_sp).unwrap();
-    assert_eq!(parsed["embedding_model"], model.name);
-    assert_eq!(parsed["embedding_revision"], model.revision());
+    assert_eq!(parsed["embedding_model"], pin.model);
+    assert_eq!(parsed["embedding_revision"], pin.revision);
     assert!(
       with_sp.ends_with(
         "\"speakers\": [\
@@ -644,6 +669,8 @@ mod tests {
     assert_eq!(parsed["proposed_updates"].as_array().unwrap().len(), 1);
     assert_eq!(parsed["proposed_updates"][0]["speaker"], "S1");
     assert_eq!(parsed["proposed_updates"][0]["action"], "add_observation");
+    assert_eq!(parsed["proposed_updates"][0]["reason"], "eligible");
+    assert_eq!(wavo::EnrollReason::ShortCleanSpeech.as_str(), "short_clean_speech");
   }
 
   /// Exact byte-for-byte goldens for every response format rendered by `wavo serve`.
@@ -716,7 +743,7 @@ mod tests {
        \n  {\"speaker\": \"S1\", \"start\": 0.9, \"end\": 1.3, \"label\": \"laughter\"}\n]}"
     );
 
-    let pin = wavo::hub::lookup(crate::CLUSTERER).unwrap();
+    let pin = clusterer_pin();
     let mut p0 = wavo::SpeakerProfile::default();
     (p0.id, p0.speech_ms, p0.clean_ms, p0.merged_from) = (0, 5000, 4500, 1);
     p0.embedding = Some(vec![1.0, 0.0]);
@@ -740,14 +767,13 @@ mod tests {
          \"min_pair_cos\": null, \"embedding\": [1.000000, 0.000000], \"members\": []}},\
          \n  {{\"id\": \"S2\", \"speech_ms\": 800, \"clean_ms\": 500, \"merged_from\": 1, \
          \"min_pair_cos\": null, \"embedding\": null, \"members\": []}}\n]}}",
-        pin.name,
-        pin.revision()
+        pin.model, pin.revision
       )
     );
 
     let mut dict = wavo::VoiceDictionary::default();
-    dict.embedding_model = pin.name.into();
-    dict.embedding_revision = pin.revision().into();
+    dict.embedding_model = pin.model.into();
+    dict.embedding_revision = pin.revision.into();
     let mut v = wavo::KnownVoice::default();
     (v.id, v.embedding) = ("v1".into(), vec![1.0, 0.0]);
     dict.voices.push(v);
@@ -758,14 +784,16 @@ mod tests {
     (a.voice_id, a.character_id, a.status) =
       ("v1".into(), "c1".into(), wavo::AssociationStatus::Confirmed);
     dict.associations.push(a);
-    let matches = wavo::match_profiles(
-      &profiles,
-      pin.name,
-      pin.revision(),
-      &dict,
-      &wavo::MatchOptions::default(),
-    )
-    .unwrap();
+    let validated = wavo::ValidatedDictionary::new(&dict, pin).unwrap();
+    let matches = validated.match_profiles(&profiles, &wavo::MatchOptions::default()).unwrap();
+    assert!(matches!(
+      &matches[0].outcome,
+      wavo::MatchOutcome::Matched { voice_id, .. } if voice_id == "v1"
+    ));
+    assert!(matches!(
+      matches[1].outcome,
+      wavo::MatchOutcome::Abstained { reason: wavo::AbstainReason::NoEmbedding, .. }
+    ));
     assert_eq!(
       diarized_json_with_matches(&t.text, &u, &t.events, 3000, Some(&profiles), Some(&matches)),
       format!(
@@ -793,8 +821,7 @@ mod tests {
          \n  {{\"speaker\": \"S1\", \"voice_id\": \"v1\", \"action\": \"add_observation\", \
          \"reason\": \"eligible\", \"clean_ms\": 4500, \"min_pair_cos\": null, \
          \"cosine\": 1.0000, \"margin\": null}}\n]}}",
-        pin.name,
-        pin.revision()
+        pin.model, pin.revision
       )
     );
   }

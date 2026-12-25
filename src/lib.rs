@@ -352,14 +352,19 @@ pub use gguf::{ModelHeader, model_header};
 pub use gpu::{Api, Device, DeviceKind, Kernels};
 #[doc(hidden)]
 pub use redimnet::SpanReservoir;
+/// Embedding dimension emitted by [`SpeakerEmbedder`], for `wavo serve` request validation.
+/// Not part of wavo's public API.
+#[doc(hidden)]
+pub const _SPEAKER_EMB_DIM: usize = redimnet::EMB_DIM;
 pub use redimnet::{SpeakerEmbedder, SpeakerMember, SpeakerProfile};
 pub use speakers::{AcousticEvent, Turn, Utterance};
 pub use split::split;
 pub use translate::{TranslateOptions, Translator};
 pub use vad::Vad;
 pub use voice_match::{
-  AbstainReason, AssociationStatus, CharacterEntry, EnrollAction, EnrollReason, KnownVoice,
-  MatchOptions, ProfileMatch, VoiceAssociation, VoiceDictionary, match_profiles,
+  AbstainReason, AssociationStatus, CharacterEntry, EmbeddingPin, EnrollAction, EnrollReason,
+  KnownVoice, MatchOptions, MatchOutcome, ProfileMatch, ValidatedDictionary, VoiceAssociation,
+  VoiceDictionary, match_profiles,
 };
 pub use words::Word;
 
