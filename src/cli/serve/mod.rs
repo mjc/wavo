@@ -30,6 +30,7 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::ops::ControlFlow;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
@@ -41,15 +42,19 @@ use wavo::hub::{self, Hub};
 use self::batch::{SHORT_BATCH, ShortBatcher, batch_short};
 use self::options::{Window, duration, extension};
 use self::route::{is_speech_model, openai_models_json, translate_name, wavo_models_json};
-use self::slots::{Extra, Given, Loaded, Slot, free_entry, load, load_diarizer};
+use self::slots::{
+  Extra, Given, Loaded, Slot, free_entry, load, load_diarizer, separator_display_name,
+  validate_separator_path,
+};
 use self::upload::{stream_audio_into, stream_form_audio};
 use crate::http::{self, Fail, Head, Res, fail};
 use crate::output::quote;
 use crate::{Download, audio, lid, models};
 
 const USAGE: &str = "usage: wavo serve [MODEL...] [--host ADDR] [--port PORT] [--api-key KEY] \
-                     [--hotwords TERMS|@FILE] [--clean] [--vad] [--translate-model MODEL] \
-                     [--backend B] [--device D] [--unload-after DURATION] [-y]";
+                     [--hotwords TERMS|@FILE] [--clean] [--vad] [--separator PATH] \
+                     [--translate-model MODEL] [--backend B] [--device D] \
+                     [--unload-after DURATION] [-y]";
 /// The form field of a request's hotwords.
 pub const HOTWORDS_FIELD: &str = "hotwords";
 /// The longest hotwords field, in bytes: thousands of terms.
@@ -108,6 +113,10 @@ struct Server {
   translator: Arc<Slot<wavo::Translator>>,
   /// Model name or `.gguf` path for `translator`.
   translate_model: String,
+  /// The soundtrack separator, loaded lazily on first `separate=true` request.
+  separator: Slot<wavo::Separator>,
+  /// Validated path to `--separator`, if configured.
+  separator_path: Option<PathBuf>,
   /// `--vad`: default VAD setting for requests without a `vad` field.
   vad_default: bool,
   /// `--cluster-speakers`: merge returning speaker IDs across scenes on diarized requests.
@@ -162,11 +171,19 @@ pub fn serve(args: &[&str]) -> Result<()> {
   let (mut given, mut hotwords, mut vad, mut cluster_speakers, mut clean) =
     (Vec::new(), Vec::new(), false, false, false);
   let mut translate_model = models::DEFAULT_TRANSLATOR.to_string();
+  let mut separator_path: Option<PathBuf> = None;
 
   let mut args = args.iter().copied();
   while let Some(arg) = args.next() {
     match arg {
       crate::HOTWORDS => crate::hotwords(args.next().as_ref(), &mut hotwords)?,
+      "--separator" => {
+        let p = args.next().context("--separator takes a path to a dbs_tiger .gguf file")?;
+        if p.is_empty() {
+          bail!("--separator takes a path to a dbs_tiger .gguf file");
+        }
+        separator_path = Some(PathBuf::from(p));
+      }
       "--translate-model" => {
         translate_model =
           args.next().context("--translate-model takes a model name or .gguf path")?.to_string();
@@ -187,6 +204,10 @@ pub fn serve(args: &[&str]) -> Result<()> {
       _ if arg.starts_with('-') => bail!("unknown option {arg}\n{USAGE}"),
       _ => given.push(arg),
     }
+  }
+
+  if let Some(path) = separator_path.as_deref() {
+    validate_separator_path(path)?;
   }
 
   // A link not downloaded yet is read from the Hub when it may be downloaded.
@@ -281,7 +302,14 @@ pub fn serve(args: &[&str]) -> Result<()> {
   if clusterer.is_some() {
     names.push(crate::CLUSTERER);
   }
-  eprintln!("{} on {device}\nlistening on http://{addr}", names.join(", "));
+  let sep_name: &'static str = match separator_path.as_deref() {
+    Some(path) => Box::leak(separator_display_name(path).into_boxed_str()),
+    None => "dbs-tiger",
+  };
+  let separator = Slot::new(sep_name, None);
+  let sep_note =
+    if separator_path.is_some() { format!(", separator {sep_name} (lazy)") } else { String::new() };
+  eprintln!("{} on {device}{sep_note}\nlistening on http://{addr}", names.join(", "));
 
   let models = models.into_iter().zip(paths).map(|(m, path)| {
     let info = m.info;
@@ -312,6 +340,8 @@ pub fn serve(args: &[&str]) -> Result<()> {
     clusterer,
     translator,
     translate_model,
+    separator,
+    separator_path,
     vad_default: vad,
     cluster_default: cluster_speakers,
     backend: on,
@@ -343,6 +373,7 @@ pub fn serve(args: &[&str]) -> Result<()> {
           server.detector.free_idle(after);
           server.clusterer.free_idle(after);
           server.translator.free_idle(after);
+          server.separator.free_idle(after);
         }
       });
     }
@@ -490,15 +521,18 @@ impl Server {
     let detector = self.detector.loaded_name();
     let clusterer = self.clusterer.loaded_name();
     let translator = self.translator.loaded_name();
+    let separator_loaded = self.separator.loaded_name();
     let names: Vec<&str> = given
       .chain(extra_names)
       .chain(speakers)
       .chain(detector)
       .chain(clusterer)
       .chain(translator)
+      .chain(separator_loaded)
       .collect();
     let warning = device.warning();
-    health(&device.to_string(), &names, warning.as_deref())
+    let separator = self.separator_path.is_some().then_some(self.separator.name);
+    health(&device.to_string(), &names, warning.as_deref(), separator)
   }
 
   /// The downloaded models in OpenAI's list format, the ones given on the command line first.
@@ -687,12 +721,14 @@ fn authorized(key: Option<&str>, header: Option<&str>) -> bool {
 }
 
 /// Formats the `GET /health` response.
-fn health(device: &str, models: &[&str], warning: Option<&str>) -> Reply {
+fn health(device: &str, models: &[&str], warning: Option<&str>, separator: Option<&str>) -> Reply {
   let names: Vec<String> = models.iter().copied().map(quote).collect();
   let warning = warning.map(quote).unwrap_or_default();
   let (device, names) = (quote(device), names.join(", "));
+  let sep = separator.map(|s| format!(", \"separator\": {}", quote(s))).unwrap_or_default();
   let fields = format!("\"device\": {device}, \"models\": [{names}], \"warnings\": [{warning}]");
-  let body = format!("{{\"status\": \"ok\", {fields}, \"max_concurrency\": {MAX_CONCURRENCY}}}\n");
+  let body =
+    format!("{{\"status\": \"ok\", {fields}, \"max_concurrency\": {MAX_CONCURRENCY}{sep}}}\n");
   Reply { content_type: JSON, body, note: String::new() }
 }
 
@@ -741,6 +777,12 @@ mod tests {
     assert!(!is_speech_model(hub::lookup("redimnet2-plus").unwrap()));
     assert!(!is_speech_model(hub::lookup("gigaam-vad").unwrap()));
     assert!(!is_speech_model(hub::lookup("index-translate-2b").unwrap()));
+    assert!(
+      hub::MODELS
+        .iter()
+        .filter(|m| m._role() == models::ModelRole::Separation)
+        .all(|m| !is_speech_model(m))
+    );
     assert!(is_speech_model(hub::lookup("moss-transcribe").unwrap()));
   }
 
@@ -1179,6 +1221,8 @@ mod tests {
     assert!(needs(&[("window_ms", "0")], false));
     assert!(needs(&[("window_ms", "4294967295")], false));
     assert!(needs(&[("channel", "center")], false));
+    assert!(needs(&[("separate", "true")], false));
+    assert!(!needs(&[("separate", "false")], false));
     assert!(!needs(&[("include_embeddings", "true")], false));
     assert!(!needs(&[("include_embeddings", "false")], false));
     assert!(!needs(&[("speaker_context", "{}")], false));
@@ -1401,6 +1445,7 @@ mod tests {
       (&[("language", "ja")][..], Some(whisper)),
       (&[("window_ms", "15000")][..], Some(whisper)),
       (&[("vad", "true")][..], Some(whisper)),
+      (&[("separate", "true")][..], Some(whisper)),
       (&[("clean", "true")][..], Some(whisper)),
       (&[("hotwords", "QuirkQuid")][..], Some(whisper)),
     ] {
@@ -1738,17 +1783,23 @@ mod tests {
 
   #[test]
   fn health_reports_max_concurrency() {
-    let reply = health("Test GPU", &["whisper-tiny"], None);
+    let reply = health("Test GPU", &["whisper-tiny"], None, None);
     assert_eq!(reply.content_type, JSON);
     assert_eq!(
       reply.body,
       "{\"status\": \"ok\", \"device\": \"Test GPU\", \"models\": [\"whisper-tiny\"], \"warnings\": [], \"max_concurrency\": 1}\n"
     );
 
-    let with_warning = health("llvmpipe", &[], Some("software GPU"));
+    let with_warning = health("llvmpipe", &[], Some("software GPU"), None);
     assert_eq!(
       with_warning.body,
       "{\"status\": \"ok\", \"device\": \"llvmpipe\", \"models\": [], \"warnings\": [\"software GPU\"], \"max_concurrency\": 1}\n"
+    );
+
+    let with_sep = health("Test GPU", &["whisper-tiny"], None, Some("dbs-tiger-dnr-F16.gguf"));
+    assert_eq!(
+      with_sep.body,
+      "{\"status\": \"ok\", \"device\": \"Test GPU\", \"models\": [\"whisper-tiny\"], \"warnings\": [], \"max_concurrency\": 1, \"separator\": \"dbs-tiger-dnr-F16.gguf\"}\n"
     );
   }
 
@@ -1782,6 +1833,11 @@ mod tests {
     assert_eq!(parse_bool("vad", Some("true")), Ok(Some(true)));
     assert_eq!(parse_bool("vad", Some("false")), Ok(Some(false)));
     assert!(parse_bool("vad", Some("yes")).is_err());
+    assert_eq!(parse_bool("separate", Some("maybe")).unwrap_err().status, 400);
+    assert_eq!(
+      parse_bool("separate", Some("maybe")).unwrap_err().message,
+      "separate \"maybe\" is not true or false"
+    );
     assert_eq!(parse_window(None, None), Ok(None));
     assert_eq!(parse_window(Some("0"), None), Ok(Some(0)));
     assert_eq!(parse_window(Some("45000"), Some("10")), Ok(Some(45_000)));
@@ -2113,6 +2169,88 @@ mod tests {
     assert!(err.message.contains("conflicts"), "{}", err.message);
     let err = resolve_channel(Some(ChannelMode::AutoCenter), Some(ChannelMode::Mix)).unwrap_err();
     assert_eq!(err.status, 400);
+  }
+
+  #[test]
+  fn resolves_separate_and_validates_separator_path() {
+    let form = |val: &str| vec![("separate".to_string(), val.as_bytes().to_vec())];
+    assert_eq!(parse_form_separate(&[]).unwrap(), None);
+    assert_eq!(parse_form_separate(&form("")).unwrap(), None);
+    assert_eq!(parse_form_separate(&form("true")).unwrap(), Some(true));
+    assert_eq!(parse_form_separate(&form("false")).unwrap(), Some(false));
+    assert_eq!(parse_form_separate(&form("maybe")).unwrap_err().status, 400);
+
+    assert!(!resolve_separate(None, None).unwrap());
+    assert!(resolve_separate(Some(true), None).unwrap());
+    assert!(resolve_separate(None, Some(true)).unwrap());
+    assert!(resolve_separate(Some(true), Some(true)).unwrap());
+    assert!(!resolve_separate(Some(false), Some(false)).unwrap());
+    let err = resolve_separate(Some(true), Some(false)).unwrap_err();
+    assert_eq!(err.status, 400);
+    assert!(err.message.contains("conflicts"), "{}", err.message);
+    assert_eq!(resolve_separate(Some(false), Some(true)).unwrap_err().status, 400);
+
+    // Query and form parity on TranscribeRequest.
+    let from_form = TranscribeRequest::from_form(
+      &[
+        ("separate".into(), b"true".to_vec()),
+        ("response_format".into(), b"verbose_json".to_vec()),
+      ],
+      RequestDefaults::default(),
+      true,
+      true,
+    )
+    .unwrap();
+    let from_query = TranscribeRequest::from_query(
+      "separate=true&output=verbose_json",
+      RequestDefaults::default(),
+    )
+    .unwrap();
+    assert!(from_form.separate);
+    assert_eq!(from_form, from_query);
+    assert_eq!(
+      TranscribeRequest::from_query("separate=maybe", RequestDefaults::default())
+        .unwrap_err()
+        .status,
+      400
+    );
+
+    // Valid synthetic dbs_tiger GGUF passes startup validation; wrong role and missing fail.
+    let ok_path =
+      std::env::temp_dir().join(format!("wavo-serve-sep-ok-{}.gguf", std::process::id()));
+    let mut gguf = b"GGUF\x03\0\0\0".to_vec();
+    gguf.extend(0u64.to_le_bytes()); // tensors
+    gguf.extend(1u64.to_le_bytes()); // keys
+    gguf.extend(20u64.to_le_bytes());
+    gguf.extend(b"general.architecture");
+    gguf.extend(8u32.to_le_bytes());
+    gguf.extend(9u64.to_le_bytes());
+    gguf.extend(b"dbs_tiger");
+    std::fs::write(&ok_path, &gguf).unwrap();
+    let res = validate_separator_path(&ok_path);
+    let role = models::role(&ok_path);
+    std::fs::remove_file(&ok_path).unwrap();
+    res.unwrap();
+    assert_eq!(role, models::ModelRole::Separation);
+    assert_eq!(
+      separator_display_name(std::path::Path::new("/tmp/models/dbs-tiger-dnr-F16.gguf")),
+      "dbs-tiger-dnr-F16.gguf"
+    );
+
+    // Missing --separator config rejects separate=true with 400 naming --separator PATH.
+    let err = ensure_separator_configured(None).unwrap_err();
+    assert_eq!(err.status, 400);
+    assert!(err.message.contains("--separator PATH"), "{}", err.message);
+    assert!(ensure_separator_configured(Some(std::path::Path::new("/x.gguf"))).is_ok());
+
+    // Post-file separate=true on a streamed multipart request fails with HTTP 400.
+    let err = check_final_separate(None, &form("true"), false).unwrap_err();
+    assert_eq!(err.status, 400);
+    assert!(err.message.contains("before file"), "{}", err.message);
+    assert!(check_final_separate(None, &form("false"), false).is_ok());
+    assert!(check_final_separate(None, &form("true"), true).is_ok());
+    assert_eq!(check_final_separate(Some(true), &form("false"), true).unwrap_err().status, 400);
+    assert_eq!(check_final_separate(None, &form("false"), true).unwrap_err().status, 400);
   }
 
   #[test]

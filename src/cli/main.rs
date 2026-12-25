@@ -194,6 +194,8 @@ Options:
                                wavo run --vad does
   --cluster-speakers           merge returning speaker IDs across scenes on the
                                CPU with redimnet2-plus for diarized requests
+  --separator PATH             dbs_tiger separator GGUF for separate=true
+                               (loaded lazily on first request)
   --translate-model MODEL      translator for POST /asr?task=translate
                                (index-translate-2b; loaded on first request)
   --backend auto|gpu|ane|cpu   where the encoder runs, as in wavo run
@@ -212,8 +214,9 @@ none), clean, true or false, which replaces --clean, vad, true or false, which
 replaces --vad, diarize, true or false (also implied by diarized_json; MOSS
 uses its own speakers without nemotron-diarization), channel (mix, center,
 auto-center; auto-center adds channel_selection to verbose_json and
-diarized_json), and window_ms (in milliseconds) or segment (in seconds; 0 for
-one pass). With language and no
+diarized_json), separate (true or false, needs --separator; adds separation to
+verbose_json and diarized_json), and window_ms (in milliseconds) or segment (in
+seconds; 0 for one pass). With language and no
 model (or model=auto), wavo picks a downloaded model that transcribes it. GET
 /v1/models lists the downloaded models in OpenAI's format, GET /models their
 capabilities, GET /health the GPU and the loaded models. A downloaded model not
@@ -224,7 +227,7 @@ GET /status answer as whisper-asr-webservice does, for Bazarr's subtitles, with
 --hotwords, --clean and --vad by default; POST /asr also accepts
 task=translate (target in to=en, keeping language= as the ASR hint),
 output=verbose_json|diarized_json and query params model, {field}, clean, vad,
-diarize, channel, glossary, window_ms and segment.
+diarize, channel, separate, glossary, window_ms and segment.
 
 For diarized_json, set include_embeddings=true before file on
 /v1/audio/transcriptions or in the /asr query. This clusters speakers with
@@ -1114,7 +1117,7 @@ fn run(args: &[&str]) -> Result<()> {
     let t_sep = Instant::now();
     let stems = sep.separate(&selected.pcm);
     let sep_ms = t_sep.elapsed().as_secs_f64() * 1e3;
-    bar.suspend(|| eprintln!("{}", separation_summary(&stems, sep_ms, sep.device())));
+    bar.suspend(|| eprintln!("{}", output::separation_summary(&stems, sep_ms, sep.device())));
     audio::resample_mono(&stems[2], sep.sample_rate(), 16_000)?
   } else if channel_mode == audio::ChannelMode::Mix {
     audio::read(audio)?
@@ -1274,34 +1277,6 @@ fn load_clusterer(path: &Path) -> Result<wavo::SpeakerEmbedder> {
 fn load_separator(path: &Path, on: Backend) -> Result<wavo::Separator> {
   let on = if on == Backend::NeuralEngine { Backend::Gpu } else { on };
   wavo::Separator::load_with(path, on).with_context(|| format!("loading {}", path.display()))
-}
-
-/// Compact stderr summary for `--separate`: elapsed time, stem count, RMS and energy shares (no
-/// dialogue text).
-fn separation_summary(
-  stems: &[Vec<f32>; 3],
-  elapsed_ms: f64,
-  device: impl std::fmt::Display,
-) -> String {
-  let energies: [f64; 3] =
-    std::array::from_fn(|i| stems[i].iter().map(|&s| (s as f64) * (s as f64)).sum::<f64>());
-  let rms: [f64; 3] = std::array::from_fn(|i| {
-    if stems[i].is_empty() { 0.0 } else { (energies[i] / stems[i].len() as f64).sqrt() }
-  });
-  let total: f64 = energies.iter().sum();
-  let share = |e: f64| if total > 0.0 { 100.0 * e / total } else { 0.0 };
-  format!(
-    "separation ({device}): {:.1} ms, {} stems, \
-     music rms {:.4} ({:.1}%), sfx rms {:.4} ({:.1}%), speech rms {:.4} ({:.1}%)",
-    elapsed_ms,
-    stems.len(),
-    rms[0],
-    share(energies[0]),
-    rms[1],
-    share(energies[1]),
-    rms[2],
-    share(energies[2]),
-  )
 }
 
 /// A model by name or link, for the commands that manage the cache: one of `MODELS`, a custom
@@ -2052,15 +2027,50 @@ mod tests {
     assert!(err.contains("loading /no/such/sep.gguf"), "{err}");
 
     // Summary reports elapsed ms, stem count, and RMS/energy shares cleanly including silence.
-    let summary = separation_summary(&[vec![0.0; 10], vec![0.5; 10], vec![0.5; 10]], 12.3, "test");
+    let summary =
+      output::separation_summary(&[vec![0.0; 10], vec![0.5; 10], vec![0.5; 10]], 12.3, "test");
     assert!(summary.contains("12.3 ms"), "{summary}");
     assert!(summary.contains("3 stems"), "{summary}");
     assert!(summary.contains("music rms 0.0000 (0.0%)"), "{summary}");
     assert!(summary.contains("speech rms 0.5000 (50.0%)"), "{summary}");
 
-    let sil = separation_summary(&[Vec::new(), Vec::new(), Vec::new()], 0.0, "test");
+    let sil = output::separation_summary(&[Vec::new(), Vec::new(), Vec::new()], 0.0, "test");
     assert!(!sil.contains("NaN"), "{sil}");
 
     assert!(help(Some("run")).unwrap().contains("--separate PATH"));
+  }
+
+  #[test]
+  fn serve_separator_flag_parses_validates_and_is_documented() {
+    let missing = "--separator takes a path to a dbs_tiger .gguf file";
+    assert_eq!(error("serve --separator"), missing);
+    assert_eq!(cli(&["serve", "--separator", ""]).unwrap_err().to_string(), missing);
+    assert_eq!(
+      error("serve --separator /no/such/dbs-tiger.gguf"),
+      "--separator /no/such/dbs-tiger.gguf: no such file"
+    );
+    let err = error("serve --separator Cargo.toml");
+    assert_eq!(err, "--separator Cargo.toml: not a dbs_tiger separation GGUF model");
+
+    // Wrong architecture GGUF fails fast with clear role mismatch error.
+    let wrong_path =
+      std::env::temp_dir().join(format!("wavo-serve-sep-wrong-{}.gguf", std::process::id()));
+    let mut gguf = b"GGUF\x03\0\0\0".to_vec();
+    gguf.extend(0u64.to_le_bytes()); // tensors
+    gguf.extend(1u64.to_le_bytes()); // keys
+    gguf.extend(20u64.to_le_bytes());
+    gguf.extend(b"general.architecture");
+    gguf.extend(8u32.to_le_bytes());
+    gguf.extend(7u64.to_le_bytes());
+    gguf.extend(b"whisper");
+    std::fs::write(&wrong_path, &gguf).unwrap();
+    let e =
+      format!("{:#}", cli(&["serve", "--separator", wrong_path.to_str().unwrap()]).unwrap_err());
+    std::fs::remove_file(&wrong_path).unwrap();
+    assert!(e.contains("expected a dbs_tiger separation model, got \"whisper\""), "{e}");
+
+    let help_text = help(Some("serve")).unwrap();
+    assert!(help_text.contains("--separator PATH"), "{help_text}");
+    assert!(help_text.contains("separate"), "{help_text}");
   }
 }

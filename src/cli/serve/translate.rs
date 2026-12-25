@@ -10,7 +10,7 @@ use super::options::{ResponseFormat, Speakers, Window, query_value, unescape_que
 use super::reply::{Report, Translation};
 use super::slots::Loaded;
 use super::speaker_context::cluster_transcript;
-use super::transcribe::{diarize_pcm, transcribe_pcm};
+use super::transcribe::{diarize_pcm, separate_pcm, transcribe_pcm};
 use super::{JSON, MAX_BODY, Reply, Server, TEXT};
 use crate::http::{self, Head, Res, fail};
 use crate::{audio, output, subtitles, translate};
@@ -218,6 +218,7 @@ pub(super) struct TranslateJob {
   pub(super) target: String,
   pub(super) glossary: Vec<(String, String)>,
   pub(super) channel_selection: Option<audio::ChannelSelection>,
+  pub(super) separator: Option<(Arc<wavo::Separator>, &'static str)>,
 }
 
 /// Target language, glossary, and ASR timing attached to a translated [`Report`].
@@ -243,21 +244,35 @@ pub(super) fn reply_translate(
     target,
     glossary,
     channel_selection,
+    separator,
   } = job;
-  let samples = pcm.len();
+  let samples = if separator.is_some() {
+    ((pcm.len() as u64).saturating_mul(16_000) / super::transcribe::SEPARATION_SAMPLE_RATE as u64)
+      as usize
+  } else {
+    pcm.len()
+  };
   let diarize = speakers.is_diarized();
   let cluster = speakers.cluster().cloned();
   let diarizer = match speakers {
     Speakers::External { diarizer, .. } => Some(diarizer),
     Speakers::None | Speakers::Native { .. } => None,
   };
-  let (pcm, turns, mut t, starts, asr_ms, m, o) = batch.run_value(m.info, samples, move |_| {
-    let turns = diarize_pcm(diarizer.as_deref(), &pcm)?;
-    let t_asr = Instant::now();
-    let (t, starts) = transcribe_pcm(&m, &pcm, &o, window)?;
-    let asr_ms = t_asr.elapsed().as_millis();
-    Ok((pcm, turns, t, starts, asr_ms, m, o))
-  })?;
+  let (pcm, separation, turns, mut t, starts, asr_ms, m, o) =
+    batch.run_value(m.info, samples, move |_| {
+      let (pcm, separation) = match separator {
+        Some((sep, sep_name)) => {
+          let (speech, meta) = separate_pcm(&sep, sep_name, pcm)?;
+          (speech, Some(meta))
+        }
+        None => (pcm, None),
+      };
+      let turns = diarize_pcm(diarizer.as_deref(), &pcm)?;
+      let t_asr = Instant::now();
+      let (t, starts) = transcribe_pcm(&m, &pcm, &o, window)?;
+      let asr_ms = t_asr.elapsed().as_millis();
+      Ok((pcm, separation, turns, t, starts, asr_ms, m, o))
+    })?;
   // CPU clustering runs after the lane is released, before the translator loads.
   let (clustered, profiles) = cluster_transcript(
     &mut t,
@@ -276,6 +291,7 @@ pub(super) fn reply_translate(
       turns: turns.as_deref(),
       profiles: profiles.as_deref(),
       channel_selection: channel_selection.as_ref(),
+      separation: separation.as_ref(),
       ..Report::new(&m, t, &starts, ms, &o)
     };
     reply_translate_report(
