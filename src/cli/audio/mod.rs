@@ -9,15 +9,12 @@ use std::ops::ControlFlow;
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail};
-#[allow(unused_imports)]
-pub use channels::{
-  ChannelMode, ChannelSelection, FallbackReason, SelectedAudio, SelectedSource,
-  passthrough_mono_16k, select_auto_center, select_channels,
-};
-use channels::{MixTrack, select_with_mix};
+use channels::MultiAccum;
+pub use channels::{ChannelMode, ChannelSelection, FallbackReason, SelectedAudio};
+#[cfg(test)]
+pub use channels::{SelectedSource, passthrough_mono_16k, select_auto_center, select_channels};
 use rubato::audioadapter_buffers::direct::InterleavedSlice;
 use rubato::{Fft, FixedSync, Indexing, Resampler};
-use symphonia::core::audio::Channels;
 use symphonia::core::codecs::audio::{AudioCodecParameters, AudioDecoderOptions};
 use symphonia::core::errors::Error;
 use symphonia::core::formats::probe::Hint;
@@ -26,14 +23,6 @@ use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
 
 const RATE: usize = 16000;
-
-/// Multi-channel interleaved PCM preserving layout and sample rate until channel selection.
-#[derive(Debug, Clone)]
-struct DecodedMulti {
-  interleaved: Vec<f32>,
-  channels: Channels,
-  sample_rate: usize,
-}
 
 /// A format or codec wavo doesn't decode, such as Opus or WebM.
 #[derive(Debug)]
@@ -68,7 +57,6 @@ fn decode_bytes(bytes: Vec<u8>, ext: Option<&str>, max_secs: usize) -> Result<Ve
 }
 
 /// [`read`] using an explicit [`ChannelMode`], returning selected mono PCM and metadata.
-#[allow(dead_code)]
 pub fn read_with_mode(path: &str, mode: ChannelMode) -> Result<SelectedAudio> {
   read_at_rate_with_mode(path, mode, RATE)
 }
@@ -81,30 +69,12 @@ pub fn read_at_rate_with_mode(
 ) -> Result<SelectedAudio> {
   let file = File::open(path).with_context(|| format!("reading {path}"))?;
   let ext = Path::new(path).extension().and_then(|e| e.to_str());
-  pcm_at_rate_with_mode(Box::new(file), ext, None, mode, MixTrack::Keep, target_rate).map_err(|e| {
-    match e.is::<Unsupported>() {
-      true => anyhow!("{path}: {e}"),
-      false => e.context(format!("reading {path}")),
-    }
+  pcm_at_rate_with_mode(Box::new(file), ext, None, mode, target_rate).map_err(|e| match e
+    .is::<Unsupported>()
+  {
+    true => anyhow!("{path}: {e}"),
+    false => e.context(format!("reading {path}")),
   })
-}
-
-/// [`decode_bytes`] using an explicit [`ChannelMode`], returning selected mono PCM and metadata.
-#[allow(dead_code)]
-pub fn decode_bytes_with_mode(
-  bytes: Vec<u8>,
-  ext: Option<&str>,
-  max_secs: usize,
-  mode: ChannelMode,
-) -> Result<SelectedAudio> {
-  pcm_at_rate_with_mode(
-    Box::new(Cursor::new(bytes)),
-    ext,
-    Some(max_secs),
-    mode,
-    MixTrack::Keep,
-    RATE,
-  )
 }
 
 /// Decodes `bytes` to `target_rate` Hz mono using `mode`, without retaining a separate comparison
@@ -116,14 +86,7 @@ pub fn decode_bytes_channel_at_rate(
   mode: ChannelMode,
   target_rate: usize,
 ) -> Result<SelectedAudio> {
-  pcm_at_rate_with_mode(
-    Box::new(Cursor::new(bytes)),
-    ext,
-    Some(max_secs),
-    mode,
-    MixTrack::Drop,
-    target_rate,
-  )
+  pcm_at_rate_with_mode(Box::new(Cursor::new(bytes)), ext, Some(max_secs), mode, target_rate)
 }
 
 fn pcm(source: Box<dyn MediaSource>, ext: Option<&str>, max: Option<usize>) -> Result<Vec<f32>> {
@@ -155,26 +118,18 @@ fn pcm_at_rate_with_mode(
   ext: Option<&str>,
   max: Option<usize>,
   mode: ChannelMode,
-  mix_track: MixTrack,
   target_rate: usize,
 ) -> Result<SelectedAudio> {
   if target_rate == 0 {
     bail!("target sample rate must be > 0");
   }
-  let decoded = decode_multi(source, ext, max).map_err(|e| match e.downcast_ref() {
+  let mut selected = decode_multi(source, ext, max, mode).map_err(|e| match e.downcast_ref() {
     Some(Error::Unsupported(_)) => Unsupported.into(),
     _ => e,
   })?;
-  let mut selected =
-    select_with_mix(&decoded.interleaved, &decoded.channels, decoded.sample_rate, mode, mix_track)?;
-  if decoded.sample_rate != target_rate {
-    let same_mix = selected.selection.selected_source == SelectedSource::Mix;
-    selected.pcm = resample_mono(&selected.pcm, decoded.sample_rate, target_rate)?;
-    selected.mix_pcm = match selected.mix_pcm {
-      Some(_) if same_mix => Some(selected.pcm.clone()),
-      Some(mix) => Some(resample_mono(&mix, decoded.sample_rate, target_rate)?),
-      None => None,
-    };
+  let src_rate = selected.selection.sample_rate;
+  if src_rate != target_rate {
+    selected.pcm = resample_mono(&selected.pcm, src_rate, target_rate)?;
   }
   Ok(selected)
 }
@@ -836,12 +791,14 @@ impl Resample {
   }
 }
 
-/// Decodes interleaved multi-channel samples while preserving channel layout until selection.
+/// Decodes multi-channel audio packet-by-packet directly into `center` (only when `mode` needs
+/// it and the layout has a unique labeled `FRONT_CENTER`) and `mix`, discarding each packet buffer.
 fn decode_multi(
   source: Box<dyn MediaSource>,
   ext: Option<&str>,
   max_secs: Option<usize>,
-) -> Result<DecodedMulti> {
+  mode: ChannelMode,
+) -> Result<SelectedAudio> {
   let mut hint = Hint::new();
   if let Some(ext) = ext {
     hint.with_extension(ext);
@@ -854,9 +811,8 @@ fn decode_multi(
   let (id, rate) = (track.id, bounded(&params)?);
   let codecs = symphonia::default::get_codecs();
   let mut decoder = codecs.make_audio_decoder(&params, &AudioDecoderOptions::default())?;
-  let (mut interleaved, mut frame) = (Vec::new(), Vec::new());
-  let mut layout: Option<Channels> = None;
-  let mut frames = 0usize;
+  let mut accum = MultiAccum::new(mode, rate);
+  let mut frame = Vec::new();
   while let Some(packet) = format.next_packet()? {
     if packet.track_id != id {
       continue;
@@ -866,31 +822,19 @@ fn decode_multi(
       Err(Error::DecodeError(_)) => continue,
       Err(e) => return Err(e.into()),
     };
-    let packet_channels = audio.spec().channels().clone();
-    let count = packet_channels.count();
-    if count == 0 {
+    if audio.spec().channels().count() == 0 {
       continue;
     }
-    match &mut layout {
-      None => layout = Some(packet_channels),
-      Some(existing) if existing.count() != count => {
-        bail!("audio channel count changed mid-stream from {} to {count}", existing.count());
-      }
-      Some(existing) if *existing != packet_channels => {
-        // Channel labels changed mid-stream; stop trusting positional labels.
-        *existing = Channels::None;
-      }
-      Some(_) => {}
-    }
     audio.copy_to_vec_interleaved(&mut frame);
-    frames += frame.len() / count;
-    interleaved.extend_from_slice(&frame);
+    accum.push_packet(&frame, audio.spec().channels())?;
 
-    if let Some(max) = max_secs.filter(|&max| frames > max * rate.min(48_000)) {
+    if let Some(max) = max_secs.filter(|&max| accum.frames() > max.saturating_mul(rate.min(48_000)))
+    {
       bail!("the audio is longer than {:.1} hours: send it in parts", max as f64 / 3600.0);
     }
   }
-  Ok(DecodedMulti { interleaved, channels: layout.unwrap_or(Channels::None), sample_rate: rate })
+  drop(frame);
+  accum.finish()
 }
 
 /// Appends `frame` downmixed across `channels` to `pcm`, skipping 0-channel packets.
@@ -925,7 +869,7 @@ fn bounded(params: &AudioCodecParameters) -> Result<usize> {
 mod tests {
   use std::f32::consts::TAU;
 
-  use symphonia::core::audio::{ChannelLabel, Position};
+  use symphonia::core::audio::{ChannelLabel, Channels, Position};
 
   use super::channels::rms;
   use super::*;
@@ -1853,5 +1797,159 @@ mod tests {
     )
     .unwrap();
     assert_eq!(bits(&big_pcm), bits(&decoded_by_symphonia(&big_junk, None).unwrap()));
+  }
+
+  fn wav_extensible_f32(channels: u16, rate: u32, mask: u32, interleaved: &[f32]) -> Vec<u8> {
+    let mut fmt = fmt_pcm(channels, rate, 32);
+    fmt[..2].copy_from_slice(&0xFFFEu16.to_le_bytes());
+    fmt.extend_from_slice(&22u16.to_le_bytes()); // extension size
+    fmt.extend_from_slice(&32u16.to_le_bytes()); // valid bits
+    fmt.extend_from_slice(&mask.to_le_bytes()); // channel mask
+    // KSDATAFORMAT_SUBTYPE_IEEE_FLOAT
+    fmt.extend_from_slice(&[0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00]);
+    fmt.extend_from_slice(&[0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71]);
+    let data: Vec<u8> = interleaved.iter().flat_map(|s| s.to_le_bytes()).collect();
+    riff(&[(b"fmt ", fmt), (b"data", data)])
+  }
+
+  #[test]
+  fn streaming_decode_multi_matches_reference_selection() {
+    use symphonia::core::audio::layouts;
+
+    let sr = 16_000usize;
+    let layout = layouts::CHANNEL_LAYOUT_5P1_SIDE;
+    let len = sr * 3;
+    let mut tracks = vec![vec![0.0f32; len]; 6];
+    let fc_tone = sine(len, sr, 1000.0, 0.5);
+    let fl_tone = sine(len, sr, 1200.0, 0.5);
+    // Active center, mid-stream silent center with off-axis speech, then active center again.
+    tracks[2][..sr].copy_from_slice(&fc_tone[..sr]);
+    tracks[0][sr..2 * sr].copy_from_slice(&fl_tone[sr..2 * sr]);
+    tracks[2][2 * sr..].copy_from_slice(&fc_tone[2 * sr..]);
+    // Inject clipping, NaN and infinities across center and non-center channels.
+    tracks[2][5] = 2.5;
+    tracks[2][6] = -2.5;
+    tracks[2][7] = f32::NAN;
+    tracks[0][7] = f32::INFINITY;
+    tracks[1][8] = f32::NEG_INFINITY;
+    let interleaved = interleave_tracks(&tracks);
+
+    // 1. Packet-by-packet MultiAccum matches select_channels bit-for-bit across packet sizes.
+    for mode in [ChannelMode::Mix, ChannelMode::Center, ChannelMode::AutoCenter] {
+      let expected = select_channels(&interleaved, &layout, sr, mode).unwrap();
+      for chunk_frames in [1, 17, 256, 4096] {
+        let mut accum = MultiAccum::new(mode, sr);
+        for packet in interleaved.chunks(chunk_frames * 6) {
+          accum.push_packet(packet, &layout).unwrap();
+        }
+        assert_eq!(accum.has_center_buf(), mode != ChannelMode::Mix);
+        let got = accum.finish().unwrap();
+        assert_eq!(got.selection, expected.selection, "mode={mode:?} chunk={chunk_frames}");
+        assert_eq!(bits(&got.pcm), bits(&expected.pcm), "mode={mode:?} chunk={chunk_frames}");
+      }
+    }
+
+    // 2. End-to-end Symphonia decode_multi on 5.1 WAVE_FORMAT_EXTENSIBLE float WAV (mask 0x60f).
+    let wav = wav_extensible_f32(6, sr as u32, 0x60f, &interleaved);
+    for mode in [ChannelMode::Mix, ChannelMode::Center, ChannelMode::AutoCenter] {
+      let expected = select_channels(&interleaved, &layout, sr, mode).unwrap();
+      let got = decode_multi(Box::new(Cursor::new(wav.clone())), Some("wav"), None, mode).unwrap();
+      assert_eq!(got.selection.mode, mode);
+      assert_eq!(got.selection.selected_source, expected.selection.selected_source);
+      assert_eq!(got.selection.fallback_reason, expected.selection.fallback_reason);
+      assert_eq!(got.selection.fallback_windows, expected.selection.fallback_windows);
+      assert_eq!(got.selection.fallback_spans, expected.selection.fallback_spans);
+      assert_eq!(got.selection.whole_track_fallback, expected.selection.whole_track_fallback);
+      assert_eq!(bits(&got.pcm), bits(&expected.pcm), "wav decode_multi mode={mode:?}");
+      assert!(got.pcm.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)));
+    }
+
+    // 3. Stereo and discrete layouts never allocate a center buffer.
+    for no_fc in [layouts::CHANNEL_LAYOUT_STEREO, Channels::Discrete(6)] {
+      let n = no_fc.count();
+      let mut accum = MultiAccum::new(ChannelMode::AutoCenter, sr);
+      let packet = vec![0.3f32; n * 32];
+      accum.push_packet(&packet, &no_fc).unwrap();
+      assert!(!accum.has_center_buf(), "must not allocate center buffer for {no_fc}");
+      let got = accum.finish().unwrap();
+      let expected = select_channels(&packet, &no_fc, sr, ChannelMode::AutoCenter).unwrap();
+      assert_eq!(got.selection, expected.selection);
+      assert_eq!(bits(&got.pcm), bits(&expected.pcm));
+    }
+
+    // 4. Custom FRONT_CENTER at index 5 stays exact (never guesses index 2).
+    let custom = Channels::Custom(
+      vec![
+        ChannelLabel::Positioned(Position::FRONT_LEFT),
+        ChannelLabel::Positioned(Position::FRONT_RIGHT),
+        ChannelLabel::Positioned(Position::LFE1),
+        ChannelLabel::Positioned(Position::SIDE_LEFT),
+        ChannelLabel::Positioned(Position::SIDE_RIGHT),
+        ChannelLabel::Positioned(Position::FRONT_CENTER),
+      ]
+      .into_boxed_slice(),
+    );
+    let custom_tracks: Vec<Vec<f32>> = (0..6).map(|c| vec![(c + 1) as f32 / 10.0; 16]).collect();
+    let custom_interleaved = interleave_tracks(&custom_tracks);
+    let mut accum = MultiAccum::new(ChannelMode::Center, sr);
+    accum.push_packet(&custom_interleaved, &custom).unwrap();
+    assert!(accum.has_center_buf());
+    let got = accum.finish().unwrap();
+    assert_eq!(got.selection.selected_source, SelectedSource::FrontCenter);
+    assert_eq!(bits(&got.pcm), bits(&custom_tracks[5]));
+
+    // 5. Mid-stream label change with same channel count drops center and keeps mixed audio.
+    let p1 = interleave_tracks(&vec![vec![0.6; 4]; 6]);
+    let p2 = interleave_tracks(&vec![vec![0.3; 4]; 6]);
+    let p3 = interleave_tracks(&vec![vec![-0.3; 4]; 6]);
+    let mut accum = MultiAccum::new(ChannelMode::AutoCenter, sr);
+    accum.push_packet(&p1, &layouts::CHANNEL_LAYOUT_5P1_SIDE).unwrap();
+    assert!(accum.has_center_buf());
+    accum.push_packet(&p2, &layouts::CHANNEL_LAYOUT_5P1).unwrap();
+    assert!(!accum.has_center_buf(), "must drop center buffer after label change");
+    accum.push_packet(&p3, &layouts::CHANNEL_LAYOUT_5P1).unwrap();
+    let got = accum.finish().unwrap();
+    assert_eq!(got.selection.selected_source, SelectedSource::Mix);
+    assert_eq!(got.selection.fallback_reason, Some(FallbackReason::UnknownLayout));
+    assert_eq!(got.selection.channel_count, 6);
+    assert_eq!(got.selection.layout, "none");
+    assert_eq!(got.pcm.len(), 12);
+    assert!((got.pcm[0] - 0.6).abs() < 1e-6);
+    assert!((got.pcm[4] - 0.3).abs() < 1e-6);
+    assert!((got.pcm[8] + 0.3).abs() < 1e-6);
+
+    // 6. Mid-stream channel count change errors explicitly.
+    let mut accum = MultiAccum::new(ChannelMode::AutoCenter, sr);
+    accum.push_packet(&p1, &layouts::CHANNEL_LAYOUT_5P1_SIDE).unwrap();
+    let err =
+      accum.push_packet(&[0.1, 0.2], &layouts::CHANNEL_LAYOUT_STEREO).unwrap_err().to_string();
+    assert_eq!(err, "audio channel count changed mid-stream from 6 to 2");
+
+    // 7. Mono passthrough remains bit-exact; mono with mid-stream label change sanitizes cleanly.
+    let raw_mono = vec![-1.0f32, -0.0, 0.12345679, 0.9999695];
+    let mut accum = MultiAccum::new(ChannelMode::AutoCenter, sr);
+    accum.push_packet(&raw_mono, &layouts::CHANNEL_LAYOUT_MONO).unwrap();
+    let got = accum.finish().unwrap();
+    assert_eq!(got.selection.selected_source, SelectedSource::MonoPassthrough);
+    assert_eq!(bits(&got.pcm), bits(&raw_mono));
+
+    let dirty_mono = vec![2.5f32, f32::NAN];
+    let alt_mono =
+      Channels::Custom(vec![ChannelLabel::Positioned(Position::FRONT_CENTER)].into_boxed_slice());
+    let mut accum = MultiAccum::new(ChannelMode::Center, sr);
+    accum.push_packet(&dirty_mono, &layouts::CHANNEL_LAYOUT_MONO).unwrap();
+    accum.push_packet(&[-2.5, 0.5], &alt_mono).unwrap();
+    let got = accum.finish().unwrap();
+    assert_eq!(got.selection.fallback_reason, Some(FallbackReason::UnknownLayout));
+    assert_eq!(got.pcm, [1.0, 0.0, -1.0, 0.5]);
+
+    // 8. auto_center_owned matches select_auto_center on dirty samples (NaN, inf, out-of-range).
+    let dirty_center = vec![f32::NAN, f32::INFINITY, 2.5, -2.5, 0.25];
+    let dirty_mix = vec![f32::NEG_INFINITY, f32::NAN, -2.0, 2.0, 0.1];
+    let owned =
+      channels::auto_center_owned(dirty_center.clone(), dirty_mix.clone(), &layout, sr).unwrap();
+    let slice = select_auto_center(&dirty_center, &dirty_mix, &layout, sr).unwrap();
+    assert_eq!(owned.selection, slice.selection);
+    assert_eq!(bits(&owned.pcm), bits(&slice.pcm));
   }
 }

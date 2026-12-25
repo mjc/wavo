@@ -1,4 +1,5 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
@@ -36,13 +37,13 @@ impl<T> Entry<T> {
 
 /// An idle-evictable slot holding at most one loaded model instance.
 pub(super) struct Slot<T> {
-  pub(super) name: &'static str,
+  pub(super) name: Cow<'static, str>,
   inner: Mutex<Option<Entry<T>>>,
 }
 
 impl<T> Slot<T> {
-  pub(super) fn new(name: &'static str, item: Option<Arc<T>>) -> Self {
-    Self { name, inner: Mutex::new(item.map(Entry::new)) }
+  pub(super) fn new(name: impl Into<Cow<'static, str>>, item: Option<Arc<T>>) -> Self {
+    Self { name: name.into(), inner: Mutex::new(item.map(Entry::new)) }
   }
 
   pub(super) fn get_or_load(&self, load: impl FnOnce() -> Res<Arc<T>>) -> Res<Arc<T>> {
@@ -59,11 +60,11 @@ impl<T> Slot<T> {
 
   pub(super) fn free_idle(&self, after: Duration) {
     let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-    free_entry(&mut guard, self.name, after);
+    free_entry(&mut guard, &self.name, after);
   }
 
-  pub(super) fn loaded_name(&self) -> Option<&'static str> {
-    self.inner.try_lock().ok()?.as_ref().map(|_| self.name)
+  pub(super) fn loaded_name(&self) -> Option<&str> {
+    self.inner.try_lock().ok()?.as_ref().map(|_| self.name.as_ref())
   }
 }
 
@@ -123,7 +124,7 @@ pub(super) fn load_cached<T>(name: &str, load: impl FnOnce(&Path) -> Result<T>) 
 }
 
 /// Frees the model in `slot` when no request holds it and none used it for `after`.
-pub(super) fn free_entry<T>(slot: &mut Option<Entry<T>>, name: &'static str, after: Duration) {
+pub(super) fn free_entry<T>(slot: &mut Option<Entry<T>>, name: &str, after: Duration) {
   let Some(entry) = slot.as_mut() else { return };
   if Arc::strong_count(&entry.item) > 1 {
     return entry.touch(); // a request uses it

@@ -1,4 +1,5 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
+use std::borrow::Cow;
 use std::io::{BufRead, Write};
 use std::sync::Arc;
 use std::time::Instant;
@@ -218,7 +219,7 @@ pub(super) struct TranslateJob {
   pub(super) target: String,
   pub(super) glossary: Vec<(String, String)>,
   pub(super) channel_selection: Option<audio::ChannelSelection>,
-  pub(super) separator: Option<(Arc<wavo::Separator>, &'static str)>,
+  pub(super) separator: Option<(Arc<wavo::Separator>, Cow<'static, str>)>,
 }
 
 /// Target language, glossary, and ASR timing attached to a translated [`Report`].
@@ -262,7 +263,7 @@ pub(super) fn reply_translate(
     batch.run_value(m.info, samples, move |_| {
       let (pcm, separation) = match separator {
         Some((sep, sep_name)) => {
-          let (speech, meta) = separate_pcm(&sep, sep_name, pcm)?;
+          let (speech, meta) = separate_pcm(&sep, &sep_name, pcm)?;
           (speech, Some(meta))
         }
         None => (pcm, None),
@@ -305,7 +306,7 @@ pub(super) fn reply_translate(
 
 /// Translates `report`'s transcript and renders it into `format` via [`Report::render`].
 pub(super) fn reply_translate_report(
-  report: Report<'_>,
+  mut report: Report<'_>,
   format: ResponseFormat,
   spec: TranslateSpec<'_>,
   load: impl FnOnce() -> Res<Arc<wavo::Translator>>,
@@ -313,25 +314,27 @@ pub(super) fn reply_translate_report(
   let translator = load()?;
   let m = report.model;
   let ms = report.ms;
-  let mut t_in = report.transcript.clone();
   if report.diarize {
-    if t_in.utterances.is_empty() {
-      t_in.utterances = report.transcript.utterances(report.turns.unwrap_or_default());
+    if report.transcript.utterances.is_empty() {
+      report.transcript.utterances = report.transcript.utterances(report.turns.unwrap_or_default());
     }
     if !m.timed && !m.model.has_speakers() {
-      output::stretch(&mut t_in.utterances, ms);
+      output::stretch(&mut report.transcript.utterances, ms);
     }
   }
-  let input_cues = if !t_in.utterances.is_empty() {
+  let input_cues = if !report.transcript.utterances.is_empty() {
     Vec::new()
   } else {
     subtitles::cues(&report.transcript.tokens, report.starts, ms, m.timed)
   };
-  let cue_count =
-    if !t_in.utterances.is_empty() { t_in.utterances.len() } else { input_cues.len() };
+  let cue_count = if !report.transcript.utterances.is_empty() {
+    report.transcript.utterances.len()
+  } else {
+    input_cues.len()
+  };
   let t_tr = Instant::now();
   let translated = translate::transcript(
-    &t_in,
+    &report.transcript,
     &input_cues,
     &translator,
     spec.target,
@@ -418,13 +421,13 @@ impl Server {
       TranslatePayload::Cues(cues) => {
         let mut tr = wavo::Transcript::default();
         tr.utterances = cues
-          .iter()
+          .into_iter()
           .map(|c| {
             let mut u = wavo::Utterance::default();
             u.start_ms = c.start_ms;
             u.end_ms = c.end_ms;
             u.speaker = c.speaker;
-            u.text = c.text.clone();
+            u.text = c.text;
             u
           })
           .collect();

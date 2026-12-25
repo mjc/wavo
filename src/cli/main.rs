@@ -1109,7 +1109,8 @@ fn run(args: &[&str]) -> Result<()> {
   let bar = spinner(); // cleared on errors too
   bar.set_message("decoding the audio");
   let pcm = if let Some(sep) = separator {
-    let selected = audio::read_at_rate_with_mode(audio, channel_mode, sep.sample_rate())?;
+    let sep_rate = sep.sample_rate();
+    let selected = audio::read_at_rate_with_mode(audio, channel_mode, sep_rate)?;
     if let Some(note) = selected.selection.fallback_note() {
       bar.suspend(|| eprintln!("{note}"));
     }
@@ -1117,8 +1118,11 @@ fn run(args: &[&str]) -> Result<()> {
     let t_sep = Instant::now();
     let stems = sep.separate(&selected.pcm);
     let sep_ms = t_sep.elapsed().as_secs_f64() * 1e3;
+    drop(selected);
     bar.suspend(|| eprintln!("{}", output::separation_summary(&stems, sep_ms, sep.device())));
-    audio::resample_mono(&stems[2], sep.sample_rate(), 16_000)?
+    let [music, sfx, speech] = stems;
+    drop((music, sfx));
+    audio::resample_mono(&speech, sep_rate, 16_000)?
   } else if channel_mode == audio::ChannelMode::Mix {
     audio::read(audio)?
   } else {
@@ -1184,7 +1188,7 @@ fn run(args: &[&str]) -> Result<()> {
     bar.finish_and_clear();
   }
 
-  let (tokens, ms, timed) = (&transcript.tokens, (pcm.len() / 16) as u32, models::timed(&path));
+  let (ms, timed) = ((pcm.len() / 16) as u32, models::timed(&path));
   if let Some(u) = utterances.as_mut().filter(|_| !timed && !model.has_speakers()) {
     output::stretch(u, ms);
   }
@@ -1195,19 +1199,19 @@ fn run(args: &[&str]) -> Result<()> {
     bar.set_message("loading the translation model");
     let tr = load_translator(tr_path, on)?;
     bar.set_message(format!("translating to {target_lang}"));
-    let mut t_in = transcript.clone();
-    if let Some(u) = &utterances {
-      t_in.utterances = u.clone();
+    let had_utterances = utterances.is_some();
+    if let Some(u) = utterances.take() {
+      transcript.utterances = u;
     }
-    let input_cues = if !t_in.utterances.is_empty() {
+    let input_cues = if !transcript.utterances.is_empty() {
       Vec::new()
-    } else if let Some(u) = &utterances {
-      subtitles::speaker_cues(tokens, &starts, u, ms, timed)
+    } else if had_utterances {
+      subtitles::speaker_cues(&transcript.tokens, &starts, &transcript.utterances, ms, timed)
     } else {
-      subtitles::cues(tokens, &starts, ms, timed)
+      subtitles::cues(&transcript.tokens, &starts, ms, timed)
     };
     let translated = translate::transcript(
-      &t_in,
+      &transcript,
       &input_cues,
       &tr,
       target_lang,
@@ -1215,18 +1219,18 @@ fn run(args: &[&str]) -> Result<()> {
       &common.glossary,
     )?;
     bar.finish_and_clear();
-    let mut t_out = transcript.clone();
-    t_out.text = translated.text.clone();
-    t_out.utterances = translated.utterances.clone();
-    let out_utts = (!translated.utterances.is_empty()).then_some(translated.utterances.as_slice());
+    transcript.text = translated.text;
+    transcript.utterances = translated.utterances;
+    let out_utts = (!transcript.utterances.is_empty()).then_some(transcript.utterances.as_slice());
     match (format, out_utts) {
-      (Some("--json"), _) => output::json(&t_out, out_utts) + "\n",
+      (Some("--json"), _) => output::json(&transcript, out_utts) + "\n",
       (Some(_), _) => subtitles::srt(&translated.cues),
       (None, Some(u)) if diarize => output::by_speaker(u),
-      (None, _) if translated.text.is_empty() => String::new(),
-      (None, _) => format!("{}\n", translated.text),
+      (None, _) if transcript.text.is_empty() => String::new(),
+      (None, _) => format!("{}\n", transcript.text),
     }
   } else {
+    let tokens = &transcript.tokens;
     match (format, &utterances) {
       (Some("--json"), _) => output::json(&transcript, utterances.as_deref()) + "\n",
       (Some(_), Some(u)) if model.has_speakers() => subtitles::srt(&subtitles::utterance_cues(u)),
