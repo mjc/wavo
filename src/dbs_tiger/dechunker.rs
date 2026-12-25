@@ -22,6 +22,9 @@ use crate::gpu::Epilogue;
 /// Number of output stems (`[music, sfx, speech]`).
 pub const NUM_SOURCES: usize = 3;
 
+/// Index of the `speech` stem in `[music, sfx, speech]`.
+pub const SPEECH_STEM: usize = 2;
+
 /// `freq_refine_block` parameters (depthwise `k=(3, 1)`, no bias + `PReLU` + pointwise `1x1` +
 /// `GlobLN`). `dw_weight` is stored transposed as `[3, D]` for contiguous SIMD.
 pub struct FreqRefineBlock {
@@ -155,6 +158,74 @@ fn build_unique_triples(seg_of_bin: &[usize]) -> UniqueTriples {
   UniqueTriples { triples, triple_of_bin, counts }
 }
 
+enum DechunkOut<'a> {
+  All(&'a mut [Spectrogram; NUM_SOURCES]),
+  Speech(&'a mut Spectrogram),
+}
+
+fn compute_frame_masks(
+  dechunk: &RegionDechunker,
+  sm_t: &[f32],
+  triples: &[(i32, i32, i32)],
+  mean: f32,
+  rstd: f32,
+  sc: &mut FrameScratch,
+) {
+  let d = dechunk.refine.dim;
+  let n_tri = triples.len();
+  let group_in = (2 * d) / NUM_SOURCES;
+  let tri_d = n_tri * d;
+  let tri_2d = n_tri * 2 * d;
+  if sc.dw.len() < tri_d {
+    sc.dw.resize(tri_d, 0.0);
+    sc.refined.resize(tri_d, 0.0);
+    sc.hidden.resize(tri_2d, 0.0);
+    sc.group_out.resize(n_tri * 4, 0.0);
+    sc.masks.resize(n_tri, [[0.0; 2]; NUM_SOURCES]);
+  }
+  compute_refine_frame(&dechunk.refine, sm_t, triples, &mut sc.dw, &mut sc.refined);
+
+  // Fuse GlobLN + mask_prelu1.
+  let refined = &mut sc.refined[..tri_d];
+  let p1 = dechunk.mask_prelu1;
+  for row in refined.chunks_exact_mut(d) {
+    for ((v, &nw), &nb) in
+      row.iter_mut().zip(&dechunk.refine.norm.weight).zip(&dechunk.refine.norm.bias)
+    {
+      let x = (*v - mean) * rstd * nw + nb;
+      *v = if x >= 0.0 { x } else { p1 * x };
+    }
+  }
+
+  // mask_conv1 + mask_prelu2.
+  let hidden = &mut sc.hidden[..tri_2d];
+  dechunk.mask_conv1.forward(refined, d, n_tri, hidden, 2 * d, Epilogue::Bias);
+  prelu_inplace(hidden, dechunk.mask_prelu2);
+
+  // Grouped Conv1d(2*D -> 12, 1, groups=3) via strided `lda = 2 * d` (zero copy).
+  let gout = &mut sc.group_out[..n_tri * 4];
+  let masks = &mut sc.masks[..n_tri];
+  for s in 0..NUM_SOURCES {
+    dechunk.mask_conv2[s].forward(&hidden[s * group_in..], 2 * d, n_tri, gout, 4, Epilogue::Bias);
+    for u in 0..n_tri {
+      let g = &gout[u * 4..][..4];
+      masks[u][s] = [g[0] * fast_sigmoid(g[1]), g[2] * fast_sigmoid(g[3])];
+    }
+  }
+
+  // Mixture consistency (sum_s m_s = 1 + 0j) per unique triple.
+  for m in masks.iter_mut() {
+    let sum_re = m[0][0] + m[1][0] + m[2][0];
+    let sum_im = m[0][1] + m[1][1] + m[2][1];
+    let corr_re = (1.0 - sum_re) * (1.0 / NUM_SOURCES as f32);
+    let corr_im = -sum_im * (1.0 / NUM_SOURCES as f32);
+    for ms in m.iter_mut() {
+      ms[0] += corr_re;
+      ms[1] += corr_im;
+    }
+  }
+}
+
 impl Dechunker {
   /// Reconstructs per-stem complex spectrograms `[music, sfx, speech]` with exact mixture
   /// consistency (`sum_s m_s = 1 + 0j`).
@@ -164,23 +235,45 @@ impl Dechunker {
     partitions: &[RegionPartition],
     mix_spec: &Spectrogram,
   ) -> [Spectrogram; NUM_SOURCES] {
+    let mut stems = [
+      Spectrogram::zeros(mix_spec.n_frames, mix_spec.n_bins),
+      Spectrogram::zeros(mix_spec.n_frames, mix_spec.n_bins),
+      Spectrogram::zeros(mix_spec.n_frames, mix_spec.n_bins),
+    ];
+    self.forward_into(tokens, partitions, mix_spec, DechunkOut::All(&mut stems));
+    stems
+  }
+
+  /// Reconstructs only the `speech` complex spectrogram (`SPEECH_STEM`), preserving exact
+  /// mixture consistency while allocating only one stem spectrogram.
+  pub fn forward_speech(
+    &self,
+    tokens: &[f32],
+    partitions: &[RegionPartition],
+    mix_spec: &Spectrogram,
+  ) -> Spectrogram {
+    let mut speech = Spectrogram::zeros(mix_spec.n_frames, mix_spec.n_bins);
+    self.forward_into(tokens, partitions, mix_spec, DechunkOut::Speech(&mut speech));
+    speech
+  }
+
+  fn forward_into(
+    &self,
+    tokens: &[f32],
+    partitions: &[RegionPartition],
+    mix_spec: &Spectrogram,
+    mut out: DechunkOut<'_>,
+  ) {
     assert_eq!(self.num_sources, NUM_SOURCES);
     assert_eq!(self.regions.len(), partitions.len());
     let t_len = mix_spec.n_frames;
     let n_bins = mix_spec.n_bins;
     let d = self.dim;
-
-    let mut stems = [
-      Spectrogram::zeros(t_len, n_bins),
-      Spectrogram::zeros(t_len, n_bins),
-      Spectrogram::zeros(t_len, n_bins),
-    ];
     if t_len == 0 {
-      return stems;
+      return;
     }
 
     let mut chunk_off = 0usize;
-    let group_in = (2 * d) / NUM_SOURCES;
     let mut smoothed = Vec::new();
 
     for (dechunk, part) in self.regions.iter().zip(partitions) {
@@ -263,95 +356,63 @@ impl Dechunker {
       let rstd = 1.0 / ((m2_d / total_n) as f32 + 1e-8).sqrt();
 
       // 4. Pass 2: refine -> GlobLN -> mask_net on unique triples, then apply masks to all bins.
-      let [s0, s1, s2] = &mut stems;
       let f_start = part.f_start;
-      let iter = sm_ref
-        .chunks_exact(n_chunks * d)
-        .zip(mix_spec.re.chunks_exact(n_bins))
-        .zip(mix_spec.im.chunks_exact(n_bins))
-        .zip(s0.re.chunks_exact_mut(n_bins).zip(s0.im.chunks_exact_mut(n_bins)))
-        .zip(s1.re.chunks_exact_mut(n_bins).zip(s1.im.chunks_exact_mut(n_bins)))
-        .zip(s2.re.chunks_exact_mut(n_bins).zip(s2.im.chunks_exact_mut(n_bins)));
+      match &mut out {
+        DechunkOut::All([s0, s1, s2]) => {
+          let iter = sm_ref
+            .chunks_exact(n_chunks * d)
+            .zip(mix_spec.re.chunks_exact(n_bins))
+            .zip(mix_spec.im.chunks_exact(n_bins))
+            .zip(s0.re.chunks_exact_mut(n_bins).zip(s0.im.chunks_exact_mut(n_bins)))
+            .zip(s1.re.chunks_exact_mut(n_bins).zip(s1.im.chunks_exact_mut(n_bins)))
+            .zip(s2.re.chunks_exact_mut(n_bins).zip(s2.im.chunks_exact_mut(n_bins)));
 
-      par_each(
-        iter,
-        FrameScratch::default,
-        |sc, (((((sm_t, mix_re), mix_im), (s0_re, s0_im)), (s1_re, s1_im)), (s2_re, s2_im))| {
-          let tri_d = n_tri * d;
-          let tri_2d = n_tri * 2 * d;
-          if sc.dw.len() < tri_d {
-            sc.dw.resize(tri_d, 0.0);
-            sc.refined.resize(tri_d, 0.0);
-            sc.hidden.resize(tri_2d, 0.0);
-            sc.group_out.resize(n_tri * 4, 0.0);
-            sc.masks.resize(n_tri, [[0.0; 2]; NUM_SOURCES]);
-          }
-          compute_refine_frame(&dechunk.refine, sm_t, &triples, &mut sc.dw, &mut sc.refined);
+          par_each(
+            iter,
+            FrameScratch::default,
+            |sc, (((((sm_t, mix_re), mix_im), (s0_re, s0_im)), (s1_re, s1_im)), (s2_re, s2_im))| {
+              compute_frame_masks(dechunk, sm_t, &triples, mean, rstd, sc);
+              let masks = &sc.masks[..n_tri];
+              for (lf, &u) in triple_of_bin.iter().enumerate() {
+                let bin = f_start + lf;
+                let xr = mix_re[bin];
+                let xi = mix_im[bin];
+                let m = &masks[u];
+                s0_re[bin] = m[0][0] * xr - m[0][1] * xi;
+                s0_im[bin] = m[0][0] * xi + m[0][1] * xr;
+                s1_re[bin] = m[1][0] * xr - m[1][1] * xi;
+                s1_im[bin] = m[1][0] * xi + m[1][1] * xr;
+                s2_re[bin] = m[2][0] * xr - m[2][1] * xi;
+                s2_im[bin] = m[2][0] * xi + m[2][1] * xr;
+              }
+            },
+          );
+        }
+        DechunkOut::Speech(s2) => {
+          let iter = sm_ref
+            .chunks_exact(n_chunks * d)
+            .zip(mix_spec.re.chunks_exact(n_bins))
+            .zip(mix_spec.im.chunks_exact(n_bins))
+            .zip(s2.re.chunks_exact_mut(n_bins).zip(s2.im.chunks_exact_mut(n_bins)));
 
-          // Fuse GlobLN + mask_prelu1.
-          let refined = &mut sc.refined[..tri_d];
-          let p1 = dechunk.mask_prelu1;
-          for row in refined.chunks_exact_mut(d) {
-            for ((v, &nw), &nb) in
-              row.iter_mut().zip(&dechunk.refine.norm.weight).zip(&dechunk.refine.norm.bias)
-            {
-              let x = (*v - mean) * rstd * nw + nb;
-              *v = if x >= 0.0 { x } else { p1 * x };
-            }
-          }
-
-          // mask_conv1 + mask_prelu2.
-          let hidden = &mut sc.hidden[..tri_2d];
-          dechunk.mask_conv1.forward(refined, d, n_tri, hidden, 2 * d, Epilogue::Bias);
-          prelu_inplace(hidden, dechunk.mask_prelu2);
-
-          // Grouped Conv1d(2*D -> 12, 1, groups=3) via strided `lda = 2 * d` (zero copy).
-          let gout = &mut sc.group_out[..n_tri * 4];
-          let masks = &mut sc.masks[..n_tri];
-          for s in 0..NUM_SOURCES {
-            dechunk.mask_conv2[s].forward(
-              &hidden[s * group_in..],
-              2 * d,
-              n_tri,
-              gout,
-              4,
-              Epilogue::Bias,
-            );
-            for u in 0..n_tri {
-              let g = &gout[u * 4..][..4];
-              masks[u][s] = [g[0] * fast_sigmoid(g[1]), g[2] * fast_sigmoid(g[3])];
-            }
-          }
-
-          // Mixture consistency (sum_s m_s = 1 + 0j) per unique triple.
-          for m in masks.iter_mut() {
-            let sum_re = m[0][0] + m[1][0] + m[2][0];
-            let sum_im = m[0][1] + m[1][1] + m[2][1];
-            let corr_re = (1.0 - sum_re) * (1.0 / NUM_SOURCES as f32);
-            let corr_im = -sum_im * (1.0 / NUM_SOURCES as f32);
-            for ms in m.iter_mut() {
-              ms[0] += corr_re;
-              ms[1] += corr_im;
-            }
-          }
-
-          // Apply masks to every frequency bin in the region.
-          for (lf, &u) in triple_of_bin.iter().enumerate() {
-            let bin = f_start + lf;
-            let xr = mix_re[bin];
-            let xi = mix_im[bin];
-            let m = &masks[u];
-            s0_re[bin] = m[0][0] * xr - m[0][1] * xi;
-            s0_im[bin] = m[0][0] * xi + m[0][1] * xr;
-            s1_re[bin] = m[1][0] * xr - m[1][1] * xi;
-            s1_im[bin] = m[1][0] * xi + m[1][1] * xr;
-            s2_re[bin] = m[2][0] * xr - m[2][1] * xi;
-            s2_im[bin] = m[2][0] * xi + m[2][1] * xr;
-          }
-        },
-      );
+          par_each(
+            iter,
+            FrameScratch::default,
+            |sc, (((sm_t, mix_re), mix_im), (s2_re, s2_im))| {
+              compute_frame_masks(dechunk, sm_t, &triples, mean, rstd, sc);
+              let masks = &sc.masks[..n_tri];
+              for (lf, &u) in triple_of_bin.iter().enumerate() {
+                let bin = f_start + lf;
+                let xr = mix_re[bin];
+                let xi = mix_im[bin];
+                let m = &masks[u][SPEECH_STEM];
+                s2_re[bin] = m[0] * xr - m[1] * xi;
+                s2_im[bin] = m[0] * xi + m[1] * xr;
+              }
+            },
+          );
+        }
+      }
     }
-
-    stems
   }
 }

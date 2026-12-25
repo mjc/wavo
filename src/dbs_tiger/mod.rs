@@ -22,7 +22,6 @@ use separator::{
 };
 use stft::{StftConfig, StftPlan};
 
-use crate::cpu::gemm::Linear;
 use crate::error::{Result, bail};
 use crate::gguf::Gguf;
 use crate::{Device, meta};
@@ -52,15 +51,70 @@ pub struct Config {
   pub regions: Vec<RegionSpec>,
 }
 
+enum SepBackend {
+  Cpu(Box<Separator>),
+  Gpu(Box<Mutex<GpuSeparator>>),
+}
+
 /// Pure-Rust runtime for DBS-TIGER-DnR, with optional GPU separator acceleration.
 pub struct DbsTiger {
   pub config: Config,
   stft: StftPlan,
   router: Router,
-  separator: Separator,
-  gpu_separator: Option<Mutex<GpuSeparator>>,
+  separator: SepBackend,
   device: Device,
   dechunker: Dechunker,
+}
+
+/// Visits maximal contiguous intervals `[start, end)` of `0..total` covered by a constant `count`
+/// of uniform rectangular overlap-add windows `[w * hop, min(w * hop + chunk, total))`, matching
+/// the stepping loop in [`DbsTiger::separate`].
+fn for_each_ola_interval(
+  total: usize,
+  chunk: usize,
+  hop: usize,
+  mut f: impl FnMut(usize, usize, usize),
+) {
+  debug_assert!(chunk > 0 && hop > 0 && hop <= chunk);
+  if total == 0 {
+    return;
+  }
+  if total <= chunk {
+    f(0, total, 1);
+    return;
+  }
+
+  let w_last = (total - chunk).div_ceil(hop);
+  // Windows are [w * hop, min(w * hop + chunk, total)) for w in 0..=w_last.
+  // Because hop <= chunk and total > chunk:
+  // - every start w * hop (w <= w_last) satisfies w * hop < total;
+  // - every interior end w * hop + chunk (w < w_last) satisfies w * hop + chunk < total.
+  let mut cur = 0usize;
+  let mut count = 1usize;
+  let mut next_start_w = 1usize;
+  let mut next_end_w = 0usize;
+
+  while next_start_w <= w_last || next_end_w < w_last {
+    let next_start = if next_start_w <= w_last { next_start_w * hop } else { total };
+    let next_end = if next_end_w < w_last { next_end_w * hop + chunk } else { total };
+    let next_pos = next_start.min(next_end);
+    if next_pos > cur {
+      f(cur, next_pos, count);
+      cur = next_pos;
+    }
+    if next_start == next_pos && next_start_w <= w_last {
+      count += 1;
+      next_start_w += 1;
+    }
+    if next_end == next_pos && next_end_w < w_last {
+      count -= 1;
+      next_end_w += 1;
+    }
+  }
+
+  if cur < total {
+    f(cur, total, count);
+  }
 }
 
 impl DbsTiger {
@@ -76,14 +130,13 @@ impl DbsTiger {
     let cfg = read_config(g)?;
     let stft = StftPlan::new(cfg.stft);
     let router = load_router(g, &cfg)?;
-    let separator = load_separator(g, &cfg)?;
+    let separator = SepBackend::Cpu(Box::new(load_separator(g, &cfg)?));
     let dechunker = load_dechunker(g, &cfg)?;
     Ok(Self {
       config: cfg,
       stft,
       router,
       separator,
-      gpu_separator: None,
       device: crate::cpu::device().clone(),
       dechunker,
     })
@@ -102,21 +155,33 @@ impl DbsTiger {
     let cfg = read_config(g)?;
     let stft = StftPlan::new(cfg.stft);
     let router = load_router(g, &cfg)?;
-    let separator = load_separator(g, &cfg)?;
-    let (gpu_separator, device) = if cfg.depth >= 3 && cfg.hidden_dim.is_multiple_of(64) {
+    let (separator, device) = if cfg.depth >= 3 && cfg.hidden_dim.is_multiple_of(64) {
       let gpu = GpuSeparator::load(g, &cfg, fast, index)?;
       let device = gpu.device().clone();
-      (Some(Mutex::new(gpu)), device)
+      (SepBackend::Gpu(Box::new(Mutex::new(gpu))), device)
     } else {
-      (None, crate::cpu::device().clone())
+      (SepBackend::Cpu(Box::new(load_separator(g, &cfg)?)), crate::cpu::device().clone())
     };
     let dechunker = load_dechunker(g, &cfg)?;
-    Ok(Self { config: cfg, stft, router, separator, gpu_separator, device, dechunker })
+    Ok(Self { config: cfg, stft, router, separator, device, dechunker })
   }
 
   /// The device the separator runs on (GPU adapter or CPU fallback).
   pub fn device(&self) -> &Device {
     &self.device
+  }
+
+  fn run_separator(&self, spec: &stft::Spectrogram) -> (Vec<f32>, Vec<router::RegionPartition>) {
+    let routed = self.router.forward(spec);
+    let separated = match &self.separator {
+      SepBackend::Gpu(gpu) => gpu
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .forward(&routed.tokens, routed.total_chunks, spec.n_frames)
+        .expect("GPU separator failed"),
+      SepBackend::Cpu(cpu) => cpu.forward(&routed.tokens, routed.total_chunks, spec.n_frames),
+    };
+    (separated, routed.partitions)
   }
 
   /// Separates a single chunk of mono PCM samples into `[music, sfx, speech]`, each matching
@@ -127,19 +192,24 @@ impl DbsTiger {
       return [Vec::new(), Vec::new(), Vec::new()];
     }
     let spec = self.stft.stft(pcm);
-    let routed = self.router.forward(&spec);
-    let separated = match &self.gpu_separator {
-      Some(gpu) => gpu
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .forward(&routed.tokens, routed.total_chunks, spec.n_frames)
-        .expect("GPU separator failed"),
-      None => self.separator.forward(&routed.tokens, routed.total_chunks, spec.n_frames),
-    };
-    drop(routed.tokens);
-    let stem_specs = self.dechunker.forward(&separated, &routed.partitions, &spec);
+    let (separated, partitions) = self.run_separator(&spec);
+    let stem_specs = self.dechunker.forward(&separated, &partitions, &spec);
     drop(separated);
     self.stft.istft_many(&stem_specs, len)
+  }
+
+  /// Separates a single chunk of mono PCM samples and returns only the `speech` stem (`index 2`),
+  /// allocating only one stem spectrogram and running one inverse STFT.
+  pub fn separate_chunk_speech(&self, pcm: &[f32]) -> Vec<f32> {
+    let len = pcm.len();
+    if len == 0 {
+      return Vec::new();
+    }
+    let spec = self.stft.stft(pcm);
+    let (separated, partitions) = self.run_separator(&spec);
+    let speech_spec = self.dechunker.forward_speech(&separated, &partitions, &spec);
+    drop(separated);
+    self.stft.istft(&speech_spec, len)
   }
 
   /// Separates mono PCM of arbitrary length using uniform rectangular overlap-add
@@ -157,7 +227,6 @@ impl DbsTiger {
     }
 
     let mut acc = [vec![0.0f32; total], vec![0.0f32; total], vec![0.0f32; total]];
-    let mut weight = vec![0.0f32; total];
 
     let mut pos = 0usize;
     loop {
@@ -168,8 +237,46 @@ impl DbsTiger {
           *dst += v;
         }
       }
-      for w in &mut weight[pos..end] {
-        *w += 1.0;
+      if end == total {
+        break;
+      }
+      pos += hop;
+    }
+
+    for_each_ola_interval(total, chunk, hop, |start, end, count| {
+      if count > 1 {
+        let w = count as f32;
+        for stem in &mut acc {
+          for v in &mut stem[start..end] {
+            *v /= w;
+          }
+        }
+      }
+    });
+    acc
+  }
+
+  /// Separates mono PCM of arbitrary length using uniform rectangular overlap-add and returns only
+  /// the `speech` stem (`separate(pcm)[2]`), allocating only one stem buffer and no weight array.
+  pub fn separate_speech(&self, pcm: &[f32]) -> Vec<f32> {
+    let total = pcm.len();
+    let chunk = self.config.chunk_samples;
+    let hop = self.config.hop_samples;
+    if total == 0 {
+      return Vec::new();
+    }
+    if total <= chunk {
+      return self.separate_chunk_speech(pcm);
+    }
+
+    let mut acc = vec![0.0f32; total];
+
+    let mut pos = 0usize;
+    loop {
+      let end = (pos + chunk).min(total);
+      let speech = self.separate_chunk_speech(&pcm[pos..end]);
+      for (dst, &v) in acc[pos..end].iter_mut().zip(&speech) {
+        *dst += v;
       }
       if end == total {
         break;
@@ -177,11 +284,14 @@ impl DbsTiger {
       pos += hop;
     }
 
-    for stem in &mut acc {
-      for (v, &w) in stem.iter_mut().zip(&weight) {
-        *v /= w;
+    for_each_ola_interval(total, chunk, hop, |start, end, count| {
+      if count > 1 {
+        let w = count as f32;
+        for v in &mut acc[start..end] {
+          *v /= w;
+        }
       }
-    }
+    });
     acc
   }
 }
@@ -297,11 +407,11 @@ fn read_config(g: &Gguf) -> Result<Config> {
   })
 }
 
-fn load_f32(g: &Gguf, name: &str, dims: &[usize]) -> Result<Vec<f32>> {
+pub(super) fn load_f32(g: &Gguf, name: &str, dims: &[usize]) -> Result<Vec<f32>> {
   g.tensor(name, dims)?.to_f32()
 }
 
-fn load_scalar(g: &Gguf, name: &str) -> Result<f32> {
+pub(super) fn load_scalar(g: &Gguf, name: &str) -> Result<f32> {
   Ok(load_f32(g, name, &[1])?[0])
 }
 
@@ -314,23 +424,21 @@ fn load_packed_linear(
 ) -> Result<PackedLinear> {
   let bias = load_f32(g, b_name, &[n])?;
   let w = g.tensor(w_name, &[k, n])?;
-  let lin = Linear::new(&[w], bias.clone())?;
-  Ok(PackedLinear::from_linear_with_bias(lin, bias))
+  PackedLinear::from_tensor_with_bias(w, bias)
 }
 
 fn load_packed_linear_nobias(g: &Gguf, w_name: &str, k: usize, n: usize) -> Result<PackedLinear> {
   let w = g.tensor(w_name, &[k, n])?;
-  let lin = Linear::new(&[w], Vec::new())?;
-  Ok(PackedLinear::from_linear_with_bias(lin, Vec::new()))
+  PackedLinear::from_tensor_with_bias(w, Vec::new())
 }
 
-fn load_glob_ln(g: &Gguf, prefix: &str, c: usize) -> Result<GlobLn> {
+pub(super) fn load_glob_ln(g: &Gguf, prefix: &str, c: usize) -> Result<GlobLn> {
   let weight = load_f32(g, &format!("{prefix}.weight"), &[c])?;
   let bias = load_f32(g, &format!("{prefix}.bias"), &[c])?;
   Ok(GlobLn { weight, bias })
 }
 
-fn load_dw_conv_norm(
+pub(super) fn load_dw_conv_norm(
   g: &Gguf,
   prefix: &str,
   c: usize,
@@ -425,12 +533,11 @@ fn load_router(g: &Gguf, cfg: &Config) -> Result<Router> {
       w_e[r * ENERGY_HIDDEN..][..ENERGY_HIDDEN].copy_from_slice(&row[d..]);
     }
     let w_hh_t = g.tensor(&format!("router.lstm.{tag}.w_hh"), &[lstm_h, gates])?;
-    let w_hh_lin = Linear::new(&[w_hh_t], Vec::new())?;
     Ok(LstmDir {
       hidden_size: lstm_h,
       w_ih_c: PackedLinear::from_row_major(&w_c, d, gates, bias),
       w_ih_e: PackedLinear::from_row_major(&w_e, ENERGY_HIDDEN, gates, Vec::new()),
-      w_hh: PackedLinear::from_linear_with_bias(w_hh_lin, Vec::new()),
+      w_hh: PackedLinear::from_tensor_with_bias(w_hh_t, Vec::new())?,
     })
   };
 
@@ -541,16 +648,13 @@ fn load_path(g: &Gguf, cfg: &Config, name: &str) -> Result<SeparatorPath> {
     .map(|hi| {
       let hp = format!("{ap}.h{hi}");
       let q_b = load_f32(g, &format!("{hp}.q.bias"), &[cfg.hid_chan])?;
-      let q_l =
-        Linear::new(&[g.tensor(&format!("{hp}.q.weight"), &[d, cfg.hid_chan])?], q_b.clone())?;
+      let q_t = g.tensor(&format!("{hp}.q.weight"), &[d, cfg.hid_chan])?;
       let k_b = load_f32(g, &format!("{hp}.k.bias"), &[cfg.hid_chan])?;
-      let k_l =
-        Linear::new(&[g.tensor(&format!("{hp}.k.weight"), &[d, cfg.hid_chan])?], k_b.clone())?;
+      let k_t = g.tensor(&format!("{hp}.k.weight"), &[d, cfg.hid_chan])?;
       let v_b = load_f32(g, &format!("{hp}.v.bias"), &[cfg.v_head])?;
-      let v_l =
-        Linear::new(&[g.tensor(&format!("{hp}.v.weight"), &[d, cfg.v_head])?], v_b.clone())?;
+      let v_t = g.tensor(&format!("{hp}.v.weight"), &[d, cfg.v_head])?;
       Ok(AttentionHead2d {
-        qkv: PackedLinear::concat(&[(&q_l, &q_b), (&k_l, &k_b), (&v_l, &v_b)]),
+        qkv: PackedLinear::concat_tensors([(q_t, q_b), (k_t, k_b), (v_t, v_b)])?,
         q_norm_w: load_f32(g, &format!("{hp}.q.norm.weight"), &[cfg.hid_chan])?,
         q_norm_b: load_f32(g, &format!("{hp}.q.norm.bias"), &[cfg.hid_chan])?,
         q_prelu: load_scalar(g, &format!("{hp}.q.prelu"))?,
@@ -959,6 +1063,155 @@ mod tests {
   }
 
   #[test]
+  fn ola_intervals_match_weight_array_across_lengths() {
+    let cases: &[(usize, usize, &[usize])] = &[
+      (264_600, 132_300, &[1, 600, 132_300, 264_600, 264_601, 400_000, 700_000]),
+      (100, 30, &[1, 29, 30, 31, 99, 100, 101, 130, 200, 350]),
+      (100, 100, &[1, 100, 101, 250]),
+    ];
+    for &(chunk, hop, lengths) in cases {
+      for &total in lengths {
+        let mut expected = vec![0.0f32; total];
+        let mut pos = 0usize;
+        loop {
+          let end = (pos + chunk).min(total);
+          for w in &mut expected[pos..end] {
+            *w += 1.0;
+          }
+          if end == total {
+            break;
+          }
+          pos += hop;
+        }
+
+        let mut got = vec![0.0f32; total];
+        let mut covered = 0usize;
+        for_each_ola_interval(total, chunk, hop, |start, end, count| {
+          assert_eq!(start, covered, "gap or overlap for total={total} chunk={chunk} hop={hop}");
+          assert!(end > start && end <= total);
+          assert!(count >= 1);
+          got[start..end].fill(count as f32);
+          covered = end;
+        });
+        assert_eq!(covered, total, "uncovered tail for total={total} chunk={chunk} hop={hop}");
+        assert_eq!(got, expected, "mismatch for total={total} chunk={chunk} hop={hop}");
+      }
+    }
+  }
+
+  #[test]
+  fn separate_speech_matches_separate_stem_2() {
+    let model = load_from_bytes("speech", build_synthetic_gguf(1024, 512)).unwrap();
+
+    assert!(model.separate_speech(&[]).is_empty());
+
+    let silence = vec![0.0f32; 600];
+    let sil_speech = model.separate_speech(&silence);
+    assert_eq!(sil_speech.len(), silence.len());
+    assert!(sil_speech.iter().all(|&v| v.is_finite() && v == 0.0));
+
+    for &len in &[1usize, 600, 1024, 1800, 2500] {
+      let sig: Vec<f32> =
+        (0..len).map(|i| 0.3 * (i as f32 * 0.09).sin() + 0.2 * (i as f32 * 0.31).cos()).collect();
+      let all = model.separate(&sig);
+      let speech = model.separate_speech(&sig);
+      assert_eq!(speech.len(), len);
+      let max_err = speech
+        .iter()
+        .zip(&all[dechunker::SPEECH_STEM])
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+      assert!(max_err < 1e-6, "separate_speech mismatch for len={len}: max_err={max_err}");
+    }
+  }
+
+  #[test]
+  fn packed_linear_tensor_packing_matches_row_major() {
+    let mut rng = Lcg(0xC0FF_EE42_1234_5678);
+    let k = 32usize;
+    let n_a = 7usize;
+    let n_b = 13usize;
+    let n_c = 5usize;
+    let n_tot = n_a + n_b + n_c;
+
+    let f16_raw: Vec<half::f16> =
+      (0..n_a * k).map(|_| half::f16::from_f32(rng.next_f32(0.5))).collect();
+    let f16_f32: Vec<f32> = f16_raw.iter().map(|v| v.to_f32()).collect();
+    let f16_bytes: Vec<u8> = f16_raw.iter().flat_map(|v| v.to_le_bytes()).collect();
+
+    let f32_vals: Vec<f32> = (0..n_b * k).map(|_| rng.next_f32(0.5)).collect();
+    let f32_bytes: Vec<u8> = f32_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+
+    // Synthesize valid Q8_0 blocks (scale f16 = 0.25, 32 i8 quants per block).
+    let scale = half::f16::from_f32(0.25);
+    let mut q8_bytes = Vec::with_capacity(n_c * 34);
+    let mut q8_f32 = Vec::with_capacity(n_c * k);
+    for r in 0..n_c {
+      q8_bytes.extend_from_slice(&scale.to_le_bytes());
+      for j in 0..k {
+        let q = (((r * 17 + j * 7) % 201) as i32 - 100) as i8;
+        q8_bytes.push(q as u8);
+        q8_f32.push(q as f32 * scale.to_f32());
+      }
+    }
+
+    let b_a: Vec<f32> = (0..n_a).map(|_| rng.next_f32(0.2)).collect();
+    let b_b: Vec<f32> = (0..n_b).map(|_| rng.next_f32(0.2)).collect();
+    let b_c: Vec<f32> = (0..n_c).map(|_| rng.next_f32(0.2)).collect();
+
+    let bytes = Builder::default()
+      .raw("w_f16", &[k, n_a], 1, f16_bytes)
+      .raw("w_f32", &[k, n_b], 0, f32_bytes)
+      .raw("w_q8", &[k, n_c], 8, q8_bytes)
+      .build();
+    let path = std::env::temp_dir().join(format!("wavo-dbs-{}-pack.gguf", std::process::id()));
+    std::fs::write(&path, bytes).unwrap();
+    let g = Gguf::open(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+
+    // Single tensor packing for F16, F32, and Q8_0.
+    let p_f16 =
+      PackedLinear::from_tensor_with_bias(g.tensor("w_f16", &[k, n_a]).unwrap(), b_a.clone())
+        .unwrap();
+    let r_f16 = PackedLinear::from_row_major(&f16_f32, k, n_a, b_a.clone());
+    assert_eq!(p_f16.panels, r_f16.panels);
+    assert_eq!(p_f16.bias, r_f16.bias);
+
+    let p_f32 =
+      PackedLinear::from_tensor_with_bias(g.tensor("w_f32", &[k, n_b]).unwrap(), b_b.clone())
+        .unwrap();
+    let r_f32 = PackedLinear::from_row_major(&f32_vals, k, n_b, b_b.clone());
+    assert_eq!(p_f32.panels, r_f32.panels);
+    assert_eq!(p_f32.bias, r_f32.bias);
+
+    let p_q8 =
+      PackedLinear::from_tensor_with_bias(g.tensor("w_q8", &[k, n_c]).unwrap(), b_c.clone())
+        .unwrap();
+    let r_q8 = PackedLinear::from_row_major(&q8_f32, k, n_c, b_c.clone());
+    assert_eq!(p_q8.panels, r_q8.panels);
+    assert_eq!(p_q8.bias, r_q8.bias);
+
+    // Cross-panel concat across mixed types (7 + 13 + 5 = 25 rows spanning 2 NR=16 panels).
+    let got_cat = PackedLinear::concat_tensors([
+      (g.tensor("w_f16", &[k, n_a]).unwrap(), b_a.clone()),
+      (g.tensor("w_f32", &[k, n_b]).unwrap(), b_b.clone()),
+      (g.tensor("w_q8", &[k, n_c]).unwrap(), b_c.clone()),
+    ])
+    .unwrap();
+    let mut all_w = Vec::with_capacity(n_tot * k);
+    all_w.extend_from_slice(&f16_f32);
+    all_w.extend_from_slice(&f32_vals);
+    all_w.extend_from_slice(&q8_f32);
+    let mut all_b = Vec::with_capacity(n_tot);
+    all_b.extend_from_slice(&b_a);
+    all_b.extend_from_slice(&b_b);
+    all_b.extend_from_slice(&b_c);
+    let want_cat = PackedLinear::from_row_major(&all_w, k, n_tot, all_b);
+    assert_eq!(got_cat.panels, want_cat.panels);
+    assert_eq!(got_cat.bias, want_cat.bias);
+  }
+
+  #[test]
   fn synthetic_gpu_matches_cpu() {
     let bytes = build_synthetic_gguf_hidden(1024, 512, 64);
     let path =
@@ -967,7 +1220,14 @@ mod tests {
     let cpu = DbsTiger::load(&path).unwrap();
     let gpu = DbsTiger::load_gpu(&path, true, None).unwrap();
     let _ = std::fs::remove_file(&path);
-    assert!(gpu.gpu_separator.is_some());
+    assert!(matches!(gpu.separator, SepBackend::Gpu(_)));
+
+    let fb_path =
+      std::env::temp_dir().join(format!("wavo-dbs-{}-gpu-fallback.gguf", std::process::id()));
+    std::fs::write(&fb_path, build_synthetic_gguf_hidden(1024, 512, 16)).unwrap();
+    let fallback = DbsTiger::load_gpu(&fb_path, true, None).unwrap();
+    let _ = std::fs::remove_file(&fb_path);
+    assert!(matches!(fallback.separator, SepBackend::Cpu(_)));
 
     let signal: Vec<f32> =
       (0..777).map(|i| 0.35 * (i as f32 * 0.13).sin() + 0.2 * (i as f32 * 0.41).cos()).collect();
@@ -978,6 +1238,13 @@ mod tests {
       let max_err = got[s].iter().zip(&want[s]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
       assert!(max_err < 1e-4, "GPU vs CPU mismatch on stem {s}: max_err={max_err}");
     }
+    let gpu_speech = gpu.separate_speech(&signal);
+    let sp_err = gpu_speech
+      .iter()
+      .zip(&got[dechunker::SPEECH_STEM])
+      .map(|(a, b)| (a - b).abs())
+      .fold(0.0f32, f32::max);
+    assert!(sp_err < 1e-6, "GPU separate_speech mismatch: max_err={sp_err}");
     let mix_err = signal
       .iter()
       .enumerate()

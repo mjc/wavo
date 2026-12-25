@@ -2,8 +2,8 @@
 //! GPU execution for the DBS-TIGER-DnR separator using portable FXC-safe `tiger.wgsl` kernels
 //! and `Pass::gemm` for all 1x1 convs and `Mhsa2d` `Q@K^T` / `Attn@V` products.
 
-use super::Config;
 use super::separator::transpose_dw_weight;
+use super::{Config, load_dw_conv_norm, load_f32, load_glob_ln, load_scalar};
 use crate::error::{Result, bail};
 use crate::gguf::Gguf;
 use crate::gpu::{Buffer, Epilogue, Gpu, Groups, Linear, Pass, tiger_linear_view};
@@ -110,22 +110,12 @@ pub struct GpuSeparator {
   arena: Option<GpuArena>,
 }
 
-fn load_f32(g: &Gguf, name: &str, dims: &[usize]) -> Result<Vec<f32>> {
-  g.tensor(name, dims)?.to_f32()
+fn upload_glob_ln(gpu: &Gpu, g: &Gguf, prefix: &str, c: usize) -> Result<GpuGlobLn> {
+  let ln = load_glob_ln(g, prefix, c)?;
+  Ok(GpuGlobLn { w: gpu.upload(&ln.weight)?, b: gpu.upload(&ln.bias)? })
 }
 
-fn load_scalar(g: &Gguf, name: &str) -> Result<f32> {
-  Ok(load_f32(g, name, &[1])?[0])
-}
-
-fn load_glob_ln(gpu: &Gpu, g: &Gguf, prefix: &str, c: usize) -> Result<GpuGlobLn> {
-  Ok(GpuGlobLn {
-    w: gpu.upload(&load_f32(g, &format!("{prefix}.weight"), &[c])?)?,
-    b: gpu.upload(&load_f32(g, &format!("{prefix}.bias"), &[c])?)?,
-  })
-}
-
-fn load_dw_conv_norm(
+fn upload_dw_conv_norm(
   gpu: &Gpu,
   g: &Gguf,
   prefix: &str,
@@ -134,16 +124,15 @@ fn load_dw_conv_norm(
   stride: usize,
   has_bias: bool,
 ) -> Result<GpuDwConvNorm> {
-  let raw = load_f32(g, &format!("{prefix}.weight"), &[kernel, c])?;
-  let dw_w = gpu.upload(&transpose_dw_weight(&raw, c, kernel))?;
-  let dw_b =
-    if has_bias { Some(gpu.upload(&load_f32(g, &format!("{prefix}.bias"), &[c])?)?) } else { None };
-  let norm = load_glob_ln(gpu, g, &format!("{prefix}.norm"), c)?;
-  Ok(GpuDwConvNorm { kernel, stride, dw_w, dw_b, norm })
+  let dcn = load_dw_conv_norm(g, prefix, c, kernel, stride, has_bias)?;
+  let dw_w = gpu.upload(&dcn.conv.weight)?;
+  let dw_b = if dcn.conv.has_bias { Some(gpu.upload(&dcn.conv.bias)?) } else { None };
+  let norm = GpuGlobLn { w: gpu.upload(&dcn.norm.weight)?, b: gpu.upload(&dcn.norm.bias)? };
+  Ok(GpuDwConvNorm { kernel: dcn.conv.kernel, stride: dcn.conv.stride, dw_w, dw_b, norm })
 }
 
 fn load_ims(gpu: &Gpu, g: &Gguf, prefix: &str, c: usize, kernel: usize) -> Result<GpuIms> {
-  let local = load_dw_conv_norm(gpu, g, &format!("{prefix}.local"), c, kernel, 1, false)?;
+  let local = upload_dw_conv_norm(gpu, g, &format!("{prefix}.local"), c, kernel, 1, false)?;
   let mut gv = Vec::with_capacity(2 * (kernel + 2) * c);
   for tag in ["gate", "val"] {
     let raw = load_f32(g, &format!("{prefix}.{tag}.weight"), &[kernel, c])?;
@@ -170,12 +159,12 @@ fn load_path(gpu: &Gpu, g: &Gguf, cfg: &Config, name: &str) -> Result<GpuPath> {
   let proj_in_w = g.tensor(&format!("{up}.in.weight"), &[d, h])?;
   let proj_in_b = load_f32(g, &format!("{up}.in.bias"), &[h])?;
   let proj_in = gpu.linear_padded(&[proj_in_w], &proj_in_b)?;
-  let in_norm = load_glob_ln(gpu, g, &format!("{up}.in.norm"), h)?;
+  let in_norm = upload_glob_ln(gpu, g, &format!("{up}.in.norm"), h)?;
   let in_prelu = load_scalar(g, &format!("{up}.in.prelu"))?;
 
   let spp = (0..cfg.depth)
     .map(|l| {
-      load_dw_conv_norm(gpu, g, &format!("{up}.spp.{l}"), h, 5, if l == 0 { 1 } else { 2 }, true)
+      upload_dw_conv_norm(gpu, g, &format!("{up}.spp.{l}"), h, 5, if l == 0 { 1 } else { 2 }, true)
     })
     .collect::<Result<Vec<_>>>()?;
   let fuse = (0..cfg.depth - 1)
@@ -189,11 +178,11 @@ fn load_path(gpu: &Gpu, g: &Gguf, cfg: &Config, name: &str) -> Result<GpuPath> {
   let g_dw_raw = load_f32(g, &format!("{gp}.dw.weight"), &[5, h])?;
   let globalatt = GpuGlobalAtt {
     fc1: gpu.linear_padded(&[g.tensor(&format!("{gp}.fc1.weight"), &[h, h])?], &[])?,
-    fc1_norm: load_glob_ln(gpu, g, &format!("{gp}.fc1.norm"), h)?,
+    fc1_norm: upload_glob_ln(gpu, g, &format!("{gp}.fc1.norm"), h)?,
     dw_w: gpu.upload(&transpose_dw_weight(&g_dw_raw, h, 5))?,
     dw_b: gpu.upload(&load_f32(g, &format!("{gp}.dw.bias"), &[h])?)?,
     fc2: gpu.linear_padded(&[g.tensor(&format!("{gp}.fc2.weight"), &[h, h])?], &[])?,
-    fc2_norm: load_glob_ln(gpu, g, &format!("{gp}.fc2.norm"), h)?,
+    fc2_norm: upload_glob_ln(gpu, g, &format!("{gp}.fc2.norm"), h)?,
   };
 
   let proj_out = gpu.linear_padded(
@@ -236,7 +225,7 @@ fn load_path(gpu: &Gpu, g: &Gguf, cfg: &Config, name: &str) -> Result<GpuPath> {
     &[g.tensor(&format!("{ap}.out.weight"), &[d, d])?],
     &load_f32(g, &format!("{ap}.out.bias"), &[d])?,
   )?;
-  let out_norm = load_glob_ln(gpu, g, &format!("{ap}.out.norm"), d)?;
+  let out_norm = upload_glob_ln(gpu, g, &format!("{ap}.out.norm"), d)?;
   let out_prelu = load_scalar(g, &format!("{ap}.out.prelu"))?;
 
   let attn = GpuMhsa {
@@ -249,7 +238,7 @@ fn load_path(gpu: &Gpu, g: &Gguf, cfg: &Config, name: &str) -> Result<GpuPath> {
     out_norm,
     out_prelu,
   };
-  let norm = load_glob_ln(gpu, g, &format!("{p}.norm"), d)?;
+  let norm = upload_glob_ln(gpu, g, &format!("{p}.norm"), d)?;
   Ok(GpuPath { uconv, attn, norm })
 }
 
