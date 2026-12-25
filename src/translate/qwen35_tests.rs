@@ -469,7 +469,7 @@ fn batched_kernels_match_single_lane_gpu() {
   };
   let batch = 3usize;
   let active_mask: u32 = 0b101; // lane 1 inactive: state and outputs must stay untouched
-  let no_map = LaneMask::identity(batch).physical_mask();
+  let no_map = LaneMask::first_n(batch).physical_mask();
 
   // 1. conv_silu_b (k = 4)
   let (conv_dim, conv_k, in_stride) = (32usize, 4usize, 48usize);
@@ -731,7 +731,7 @@ fn repeat_loop_detector_trims_and_ignores_normal_text() {
 
 #[test]
 fn lane_map_packs_up_to_32_lanes() {
-  let full = LaneMask::identity(32);
+  let full = LaneMask::first_n(32);
   assert_eq!(full.len(), 32);
   assert_eq!(full.compact_mask(), u32::MAX);
   assert_eq!(full.physical_mask(), u32::MAX);
@@ -744,14 +744,13 @@ fn lane_map_packs_up_to_32_lanes() {
   sparse.for_each_lane(|row, lane| got.push((row, lane)));
   assert_eq!(got, vec![(0, 5), (1, 12), (2, 20), (3, 31)]);
 
-  let lane = |item| Some(lanes::ActiveLane { item, cur_tok: 0, pos: 0, limit: 4 });
+  let lane = |item| Some(ActiveLane { item, cur_tok: 0, pos: 0, limit: 4 });
   let slots: Vec<_> = (0..32).map(|i| if i % 3 == 1 { lane(i) } else { None }).collect();
   let from_slots = LaneMask::from_slots(&slots);
   let expected: Vec<(usize, usize)> = (0..32).filter(|i| i % 3 == 1).enumerate().collect();
   let mut actual = Vec::new();
   from_slots.for_each_lane(|row, lane| actual.push((row, lane)));
   assert_eq!(actual, expected);
-  assert_eq!(from_slots.physical_mask(), lanes::active_mask(&slots));
 }
 
 #[test]

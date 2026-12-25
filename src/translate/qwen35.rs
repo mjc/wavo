@@ -17,6 +17,7 @@ use crate::gpu::{
   Api, Buffer, Channels, DeviceKind, Epilogue, Gpu, Groups, Linear as GpuLinear, Pass,
   StackedLinear, attend_len,
 };
+use crate::lanes::{ActiveLane, LaneMask, LaneScheduler, MAX_LANES, sort_lpt};
 use crate::transformer::parallel;
 use crate::whisper::tokenizer::is_letter;
 
@@ -929,60 +930,6 @@ pub(crate) struct GpuBatchBuffers {
   kv: Vec<Buffer>,
 }
 
-/// Batched decode lanes at most: the active masks are one `u32`.
-const MAX_LANES: usize = 32;
-
-/// Compact-to-physical lane map for up to 32 decode lanes, packed as one 32-bit bitmask matching
-/// `qwen3_batch.wgsl::lane_phys` and `qwen35.wgsl::lane_phys`: compact row `i` is the `i`-th set
-/// bit.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct LaneMask(u32);
-
-impl LaneMask {
-  /// The mask of the active `slots`.
-  fn from_slots(slots: &[Option<lanes::ActiveLane>]) -> Self {
-    assert!(slots.len() <= MAX_LANES, "qwen35 lane map supports at most {MAX_LANES} lanes");
-    Self(lanes::active_mask(slots))
-  }
-
-  /// The mask of `len` consecutive lanes, which a direct dispatch uses.
-  #[cfg(test)]
-  fn identity(len: usize) -> Self {
-    assert!(len <= MAX_LANES, "qwen35 lane map supports at most {MAX_LANES} lanes");
-    Self(((1u64 << len) - 1) as u32)
-  }
-
-  #[cfg(test)]
-  fn from_lanes(lanes: &[usize]) -> Self {
-    Self(crate::gpu::pack_lane_mask(lanes))
-  }
-
-  fn len(self) -> usize {
-    self.0.count_ones() as usize
-  }
-
-  /// Bits of the compact rows `0..len`.
-  fn compact_mask(self) -> u32 {
-    ((1u64 << self.len()) - 1) as u32
-  }
-
-  /// Bits of the physical lanes the map covers.
-  fn physical_mask(self) -> u32 {
-    self.0
-  }
-
-  fn for_each_lane(self, mut f: impl FnMut(usize, usize)) {
-    let mut m = self.0;
-    let mut row = 0usize;
-    while m != 0 {
-      let lane = m.trailing_zeros() as usize;
-      f(row, lane);
-      m &= m - 1;
-      row += 1;
-    }
-  }
-}
-
 /// Lanes batched decode may run: capped by both `max_lanes` (clamped to `1..=MAX_LANES`) and the
 /// adapter's dedicated VRAM tier (8 lanes up to 11 GiB, unknown, or uncertain, then 12/16/24/32 at
 /// 12/16/24/32 GiB).
@@ -1723,10 +1670,8 @@ impl GpuModel {
     pre_groups: &mut Groups,
     prompts: &[&[u32]],
     max_new_per_prompt: &[usize],
-    order: &[usize],
-    next_sched: &mut usize,
     cols: usize,
-    slots: &mut [Option<lanes::ActiveLane>],
+    sched: &mut LaneScheduler<ActiveLane>,
     fill_ranges: &mut Vec<(usize, usize, usize)>,
     fill_zero: &mut Vec<usize>,
     fill_ids: &mut Vec<f32>,
@@ -1734,33 +1679,23 @@ impl GpuModel {
     fill_ranges.clear();
     fill_zero.clear();
     fill_ids.clear();
-    let mut refilled = false;
-    for (lane, slot) in slots.iter_mut().enumerate() {
-      if slot.is_some() {
-        continue;
+    let filled = sched.refill(|lane, oi| {
+      let prompt = prompts[oi];
+      let limit = max_new_per_prompt[oi].min(cols.saturating_sub(prompt.len()));
+      if prompt.is_empty() || prompt.len() >= cols || limit == 0 {
+        return None;
       }
-      while *next_sched < order.len() {
-        let oi = order[*next_sched];
-        *next_sched += 1;
-        let prompt = prompts[oi];
-        let limit = max_new_per_prompt[oi].min(cols.saturating_sub(prompt.len()));
-        if prompt.is_empty() || prompt.len() >= cols || limit == 0 {
-          continue;
-        }
-        let last_slot = prompt.len() - 1;
-        if last_slot > 0 {
-          let start = fill_ids.len();
-          fill_ids.extend(prompt[..last_slot].iter().map(|&id| f32::from_bits(id)));
-          fill_ranges.push((lane, start, last_slot));
-        } else {
-          fill_zero.push(lane);
-        }
-        *slot =
-          Some(lanes::ActiveLane { item: oi, cur_tok: prompt[last_slot], pos: last_slot, limit });
-        refilled = true;
-        break;
+      let last_slot = prompt.len() - 1;
+      if last_slot > 0 {
+        let start = fill_ids.len();
+        fill_ids.extend(prompt[..last_slot].iter().map(|&id| f32::from_bits(id)));
+        fill_ranges.push((lane, start, last_slot));
+      } else {
+        fill_zero.push(lane);
       }
-    }
+      Some(ActiveLane { item: oi, cur_tok: prompt[last_slot], pos: last_slot, limit })
+    });
+    let refilled = !filled.is_empty();
     if refilled {
       let total_rows = fill_ids.len();
       if !fill_ids.is_empty() {
@@ -1818,12 +1753,10 @@ impl GpuModel {
       return Ok(vec![Vec::new(); n_prompts]);
     }
 
-    let keys: Vec<usize> = prompts.iter().map(|p| p.len()).collect();
-    let order: Vec<usize> = lanes::plan_lpt(&keys, n_prompts).into_iter().flatten().collect();
+    let order = sort_lpt(n_prompts, |i| prompts[i].len());
 
     // Sum of the `lanes` longest prompt lengths so any refill batch fits in id_buf / batched rows.
-    let mut lens = keys;
-    lens.sort_unstable_by(|a, b| b.cmp(a));
+    let lens: Vec<usize> = order.iter().map(|&i| prompts[i].len()).collect();
     let c = &self.cfg;
     let qkv_stride = self.qkvz_stride.max(self.attn_qkv_stride);
     let att_dim = c.val_dim().max(c.attn_q_dim());
@@ -1856,8 +1789,7 @@ impl GpuModel {
     let read_pre = gpu.readback(1);
 
     let mut out: Vec<Vec<u32>> = vec![Vec::new(); n_prompts];
-    let mut slots: Vec<Option<lanes::ActiveLane>> = vec![None; lanes];
-    let mut next_sched: usize = 0;
+    let mut sched = LaneScheduler::<ActiveLane>::new(lanes, order);
 
     let mut fill_ranges: Vec<(usize, usize, usize)> = Vec::new();
     let mut fill_zero: Vec<usize> = Vec::new();
@@ -1873,10 +1805,8 @@ impl GpuModel {
       &mut pre_groups,
       prompts,
       max_new_per_prompt,
-      &order,
-      &mut next_sched,
       cols,
-      &mut slots,
+      &mut sched,
       &mut fill_ranges,
       &mut fill_zero,
       &mut fill_ids,
@@ -1902,22 +1832,9 @@ impl GpuModel {
     }
     let mut pending: Option<Pending> = None;
 
-    let batch_budget = |slots: &[Option<lanes::ActiveLane>], out: &[Vec<u32>], after: usize| {
-      slots
-        .iter()
-        .filter_map(|&s| s)
-        .map(|st| {
-          let rem = st.limit.saturating_sub(out[st.item].len() + after);
-          let room = cols.saturating_sub(st.pos + after);
-          rem.min(room)
-        })
-        .min()
-        .map_or(0, |m| ahead.min(m))
-    };
-
     loop {
-      let cur_mask = lanes::active_mask(&slots);
-      if cur_mask == 0 {
+      let cur_map = sched.active_mask();
+      if cur_map.is_empty() {
         let refilled = self.refill_lanes(
           gpu,
           &batched,
@@ -1926,10 +1843,8 @@ impl GpuModel {
           &mut pre_groups,
           prompts,
           max_new_per_prompt,
-          &order,
-          &mut next_sched,
           cols,
-          &mut slots,
+          &mut sched,
           &mut fill_ranges,
           &mut fill_zero,
           &mut fill_ids,
@@ -1944,9 +1859,9 @@ impl GpuModel {
       let (rec, cur_n, map, cur_ping) = if let Some(p) = pending.take() {
         (p.rec, p.n, p.map, p.ping)
       } else {
-        let n = batch_budget(&slots, &out, 0);
+        let n = sched.budget(&out, Some(cols), 0, ahead);
         if n == 0 {
-          for slot in &mut slots {
+          for slot in sched.slots_mut() {
             if let Some(st) = *slot
               && (out[st.item].len() >= st.limit || st.pos >= cols)
             {
@@ -1955,13 +1870,13 @@ impl GpuModel {
           }
           continue;
         }
-        let map = LaneMask::from_slots(&slots);
+        let map = cur_map;
         let mut max_pos = 0usize;
-        for (lane, &slot) in slots.iter().enumerate() {
+        for (lane, &slot) in sched.slots().iter().enumerate() {
           pos_bits[lane] = slot.map_or(0.0, |st| f32::from_bits(st.pos as u32));
         }
         map.for_each_lane(|col, lane| {
-          if let Some(st) = slots[lane] {
+          if let Some(st) = sched.get(lane) {
             tok_bits[col] = f32::from_bits(st.cur_tok);
             max_pos = max_pos.max(st.pos);
           }
@@ -2001,12 +1916,12 @@ impl GpuModel {
       let mut next: Option<Pending> = None;
       let got = gpu.finish(rec, || {
         // Speculatively record next batch assuming no lane stops and full budget.
-        let next_n = batch_budget(&slots, &out, cur_n);
+        let next_n = sched.budget(&out, Some(cols), cur_n, ahead);
         if next_n == 0 {
           return;
         }
         let mut next_max_pos = 0usize;
-        for (lane, &slot) in slots.iter().enumerate() {
+        for (lane, &slot) in sched.slots().iter().enumerate() {
           match slot {
             Some(st) => {
               let pos_after = st.pos + cur_n;
@@ -2050,29 +1965,20 @@ impl GpuModel {
       let mut stopped_any = false;
       for k in 0..cur_n {
         map.for_each_lane(|col, lane| {
-          let Some(mut st) = slots[lane].take() else { return };
+          let Some(mut st) = sched.take(lane) else { return };
           let id = got[(k + 1) * rows + col].to_bits();
-          let prev_len = out[st.item].len();
-          let keep = lanes::accept_token(&mut out[st.item], id, st.limit, &is_stop);
-          if out[st.item].len() > prev_len
-            && let Some(trim_to) = lanes::repeat_loop_trim(&out[st.item], 4, 12, 4)
-          {
-            out[st.item].truncate(trim_to);
-            stopped_any = true;
-            return;
-          }
-          if !keep {
+          if !lanes::accept_token_guarded(&mut out[st.item], id, st.limit, &is_stop, 4, 12, 4) {
             stopped_any = true;
             return;
           }
           st.cur_tok = id;
           st.pos += 1;
-          slots[lane] = Some(st);
+          sched.set(lane, st);
         });
       }
 
       // Refill freed lanes.
-      let refilled_any = if next_sched < order.len() {
+      let refilled_any = if sched.has_queued() {
         self.refill_lanes(
           gpu,
           &batched,
@@ -2081,10 +1987,8 @@ impl GpuModel {
           &mut pre_groups,
           prompts,
           max_new_per_prompt,
-          &order,
-          &mut next_sched,
           cols,
-          &mut slots,
+          &mut sched,
           &mut fill_ranges,
           &mut fill_zero,
           &mut fill_ids,
@@ -2093,14 +1997,14 @@ impl GpuModel {
         false
       };
 
-      let after_mask = lanes::active_mask(&slots);
+      let after_mask = sched.active_mask();
       if let Some(nr) = next {
-        let max_pos2 = slots.iter().filter_map(|&s| s).map(|st| st.pos).max().unwrap_or(0);
-        let n2 = batch_budget(&slots, &out, 0);
+        let max_pos2 = sched.slots().iter().filter_map(|&s| s).map(|st| st.pos).max().unwrap_or(0);
+        let n2 = sched.budget(&out, Some(cols), 0, ahead);
         if !stopped_any
           && !refilled_any
-          && after_mask == nr.map.physical_mask()
-          && after_mask != 0
+          && after_mask == nr.map
+          && !after_mask.is_empty()
           && n2 == nr.n
           && max_pos2 == nr.max_pos
           && n2 > 0
@@ -2115,7 +2019,7 @@ impl GpuModel {
         ping = 1 - cur_ping;
       }
 
-      if after_mask == 0 && next_sched >= order.len() {
+      if !sched.has_work() {
         break;
       }
     }

@@ -139,6 +139,8 @@ impl Buffers {
   }
 }
 
+use crate::lanes::LaneMask;
+
 /// One lane of a batched prefill for [`record_prefill`](Lm::record_prefill): its rows, cache
 /// position, physical lane, and residual stream (in place of `Buffers::x`).
 #[derive(Clone, Copy)]
@@ -147,16 +149,6 @@ pub(crate) struct PrefillLane<'a> {
   pub pos: usize,
   pub lane: usize,
   pub x: &'a Buffer,
-}
-
-/// Packs the physical lanes of the active rows into the 16-bit mask the batched kernels decode
-/// (via [`crate::gpu::pack_lane_mask`]): compact row `ci` maps to the `ci`-th set bit.
-fn pack_lane_map(active_lanes: &[usize]) -> u32 {
-  assert!(
-    active_lanes.len() <= 16 && active_lanes.iter().all(|&phys| phys < 16),
-    "active lanes must be below 16 (at most 16), got {active_lanes:?}"
-  );
-  crate::gpu::pack_lane_mask(active_lanes)
 }
 
 impl Lm {
@@ -743,7 +735,7 @@ impl Lm {
       b.cols
     );
     assert!(active_lanes.iter().all(|&phys| phys < b.lanes), "physical lane out of range");
-    let lane_map = pack_lane_map(active_lanes);
+    let lane_map = LaneMask::from_lanes_max(active_lanes, 16).physical_mask();
     let c = &self.cfg;
     let stride = c.qkv();
     p.embed_rows(&self.embed, &b.zeros, (&b.x, 0), (tok_buf, tok_off), n_active, 0);
@@ -1463,13 +1455,13 @@ mod tests {
       &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
     ];
     for active in cases {
-      let map = pack_lane_map(active);
+      let map = LaneMask::from_lanes_max(active, 16).physical_mask();
       for (ci, &phys) in active.iter().enumerate() {
         assert_eq!(lane_phys(map, ci), phys, "active {active:?}");
       }
     }
-    assert_eq!(pack_lane_map(&[0, 1, 2, 3, 4, 5, 6, 7]), 0xff);
-    assert_eq!(pack_lane_map(&[8, 9]), 0x300);
-    assert_eq!(pack_lane_map(&[15]), 1 << 15);
+    assert_eq!(LaneMask::from_lanes_max(&[0, 1, 2, 3, 4, 5, 6, 7], 16).physical_mask(), 0xff);
+    assert_eq!(LaneMask::from_lanes_max(&[8, 9], 16).physical_mask(), 0x300);
+    assert_eq!(LaneMask::from_lanes_max(&[15], 16).physical_mask(), 1 << 15);
   }
 }

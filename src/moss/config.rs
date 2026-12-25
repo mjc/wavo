@@ -5,6 +5,7 @@
 use crate::error::{Error, Result, bail};
 use crate::gguf::Gguf;
 use crate::gpu::Vram;
+use crate::lanes::LaneMask;
 
 pub(crate) const ARCH: &str = "moss_transcribe_diarize";
 /// Maximum single-window length for [`crate::Model::max_audio_ms`] (2 min: 4 encoder chunks).
@@ -88,21 +89,11 @@ pub(super) const AHEAD: usize = 8;
 /// pass amortizes the submission and readback over more work, so it pays fewer syncs per token.
 pub(super) const AHEAD_WIDE: usize = 12;
 /// Active lanes from which [`AHEAD_WIDE`] is used.
-const AHEAD_WIDE_LANES: u32 = 6;
+const AHEAD_WIDE_LANES: usize = 6;
 
-/// Decoder steps to record in one pass for `active` live lanes (a bit per lane).
-pub(super) fn ahead_for(active: u32) -> usize {
-  if active.count_ones() >= AHEAD_WIDE_LANES { AHEAD_WIDE } else { AHEAD }
-}
-
-/// Whether `lane` is set in a bit-per-lane `mask`.
-pub(super) fn lane_set(mask: u32, lane: usize) -> bool {
-  mask & (1 << lane) != 0
-}
-
-/// The compact mask of the first `n` active rows a batched kernel records.
-pub(super) fn lane_mask(n: usize) -> u32 {
-  (1u32 << n) - 1
+/// Decoder steps to record in one pass for `active` live lanes.
+pub(super) fn ahead_for(active: LaneMask) -> usize {
+  if active.len() >= AHEAD_WIDE_LANES { AHEAD_WIDE } else { AHEAD }
 }
 
 /// GPU KV-cache context cap (112 KiB/token => ~1.8 GiB at 16,384 tokens, fits 8 GiB VRAM).
@@ -701,10 +692,10 @@ pub(super) mod tests {
 
   #[test]
   fn ahead_widens_with_active_lanes() {
-    assert_eq!(ahead_for(0), AHEAD);
-    assert_eq!(ahead_for((1 << 5) - 1), AHEAD);
-    assert_eq!(ahead_for((1 << 6) - 1), AHEAD_WIDE);
-    assert_eq!(ahead_for(u32::MAX), AHEAD_WIDE);
+    assert_eq!(ahead_for(LaneMask::EMPTY), AHEAD);
+    assert_eq!(ahead_for(LaneMask::first_n(5)), AHEAD);
+    assert_eq!(ahead_for(LaneMask::first_n(6)), AHEAD_WIDE);
+    assert_eq!(ahead_for(LaneMask::first_n(32)), AHEAD_WIDE);
     const { assert!(AHEAD_WIDE > AHEAD) };
   }
 

@@ -3,11 +3,11 @@
 //! feed-forward, Q/K head RMS norm, NeoX RoPE over the full head, and alternating local
 //! (sliding-window) and global attention layers, every sixth layer global.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 
 use half::f16;
 
-use super::lanes::refill_slots;
+use super::lanes::common_prefix_len;
 use super::{DecodePiece, decode_pieces, gelu_tanh};
 use crate::cpu::gemm::{Linear as CpuLinear, Out, gemm as cpu_gemm, gemv as cpu_gemv, gemv_argmax};
 use crate::cpu::ops::{head_norm_order, rms_norm as cpu_rms_norm, softmax_row};
@@ -15,6 +15,7 @@ use crate::cpu::{f16_to_f32, f32_to_f16, par_range};
 use crate::error::{Result, bail};
 use crate::gguf::Gguf;
 use crate::gpu::{Buffer, Channels, Epilogue, Gpu, Groups, Linear as GpuLinear, Pass, attend_len};
+use crate::lanes::{ActiveLane, LaneScheduler, accept_token, sort_lpt_by};
 use crate::transformer::{parallel, rope_table};
 
 /// Layers per sliding-window pattern: `layer % 6 == 5` is global, the rest local.
@@ -958,7 +959,7 @@ impl GpuModel {
       return Ok(out);
     }
     // Longest first, so a long cue starts early instead of waiting behind short refills.
-    order.sort_by(|&a, &b| prompts[b].len().cmp(&prompts[a].len()).then(a.cmp(&b)));
+    sort_lpt_by(&mut order, |i| prompts[i].len());
     const MAX_LANES: usize = 8;
     let lanes = max_lanes.clamp(1, MAX_LANES).min(order.len());
     let max_cols = order.iter().map(|&i| prompts[i].len() + limits[i]).max().unwrap().min(max_ctx);
@@ -972,14 +973,13 @@ impl GpuModel {
     let id_buf = gpu.buffer((lanes * max_prefill).max(1));
     let mut pre_groups = Groups::new();
     let mut step_groups = Groups::new();
-    let mut queue: VecDeque<usize> = order.into_iter().collect();
-    let mut slots: Vec<Option<Slot>> = vec![None; lanes];
+    let mut sched = LaneScheduler::<ActiveLane>::new(lanes, order);
     let mut prefix = PrefixCache::default();
     let width = self.cfg.kv_heads * self.cfg.pairs();
 
-    while !queue.is_empty() || slots.iter().any(Option::is_some) {
+    while sched.has_work() {
       // Refill every free slot before decoding, so a finished lane never idles the batch.
-      let plan = plan_refill(&mut slots, &mut queue, prompts, &limits, &prefix);
+      let plan = plan_refill(&mut sched, prompts, &limits, &prefix);
       if !plan.starts.is_empty() {
         let work = !plan.copies.is_empty() || plan.starts.iter().any(|&(_, _, n, _)| n > 0);
         if work {
@@ -1008,25 +1008,19 @@ impl GpuModel {
         }
       }
 
-      let active: Vec<usize> = (0..lanes).filter(|&r| slots[r].is_some()).collect();
-      if active.is_empty() {
+      let cur_mask = sched.active_mask();
+      if cur_mask.is_empty() {
         continue;
       }
-      let steps = active
-        .iter()
-        .map(|&r| {
-          let s = slots[r].unwrap();
-          s.limit.saturating_sub(out[s.item].len())
-        })
-        .min()
-        .unwrap()
-        .min(AHEAD);
+      let steps = sched.budget(&out, None, 0, AHEAD);
       if steps == 0 {
         break;
       }
+      let active: Vec<usize> = cur_mask.iter().collect();
       let na = active.len();
-      let toks: Vec<f32> = active.iter().map(|&r| f32::from_bits(slots[r].unwrap().tok)).collect();
-      let base: Vec<usize> = active.iter().map(|&r| slots[r].unwrap().pos).collect();
+      let toks: Vec<f32> =
+        active.iter().map(|&r| f32::from_bits(sched.get(r).unwrap().cur_tok)).collect();
+      let base: Vec<usize> = active.iter().map(|&r| sched.get(r).unwrap().pos).collect();
       gpu.write(&chain, &toks);
       let data = gpu.run(&mut step_groups, &chain, &read, (steps + 1) * na, |pass| {
         for i in 0..steps {
@@ -1042,7 +1036,7 @@ impl GpuModel {
         }
       })?;
       for (r, &slot) in active.iter().enumerate() {
-        let mut s = slots[slot].unwrap();
+        let mut s = *sched.get(slot).unwrap();
         let mut retire = false;
         for i in 0..steps {
           let t = data[(i + 1) * na + r].to_bits();
@@ -1051,27 +1045,17 @@ impl GpuModel {
             break;
           }
           s.pos += 1;
-          s.tok = t;
-          slots[slot] = Some(s);
+          s.cur_tok = t;
+          sched.set(slot, s);
         }
         if retire {
-          slots[slot] = None;
+          sched.take(slot);
           prefix.drop_slot(slot);
         }
       }
     }
     Ok(out)
   }
-}
-
-/// One prompt's decode slot: its item, the token the next step computes, that token's cache
-/// position, and how many tokens it may emit.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Slot {
-  item: usize,
-  tok: u32,
-  pos: usize,
-  limit: usize,
 }
 
 /// The GPU work and the prefix bookkeeping of one refill wave.
@@ -1087,18 +1071,17 @@ struct RefillPlan {
   offers: Vec<(usize, usize, usize)>,
 }
 
-/// Takes queued prompts into free `slots` and plans their prefill. Copies only read the prefix
-/// committed by an earlier wave: this wave's own writes are not on the GPU yet, so its offers
-/// stay pending until the caller has run them.
+/// Takes queued prompts into free `sched` slots and plans their prefill. Copies only read the
+/// prefix committed by an earlier wave: this wave's own writes are not on the GPU yet, so its
+/// offers stay pending until the caller has run them.
 fn plan_refill(
-  slots: &mut [Option<Slot>],
-  queue: &mut VecDeque<usize>,
+  sched: &mut LaneScheduler<ActiveLane>,
   prompts: &[&[u32]],
   limits: &[usize],
   prefix: &PrefixCache,
 ) -> RefillPlan {
   let mut plan = RefillPlan::default();
-  refill_slots(slots, queue, |slot, item| {
+  sched.refill(|slot, item| {
     let ids = prompts[item];
     let last = ids.len() - 1;
     let from = prefix.reuse(ids);
@@ -1110,7 +1093,7 @@ fn plan_refill(
     plan.ids.extend(ids[from..last].iter().map(|&t| f32::from_bits(t)));
     plan.starts.push((slot, start, last - from, from));
     plan.offers.push((slot, item, last));
-    Some(Slot { item, tok: ids[last], pos: last, limit: limits[item] })
+    Some(ActiveLane { item, cur_tok: ids[last], pos: last, limit: limits[item] })
   });
   plan
 }
@@ -1149,8 +1132,6 @@ impl PrefixCache {
     }
   }
 }
-
-use super::lanes::{accept_token, common_prefix_len};
 
 #[cfg(test)]
 mod tests {
@@ -1276,33 +1257,30 @@ mod tests {
 
   #[test]
   fn refill_keeps_queue_order_and_takes_freed_slots() {
-    let mut slots: Vec<Option<usize>> = vec![Some(0), None, Some(1)];
-    let mut queue: VecDeque<usize> = [2, 3, 4].into_iter().collect();
-    assert_eq!(refill_slots(&mut slots, &mut queue, |_, item| Some(item)), vec![1]);
-    assert_eq!(slots, vec![Some(0), Some(2), Some(1)]);
+    let mut sched = LaneScheduler::<usize>::new(3, vec![2, 3, 4]);
+    sched.set(0, 0);
+    sched.set(2, 1);
+    assert_eq!(sched.refill(|_, item| Some(item)), vec![1]);
+    assert_eq!(sched.slots(), &[Some(0), Some(2), Some(1)]);
 
-    slots[0] = None;
-    assert_eq!(refill_slots(&mut slots, &mut queue, |_, item| Some(item)), vec![0]);
-    assert_eq!(slots, vec![Some(3), Some(2), Some(1)]);
-    slots[1] = None;
-    assert_eq!(refill_slots(&mut slots, &mut queue, |_, item| Some(item)), vec![1]);
-    assert_eq!(slots, vec![Some(3), Some(4), Some(1)]);
-    assert!(queue.is_empty());
-    assert!(refill_slots(&mut slots, &mut queue, |_, item| Some(item)).is_empty());
-  }
-
-  fn slot(item: usize) -> Option<Slot> {
-    Some(Slot { item, tok: 0, pos: 0, limit: 4 })
+    sched.take(0);
+    assert_eq!(sched.refill(|_, item| Some(item)), vec![0]);
+    assert_eq!(sched.slots(), &[Some(3), Some(2), Some(1)]);
+    sched.take(1);
+    assert_eq!(sched.refill(|_, item| Some(item)), vec![1]);
+    assert_eq!(sched.slots(), &[Some(3), Some(4), Some(1)]);
+    assert!(!sched.has_queued());
+    assert!(sched.refill(|_, item| Some(item)).is_empty());
   }
 
   #[test]
   fn same_wave_refill_copies_only_from_committed_prefixes() {
     let mut prefix = PrefixCache::default();
     prefix.offer(0, &[1, 2, 3, 4], 3);
-    let mut slots: Vec<Option<Slot>> = vec![slot(0), None, None];
+    let mut sched = LaneScheduler::<ActiveLane>::new(3, vec![1, 2]);
+    sched.set(0, ActiveLane { item: 0, cur_tok: 0, pos: 0, limit: 4 });
     let prompts: Vec<&[u32]> = vec![&[9], &[1, 2, 3, 4, 5, 6], &[1, 2, 3, 4, 5, 7, 8]];
-    let mut queue: VecDeque<usize> = [1, 2].into_iter().collect();
-    let plan = plan_refill(&mut slots, &mut queue, &prompts, &[4; 3], &prefix);
+    let plan = plan_refill(&mut sched, &prompts, &[4; 3], &prefix);
 
     // Both copy slot 0's committed prefix, never each other's not-yet-written rows.
     assert_eq!(plan.copies, vec![(0, 1, 3), (0, 2, 3)]);

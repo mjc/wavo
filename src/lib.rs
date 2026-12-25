@@ -318,6 +318,7 @@ mod hotwords;
 #[cfg(feature = "hub")]
 #[cfg_attr(docsrs, doc(cfg(feature = "hub")))]
 pub mod hub;
+mod lanes;
 mod meta;
 mod moonshine;
 mod moss;
