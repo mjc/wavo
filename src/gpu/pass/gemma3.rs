@@ -1,6 +1,8 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
 
-use super::super::{ATTEND_KEYS, Buffer, Channels, Gpu, Pipeline, attend_len, module, pipeline};
+use super::super::{
+  ATTEND_KEYS, Buffer, Channels, Gpu, Pipeline, attend_len, module, pipeline, shader,
+};
 use super::Pass;
 
 /// `gemma3.wgsl`.
@@ -15,7 +17,7 @@ pub(in crate::gpu) struct Gemma3 {
 
 impl Gemma3 {
   pub(super) fn compile(gpu: &Gpu) -> Self {
-    let m = module(&gpu.device, include_str!("../gemma3.wgsl"));
+    let m = module(&gpu.device, &shader::gemma3_source());
     let k = |entry: &str| pipeline(&gpu.device, &m, entry, &[]);
     Gemma3 {
       geglu: k("geglu"),

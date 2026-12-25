@@ -2,36 +2,6 @@
 // Gemma 3 kernels (GeGLU feed-forward, sliding-window GQA attention over an F16 KV cache with
 // NeoX RoPE packed per head), portable WGSL with no extensions.
 
-// One immediate struct for all kernels: naga sizes a module's immediates from its first one.
-struct Params {
-  a: u32,
-  b: u32,
-  c: u32,
-  d: u32,
-  e: u32,
-  f: u32,
-  g: u32,
-  h: u32,
-}
-
-var<immediate> p: Params;
-
-// gemm.wgsl's rounding to the nearest f16: pack2x16float truncates on DX12 (RTX 4060).
-fn to_half(x: f32) -> f32 {
-  let b = bitcast<u32>(x);
-  let normal = bitcast<f32>((b + 0xfffu + ((b >> 13u) & 1u)) & 0xffffe000u);
-  return select(normal, round(x * 0x1p24) * 0x1p-24, abs(x) < 0x1p-14);
-}
-
-fn tanh_f(x: f32) -> f32 {
-  // Via exp, so it stays on FXC (DX12), which has no tanh intrinsic.
-  return 1.0 - 2.0 / (exp(2.0 * x) + 1.0);
-}
-
-fn gelu_tanh(x: f32) -> f32 {
-  return 0.5 * x * (1.0 + tanh_f(0.7978845608 * (x + 0.044715 * x * x * x)));
-}
-
 // --- GeGLU -------------------------------------------------------------------
 // a: d_ff. Grid: (ceil(d_ff / 256), rows, 1).
 // out = gelu(gate) * up, row-major [rows][d_ff].
@@ -87,12 +57,8 @@ fn kv_pack(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index
   let k_len = p.c * kvh * pairs;
   let dst = (p.d + row) * kvh * pairs + h * pairs;
   for (var i = lid; i < pairs; i += 64u) {
-    let k0 = to_half(kp_k[src + 2u * i]);
-    let k1 = to_half(kp_k[src + 2u * i + 1u]);
-    kp_kv[dst + i] = pack2x16float(vec2(k0, k1));
-    let v0 = to_half(kp_v[src + 2u * i]);
-    let v1 = to_half(kp_v[src + 2u * i + 1u]);
-    kp_kv[k_len + dst + i] = pack2x16float(vec2(v0, v1));
+    kp_kv[dst + i] = pack_half2(kp_k[src + 2u * i], kp_k[src + 2u * i + 1u]);
+    kp_kv[k_len + dst + i] = pack_half2(kp_v[src + 2u * i], kp_v[src + 2u * i + 1u]);
   }
 }
 
@@ -112,24 +78,6 @@ var<workgroup> att_q: array<f32, 256>;
 var<workgroup> att_s: array<f32, 256>;
 var<workgroup> att_red: array<f32, 256>;
 var<workgroup> att_rv: array<vec2<f32>, 256>;
-
-fn reduce256(v: f32, lid: u32, is_max: bool) -> f32 {
-  att_red[lid] = v;
-  workgroupBarrier();
-  for (var h = 128u; h > 0u; h >>= 1u) {
-    if (lid < h) {
-      if (is_max) {
-        att_red[lid] = max(att_red[lid], att_red[lid + h]);
-      } else {
-        att_red[lid] += att_red[lid + h];
-      }
-    }
-    workgroupBarrier();
-  }
-  let r = att_red[0];
-  workgroupBarrier();
-  return r;
-}
 
 @compute @workgroup_size(256)
 fn attend(
@@ -163,32 +111,7 @@ fn attend(
   let start = select(0u, max(keys, p.h) - p.h, p.h > 0u && keys > p.h);
   var x = -3.0e38;
   if (lid < n && j0 + lid >= start) {
-    var acc = 0.0;
-    let kp = (j0 + lid) * stride + kv * pairs;
-    var i = 0u;
-    for (; i + 7u < pairs; i += 8u) {
-      let kv0 = unpack2x16float(at_kv[kp + i]);
-      let kv1 = unpack2x16float(at_kv[kp + i + 1u]);
-      let kv2 = unpack2x16float(at_kv[kp + i + 2u]);
-      let kv3 = unpack2x16float(at_kv[kp + i + 3u]);
-      let kv4 = unpack2x16float(at_kv[kp + i + 4u]);
-      let kv5 = unpack2x16float(at_kv[kp + i + 5u]);
-      let kv6 = unpack2x16float(at_kv[kp + i + 6u]);
-      let kv7 = unpack2x16float(at_kv[kp + i + 7u]);
-      acc += att_q[2u * i] * kv0.x + att_q[2u * i + 1u] * kv0.y;
-      acc += att_q[2u * i + 2u] * kv1.x + att_q[2u * i + 3u] * kv1.y;
-      acc += att_q[2u * i + 4u] * kv2.x + att_q[2u * i + 5u] * kv2.y;
-      acc += att_q[2u * i + 6u] * kv3.x + att_q[2u * i + 7u] * kv3.y;
-      acc += att_q[2u * i + 8u] * kv4.x + att_q[2u * i + 9u] * kv4.y;
-      acc += att_q[2u * i + 10u] * kv5.x + att_q[2u * i + 11u] * kv5.y;
-      acc += att_q[2u * i + 12u] * kv6.x + att_q[2u * i + 13u] * kv6.y;
-      acc += att_q[2u * i + 14u] * kv7.x + att_q[2u * i + 15u] * kv7.y;
-    }
-    for (; i < pairs; i++) {
-      let k = unpack2x16float(at_kv[kp + i]);
-      acc += att_q[2u * i] * k.x + att_q[2u * i + 1u] * k.y;
-    }
-    x = acc * att_scale;
+    x = kv_dot_k((j0 + lid) * stride + kv * pairs, pairs) * att_scale;
   }
   let m = reduce256(x, lid, true);
   var e = 0.0;
@@ -203,19 +126,7 @@ fn attend(
   let g = lid / pairs;
   var o = vec2(0.0);
   if (g < groups) {
-    let vp = k_len + kv * pairs + c + j0 * stride;
-    var j = g;
-    let step = groups;
-    for (; j + 3u * step < n; j += 4u * step) {
-      let w0 = unpack2x16float(at_kv[vp + j * stride]);
-      let w1 = unpack2x16float(at_kv[vp + (j + step) * stride]);
-      let w2 = unpack2x16float(at_kv[vp + (j + 2u * step) * stride]);
-      let w3 = unpack2x16float(at_kv[vp + (j + 3u * step) * stride]);
-      o += att_s[j] * w0 + att_s[j + step] * w1 + att_s[j + 2u * step] * w2 + att_s[j + 3u * step] * w3;
-    }
-    for (; j < n; j += step) {
-      o += att_s[j] * unpack2x16float(at_kv[vp + j * stride]);
-    }
+    o = kv_v_acc(k_len + kv * pairs + c + j0 * stride, stride, g, groups, n);
   }
   att_rv[lid] = o;
   workgroupBarrier();
@@ -239,53 +150,6 @@ fn attend(
   if (lid == 0u) {
     at_part[part + hd] = m;
     at_part[part + hd + 1u] = l;
-  }
-}
-
-// --- combine -----------------------------------------------------------------
-// Merges attend's parts when n > KEYS. a: n, b: hd, f: first row, g: query stride.
-// Grid: (heads, rows, 1).
-
-@group(0) @binding(0) var<storage, read> cb_part: array<f32>;
-@group(0) @binding(1) var<storage, read_write> cb_o: array<f32>;
-
-var<workgroup> cb_w: array<f32, 256>;
-
-@compute @workgroup_size(256)
-fn combine(
-  @builtin(workgroup_id) wg: vec3<u32>,
-  @builtin(num_workgroups) num_workgroups: vec3<u32>,
-  @builtin(local_invocation_index) lid: u32,
-) {
-  let hd = p.b;
-  let parts = (p.a + KEYS - 1u) / KEYS;
-  let h = wg.x;
-  let r = wg.y;
-  let head = r * num_workgroups.x + h;
-  let base = head * parts * (hd + 2u);
-  let p_stride = hd + 2u;
-  let out_base = ((p.f + r) * num_workgroups.x + h) * hd;
-
-  var mc = -3.0e38;
-  var lc = 0.0;
-  if (lid < parts) {
-    let at = base + lid * p_stride + hd;
-    mc = cb_part[at];
-    lc = cb_part[at + 1u];
-  }
-  let m = reduce256(mc, lid, true);
-  let w = select(0.0, exp(mc - m), lid < parts);
-  cb_w[lid] = w;
-  let inv = 1.0 / reduce256(w * lc, lid, false);
-  if (lid < hd) {
-    var o = 0.0;
-    for (var c = 0u; c < parts; c++) {
-      let wc = cb_w[c];
-      if (wc > 0.0) {
-        o += wc * cb_part[base + c * p_stride + lid];
-      }
-    }
-    cb_o[out_base + lid] = o * inv;
   }
 }
 

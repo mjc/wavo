@@ -34,6 +34,8 @@ pub(super) enum FastStage {
 const WEIGHTS: &str = include_str!("wgsl/weights.wgsl");
 const ACTIVATIONS: &str = include_str!("wgsl/activations.wgsl");
 const HALF: &str = include_str!("wgsl/half.wgsl");
+const PARAMS: &str = include_str!("wgsl/params.wgsl");
+const ROPE: &str = include_str!("wgsl/rope.wgsl");
 const F16_GEMM_COMMON: &str = include_str!("wgsl/f16_gemm_common.wgsl");
 const STAGING_F16: &str = include_str!("wgsl/staging_f16.wgsl");
 const STAGING_F32: &str = include_str!("wgsl/staging_f32.wgsl");
@@ -56,8 +58,10 @@ const DECODE_BODY: &str = include_str!("decode.wgsl");
 const OPS_BODY: &str = include_str!("ops.wgsl");
 const ZAP_BODY: &str = include_str!("zap.wgsl");
 const COHERE_BODY: &str = include_str!("cohere.wgsl");
-const QWEN35_BODY: &str = include_str!("qwen35.wgsl");
+const GEMMA3_BODY: &str = include_str!("gemma3.wgsl");
 const GEMMA4_BODY: &str = include_str!("gemma4.wgsl");
+const TIGER_BODY: &str = include_str!("tiger.wgsl");
+const QWEN35_BODY: &str = include_str!("qwen35.wgsl");
 const QWEN3_BATCH_BODY: &str = include_str!("qwen3_batch.wgsl");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -925,10 +929,378 @@ pub(super) fn gemm_fast_source(prelude: &str, stage: FastStage) -> String {
   assemble(&[prelude], &[GEMM_FAST_BODY, WEIGHTS, ACTIVATIONS, entry])
 }
 
+/// Physical KV/state lane index of a compact row from a `bits`-wide active-lane bitmask.
+fn emit_lane_phys(bits: u32) -> String {
+  format!(
+    "fn lane_phys(map: u32, lane: u32) -> u32 {{\n\
+  var seen = 0u;\n\
+  for (var i = 0u; i < {bits}u; i++) {{\n\
+    if (((map >> i) & 1u) != 0u) {{\n\
+      if (seen == lane) {{ return i; }}\n\
+      seen += 1u;\n\
+    }}\n\
+  }}\n\
+  return 0u;\n\
+}}\n"
+  )
+}
+
+/// 8-wide unrolled F16 pair K dot product over workgroup `q_buf` and storage `kv_buf`.
+fn emit_kv_dot_k(name: &str, q_buf: &str, kv_buf: &str, transposed: bool) -> String {
+  let (sig, idx) = if transposed {
+    (format!("fn {name}(kp: u32, cols: u32, pairs: u32) -> f32"), " * cols")
+  } else {
+    (format!("fn {name}(kp: u32, pairs: u32) -> f32"), "")
+  };
+  let mut loads = String::new();
+  let mut macs = String::new();
+  for i in 0..8usize {
+    let off = if i == 0 { "i".to_string() } else { format!("(i + {i}u)") };
+    let _ = std::fmt::Write::write_fmt(
+      &mut loads,
+      format_args!("    let kv{i} = unpack2x16float({kv_buf}[kp + {off}{idx}]);\n"),
+    );
+    let q0 = if i == 0 { "2u * i".to_string() } else { format!("2u * i + {}u", 2 * i) };
+    let q1 = format!("2u * i + {}u", 2 * i + 1);
+    let _ = std::fmt::Write::write_fmt(
+      &mut macs,
+      format_args!("    acc += {q_buf}[{q0}] * kv{i}.x + {q_buf}[{q1}] * kv{i}.y;\n"),
+    );
+  }
+  format!(
+    "{sig} {{\n\
+  var acc = 0.0;\n\
+  var i = 0u;\n\
+  for (; i + 7u < pairs; i += 8u) {{\n\
+{loads}{macs}  }}\n\
+  for (; i < pairs; i++) {{\n\
+    let k = unpack2x16float({kv_buf}[kp + i{idx}]);\n\
+    acc += {q_buf}[2u * i] * k.x + {q_buf}[2u * i + 1u] * k.y;\n\
+  }}\n\
+  return acc;\n\
+}}\n"
+  )
+}
+
+/// 4-wide unrolled F16 V weighted accumulation over workgroup scores `s_buf` and storage `kv_buf`.
+fn emit_kv_v_acc(name: &str, s_buf: &str, kv_buf: &str) -> String {
+  format!(
+    "fn {name}(vp: u32, v_stride: u32, g: u32, step: u32, n: u32) -> vec2<f32> {{\n\
+  var o = vec2(0.0);\n\
+  var j = g;\n\
+  for (; j + 3u * step < n; j += 4u * step) {{\n\
+    let w0 = unpack2x16float({kv_buf}[vp + j * v_stride]);\n\
+    let w1 = unpack2x16float({kv_buf}[vp + (j + step) * v_stride]);\n\
+    let w2 = unpack2x16float({kv_buf}[vp + (j + 2u * step) * v_stride]);\n\
+    let w3 = unpack2x16float({kv_buf}[vp + (j + 3u * step) * v_stride]);\n\
+    o += {s_buf}[j] * w0 + {s_buf}[j + step] * w1 + {s_buf}[j + 2u * step] * w2 + {s_buf}[j + 3u * step] * w3;\n\
+  }}\n\
+  for (; j < n; j += step) {{\n\
+    o += {s_buf}[j] * unpack2x16float({kv_buf}[vp + j * v_stride]);\n\
+  }}\n\
+  return o;\n\
+}}\n"
+  )
+}
+
+struct CombineSpec<'a> {
+  entry: &'a str,
+  wg: u32,
+  reduce_fn: &'a str,
+  hd_expr: &'a str,
+  parts_expr: &'a str,
+  out_base_expr: &'a str,
+  gate_base_expr: Option<&'a str>,
+  active_mask_expr: Option<&'a str>,
+  has_p1_and_gt256: bool,
+  check_wc_pos: bool,
+}
+
+fn emit_combine_decls(with_gate: bool) -> &'static str {
+  if with_gate {
+    "@group(0) @binding(0) var<storage, read> cb_part: array<f32>;\n\
+@group(0) @binding(1) var<storage, read> cb_q: array<f32>;\n\
+@group(0) @binding(2) var<storage, read_write> cb_o: array<f32>;\n\
+var<workgroup> cb_w: array<f32, 256>;\n"
+  } else {
+    "@group(0) @binding(0) var<storage, read> cb_part: array<f32>;\n\
+@group(0) @binding(1) var<storage, read_write> cb_o: array<f32>;\n\
+var<workgroup> cb_w: array<f32, 256>;\n"
+  }
+}
+
+fn emit_combine(spec: &CombineSpec<'_>) -> String {
+  use std::fmt::Write as _;
+  let mut out = String::with_capacity(1536);
+  let _ = writeln!(
+    out,
+    "@compute @workgroup_size({})\n\
+fn {}(\n\
+  @builtin(workgroup_id) wg: vec3<u32>,\n\
+  @builtin(num_workgroups) num_workgroups: vec3<u32>,\n\
+  @builtin(local_invocation_index) lid: u32,\n\
+) {{",
+    spec.wg, spec.entry
+  );
+  if let Some(mask) = spec.active_mask_expr {
+    let _ = writeln!(out, "  if ((({mask} >> wg.y) & 1u) == 0u) {{ return; }}");
+  }
+  let _ = writeln!(
+    out,
+    "  let hd = {};\n\
+  let parts = {};\n\
+  let head = wg.y * num_workgroups.x + wg.x;\n\
+  let stride = hd + 2u;\n\
+  let base = head * parts * stride;\n\
+  let out_base = {};",
+    spec.hd_expr, spec.parts_expr, spec.out_base_expr
+  );
+  if let Some(gate) = spec.gate_base_expr {
+    let _ = writeln!(out, "  let gate_base = {gate};");
+  }
+  let write_val = |expr: &str| {
+    if spec.gate_base_expr.is_some() {
+      format!("({expr}) * sigmoid(cb_q[gate_base + i])")
+    } else {
+      expr.to_string()
+    }
+  };
+  let accum_loop = |out: &mut String, pad: &str, scale_expr: &str| {
+    let _ = writeln!(out, "{pad}for (var i = lid; i < hd; i += {}u) {{", spec.wg);
+    let _ = writeln!(out, "{pad}  var o = 0.0;\n{pad}  for (var c = 0u; c < parts; c++) {{");
+    if spec.check_wc_pos {
+      let _ = writeln!(
+        out,
+        "{pad}    let wc = cb_w[c];\n{pad}    if (wc > 0.0) {{ o += wc * cb_part[base + c * stride + i]; }}"
+      );
+    } else {
+      let _ = writeln!(out, "{pad}    o += cb_w[c] * cb_part[base + c * stride + i];");
+    }
+    let _ = writeln!(
+      out,
+      "{pad}  }}\n{pad}  cb_o[out_base + i] = {};\n{pad}}}",
+      write_val(&format!("o{scale_expr}"))
+    );
+  };
+  if spec.has_p1_and_gt256 {
+    let _ = writeln!(
+      out,
+      "  if (parts == 1u) {{\n\
+    for (var i = lid; i < hd; i += {}u) {{\n\
+      cb_o[out_base + i] = cb_part[base + i] / cb_part[base + hd + 1u];\n\
+    }}\n\
+    return;\n\
+  }}",
+      spec.wg
+    );
+  }
+  let _ = writeln!(
+    out,
+    "  var mc = -3.0e38;\n\
+  var lc = 0.0;\n\
+  if (lid < parts) {{\n\
+    let at = base + lid * stride + hd;\n\
+    mc = cb_part[at];\n\
+    lc = cb_part[at + 1u];\n\
+  }}"
+  );
+  if spec.wg == 256 {
+    let _ = writeln!(
+      out,
+      "  let m = {}(mc, lid, true);\n\
+  let w = select(0.0, exp(mc - m), lid < parts);\n\
+  cb_w[lid] = w;\n\
+  let inv = 1.0 / {}(w * lc, lid, false);",
+      spec.reduce_fn, spec.reduce_fn
+    );
+    accum_loop(&mut out, "  ", " * inv");
+    out.push_str("}\n");
+    return out;
+  }
+  let _ = writeln!(out, "  if (parts <= 128u) {{");
+  let _ = writeln!(
+    out,
+    "    let m = {}(mc, lid, true);\n\
+    let w = select(0.0, exp(mc - m), lid < parts);\n\
+    cb_w[lid] = w;\n\
+    let inv = 1.0 / {}(w * lc, lid, false);",
+    spec.reduce_fn, spec.reduce_fn
+  );
+  accum_loop(&mut out, "    ", " * inv");
+  let _ = writeln!(out, "    return;\n  }}");
+  if spec.has_p1_and_gt256 {
+    let _ = writeln!(
+      out,
+      "  if (parts > 256u) {{\n\
+    if (lid == 0u) {{\n\
+      var m = -3.0e38;\n\
+      for (var c = 0u; c < parts; c++) {{ m = max(m, cb_part[base + c * stride + hd]); }}\n\
+      var l = 0.0;\n\
+      for (var c = 0u; c < parts; c++) {{\n\
+        let at = base + c * stride + hd;\n\
+        l += exp(cb_part[at] - m) * cb_part[at + 1u];\n\
+      }}\n\
+      cb_w[0] = m;\n\
+      cb_w[1] = 1.0 / l;\n\
+    }}\n\
+    workgroupBarrier();\n\
+    let m = cb_w[0];\n\
+    let inv = cb_w[1];\n\
+    for (var i = lid; i < hd; i += {}u) {{\n\
+      var o = 0.0;\n\
+      for (var c = 0u; c < parts; c++) {{\n\
+        let w = exp(cb_part[base + c * stride + hd] - m) * inv;\n\
+        o += w * cb_part[base + c * stride + i];\n\
+      }}\n\
+      cb_o[out_base + i] = o;\n\
+    }}\n\
+    return;\n\
+  }}",
+      spec.wg
+    );
+  }
+  let _ = writeln!(
+    out,
+    "  if (lid == 0u) {{\n\
+    var m = -3.0e38;\n\
+    for (var c = 0u; c < parts; c++) {{ m = max(m, cb_part[base + c * stride + hd]); }}\n\
+    var l = 0.0;\n\
+    for (var c = 0u; c < parts; c++) {{\n\
+      let at = base + c * stride + hd;\n\
+      let w = exp(cb_part[at] - m);\n\
+      cb_w[c] = w;\n\
+      l += w * cb_part[at + 1u];\n\
+    }}\n\
+    let inv = 1.0 / l;\n\
+    for (var c = 0u; c < parts; c++) {{ cb_w[c] *= inv; }}\n\
+  }}\n\
+  workgroupBarrier();"
+  );
+  accum_loop(&mut out, "  ", "");
+  out.push_str("}\n");
+  out
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TigerLnResKind {
+  OutProj,
+  Transpose,
+  Inplace,
+  Pack,
+}
+
+/// Generates `tiger.wgsl`'s four 64-thread LayerNorm4D(eps=1e-5) + residual kernels from one
+/// template while preserving exact binding layouts, arithmetic order, and entry-point names.
+fn emit_tiger_ln_res(kind: TigerLnResKind) -> String {
+  let (entry, pfx, has_res, prelu, dst_mode) = match kind {
+    TigerLnResKind::OutProj => ("out_proj_post", "op", false, true, "inplace"),
+    TigerLnResKind::Transpose => ("ln_add_res_transpose", "lt", true, false, "transpose"),
+    TigerLnResKind::Inplace => ("ln_add_res_inplace", "li", false, false, "inplace"),
+    TigerLnResKind::Pack => ("ln_add_res_pack", "lp", true, false, "pack"),
+  };
+  let mut decls = format!("@group(0) @binding(0) var<storage, read> {pfx}_src: array<f32>;\n");
+  let mut bi = 1;
+  if has_res {
+    decls
+      .push_str(&format!("@group(0) @binding({bi}) var<storage, read> {pfx}_res: array<f32>;\n"));
+    bi += 1;
+  }
+  decls.push_str(&format!(
+    "@group(0) @binding({bi}) var<storage, read> {pfx}_nw: array<f32>;\n\
+@group(0) @binding({}) var<storage, read> {pfx}_nb: array<f32>;\n\
+@group(0) @binding({}) var<storage, read_write> {pfx}_dst: array<f32>;\n",
+    bi + 1,
+    bi + 2
+  ));
+  let header = match kind {
+    TigerLnResKind::OutProj => {
+      "  let row = wg.y * 65535u + wg.x;\n  let valid = row < p.a;\n  let d = p.b;\n  let d_n = p.c;\n  let d_k = p.d;\n  let alpha = bitcast<f32>(p.e);\n  let inv_d = 1.0 / f32(d);\n  let s_base = row * d_n;\n  let r_base = row * d_k;"
+    }
+    TigerLnResKind::Transpose => {
+      "  let j = wg.x;\n  let i = wg.y;\n  let d0 = p.a;\n  let d1 = p.b;\n  let d = p.c;\n  let d_k = p.d;\n  let inv_d = 1.0 / f32(d);\n  let s_base = (i * d1 + j) * d_k;\n  let d_base = (j * d0 + i) * d_k;"
+    }
+    TigerLnResKind::Inplace => {
+      "  let row = wg.y * 65535u + wg.x;\n  let valid = row < p.a;\n  let d = p.b;\n  let d_k = p.c;\n  let inv_d = 1.0 / f32(d);\n  let s_base = row * d_k;\n  let r_base = s_base;"
+    }
+    TigerLnResKind::Pack => {
+      "  let row = wg.y * 65535u + wg.x;\n  let valid = row < p.a;\n  let d = p.b;\n  let d_k = p.c;\n  let inv_d = 1.0 / f32(d);\n  let s_base = row * d_k;\n  let d_base = row * d;"
+    }
+  };
+  let val = |ch: &str| {
+    if prelu {
+      format!("prelu_val({pfx}_src[s_base + {ch}], alpha)")
+    } else {
+      format!("{pfx}_src[s_base + {ch}]")
+    }
+  };
+  let guard_open = if kind == TigerLnResKind::Transpose { "" } else { "  if (valid) {\n" };
+  let guard_close = if kind == TigerLnResKind::Transpose { "" } else { "  }\n" };
+  let write_body = match dst_mode {
+    "inplace" => format!(
+      "    for (var ch = lid; ch < d_k; ch += 64u) {{\n\
+      if (ch < d) {{\n\
+        let v = {};\n\
+        {pfx}_dst[r_base + ch] += (v - mean) * rstd * {pfx}_nw[ch] + {pfx}_nb[ch];\n\
+      }} else {{\n\
+        {pfx}_dst[r_base + ch] = 0.0;\n\
+      }}\n\
+    }}\n",
+      val("ch")
+    ),
+    "transpose" => format!(
+      "  for (var ch = lid; ch < d_k; ch += 64u) {{\n\
+    var v = 0.0;\n\
+    if (ch < d) {{\n\
+      v = {pfx}_res[s_base + ch] + ({} - mean) * rstd * {pfx}_nw[ch] + {pfx}_nb[ch];\n\
+    }}\n\
+    {pfx}_dst[d_base + ch] = v;\n\
+  }}\n",
+      val("ch")
+    ),
+    _ => format!(
+      "    for (var ch = lid; ch < d; ch += 64u) {{\n\
+      {pfx}_dst[d_base + ch] = {pfx}_res[s_base + ch] + ({} - mean) * rstd * {pfx}_nw[ch] + {pfx}_nb[ch];\n\
+    }}\n",
+      val("ch")
+    ),
+  };
+  format!(
+    "{decls}\n@compute @workgroup_size(64)\n\
+fn {entry}(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {{\n\
+{header}\n\
+  var s = 0.0;\n\
+{guard_open}    for (var ch = lid; ch < d; ch += 64u) {{ s += {}; }}\n{guard_close}\
+  let mean = sum64(s, lid) * inv_d;\n\
+  var sq = 0.0;\n\
+{guard_open}    for (var ch = lid; ch < d; ch += 64u) {{\n\
+      let diff = {} - mean;\n\
+      sq += diff * diff;\n\
+    }}\n{guard_close}\
+  let rstd = inverseSqrt(sum64(sq, lid) * inv_d + 1e-5);\n\
+{guard_open}{write_body}{guard_close}}}\n",
+    val("ch"),
+    val("ch")
+  )
+}
+
 pub(super) fn decode_source(reduction: Reduction) -> String {
   let r256 = emit_reduce("reduce", 256, "red", ReduceOp::Dynamic, reduction);
   let r128 = emit_reduce("reduce128", 128, "red", ReduceOp::Dynamic, reduction);
-  assemble(&[], &[DECODE_BODY, &r256, &r128])
+  let dot_k = emit_kv_dot_k("kv_dot_k", "q", "at_kv", true);
+  let v_acc = emit_kv_v_acc("kv_v_acc", "s", "at_kv");
+  let cb = emit_combine(&CombineSpec {
+    entry: "combine",
+    wg: 128,
+    reduce_fn: "reduce128",
+    hd_expr: "p.dim",
+    parts_expr: "(p.n + KEYS - 1u) / KEYS",
+    out_base_expr: "(p.src * num_workgroups.x + head) * hd",
+    gate_base_expr: None,
+    active_mask_expr: None,
+    has_p1_and_gt256: true,
+    check_wc_pos: false,
+  });
+  assemble(&[], &[DECODE_BODY, HALF, &r256, &r128, &dot_k, &v_acc, emit_combine_decls(false), &cb])
 }
 
 pub(super) fn ops_source(reduction: Reduction) -> String {
@@ -939,25 +1311,116 @@ pub(super) fn ops_source(reduction: Reduction) -> String {
 pub(super) fn zap_source(reduction: Reduction) -> String {
   let t256 = emit_reduce("total", 256, "red", ReduceOp::Sum, reduction);
   let t64 = emit_reduce("total64", 64, "red", ReduceOp::Sum, reduction);
-  assemble(&[], &[ZAP_BODY, &t256, &t64])
+  assemble(&[], &[PARAMS, ZAP_BODY, ACTIVATIONS, ROPE, &t256, &t64])
 }
 
 pub(super) fn cohere_source(reduction: Reduction) -> String {
   let t64 = emit_reduce("total", 64, "red", ReduceOp::Sum, reduction);
-  assemble(&[], &[COHERE_BODY, &t64])
+  assemble(&[], &[PARAMS, COHERE_BODY, HALF, ACTIVATIONS, ROPE, &t64])
+}
+
+pub(super) fn gemma3_source() -> String {
+  let r256 = emit_reduce("reduce256", 256, "att_red", ReduceOp::Dynamic, Reduction::Portable);
+  let dot_k = emit_kv_dot_k("kv_dot_k", "att_q", "at_kv", false);
+  let v_acc = emit_kv_v_acc("kv_v_acc", "att_s", "at_kv");
+  let cb = emit_combine(&CombineSpec {
+    entry: "combine",
+    wg: 256,
+    reduce_fn: "reduce256",
+    hd_expr: "p.b",
+    parts_expr: "(p.a + KEYS - 1u) / KEYS",
+    out_base_expr: "((p.f + wg.y) * num_workgroups.x + wg.x) * hd",
+    gate_base_expr: None,
+    active_mask_expr: None,
+    has_p1_and_gt256: false,
+    check_wc_pos: true,
+  });
+  assemble(
+    &[],
+    &[
+      PARAMS,
+      GEMMA3_BODY,
+      HALF,
+      ACTIVATIONS,
+      &r256,
+      &dot_k,
+      &v_acc,
+      emit_combine_decls(false),
+      &cb,
+    ],
+  )
+}
+
+pub(super) fn tiger_source() -> String {
+  let s256 = emit_reduce("sum256", 256, "red", ReduceOp::Sum, Reduction::Portable);
+  let m256 = emit_reduce("max256", 256, "red", ReduceOp::Max, Reduction::Portable);
+  let s64 = emit_reduce("sum64", 64, "red", ReduceOp::Sum, Reduction::Portable);
+  let ln = [
+    TigerLnResKind::OutProj,
+    TigerLnResKind::Transpose,
+    TigerLnResKind::Inplace,
+    TigerLnResKind::Pack,
+  ]
+  .map(emit_tiger_ln_res);
+  assemble(&[], &[PARAMS, TIGER_BODY, &s256, &m256, &s64, &ln[0], &ln[1], &ln[2], &ln[3]])
 }
 
 pub(super) fn qwen35_source(reduction: Reduction) -> String {
   let gs = emit_group_sum(PortableGroupSum::WholeGroup, reduction);
   let t64 = emit_reduce("total", 64, "red", ReduceOp::Sum, reduction);
   let r256 = emit_reduce("reduce256", 256, "att_red", ReduceOp::Dynamic, reduction);
-  assemble(&[], &[QWEN35_BODY, &gs, &t64, &r256])
+  let lp = emit_lane_phys(32);
+  let dot_k = emit_kv_dot_k("kv_dot_k", "att_q", "at_kv", true);
+  let v_acc = emit_kv_v_acc("kv_v_acc", "att_s", "at_kv");
+  let cb = emit_combine(&CombineSpec {
+    entry: "combine_gated",
+    wg: 256,
+    reduce_fn: "reduce256",
+    hd_expr: "p.b",
+    parts_expr: "((p.a & 0x7fffffffu) + KEYS - 1u) / KEYS",
+    out_base_expr: "((p.f + wg.y) * num_workgroups.x + wg.x) * hd",
+    gate_base_expr: Some("(p.f + wg.y) * p.g + wg.x * 2u * hd + hd"),
+    active_mask_expr: None,
+    has_p1_and_gt256: false,
+    check_wc_pos: true,
+  });
+  let cb_b = emit_combine(&CombineSpec {
+    entry: "combine_gated_b",
+    wg: 256,
+    reduce_fn: "reduce256",
+    hd_expr: "p.b",
+    parts_expr: "((p.a & 0x7fffffffu) + KEYS - 1u) / KEYS",
+    out_base_expr: "(wg.y * num_workgroups.x + wg.x) * hd",
+    gate_base_expr: Some("wg.y * p.f + wg.x * 2u * hd + hd"),
+    active_mask_expr: Some("p.g"),
+    has_p1_and_gt256: false,
+    check_wc_pos: true,
+  });
+  assemble(
+    &[],
+    &[
+      PARAMS,
+      QWEN35_BODY,
+      HALF,
+      ACTIVATIONS,
+      ROPE,
+      &lp,
+      &gs,
+      &t64,
+      &r256,
+      &dot_k,
+      &v_acc,
+      emit_combine_decls(true),
+      &cb,
+      &cb_b,
+    ],
+  )
 }
 
 pub(super) fn gemma4_source(reduction: Reduction) -> String {
   let m = emit_reduce("g4_max", 64, "g4_red", ReduceOp::Max, reduction);
   let s = emit_reduce("g4_sum", 64, "g4_red", ReduceOp::Sum, reduction);
-  assemble(&[], &[GEMMA4_BODY, &m, &s])
+  assemble(&[], &[PARAMS, GEMMA4_BODY, ACTIVATIONS, ROPE, &m, &s])
 }
 
 pub(super) fn qwen3_batch_source(reduction: Reduction) -> String {
@@ -966,7 +1429,40 @@ pub(super) fn qwen3_batch_source(reduction: Reduction) -> String {
   let r256 = emit_reduce("reduce256", 256, "red", ReduceOp::Dynamic, reduction);
   let r256p = emit_reduce256_pair(reduction);
   let r128 = emit_reduce("reduce128", 128, "red", ReduceOp::Dynamic, reduction);
-  assemble(&[], &[QWEN3_BATCH_BODY, &s64, &m32, &r256, &r256p, &r128])
+  let lp = emit_lane_phys(16);
+  let dot_k = emit_kv_dot_k("kv_dot_k", "q0", "at_kv", true);
+  let v_acc = emit_kv_v_acc("kv_v_acc", "s0", "at_kv");
+  let cb = emit_combine(&CombineSpec {
+    entry: "combine_b",
+    wg: 128,
+    reduce_fn: "reduce128",
+    hd_expr: "p.b",
+    parts_expr: "(p.a + max(p.h >> 16u, 1u) * KEYS - 1u) / (max(p.h >> 16u, 1u) * KEYS)",
+    out_base_expr: "head * hd",
+    gate_base_expr: None,
+    active_mask_expr: None,
+    has_p1_and_gt256: false,
+    check_wc_pos: true,
+  });
+  assemble(
+    &[],
+    &[
+      PARAMS,
+      QWEN3_BATCH_BODY,
+      HALF,
+      ROPE,
+      &lp,
+      &s64,
+      &m32,
+      &r256,
+      &r256p,
+      &r128,
+      &dot_k,
+      &v_acc,
+      emit_combine_decls(false),
+      &cb,
+    ],
+  )
 }
 
 #[cfg(test)]
@@ -1007,8 +1503,27 @@ mod tests {
     }
   }
 
+  fn assert_naga_valid(label: &str, src: &str, caps: wgpu::naga::valid::Capabilities) {
+    let module = wgpu::naga::front::wgsl::parse_str(src)
+      .unwrap_or_else(|e| panic!("{label}: naga parse failed:\n{}", e.emit_to_string(src)));
+    let mut validator =
+      wgpu::naga::valid::Validator::new(wgpu::naga::valid::ValidationFlags::all(), caps);
+    validator
+      .validate(&module)
+      .unwrap_or_else(|e| panic!("{label}: naga validation failed:\n{}", e.emit_to_string(src)));
+  }
+
   #[test]
   fn assembled_shaders_have_unique_fns_and_leading_directives() {
+    use wgpu::naga::valid::Capabilities as Caps;
+    let portable_caps = Caps::IMMEDIATES | Caps::SHADER_FLOAT16_IN_FLOAT32;
+    let subgroup_caps = portable_caps | Caps::SUBGROUP;
+    let f16_caps = portable_caps | Caps::SHADER_FLOAT16;
+    let coop_caps = f16_caps | Caps::SUBGROUP | Caps::COOPERATIVE_MATRIX;
+    let caps_for = |red: Reduction| match red {
+      Reduction::Portable => portable_caps,
+      Reduction::Subgroup => subgroup_caps,
+    };
     let m8_prelude = concat!(
       "enable f16;\n",
       "enable wgpu_cooperative_matrix;\n",
@@ -1020,32 +1535,51 @@ mod tests {
     for st in [WtStaging::F16, WtStaging::F32] {
       for red in [Reduction::Portable, Reduction::Subgroup] {
         for cpu in [false, true] {
-          assert_valid_module(&format!("gemm({st:?},{red:?},{cpu})"), &gemm_source(st, red, cpu));
+          let label = format!("gemm({st:?},{red:?},{cpu})");
+          let src = gemm_source(st, red, cpu);
+          assert_valid_module(&label, &src);
+          assert_naga_valid(&label, &src, caps_for(red));
         }
       }
     }
     for stage in [FastStage::Packed, FastStage::F16] {
+      let label = format!("gemm_fast({stage:?})");
       let src = gemm_fast_source(m8_prelude, stage);
-      assert_valid_module(&format!("gemm_fast({stage:?})"), &src);
+      assert_valid_module(&label, &src);
+      assert_naga_valid(&label, &src, coop_caps);
       let want = match stage {
         FastStage::Packed => "stage_w_tile(n0, k0, lane);",
         FastStage::F16 => "stage_wf16_tile(n0, k0, lane);",
       };
       assert!(src.contains(want), "missing {want}");
     }
-    assert_valid_module("gemm_f16", &gemm_f16_source());
-    assert_valid_module("gemm_f16_compact", &gemm_f16_compact_source());
-    assert_valid_module("gemm_f16_compact_exact", &gemm_f16_compact_exact_source());
-    assert_valid_module("compact_reset", compact_reset_source());
-    assert_valid_module("relative_16k", include_str!("relative_16k.wgsl"));
+    for (label, src, caps) in [
+      ("gemm_f16", gemm_f16_source(), f16_caps),
+      ("gemm_f16_compact", gemm_f16_compact_source(), f16_caps),
+      ("gemm_f16_compact_exact", gemm_f16_compact_exact_source(), portable_caps),
+      ("compact_reset", compact_reset_source().to_string(), portable_caps),
+      ("relative_16k", include_str!("relative_16k.wgsl").to_string(), f16_caps),
+      ("gemma3", gemma3_source(), portable_caps),
+      ("tiger", tiger_source(), portable_caps),
+    ] {
+      assert_valid_module(label, &src);
+      assert_naga_valid(label, &src, caps);
+    }
     for red in [Reduction::Portable, Reduction::Subgroup] {
-      assert_valid_module(&format!("decode({red:?})"), &decode_source(red));
-      assert_valid_module(&format!("ops({red:?})"), &ops_source(red));
-      assert_valid_module(&format!("zap({red:?})"), &zap_source(red));
-      assert_valid_module(&format!("cohere({red:?})"), &cohere_source(red));
-      assert_valid_module(&format!("qwen35({red:?})"), &qwen35_source(red));
-      assert_valid_module(&format!("gemma4({red:?})"), &gemma4_source(red));
-      assert_valid_module(&format!("qwen3_batch({red:?})"), &qwen3_batch_source(red));
+      let caps = caps_for(red);
+      for (name, src) in [
+        ("decode", decode_source(red)),
+        ("ops", ops_source(red)),
+        ("zap", zap_source(red)),
+        ("cohere", cohere_source(red)),
+        ("qwen35", qwen35_source(red)),
+        ("gemma4", gemma4_source(red)),
+        ("qwen3_batch", qwen3_batch_source(red)),
+      ] {
+        let label = format!("{name}({red:?})");
+        assert_valid_module(&label, &src);
+        assert_naga_valid(&label, &src, caps);
+      }
     }
   }
 
@@ -1085,7 +1619,7 @@ mod tests {
 
   #[test]
   fn portable_sources_contain_no_subgroup_ops() {
-    let ops = ["subgroupAdd(", "subgroupMax(", "subgroupShuffleXor("];
+    let subgroup_ops = ["subgroupAdd(", "subgroupMax(", "subgroupShuffleXor("];
     for (name, src) in [
       ("gemm", gemm_source(WtStaging::F16, Reduction::Portable, false)),
       ("gemm_f32_wt", gemm_source(WtStaging::F32, Reduction::Portable, false)),
@@ -1094,17 +1628,35 @@ mod tests {
       ("ops", ops_source(Reduction::Portable)),
       ("zap", zap_source(Reduction::Portable)),
       ("cohere", cohere_source(Reduction::Portable)),
+      ("gemma3", gemma3_source()),
+      ("tiger", tiger_source()),
       ("qwen35", qwen35_source(Reduction::Portable)),
       ("gemma4", gemma4_source(Reduction::Portable)),
       ("qwen3_batch", qwen3_batch_source(Reduction::Portable)),
-      ("gemm_f16", gemm_f16_source()),
-      ("gemm_f16_compact", gemm_f16_compact_source()),
       ("gemm_f16_compact_exact", gemm_f16_compact_exact_source()),
       ("compact_reset", compact_reset_source().to_string()),
+    ] {
+      for op in subgroup_ops {
+        assert!(!src.contains(op), "portable {name} contains subgroup op `{op}`");
+      }
+      assert!(!src.contains("enable f16;"), "portable {name} contains `enable f16;`");
+      if !name.starts_with("gemm") {
+        let has_tanh_call = src.match_indices("tanh(").any(|(i, _)| {
+          !src
+            .as_bytes()
+            .get(i.wrapping_sub(1))
+            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        });
+        assert!(!has_tanh_call, "portable {name} contains FXC-unsafe `tanh(`");
+      }
+    }
+    for (name, src) in [
+      ("gemm_f16", gemm_f16_source()),
+      ("gemm_f16_compact", gemm_f16_compact_source()),
       ("relative_16k", include_str!("relative_16k.wgsl").to_string()),
     ] {
-      for op in ops {
-        assert!(!src.contains(op), "portable {name} contains subgroup op `{op}`");
+      for op in subgroup_ops {
+        assert!(!src.contains(op), "{name} contains subgroup op `{op}`");
       }
     }
   }

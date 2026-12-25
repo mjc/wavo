@@ -1,5 +1,5 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
-// Shared binary16 rounding helpers for gemm.wgsl and gemm_f16*.wgsl.
+// Shared binary16 rounding and packing helpers.
 
 // Rounds to the nearest f16, ties to even, keeping the f32 exponent past binary16's range.
 // Written by hand because NVIDIA's Vulkan driver folds unpack2x16float(pack2x16float(x)) into x
@@ -12,4 +12,8 @@ fn to_half(x: f32) -> f32 {
 
 fn half4(v: vec4<f32>) -> vec4<f32> {
   return vec4(to_half(v.x), to_half(v.y), to_half(v.z), to_half(v.w));
+}
+
+fn pack_half2(a: f32, b: f32) -> u32 {
+  return pack2x16float(vec2(to_half(a), to_half(b)));
 }

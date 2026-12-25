@@ -1,5 +1,19 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
-// Shared activation helpers for gemm.wgsl and gemm_fast.wgsl.
+// Shared activation helpers (portable, no extensions).
+
+fn sigmoid(x: f32) -> f32 {
+  return 1.0 / (1.0 + exp(-x));
+}
+
+fn silu(x: f32) -> f32 {
+  return x / (1.0 + exp(-x));
+}
+
+fn tanh_f(x: f32) -> f32 {
+  // Via exp, so it stays on FXC (DX12), which has no tanh intrinsic; clamp avoids exp overflow.
+  let c = clamp(x, -44.0, 44.0);
+  return 1.0 - 2.0 / (exp(2.0 * c) + 1.0);
+}
 
 fn gelu(x: f32) -> f32 {
   let z = abs(0.70710678118654752440 * x);
@@ -8,12 +22,15 @@ fn gelu(x: f32) -> f32 {
   return 0.5 * x * (1.0 + sign(x) * e);
 }
 
+// GELU tanh approximation (`gelu_pytorch_tanh`).
+fn gelu_tanh(x: f32) -> f32 {
+  return 0.5 * x * (1.0 + tanh_f(0.7978845608028654 * (x + 0.044715 * x * x * x)));
+}
+
 fn swish_r(v: f32) -> f32 {
-  let u = 0.683202862739563 * v - 0.31602001190185547;
-  return u / (1.0 + exp(-u)) - 0.012898006476461887 * v + 0.133248575988922;
+  return silu(0.683202862739563 * v - 0.31602001190185547) - 0.012898006476461887 * v + 0.133248575988922;
 }
 
 fn swish_l(v: f32) -> f32 {
-  let u = 0.639521598815918 * v - 2.087040662765503;
-  return u / (1.0 + exp(-u)) - 0.021007252857089043 * v + 0.2303316444158554;
+  return silu(0.639521598815918 * v - 2.087040662765503) - 0.021007252857089043 * v + 0.2303316444158554;
 }

@@ -77,33 +77,7 @@ fn attend(
   }
   var x = -3.0e38;
   if (lid < n) {
-    // 8 loads in flight at a time, summed in order.
-    var acc = 0.0;
-    let kp = k0 + j0 + lid;
-    var i = 0u;
-    for (; i + 7u < pairs; i += 8u) {
-      let kv0 = unpack2x16float(at_kv[kp + i * p.cols]);
-      let kv1 = unpack2x16float(at_kv[kp + (i + 1u) * p.cols]);
-      let kv2 = unpack2x16float(at_kv[kp + (i + 2u) * p.cols]);
-      let kv3 = unpack2x16float(at_kv[kp + (i + 3u) * p.cols]);
-      let kv4 = unpack2x16float(at_kv[kp + (i + 4u) * p.cols]);
-      let kv5 = unpack2x16float(at_kv[kp + (i + 5u) * p.cols]);
-      let kv6 = unpack2x16float(at_kv[kp + (i + 6u) * p.cols]);
-      let kv7 = unpack2x16float(at_kv[kp + (i + 7u) * p.cols]);
-      acc += q[2u * i] * kv0.x + q[2u * i + 1u] * kv0.y;
-      acc += q[2u * i + 2u] * kv1.x + q[2u * i + 3u] * kv1.y;
-      acc += q[2u * i + 4u] * kv2.x + q[2u * i + 5u] * kv2.y;
-      acc += q[2u * i + 6u] * kv3.x + q[2u * i + 7u] * kv3.y;
-      acc += q[2u * i + 8u] * kv4.x + q[2u * i + 9u] * kv4.y;
-      acc += q[2u * i + 10u] * kv5.x + q[2u * i + 11u] * kv5.y;
-      acc += q[2u * i + 12u] * kv6.x + q[2u * i + 13u] * kv6.y;
-      acc += q[2u * i + 14u] * kv7.x + q[2u * i + 15u] * kv7.y;
-    }
-    for (; i < pairs; i++) {
-      let k = unpack2x16float(at_kv[kp + i * p.cols]);
-      acc += q[2u * i] * k.x + q[2u * i + 1u] * k.y;
-    }
-    x = acc * p.scale;
+    x = kv_dot_k(k0 + j0 + lid, p.cols, pairs) * p.scale;
   }
   let m = reduce(x, lid, true);
   var e = 0.0;
@@ -118,20 +92,7 @@ fn attend(
   let g = lid / pairs;
   var o = vec2(0.0);
   if (g < groups) {
-    // 4 loads in flight at a time, summed in order.
-    let vp = v0 + j0 * v_stride + c;
-    var j = g;
-    let step = groups;
-    for (; j + 3u * step < n; j += 4u * step) {
-      let w0 = unpack2x16float(at_kv[vp + j * v_stride]);
-      let w1 = unpack2x16float(at_kv[vp + (j + step) * v_stride]);
-      let w2 = unpack2x16float(at_kv[vp + (j + 2u * step) * v_stride]);
-      let w3 = unpack2x16float(at_kv[vp + (j + 3u * step) * v_stride]);
-      o += s[j] * w0 + s[j + step] * w1 + s[j + 2u * step] * w2 + s[j + 3u * step] * w3;
-    }
-    for (; j < n; j += step) {
-      o += s[j] * unpack2x16float(at_kv[vp + j * v_stride]);
-    }
+    o = kv_v_acc(v0 + j0 * v_stride + c, v_stride, g, groups, n);
   }
   rv[lid] = o;
   workgroupBarrier();
@@ -157,105 +118,6 @@ fn attend(
   }
 }
 
-@group(0) @binding(0) var<storage, read> cb_part: array<f32>;
-@group(0) @binding(1) var<storage, read_write> cb_o: array<f32>;
-
-var<workgroup> cb_w: array<f32, 256>;
-
-// One workgroup per head and row: attend's parts rescaled to their common maximum, summed and
-// normalized into o [rows][heads · head_dim] from row src on.
-@compute @workgroup_size(128)
-fn combine(
-  @builtin(workgroup_id) wg: vec3<u32>,
-  @builtin(num_workgroups) num_workgroups: vec3<u32>,
-  @builtin(local_invocation_index) lid: u32,
-) {
-  let hd = p.dim;
-  let parts = (p.n + KEYS - 1u) / KEYS;
-  let head = wg.y * num_workgroups.x + wg.x;
-  let base = head * parts * (hd + 2u);
-  let stride = hd + 2u;
-  if (parts == 1u) {
-    for (var i = lid; i < hd; i += 128u) {
-      cb_o[(p.src * num_workgroups.x + head) * hd + i] = cb_part[base + i] / cb_part[base + hd + 1u];
-    }
-    return;
-  }
-  if (parts <= 128u) {
-    var mc = -3.0e38;
-    var lc = 0.0;
-    if (lid < parts) {
-      let at = base + lid * stride + hd;
-      mc = cb_part[at];
-      lc = cb_part[at + 1u];
-    }
-    let m = reduce128(mc, lid, true);
-    let w = select(0.0, exp(mc - m), lid < parts);
-    cb_w[lid] = w;
-    let inv = 1.0 / reduce128(w * lc, lid, false);
-    for (var i = lid; i < hd; i += 128u) {
-      var o = 0.0;
-      for (var c = 0u; c < parts; c++) {
-        o += cb_w[c] * cb_part[base + c * stride + i];
-      }
-      cb_o[(p.src * num_workgroups.x + head) * hd + i] = o * inv;
-    }
-    return;
-  }
-  if (parts > 256u) {
-    if (lid == 0u) {
-      var m = -3.0e38;
-      for (var c = 0u; c < parts; c++) {
-        m = max(m, cb_part[base + c * stride + hd]);
-      }
-      var l = 0.0;
-      for (var c = 0u; c < parts; c++) {
-        let at = base + c * stride + hd;
-        l += exp(cb_part[at] - m) * cb_part[at + 1u];
-      }
-      cb_w[0] = m;
-      cb_w[1] = 1.0 / l;
-    }
-    workgroupBarrier();
-    let m = cb_w[0];
-    let inv = cb_w[1];
-    for (var i = lid; i < hd; i += 128u) {
-      var o = 0.0;
-      for (var c = 0u; c < parts; c++) {
-        let w = exp(cb_part[base + c * stride + hd] - m) * inv;
-        o += w * cb_part[base + c * stride + i];
-      }
-      cb_o[(p.src * num_workgroups.x + head) * hd + i] = o;
-    }
-    return;
-  }
-  if (lid == 0u) {
-    var m = -3.0e38;
-    for (var c = 0u; c < parts; c++) {
-      m = max(m, cb_part[base + c * stride + hd]);
-    }
-    var l = 0.0;
-    for (var c = 0u; c < parts; c++) {
-      let at = base + c * stride + hd;
-      let w = exp(cb_part[at] - m);
-      cb_w[c] = w;
-      l += w * cb_part[at + 1u];
-    }
-    let inv = 1.0 / l;
-    for (var c = 0u; c < parts; c++) {
-      cb_w[c] *= inv;
-    }
-  }
-  workgroupBarrier();
-  for (var i = lid; i < hd; i += 128u) {
-    var o = 0.0;
-    for (var c = 0u; c < parts; c++) {
-      o += cb_w[c] * cb_part[base + c * stride + i];
-    }
-    cb_o[(p.src * num_workgroups.x + head) * hd + i] = o;
-  }
-}
-
 @group(0) @binding(0) var<storage, read> pk_x: array<f32>;
 @group(0) @binding(1) var<storage, read_write> pk_y: array<u32>;
 
@@ -278,7 +140,7 @@ fn pack(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
     if (i >= half) {
       at = half * p.cols + p.col * half + i - half;
     }
-    pk_y[p.kv_off + at] = pack2x16float(vec2(to_half(pk_x[x]), to_half(pk_x[x + 1u])));
+    pk_y[p.kv_off + at] = pack_half2(pk_x[x], pk_x[x + 1u]);
     return;
   }
   let tx = lid & 15u;
@@ -290,7 +152,7 @@ fn pack(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
   var packed = 0u;
   if (jr < p.n && ir < p.dim) {
     let x = p.src + jr * p.stride + 2u * ir;
-    packed = pack2x16float(vec2(to_half(pk_x[x]), to_half(pk_x[x + 1u])));
+    packed = pack_half2(pk_x[x], pk_x[x + 1u]);
   }
   if (i0 >= half) {
     if (jr < p.n && ir < p.dim) {
@@ -315,11 +177,4 @@ fn pack(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
     }
     pk_y[p.kv_off + at] = packed;
   }
-}
-
-// gemm.wgsl's rounding to the nearest f16: pack2x16float truncates on DX12 (RTX 4060).
-fn to_half(x: f32) -> f32 {
-  let b = bitcast<u32>(x);
-  let normal = bitcast<f32>((b + 0xfffu + ((b >> 13u) & 1u)) & 0xffffe000u);
-  return select(normal, round(x * 0x1p24) * 0x1p-24, abs(x) < 0x1p-14);
 }
