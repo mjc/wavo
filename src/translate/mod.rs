@@ -22,7 +22,9 @@ use crate::ane::{Backend as DeviceBackend, ComputeTarget, Target};
 use crate::error::{Result, bail};
 use crate::gguf::Gguf;
 use crate::gpu::{Buffer, Gpu, Groups, Pass};
-use crate::lanes::{ActiveLane, LaneMask, LaneScheduler};
+use crate::lanes::{
+  ActiveLane, BatchPlan, LaneMask, LaneScheduler, SpeculativeLoop, drive_speculative,
+};
 use crate::qwen3::cpu::Lm as CpuLm;
 use crate::qwen3::lm::{Buffers as GpuBuffers, Config as LmConfig, Lm as GpuLm};
 use crate::transformer::rope_table;
@@ -1589,230 +1591,35 @@ impl Engine {
       .unwrap_or(1);
     let buf_cols = max_need.min(cols);
     let bufs = lm.batch_buffers_q8(gpu, max_prompt_all, buf_cols, lanes, self.rope());
-    let width = lm.logits_width();
     let vocab = self.geom.vocab_size;
 
-    let mut out: Vec<Vec<u32>> = vec![Vec::new(); items.len()];
-    let mut sched = LaneScheduler::<ActiveLane>::from_lpt(lanes, items.len(), |i| items[i].0.len());
-
-    let prefill_id_buf = gpu.buffer(max_prompt_all.max(1));
-    let prefill_read = gpu.readback(1);
-    let mut pre_groups = Groups::new();
-    let mut bits_buf = Vec::with_capacity(max_prompt_all);
-    let mut prefill_one = |lane: usize, ids: &[u32]| -> Result<()> {
-      let last_slot = ids.len() - 1;
-      bits_buf.clear();
-      bits_buf.extend(ids[..last_slot].iter().map(|&id| f32::from_bits(id)));
-      if bits_buf.is_empty() {
-        bits_buf.push(0.0);
-      }
-      gpu.write(&prefill_id_buf, &bits_buf);
-      gpu.run(&mut pre_groups, &prefill_id_buf, &prefill_read, 1, |pass| {
-        if last_slot > 0 {
-          lm.record_embed(pass, &bufs, (&prefill_id_buf, 0), last_slot, 0);
-          lm.record_rows_at(pass, &bufs, last_slot, 0, lane);
-        }
-      })?;
-      Ok(())
+    let mut state = DenseBatchLoop {
+      gpu,
+      lm,
+      bufs: &bufs,
+      family: &self.family,
+      items: &items,
+      out: vec![Vec::new(); items.len()],
+      sched: LaneScheduler::<ActiveLane>::from_lpt(lanes, items.len(), |i| items[i].0.len()),
+      lanes,
+      buf_cols,
+      vocab,
+      prefill_id_buf: gpu.buffer(max_prompt_all.max(1)),
+      prefill_read: gpu.readback(1),
+      pre_groups: Groups::new(),
+      bits_buf: Vec::with_capacity(max_prompt_all),
+      out_bufs: [gpu.buffer((DENSE_AHEAD + 1) * lanes), gpu.buffer((DENSE_AHEAD + 1) * lanes)],
+      pos_bufs: [gpu.buffer(lanes), gpu.buffer(lanes)],
+      read_buf: gpu.readback((DENSE_AHEAD + 1) * lanes),
+      fresh_groups: [Groups::new(), Groups::new()],
+      spec_groups: [Groups::new(), Groups::new()],
+      tok_bits: vec![0.0f32; lanes],
+      pos_bits: vec![0.0f32; lanes],
     };
+    state.refill()?;
+    drive_speculative(&mut state, |rec, meanwhile| gpu.finish(rec, meanwhile))?;
 
-    let mut refill_dense = |sched: &mut LaneScheduler<ActiveLane>| -> Result<bool> {
-      let filled = sched.try_refill(|lane, oi| -> Result<Option<ActiveLane>> {
-        let ids = &items[oi].0;
-        let Some(&last_tok) = ids.last() else {
-          return Ok(None);
-        };
-        let limit = items[oi].1.min(buf_cols.saturating_sub(ids.len()));
-        if limit == 0 {
-          return Ok(None);
-        }
-        prefill_one(lane, ids)?;
-        Ok(Some(ActiveLane { item: oi, cur_tok: last_tok, pos: ids.len() - 1, limit }))
-      })?;
-      Ok(!filled.is_empty())
-    };
-    refill_dense(&mut sched)?;
-
-    const AHEAD: usize = 4;
-    let out_bufs = [gpu.buffer((AHEAD + 1) * lanes), gpu.buffer((AHEAD + 1) * lanes)];
-    let pos_bufs = [gpu.buffer(lanes), gpu.buffer(lanes)];
-    let read_buf = gpu.readback((AHEAD + 1) * lanes);
-    let mut fresh_groups = [Groups::new(), Groups::new()];
-    let mut spec_groups = [Groups::new(), Groups::new()];
-    let mut tok_bits = vec![0.0f32; lanes];
-    let mut pos_bits = vec![0.0f32; lanes];
-    let mut ping = 0usize;
-
-    struct Pending {
-      rec: crate::gpu::Recorded,
-      n: usize,
-      max_pos: usize,
-      map: LaneMask,
-      ping: usize,
-    }
-    let mut pending: Option<Pending> = None;
-
-    loop {
-      let cur_map = sched.active_mask();
-      if cur_map.is_empty() {
-        break;
-      }
-      let taken = pending.take();
-      // The pending call, or the fresh one, owns the lanes its steps run on.
-      let rec_map = taken.as_ref().map_or(cur_map, |p| p.map);
-      let compact_mask = rec_map.compact_mask();
-      let rec_mask = rec_map.physical_mask();
-      let mut active_lanes = [0usize; 8];
-      let na = rec_map.write_lanes(&mut active_lanes);
-      // One batched decode step per lane: the step, its argmax into the next column, and the
-      // position bump. Both the fresh and the speculative call record their steps through this.
-      let record_steps = |pass: &mut Pass, n: usize, out: &Buffer, pos: &Buffer, first: usize| {
-        for k in 0..n {
-          lm.record_batch_step_fast(
-            pass,
-            &bufs,
-            &active_lanes[..na],
-            (out, k * na),
-            pos,
-            first + k,
-          );
-          pass.q35_argmax_b(
-            &bufs.logits,
-            &bufs.arg_scratch,
-            out,
-            na,
-            vocab,
-            width,
-            (k + 1) * na,
-            compact_mask,
-          );
-          pass.q35_inc_pos(pos, lanes, rec_mask);
-        }
-      };
-
-      let (rec, cur_n, cur_ping) = if let Some(p) = taken {
-        (p.rec, p.n, p.ping)
-      } else {
-        let n = sched.budget(&out, None, 0, AHEAD);
-        if n == 0 {
-          break;
-        }
-        let mut max_pos = 0usize;
-        for (lane, &slot) in sched.slots().iter().enumerate() {
-          match slot {
-            Some(st) => {
-              pos_bits[lane] = f32::from_bits(st.pos as u32);
-              max_pos = max_pos.max(st.pos);
-            }
-            None => pos_bits[lane] = 0.0,
-          }
-        }
-        cur_map.for_each_lane(|ci, lane| {
-          if let Some(st) = sched.get(lane) {
-            tok_bits[ci] = f32::from_bits(st.cur_tok);
-          }
-        });
-        gpu.write(&out_bufs[ping], &tok_bits[..na]);
-        gpu.write(&pos_bufs[ping], &pos_bits);
-        let rec =
-          gpu.record(&mut fresh_groups[ping], &out_bufs[ping], &read_buf, (n + 1) * na, |pass| {
-            record_steps(pass, n, &out_bufs[ping], &pos_bufs[ping], max_pos);
-          });
-        (rec, n, ping)
-      };
-
-      let mut next: Option<Pending> = None;
-      let got = gpu.finish(rec, || {
-        let next_n = sched.budget(&out, None, cur_n, AHEAD);
-        if next_n == 0 {
-          return;
-        }
-        let mut next_max_pos = 0usize;
-        for (lane, &slot) in sched.slots().iter().enumerate() {
-          match slot {
-            Some(st) => {
-              let pos_after = st.pos + cur_n;
-              next_max_pos = next_max_pos.max(pos_after);
-              pos_bits[lane] = f32::from_bits(pos_after as u32);
-            }
-            None => pos_bits[lane] = 0.0,
-          }
-        }
-        if next_max_pos + next_n >= bufs.cols {
-          return;
-        }
-        let next_ping = 1 - cur_ping;
-        gpu.write(&pos_bufs[next_ping], &pos_bits);
-        let rec2 = gpu.record(
-          &mut spec_groups[next_ping],
-          &out_bufs[next_ping],
-          &read_buf,
-          (next_n + 1) * na,
-          |pass| {
-            pass.q35_copy_u32(&out_bufs[cur_ping], cur_n * na, &out_bufs[next_ping], 0, na);
-            record_steps(pass, next_n, &out_bufs[next_ping], &pos_bufs[next_ping], next_max_pos);
-          },
-        );
-        next = Some(Pending {
-          rec: rec2,
-          n: next_n,
-          max_pos: next_max_pos,
-          map: rec_map,
-          ping: next_ping,
-        });
-      })?;
-
-      let mut stopped = false;
-      rec_map.for_each_lane(|ci, lane| {
-        let Some(mut st) = sched.take(lane) else { return };
-        let mut keep_lane = true;
-        for s in 0..cur_n {
-          let token = got[(s + 1) * na + ci].to_bits();
-          if !lanes::accept_token_guarded(
-            &mut out[st.item],
-            token,
-            st.limit,
-            |id| self.family.is_stop(id),
-            4,
-            12,
-            4,
-          ) {
-            stopped = true;
-            keep_lane = false;
-            break;
-          }
-          st.cur_tok = token;
-          st.pos += 1;
-        }
-        if keep_lane {
-          sched.set(lane, st);
-        }
-      });
-
-      // Refill free slots (LPT queue).
-      let refilled = refill_dense(&mut sched)?;
-
-      let now = sched.budget(&out, None, 0, AHEAD);
-      if let Some(nr) = next {
-        let max_pos2 = sched.slots().iter().filter_map(|&s| s).map(|st| st.pos).max().unwrap_or(0);
-        if !stopped
-          && !refilled
-          && sched.active_mask() == nr.map
-          && now == nr.n
-          && max_pos2 == nr.max_pos
-        {
-          ping = nr.ping;
-          pending = Some(nr);
-        } else {
-          drop(nr);
-          ping = 1 - cur_ping;
-        }
-      } else {
-        ping = 1 - cur_ping;
-      }
-    }
-
-    Ok(self.decode_all(&out))
+    Ok(self.decode_all(&state.out))
   }
 
   fn run_cpu(
@@ -2132,6 +1939,193 @@ impl Engine {
         run
       }
     }
+  }
+}
+
+const DENSE_AHEAD: usize = 4;
+
+struct DenseBatchLoop<'a> {
+  gpu: &'a Gpu,
+  lm: &'a GpuLm,
+  bufs: &'a GpuBuffers,
+  family: &'a FamilyTok,
+  items: &'a [(Vec<u32>, usize)],
+  out: Vec<Vec<u32>>,
+  sched: LaneScheduler<ActiveLane>,
+  lanes: usize,
+  buf_cols: usize,
+  vocab: usize,
+  prefill_id_buf: Buffer,
+  prefill_read: Buffer,
+  pre_groups: Groups,
+  bits_buf: Vec<f32>,
+  out_bufs: [Buffer; 2],
+  pos_bufs: [Buffer; 2],
+  read_buf: Buffer,
+  fresh_groups: [Groups; 2],
+  spec_groups: [Groups; 2],
+  tok_bits: Vec<f32>,
+  pos_bits: Vec<f32>,
+}
+
+impl DenseBatchLoop<'_> {
+  fn record_steps(
+    lm: &GpuLm,
+    bufs: &GpuBuffers,
+    [lanes, vocab]: [usize; 2],
+    pass: &mut Pass,
+    plan: BatchPlan,
+    out: &Buffer,
+    pos: &Buffer,
+  ) {
+    let mut active_lanes = [0usize; 8];
+    let na = plan.mask.write_lanes(&mut active_lanes);
+    let compact_mask = plan.mask.compact_mask();
+    let rec_mask = plan.mask.physical_mask();
+    let width = lm.logits_width();
+    for k in 0..plan.steps {
+      lm.record_batch_step_fast(
+        pass,
+        bufs,
+        &active_lanes[..na],
+        (out, k * na),
+        pos,
+        plan.max_pos + k,
+      );
+      pass.q35_argmax_b(
+        &bufs.logits,
+        &bufs.arg_scratch,
+        out,
+        na,
+        vocab,
+        width,
+        (k + 1) * na,
+        compact_mask,
+      );
+      pass.q35_inc_pos(pos, lanes, rec_mask);
+    }
+  }
+}
+
+impl SpeculativeLoop for DenseBatchLoop<'_> {
+  type Recorded = crate::gpu::Recorded;
+  type Output = Vec<f32>;
+  type Error = crate::Error;
+
+  fn active_mask(&self) -> LaneMask {
+    self.sched.active_mask()
+  }
+
+  fn budget(&self, _mask: LaneMask, after: usize) -> usize {
+    self.sched.budget(&self.out, None, after, DENSE_AHEAD)
+  }
+
+  fn max_pos(&self) -> usize {
+    self.sched.max_pos()
+  }
+
+  fn record_fresh(&mut self, plan: BatchPlan) -> Self::Recorded {
+    let na = plan.mask.len();
+    self.sched.write_positions(&mut self.pos_bits, 0);
+    self.sched.write_tokens(plan.mask, &mut self.tok_bits);
+    self.gpu.write(&self.out_bufs[plan.ping], &self.tok_bits[..na]);
+    self.gpu.write(&self.pos_bufs[plan.ping], &self.pos_bits);
+    let (lm, bufs, lanes, vocab) = (self.lm, self.bufs, self.lanes, self.vocab);
+    let (out_buf, pos_buf) = (&self.out_bufs[plan.ping], &self.pos_bufs[plan.ping]);
+    self.gpu.record(
+      &mut self.fresh_groups[plan.ping],
+      out_buf,
+      &self.read_buf,
+      (plan.steps + 1) * na,
+      |pass| {
+        Self::record_steps(lm, bufs, [lanes, vocab], pass, plan, out_buf, pos_buf);
+      },
+    )
+  }
+
+  fn record_spec(&mut self, prev: BatchPlan, plan: BatchPlan) -> Option<Self::Recorded> {
+    if plan.max_pos + plan.steps >= self.bufs.cols {
+      return None;
+    }
+    let na = plan.mask.len();
+    self.sched.write_positions(&mut self.pos_bits, prev.steps);
+    self.gpu.write(&self.pos_bufs[plan.ping], &self.pos_bits);
+    let (lm, bufs, lanes, vocab) = (self.lm, self.bufs, self.lanes, self.vocab);
+    let (prev_out, next_out, next_pos) =
+      (&self.out_bufs[prev.ping], &self.out_bufs[plan.ping], &self.pos_bufs[plan.ping]);
+    Some(self.gpu.record(
+      &mut self.spec_groups[plan.ping],
+      next_out,
+      &self.read_buf,
+      (plan.steps + 1) * na,
+      |pass| {
+        pass.q35_copy_u32(prev_out, prev.steps * na, next_out, 0, na);
+        Self::record_steps(lm, bufs, [lanes, vocab], pass, plan, next_out, next_pos);
+      },
+    ))
+  }
+
+  fn accept(&mut self, plan: BatchPlan, output: &Self::Output) -> bool {
+    let na = plan.mask.len();
+    let mut stopped = false;
+    plan.mask.for_each_lane(|ci, lane| {
+      let Some(mut st) = self.sched.take(lane) else { return };
+      let mut keep_lane = true;
+      for s in 0..plan.steps {
+        let token = output[(s + 1) * na + ci].to_bits();
+        if !lanes::accept_token_guarded(
+          &mut self.out[st.item],
+          token,
+          st.limit,
+          |id| self.family.is_stop(id),
+          4,
+          12,
+          4,
+        ) {
+          stopped = true;
+          keep_lane = false;
+          break;
+        }
+        st.cur_tok = token;
+        st.pos += 1;
+      }
+      if keep_lane {
+        self.sched.set(lane, st);
+      }
+    });
+    stopped
+  }
+
+  fn refill(&mut self) -> Result<bool> {
+    let (gpu, lm, bufs, items, buf_cols) =
+      (self.gpu, self.lm, self.bufs, self.items, self.buf_cols);
+    let (prefill_id_buf, prefill_read, pre_groups, bits_buf) =
+      (&self.prefill_id_buf, &self.prefill_read, &mut self.pre_groups, &mut self.bits_buf);
+    let filled = self.sched.try_refill(|lane, oi| -> Result<Option<ActiveLane>> {
+      let ids = &items[oi].0;
+      let Some(&last_tok) = ids.last() else {
+        return Ok(None);
+      };
+      let limit = items[oi].1.min(buf_cols.saturating_sub(ids.len()));
+      if limit == 0 {
+        return Ok(None);
+      }
+      let last_slot = ids.len() - 1;
+      bits_buf.clear();
+      bits_buf.extend(ids[..last_slot].iter().map(|&id| f32::from_bits(id)));
+      if bits_buf.is_empty() {
+        bits_buf.push(0.0);
+      }
+      gpu.write(prefill_id_buf, bits_buf);
+      gpu.run(pre_groups, prefill_id_buf, prefill_read, 1, |pass| {
+        if last_slot > 0 {
+          lm.record_embed(pass, bufs, (prefill_id_buf, 0), last_slot, 0);
+          lm.record_rows_at(pass, bufs, last_slot, 0, lane);
+        }
+      })?;
+      Ok(Some(ActiveLane { item: oi, cur_tok: last_tok, pos: last_slot, limit }))
+    })?;
+    Ok(!filled.is_empty())
   }
 }
 

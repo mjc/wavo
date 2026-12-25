@@ -16,7 +16,10 @@ use super::probe::{ProbeJob, ProbeOutcome, WaveGuard};
 use crate::Transcript;
 use crate::error::Result;
 use crate::gpu::{Buffer, DeviceKind, Gpu, Groups, Pass};
-use crate::lanes::{LaneMask, batch_budget, sort_lpt};
+use crate::lanes::{
+  ActiveLane, BatchPlan, LaneMask, MAX_LANES, SpeculativeLoop, active_max_pos, batch_budget,
+  drive_speculative, sort_lpt, write_active_positions, write_active_tokens,
+};
 use crate::qwen3::lm::{Buffers as LmBuffers, Lm, PrefillLane};
 use crate::transformer::rope_table;
 
@@ -44,6 +47,13 @@ enum WindowState<'a> {
   Empty,
 }
 
+/// Origin of a [`WaveItem`]: a transcription window from the caller's wave, or a piggybacked
+/// language-detection probe with its reply channel (taken when the probe finishes).
+enum Source {
+  Window,
+  Probe(Option<SyncSender<ProbeOutcome>>),
+}
+
 /// One window slot in a batched GPU wave, pairing its plan metadata with its [`WindowState`].
 struct WaveItem<'a> {
   chunk_toks: Vec<usize>,
@@ -53,9 +63,7 @@ struct WaveItem<'a> {
   clip_ms: Ms,
   max_duration_ms: Ms,
   state: WindowState<'a>,
-  /// When `Some`, this slot holds a piggybacked language-detection probe whose transcript is sent
-  /// straight to the caller instead of the wave's return vector.
-  probe: Option<SyncSender<ProbeOutcome>>,
+  source: Source,
 }
 
 impl<'a> From<Prepared<'a>> for WaveItem<'a> {
@@ -68,7 +76,7 @@ impl<'a> From<Prepared<'a>> for WaveItem<'a> {
       clip_ms: p.clip_ms,
       max_duration_ms: p.max_duration_ms,
       state: WindowState::Pending(PendingInput::Pcm(p.pcm)),
-      probe: None,
+      source: Source::Window,
     }
   }
 }
@@ -83,7 +91,7 @@ impl<'a> From<ProbeJob> for WaveItem<'a> {
       clip_ms: job.clip_ms,
       max_duration_ms: job.max_duration_ms,
       state: WindowState::Pending(PendingInput::Mel(job.mel)),
-      probe: Some(job.reply),
+      source: Source::Probe(Some(job.reply)),
     }
   }
 }
@@ -279,31 +287,33 @@ impl Moss {
   /// budget exhaustion) straight to their reply channel. Returns `true` when a probe slot was
   /// collapsed so the wave can recycle its entry.
   fn collapse(&self, item: &mut WaveItem<'_>) -> bool {
-    if let Some(tx) = item.probe.take() {
-      let retry_mel = match &mut item.state {
-        WindowState::Active { mel, guard, out }
-          if guard.should_retry(out.len(), item.max_budget) =>
-        {
-          Some(std::mem::take(mel))
+    if let Source::Probe(reply) = &mut item.source {
+      if let Some(tx) = reply.take() {
+        let retry_mel = match &mut item.state {
+          WindowState::Active { mel, guard, out }
+            if guard.should_retry(out.len(), item.max_budget) =>
+          {
+            Some(std::mem::take(mel))
+          }
+          _ => None,
+        };
+        if let Some(mel) = retry_mel {
+          let _ = tx.send(ProbeOutcome::RetryFullBudget(mel));
+          item.state = WindowState::Done(self.empty_output());
+          return true;
         }
-        _ => None,
-      };
-      if let Some(mel) = retry_mel {
-        let _ = tx.send(ProbeOutcome::RetryFullBudget(mel));
-        item.state = WindowState::Done(self.empty_output());
-        return true;
+        let transcript = match &item.state {
+          WindowState::Active { out, .. } => {
+            let (raw, segments) = self.window_text(item.clip_ms, item.max_duration_ms, out);
+            self.transcript_from_window(raw, segments, item.clip_ms, None)
+          }
+          WindowState::Pending(_)
+          | WindowState::Done(_)
+          | WindowState::Retry
+          | WindowState::Empty => Transcript::default(),
+        };
+        let _ = tx.send(ProbeOutcome::Done(Ok(transcript)));
       }
-      let transcript = match &item.state {
-        WindowState::Active { out, .. } => {
-          let (raw, segments) = self.window_text(item.clip_ms, item.max_duration_ms, out);
-          self.transcript_from_window(raw, segments, item.clip_ms, None)
-        }
-        WindowState::Pending(_)
-        | WindowState::Done(_)
-        | WindowState::Retry
-        | WindowState::Empty => Transcript::default(),
-      };
-      let _ = tx.send(ProbeOutcome::Done(Ok(transcript)));
       item.state = WindowState::Done(self.empty_output());
       return true;
     }
@@ -324,12 +334,12 @@ impl Moss {
     false
   }
 
-  /// Consumes a probe wave item into its [`Transcript`].
-  fn finish_probe(&self, item: WaveItem<'_>) -> Transcript {
-    match item.state {
+  /// Consumes a probe wave item's decode state into its [`Transcript`].
+  fn finish_probe(&self, state: WindowState<'_>, clip_ms: Ms, max_duration_ms: Ms) -> Transcript {
+    match state {
       WindowState::Active { out, .. } => {
-        let (raw, segments) = self.window_text(item.clip_ms, item.max_duration_ms, &out);
-        self.transcript_from_window(raw, segments, item.clip_ms, None)
+        let (raw, segments) = self.window_text(clip_ms, max_duration_ms, &out);
+        self.transcript_from_window(raw, segments, clip_ms, None)
       }
       WindowState::Pending(_) | WindowState::Done(_) | WindowState::Retry | WindowState::Empty => {
         Transcript::default()
@@ -642,96 +652,39 @@ impl Moss {
           batch.prefill_with_adaptor(pass, enc, batched.encoder, batched.adaptor, batch_max, &slots)
         })?;
       }
-      let prefill_one = |groups: &mut Groups,
-                         w: &mut WaveItem<'a>,
-                         lane: usize,
-                         id_src: &Buffer,
-                         id_base: usize|
-       -> Result<()> {
-        let mel = self.activate(w);
-        gpu.write(&enc.enc_mels, mel);
-        let w: &WaveItem<'a> = w;
-        gpu.run(groups, &a.ids, &a.read, 1, |pass| {
-          encode_chunks_and_adapt(
-            pass,
-            &self.cfg,
-            batch_max,
-            enc,
-            batched.encoder,
-            batched.adaptor,
-            &w.chunk_toks,
-            &a.adaptor_h,
-          );
-          let batch = PrefillBatch {
-            cfg: &self.cfg,
-            lm_model: batched.lm,
-            items: std::slice::from_ref(w),
-            ids: id_src,
-            x: &[],
-            adaptor_h: &a.adaptor_h,
-            lm: &a.lm,
-            lm_x: &a.lm.x,
-          };
-          let slot = PrefillSlot { lane, ids: id_base, item: 0, mel: 0 };
-          let prefill = batch.stage(pass, slot, &a.lm.x).rows;
-          batched.lm.record_rows_at(pass, &a.lm, prefill, 0, lane);
-        })?;
-        Ok(())
+      let prefill_ctx = WavePrefill {
+        moss: self,
+        batched,
+        enc,
+        lm: &a.lm,
+        ids: &a.ids,
+        read: &a.read,
+        adaptor_h: &a.adaptor_h,
+        batch_max,
       };
-
       for (lane, &wi) in init.iter().enumerate() {
         if grouped && small[lane] {
           continue;
         }
-        prefill_one(&mut wave_groups, &mut items[wi], lane, &a.ids, lane * cap)?;
+        prefill_ctx.prefill_one(&mut wave_groups, &mut items[wi], lane, &a.ids, lane * cap)?;
       }
 
       // Steps for all active slots using contiguous `qwen3_batch.wgsl` kernels (GQA-paired
       // attention, fused Q/K norm + RoPE + pack, 2-stage batched argmax, compact readback),
-      // live-lane compaction (finished lanes consume zero projection/attention work), per-ping
-      // bind-group caches, and continuous slot refill as queued windows become ready.
-      let vocab = batched.lm.vocab;
-      let width = batched.lm.logits_width();
-      // Records `n` batched steps over `active` lanes into `out`, at positions from `pos0`.
-      let record_steps = |pass: &mut Pass,
-                          active: &[usize],
-                          mask: LaneMask,
-                          out: &Buffer,
-                          pos: &Buffer,
-                          pos0: usize,
-                          n: usize| {
-        let na = active.len();
-        let compact = LaneMask::first_n(na).physical_mask();
-        let phys = mask.physical_mask();
-        for k in 0..n {
-          batched.lm.record_batch_step_fast(pass, &a.lm, active, (out, k * na), pos, pos0 + k);
-          pass.q35_argmax_b(
-            &a.lm.logits,
-            &a.lm.arg_scratch,
-            out,
-            na,
-            vocab,
-            width,
-            (k + 1) * na,
-            compact,
-          );
-          pass.q35_inc_pos(pos, lanes, phys);
-        }
-      };
-      let mut slot_item: Vec<Option<usize>> = init.iter().map(|&wi| Some(wi)).collect();
+      // live-lane compaction (finished lanes consume zero projection/attention work), shared
+      // bind-group cache, and continuous slot refill as queued windows become ready.
+      let mut slots: Vec<Option<ActiveLane>> = vec![None; lanes];
       let mut slot_ids: Option<Buffer> = (items.len() > lanes).then(|| gpu.buffer(cap));
-      let mut cur_tok: Vec<u32> =
-        init.iter().map(|&wi| *items[wi].plan.text_ids.last().unwrap()).collect();
-      let mut cur_pos: Vec<usize> = init.iter().map(|&wi| items[wi].plan.prompt_len - 1).collect();
-      let mut active_mask = LaneMask::EMPTY;
       for (lane, &wi) in init.iter().enumerate() {
         if items[wi].budget > 0 {
-          active_mask.set(lane);
-        } else {
-          if self.collapse(&mut items[wi]) && wi >= group_len {
-            free_probes.push(wi);
-          }
-          slot_item[lane] = None;
+          slots[lane] = Some(ActiveLane {
+            item: wi,
+            cur_tok: *items[wi].plan.text_ids.last().unwrap(),
+            pos: items[wi].plan.prompt_len - 1,
+            limit: items[wi].budget,
+          });
+        } else if self.collapse(&mut items[wi]) {
+          free_probes.push(wi);
         }
       }
       let (out_bufs, pos_bufs, read_fast, wave_cap) = match a.wave_out.take() {
@@ -743,323 +696,37 @@ impl Moss {
           lanes,
         ),
       };
-      let mut tok_bits = vec![0.0f32; lanes];
-      let mut pos_bits = vec![0.0f32; lanes];
-      let mut ping = 0usize;
-
       let discrete = gpu.info().kind == DeviceKind::DiscreteGpu;
-      let batch_len =
-        |items: &[WaveItem<'_>], slots: &[Option<usize>], mask: LaneMask, after: usize| -> usize {
-          if mask.is_empty() {
-            return 0;
-          }
-          // Non-discrete / integrated GPUs (and DX12 TDR watchdogs) stay at `AHEAD`.
-          let ahead = if discrete { ahead_for(mask) } else { AHEAD };
-          batch_budget(
-            ahead,
-            mask.iter().filter_map(|l| slots[l]).map(|wi| items[wi].remaining_budget(after)),
-          )
-        };
-
-      struct Pending {
-        rec: crate::gpu::Recorded,
-        n: usize,
-        max_pos: usize,
-        active_mask: LaneMask,
-        active_lanes: Vec<usize>,
-        ping: usize,
-      }
-      let mut pending: Option<Pending> = None;
-
-      while !active_mask.is_empty() {
-        let (rec, cur_n, rec_mask, rec_lanes, cur_ping) = if let Some(p) = pending.take() {
-          (p.rec, p.n, p.active_mask, p.active_lanes, p.ping)
-        } else {
-          let n = batch_len(&items, &slot_item, active_mask, 0);
-          if n == 0 {
-            break;
-          }
-          let mut active_lanes = Vec::with_capacity(lanes);
-          let mut max_pos = 0usize;
-          for lane in 0..lanes {
-            pos_bits[lane] = f32::from_bits(cur_pos[lane] as u32);
-            if active_mask.contains(lane) {
-              tok_bits[active_lanes.len()] = f32::from_bits(cur_tok[lane]);
-              active_lanes.push(lane);
-              max_pos = max_pos.max(cur_pos[lane]);
-            }
-          }
-          let na = active_lanes.len();
-          gpu.write(&out_bufs[ping], &tok_bits[..na]);
-          gpu.write(&pos_bufs[ping], &pos_bits);
-          let rec =
-            gpu.record(&mut wave_groups, &out_bufs[ping], &read_fast, (n + 1) * na, |pass| {
-              record_steps(
-                pass,
-                &active_lanes,
-                active_mask,
-                &out_bufs[ping],
-                &pos_bufs[ping],
-                max_pos,
-                n,
-              );
-            });
-          (rec, n, active_mask, active_lanes, ping)
-        };
-
-        let na = rec_lanes.len();
-        let alt_ping = 1 - cur_ping;
-        let mut next: Option<Pending> = None;
-        let got = gpu.finish(rec, || {
-          let next_n = batch_len(&items, &slot_item, rec_mask, cur_n);
-          if next_n == 0 {
-            return;
-          }
-          let mut next_max_pos = 0usize;
-          for lane in 0..lanes {
-            if rec_mask.contains(lane) {
-              let pos_after = cur_pos[lane] + cur_n;
-              next_max_pos = next_max_pos.max(pos_after);
-              pos_bits[lane] = f32::from_bits(pos_after as u32);
-            } else {
-              pos_bits[lane] = f32::from_bits(cur_pos[lane] as u32);
-            }
-          }
-          if next_max_pos + next_n >= a.lm.cols {
-            return;
-          }
-          gpu.write(&pos_bufs[alt_ping], &pos_bits);
-          let rec2 = gpu.record(
-            &mut wave_groups,
-            &out_bufs[alt_ping],
-            &read_fast,
-            (next_n + 1) * na,
-            |pass| {
-              pass.q35_copy_u32(&out_bufs[cur_ping], cur_n * na, &out_bufs[alt_ping], 0, na);
-              record_steps(
-                pass,
-                &rec_lanes,
-                rec_mask,
-                &out_bufs[alt_ping],
-                &pos_bufs[alt_ping],
-                next_max_pos,
-                next_n,
-              );
-            },
-          );
-          next = Some(Pending {
-            rec: rec2,
-            n: next_n,
-            max_pos: next_max_pos,
-            active_mask: rec_mask,
-            active_lanes: rec_lanes.clone(),
-            ping: alt_ping,
-          });
-          // The CPU waits for the GPU here anyway: compute the mel frames of the next queued
-          // windows now, so refilling their lanes later is a move rather than an FFT. A probe
-          // that steals a slot first just leaves the precomputed frames parked in its item.
-          for &wi in order[next_order..].iter().take(2) {
-            if items[wi].budget > 0
-              && matches!(items[wi].state, WindowState::Pending(PendingInput::Pcm(_)))
-            {
-              let _ = self.activate(&mut items[wi]);
-            }
-          }
-        })?;
-
-        let mut stopped = false;
-        for (ci, &lane) in rec_lanes.iter().enumerate() {
-          let Some(wi) = slot_item[lane] else { continue };
-          let item = &mut items[wi];
-          let WindowState::Active { guard, out, .. } = &mut item.state else {
-            continue;
-          };
-          let mut finished = false;
-          for s in 0..cur_n {
-            let token = got[(s + 1) * na + ci].to_bits();
-            if guard.push(out, token).is_some() {
-              finished = true;
-              break;
-            }
-            cur_tok[lane] = token;
-            cur_pos[lane] += 1;
-          }
-          if finished {
-            if self.collapse(item) && wi >= group_len {
-              free_probes.push(wi);
-            }
-            active_mask.clear(lane);
-            slot_item[lane] = None;
-            stopped = true;
-          }
-        }
-
-        // Refill free slots fairly with queued probes and remaining transcription windows, or stop
-        // refilling transcription windows when an incompatible probe needs the arena directly.
-        let mut refilled = false;
-        {
-          let mut to_refill: Vec<(usize, usize)> = Vec::new();
-          for (lane, slot) in slot_item.iter().enumerate() {
-            if slot.is_some() {
-              continue;
-            }
-            if !drain_for_probe
-              && self.probes.has_incompatible(max_enc_chunks, max_audio_cap, max_rows_cap, cap)
-            {
-              drain_for_probe = true;
-            }
-            let allow_probe = !drain_for_probe
-              && ((next_order < order.len() && consecutive_probes == 0)
-                || (next_order >= order.len() && tail_probes < lanes));
-            if allow_probe
-              && let Some(job) =
-                self.probes.pop_fitting(max_enc_chunks, max_audio_cap, max_rows_cap, cap)
-            {
-              let wi = alloc_probe_item(&mut items, &mut free_probes, job);
-              if items[wi].budget == 0 {
-                if self.collapse(&mut items[wi]) && wi >= group_len {
-                  free_probes.push(wi);
-                }
-              } else {
-                to_refill.push((lane, wi));
-                if next_order >= order.len() {
-                  tail_probes += 1;
-                } else {
-                  consecutive_probes += 1;
-                }
-              }
-              continue;
-            }
-            if drain_for_probe {
-              continue;
-            }
-            while next_order < order.len() {
-              let wi = order[next_order];
-              next_order += 1;
-              if items[wi].budget == 0 {
-                continue;
-              }
-              to_refill.push((lane, wi));
-              consecutive_probes = 0;
-              break;
-            }
-          }
-          if to_refill.len() == 1 {
-            let sids = slot_ids.get_or_insert_with(|| gpu.buffer(cap));
-            let (lane, wi) = to_refill[0];
-            let w = &mut items[wi];
-            let mut rbits = vec![0.0f32; cap];
-            for (j, &id) in w.plan.text_ids.iter().enumerate() {
-              rbits[j] = f32::from_bits(id);
-            }
-            gpu.write(sids, &rbits);
-            prefill_one(&mut wave_groups, w, lane, sids, 0)?;
-            slot_item[lane] = Some(wi);
-            cur_tok[lane] = *w.plan.text_ids.last().unwrap();
-            cur_pos[lane] = w.plan.prompt_len - 1;
-            active_mask.set(lane);
-            refilled = true;
-          } else if to_refill.len() > 1 {
-            // Write each refilled lane's prompt IDs into `a.ids` at `lane * cap` (idle during
-            // decode) and batch encoder chunks up to `batch_max` into one pass.
-            let mut r_bits = vec![0.0f32; ids_len];
-            for &(lane, wi) in &to_refill {
-              for (j, &id) in items[wi].plan.text_ids.iter().enumerate() {
-                r_bits[lane * cap + j] = f32::from_bits(id);
-              }
-            }
-            gpu.write(&a.ids, &r_bits);
-            let mut idx = 0;
-            while idx < to_refill.len() {
-              let mut end = idx;
-              let mut chunks_sum = 0usize;
-              while end < to_refill.len() {
-                let c = items[to_refill[end].1].chunk_toks.len();
-                if end > idx && chunks_sum + c > max_enc_chunks {
-                  break;
-                }
-                chunks_sum += c;
-                end += 1;
-                if c > batch_max {
-                  break;
-                }
-              }
-              let slice = &to_refill[idx..end];
-              if slice.len() == 1
-                || batch_max <= 1
-                || slice.iter().any(|&(_, wi)| items[wi].chunk_toks.len() > batch_max)
-              {
-                for &(lane, wi) in slice {
-                  prefill_one(&mut wave_groups, &mut items[wi], lane, &a.ids, lane * cap)?;
-                }
-              } else {
-                let mut slots = Vec::with_capacity(slice.len());
-                let mut mel = 0;
-                for &(lane, wi) in slice {
-                  slots.push(PrefillSlot { lane, ids: lane * cap, item: wi, mel });
-                  mel += items[wi].chunk_toks.len();
-                }
-                // Slot 0 always uses `a.lm.x`.
-                let need_x = batch_max.saturating_sub(1);
-                ensure_prefill_x(&mut prefill_x, gpu, a.lm.rows, h, need_x);
-                self.stage_mels(gpu, enc, &mut items, &slots);
-                let batch = PrefillBatch {
-                  cfg: &self.cfg,
-                  lm_model: batched.lm,
-                  items: &items,
-                  ids: &a.ids,
-                  x: &prefill_x,
-                  adaptor_h: &a.adaptor_h,
-                  lm: &a.lm,
-                  lm_x: &a.lm.x,
-                };
-                gpu.run(&mut wave_groups, &a.ids, &a.read, 1, |pass| {
-                  batch.prefill_with_adaptor(
-                    pass,
-                    enc,
-                    batched.encoder,
-                    batched.adaptor,
-                    batch_max,
-                    &slots,
-                  )
-                })?;
-              }
-              idx = end;
-            }
-            for &(lane, wi) in &to_refill {
-              slot_item[lane] = Some(wi);
-              cur_tok[lane] = *items[wi].plan.text_ids.last().unwrap();
-              cur_pos[lane] = items[wi].plan.prompt_len - 1;
-              active_mask.set(lane);
-            }
-            refilled = true;
-          }
-        }
-
-        let now = batch_len(&items, &slot_item, active_mask, 0);
-        if let Some(nr) = next {
-          let mut max_pos2 = 0usize;
-          for (lane, &pos) in cur_pos.iter().enumerate().take(lanes) {
-            if active_mask.contains(lane) {
-              max_pos2 = max_pos2.max(pos);
-            }
-          }
-          if !stopped
-            && !refilled
-            && active_mask == nr.active_mask
-            && now == nr.n
-            && max_pos2 == nr.max_pos
-          {
-            ping = nr.ping;
-            pending = Some(nr);
-          } else {
-            drop(nr);
-            ping = alt_ping;
-          }
-        } else {
-          ping = alt_ping;
-        }
-      }
+      let mut wave_loop = MossWaveLoop {
+        prefill: prefill_ctx,
+        ids_len,
+        cap,
+        h,
+        lanes,
+        max_enc_chunks,
+        max_audio_cap,
+        max_rows_cap,
+        discrete,
+        items: &mut items,
+        free_probes: &mut free_probes,
+        order: &order,
+        next_order: &mut next_order,
+        drain_for_probe: &mut drain_for_probe,
+        consecutive_probes: &mut consecutive_probes,
+        tail_probes: &mut tail_probes,
+        wave_groups: &mut wave_groups,
+        prefill_x: &mut prefill_x,
+        slot_ids: &mut slot_ids,
+        slots,
+        out_bufs,
+        pos_bufs,
+        read_fast,
+        tok_bits: vec![0.0f32; lanes],
+        pos_bits: vec![0.0f32; lanes],
+      };
+      drive_speculative(&mut wave_loop, |rec, meanwhile| gpu.finish(rec, meanwhile))?;
+      let (out_bufs, pos_bufs, read_fast) =
+        (wave_loop.out_bufs, wave_loop.pos_bufs, wave_loop.read_fast);
       a.wave_groups = wave_groups;
       a.wave_out = Some((out_bufs, pos_bufs, read_fast, wave_cap));
       a.prefill_x = prefill_x;
@@ -1067,36 +734,430 @@ impl Moss {
       drop(guard);
     }
     let mut out = Vec::with_capacity(group_len);
-    for (idx, mut item) in items.into_iter().enumerate() {
-      if idx < group_len {
-        if matches!(item.state, WindowState::Retry) {
-          let budget = item.max_budget;
-          let cols = (item.plan.prompt_len + budget).next_multiple_of(256).min(self.max_ctx);
-          let prep = Prepared {
-            pcm: group_pcm[idx],
-            chunk_toks: item.chunk_toks,
-            plan: item.plan,
-            budget,
-            cols,
-            clip_ms: item.clip_ms,
-            max_duration_ms: item.max_duration_ms,
-          };
-          let mel = self.compute_window_mel(prep.pcm);
-          let guard = self.lock_arena_fair(batched.arena);
-          let decoded = self.decode_prepared_on_gpu(batched, guard, prep, mel)?;
-          out.push(self.finish_window(
-            decoded.clip_ms,
-            decoded.max_duration_ms,
-            &decoded.out,
-            &decoded.mel,
-          ));
-        } else {
-          out.push(self.finish_item(item));
+    for (idx, item) in items.into_iter().enumerate() {
+      match item.source {
+        Source::Window => {
+          if matches!(item.state, WindowState::Retry) {
+            let budget = item.max_budget;
+            let cols = (item.plan.prompt_len + budget).next_multiple_of(256).min(self.max_ctx);
+            let prep = Prepared {
+              pcm: group_pcm[idx],
+              chunk_toks: item.chunk_toks,
+              plan: item.plan,
+              budget,
+              cols,
+              clip_ms: item.clip_ms,
+              max_duration_ms: item.max_duration_ms,
+            };
+            let mel = self.compute_window_mel(prep.pcm);
+            let guard = self.lock_arena_fair(batched.arena);
+            let decoded = self.decode_prepared_on_gpu(batched, guard, prep, mel)?;
+            out.push(self.finish_window(
+              decoded.clip_ms,
+              decoded.max_duration_ms,
+              &decoded.out,
+              &decoded.mel,
+            ));
+          } else {
+            out.push(self.finish_item(item));
+          }
         }
-      } else if let Some(tx) = item.probe.take() {
-        let _ = tx.send(ProbeOutcome::Done(Ok(self.finish_probe(item))));
+        Source::Probe(Some(tx)) => {
+          let tr = self.finish_probe(item.state, item.clip_ms, item.max_duration_ms);
+          let _ = tx.send(ProbeOutcome::Done(Ok(tr)));
+        }
+        Source::Probe(None) => {}
       }
     }
     Ok(out)
+  }
+}
+
+#[derive(Clone, Copy)]
+struct WavePrefill<'a, 'b> {
+  moss: &'a Moss,
+  batched: Batched<'a>,
+  enc: &'b EncArena,
+  lm: &'b LmBuffers,
+  ids: &'b Buffer,
+  read: &'b Buffer,
+  adaptor_h: &'b Buffer,
+  batch_max: usize,
+}
+
+impl<'a> WavePrefill<'a, '_> {
+  fn prefill_one(
+    &self,
+    groups: &mut Groups,
+    w: &mut WaveItem<'a>,
+    lane: usize,
+    id_src: &Buffer,
+    id_base: usize,
+  ) -> Result<()> {
+    let mel = self.moss.activate(w);
+    self.batched.gpu.write(&self.enc.enc_mels, mel);
+    let w: &WaveItem<'a> = w;
+    self.batched.gpu.run(groups, self.ids, self.read, 1, |pass| {
+      encode_chunks_and_adapt(
+        pass,
+        &self.moss.cfg,
+        self.batch_max,
+        self.enc,
+        self.batched.encoder,
+        self.batched.adaptor,
+        &w.chunk_toks,
+        self.adaptor_h,
+      );
+      let batch = PrefillBatch {
+        cfg: &self.moss.cfg,
+        lm_model: self.batched.lm,
+        items: std::slice::from_ref(w),
+        ids: id_src,
+        x: &[],
+        adaptor_h: self.adaptor_h,
+        lm: self.lm,
+        lm_x: &self.lm.x,
+      };
+      let slot = PrefillSlot { lane, ids: id_base, item: 0, mel: 0 };
+      let prefill = batch.stage(pass, slot, &self.lm.x).rows;
+      self.batched.lm.record_rows_at(pass, self.lm, prefill, 0, lane);
+    })?;
+    Ok(())
+  }
+}
+
+struct MossWaveLoop<'a, 'b, 'c> {
+  prefill: WavePrefill<'a, 'b>,
+  ids_len: usize,
+  cap: usize,
+  h: usize,
+  lanes: usize,
+  max_enc_chunks: usize,
+  max_audio_cap: usize,
+  max_rows_cap: usize,
+  discrete: bool,
+  items: &'c mut Vec<WaveItem<'a>>,
+  free_probes: &'c mut Vec<usize>,
+  order: &'c [usize],
+  next_order: &'c mut usize,
+  drain_for_probe: &'c mut bool,
+  consecutive_probes: &'c mut usize,
+  tail_probes: &'c mut usize,
+  wave_groups: &'c mut Groups,
+  prefill_x: &'c mut Vec<Buffer>,
+  slot_ids: &'c mut Option<Buffer>,
+  slots: Vec<Option<ActiveLane>>,
+  out_bufs: [Buffer; 2],
+  pos_bufs: [Buffer; 2],
+  read_fast: Buffer,
+  tok_bits: Vec<f32>,
+  pos_bits: Vec<f32>,
+}
+
+impl MossWaveLoop<'_, '_, '_> {
+  fn record_steps(
+    lm_model: &Lm,
+    lm_bufs: &LmBuffers,
+    lanes: usize,
+    pass: &mut Pass,
+    plan: BatchPlan,
+    out: &Buffer,
+    pos: &Buffer,
+  ) {
+    let mut active_lanes = [0usize; MAX_LANES];
+    let na = plan.mask.write_lanes(&mut active_lanes);
+    let compact = plan.mask.compact_mask();
+    let phys = plan.mask.physical_mask();
+    let vocab = lm_model.vocab;
+    let width = lm_model.logits_width();
+    for k in 0..plan.steps {
+      lm_model.record_batch_step_fast(
+        pass,
+        lm_bufs,
+        &active_lanes[..na],
+        (out, k * na),
+        pos,
+        plan.max_pos + k,
+      );
+      pass.q35_argmax_b(
+        &lm_bufs.logits,
+        &lm_bufs.arg_scratch,
+        out,
+        na,
+        vocab,
+        width,
+        (k + 1) * na,
+        compact,
+      );
+      pass.q35_inc_pos(pos, lanes, phys);
+    }
+  }
+}
+
+impl SpeculativeLoop for MossWaveLoop<'_, '_, '_> {
+  type Recorded = crate::gpu::Recorded;
+  type Output = Vec<f32>;
+  type Error = crate::Error;
+
+  fn active_mask(&self) -> LaneMask {
+    LaneMask::from_slots(&self.slots)
+  }
+
+  fn budget(&self, mask: LaneMask, after: usize) -> usize {
+    if mask.is_empty() {
+      return 0;
+    }
+    // Non-discrete / integrated GPUs (and DX12 TDR watchdogs) stay at `AHEAD`.
+    let ahead = if self.discrete { ahead_for(mask) } else { AHEAD };
+    batch_budget(
+      ahead,
+      mask
+        .iter()
+        .filter_map(|l| self.slots[l])
+        .map(|st| self.items[st.item].remaining_budget(after)),
+    )
+  }
+
+  fn max_pos(&self) -> usize {
+    active_max_pos(&self.slots)
+  }
+
+  fn record_fresh(&mut self, plan: BatchPlan) -> Self::Recorded {
+    let na = plan.mask.len();
+    write_active_positions(&self.slots, &mut self.pos_bits, 0);
+    write_active_tokens(&self.slots, plan.mask, &mut self.tok_bits);
+    let gpu = self.prefill.batched.gpu;
+    gpu.write(&self.out_bufs[plan.ping], &self.tok_bits[..na]);
+    gpu.write(&self.pos_bufs[plan.ping], &self.pos_bits);
+    let (lm_model, lm_bufs, lanes) = (self.prefill.batched.lm, self.prefill.lm, self.lanes);
+    let (out_buf, pos_buf) = (&self.out_bufs[plan.ping], &self.pos_bufs[plan.ping]);
+    gpu.record(self.wave_groups, out_buf, &self.read_fast, (plan.steps + 1) * na, |pass| {
+      Self::record_steps(lm_model, lm_bufs, lanes, pass, plan, out_buf, pos_buf);
+    })
+  }
+
+  fn record_spec(&mut self, prev: BatchPlan, plan: BatchPlan) -> Option<Self::Recorded> {
+    if plan.max_pos + plan.steps >= self.prefill.lm.cols {
+      return None;
+    }
+    let na = plan.mask.len();
+    write_active_positions(&self.slots, &mut self.pos_bits, prev.steps);
+    let gpu = self.prefill.batched.gpu;
+    gpu.write(&self.pos_bufs[plan.ping], &self.pos_bits);
+    let (lm_model, lm_bufs, lanes) = (self.prefill.batched.lm, self.prefill.lm, self.lanes);
+    let (prev_out, next_out, next_pos) =
+      (&self.out_bufs[prev.ping], &self.out_bufs[plan.ping], &self.pos_bufs[plan.ping]);
+    Some(gpu.record(self.wave_groups, next_out, &self.read_fast, (plan.steps + 1) * na, |pass| {
+      pass.q35_copy_u32(prev_out, prev.steps * na, next_out, 0, na);
+      Self::record_steps(lm_model, lm_bufs, lanes, pass, plan, next_out, next_pos);
+    }))
+  }
+
+  fn on_wait(&mut self) {
+    // The CPU waits for the GPU here anyway: compute the mel frames of the next queued windows
+    // now, so refilling their lanes later is a move rather than an FFT. A probe that steals a slot
+    // first just leaves the precomputed frames parked in its item.
+    for &wi in self.order[*self.next_order..].iter().take(2) {
+      if self.items[wi].budget > 0
+        && matches!(self.items[wi].state, WindowState::Pending(PendingInput::Pcm(_)))
+      {
+        let _ = self.prefill.moss.activate(&mut self.items[wi]);
+      }
+    }
+  }
+
+  fn accept(&mut self, plan: BatchPlan, output: &Self::Output) -> bool {
+    let na = plan.mask.len();
+    let mut stopped = false;
+    plan.mask.for_each_lane(|ci, lane| {
+      let Some(mut st) = self.slots[lane].take() else { return };
+      let item = &mut self.items[st.item];
+      let WindowState::Active { guard, out, .. } = &mut item.state else {
+        self.slots[lane] = Some(st);
+        return;
+      };
+      let mut finished = false;
+      for s in 0..plan.steps {
+        let token = output[(s + 1) * na + ci].to_bits();
+        if guard.push(out, token).is_some() {
+          finished = true;
+          break;
+        }
+        st.cur_tok = token;
+        st.pos += 1;
+      }
+      if finished {
+        if self.prefill.moss.collapse(item) {
+          self.free_probes.push(st.item);
+        }
+        stopped = true;
+      } else {
+        self.slots[lane] = Some(st);
+      }
+    });
+    stopped
+  }
+
+  fn refill(&mut self) -> Result<bool> {
+    // Refill free slots fairly with queued probes and remaining transcription windows, or stop
+    // refilling transcription windows when an incompatible probe needs the arena directly.
+    let mut to_refill: Vec<(usize, usize)> = Vec::new();
+    for (lane, slot) in self.slots.iter().enumerate() {
+      if slot.is_some() {
+        continue;
+      }
+      if !*self.drain_for_probe
+        && self.prefill.moss.probes.has_incompatible(
+          self.max_enc_chunks,
+          self.max_audio_cap,
+          self.max_rows_cap,
+          self.cap,
+        )
+      {
+        *self.drain_for_probe = true;
+      }
+      let allow_probe = !*self.drain_for_probe
+        && ((*self.next_order < self.order.len() && *self.consecutive_probes == 0)
+          || (*self.next_order >= self.order.len() && *self.tail_probes < self.lanes));
+      if allow_probe
+        && let Some(job) = self.prefill.moss.probes.pop_fitting(
+          self.max_enc_chunks,
+          self.max_audio_cap,
+          self.max_rows_cap,
+          self.cap,
+        )
+      {
+        let wi = alloc_probe_item(self.items, self.free_probes, job);
+        if self.items[wi].budget == 0 {
+          if self.prefill.moss.collapse(&mut self.items[wi]) {
+            self.free_probes.push(wi);
+          }
+        } else {
+          to_refill.push((lane, wi));
+          if *self.next_order >= self.order.len() {
+            *self.tail_probes += 1;
+          } else {
+            *self.consecutive_probes += 1;
+          }
+        }
+        continue;
+      }
+      if *self.drain_for_probe {
+        continue;
+      }
+      while *self.next_order < self.order.len() {
+        let wi = self.order[*self.next_order];
+        *self.next_order += 1;
+        if self.items[wi].budget == 0 {
+          continue;
+        }
+        to_refill.push((lane, wi));
+        *self.consecutive_probes = 0;
+        break;
+      }
+    }
+    if to_refill.is_empty() {
+      return Ok(false);
+    }
+    let gpu = self.prefill.batched.gpu;
+    if to_refill.len() == 1 {
+      let sids = self.slot_ids.get_or_insert_with(|| gpu.buffer(self.cap));
+      let (lane, wi) = to_refill[0];
+      let w = &mut self.items[wi];
+      let mut rbits = vec![0.0f32; self.cap];
+      for (j, &id) in w.plan.text_ids.iter().enumerate() {
+        rbits[j] = f32::from_bits(id);
+      }
+      gpu.write(sids, &rbits);
+      self.prefill.prefill_one(self.wave_groups, w, lane, sids, 0)?;
+      self.slots[lane] = Some(ActiveLane {
+        item: wi,
+        cur_tok: *w.plan.text_ids.last().unwrap(),
+        pos: w.plan.prompt_len - 1,
+        limit: w.budget,
+      });
+    } else {
+      // Write each refilled lane's prompt IDs into `a.ids` at `lane * cap` (idle during decode)
+      // and batch encoder chunks up to `batch_max` into one pass.
+      let mut r_bits = vec![0.0f32; self.ids_len];
+      for &(lane, wi) in &to_refill {
+        for (j, &id) in self.items[wi].plan.text_ids.iter().enumerate() {
+          r_bits[lane * self.cap + j] = f32::from_bits(id);
+        }
+      }
+      gpu.write(self.prefill.ids, &r_bits);
+      let mut idx = 0;
+      while idx < to_refill.len() {
+        let mut end = idx;
+        let mut chunks_sum = 0usize;
+        while end < to_refill.len() {
+          let c = self.items[to_refill[end].1].chunk_toks.len();
+          if end > idx && chunks_sum + c > self.max_enc_chunks {
+            break;
+          }
+          chunks_sum += c;
+          end += 1;
+          if c > self.prefill.batch_max {
+            break;
+          }
+        }
+        let slice = &to_refill[idx..end];
+        if slice.len() == 1
+          || self.prefill.batch_max <= 1
+          || slice.iter().any(|&(_, wi)| self.items[wi].chunk_toks.len() > self.prefill.batch_max)
+        {
+          for &(lane, wi) in slice {
+            self.prefill.prefill_one(
+              self.wave_groups,
+              &mut self.items[wi],
+              lane,
+              self.prefill.ids,
+              lane * self.cap,
+            )?;
+          }
+        } else {
+          let mut slots = Vec::with_capacity(slice.len());
+          let mut mel = 0;
+          for &(lane, wi) in slice {
+            slots.push(PrefillSlot { lane, ids: lane * self.cap, item: wi, mel });
+            mel += self.items[wi].chunk_toks.len();
+          }
+          // Slot 0 always uses `a.lm.x`.
+          let need_x = self.prefill.batch_max.saturating_sub(1);
+          ensure_prefill_x(self.prefill_x, gpu, self.prefill.lm.rows, self.h, need_x);
+          self.prefill.moss.stage_mels(gpu, self.prefill.enc, self.items, &slots);
+          let batch = PrefillBatch {
+            cfg: &self.prefill.moss.cfg,
+            lm_model: self.prefill.batched.lm,
+            items: self.items,
+            ids: self.prefill.ids,
+            x: self.prefill_x,
+            adaptor_h: self.prefill.adaptor_h,
+            lm: self.prefill.lm,
+            lm_x: &self.prefill.lm.x,
+          };
+          gpu.run(self.wave_groups, self.prefill.ids, self.prefill.read, 1, |pass| {
+            batch.prefill_with_adaptor(
+              pass,
+              self.prefill.enc,
+              self.prefill.batched.encoder,
+              self.prefill.batched.adaptor,
+              self.prefill.batch_max,
+              &slots,
+            )
+          })?;
+        }
+        idx = end;
+      }
+      for &(lane, wi) in &to_refill {
+        self.slots[lane] = Some(ActiveLane {
+          item: wi,
+          cur_tok: *self.items[wi].plan.text_ids.last().unwrap(),
+          pos: self.items[wi].plan.prompt_len - 1,
+          limit: self.items[wi].budget,
+        });
+      }
+    }
+    Ok(true)
   }
 }

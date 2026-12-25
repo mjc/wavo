@@ -15,6 +15,7 @@ pub(crate) struct LaneMask(u32);
 
 impl LaneMask {
   /// Mask with no active lanes.
+  #[cfg(test)]
   pub(crate) const EMPTY: Self = Self(0);
 
   /// Mask of the active (`Some`) entries in `slots`.
@@ -66,6 +67,7 @@ impl LaneMask {
   }
 
   /// Mask of the first `n` consecutive lanes `0..n` (`n <= 32`).
+  #[cfg(test)]
   pub(crate) fn first_n(n: usize) -> Self {
     assert!(n <= MAX_LANES, "lane mask supports at most {MAX_LANES} lanes, got {n}");
     Self(((1u64 << n) - 1) as u32)
@@ -92,17 +94,20 @@ impl LaneMask {
   }
 
   /// Whether physical `lane` is active in this mask.
+  #[cfg(test)]
   pub(crate) const fn contains(self, lane: usize) -> bool {
     lane < MAX_LANES && (self.0 & (1u32 << lane)) != 0
   }
 
   /// Marks physical `lane` active (`lane < 32`).
+  #[cfg(test)]
   pub(crate) fn set(&mut self, lane: usize) {
     assert!(lane < MAX_LANES, "lane {lane} out of range for {MAX_LANES}-lane mask");
     self.0 |= 1u32 << lane;
   }
 
   /// Marks physical `lane` inactive (`lane < 32`).
+  #[cfg(test)]
   pub(crate) fn clear(&mut self, lane: usize) {
     assert!(lane < MAX_LANES, "lane {lane} out of range for {MAX_LANES}-lane mask");
     self.0 &= !(1u32 << lane);
@@ -254,6 +259,167 @@ pub(crate) fn active_budget(
   )
 }
 
+/// Maximum starting position across all active [`ActiveLane`] slots (`0` when empty).
+pub(crate) fn active_max_pos(slots: &[Option<ActiveLane>]) -> usize {
+  slots.iter().filter_map(|&s| s).map(|st| st.pos).max().unwrap_or(0)
+}
+
+/// Writes each lane's position (plus `advance`) as raw `u32` bits into `pos_bits`, storing `0.0`
+/// for empty slots. Returns the maximum advanced position across active lanes.
+pub(crate) fn write_active_positions(
+  slots: &[Option<ActiveLane>],
+  pos_bits: &mut [f32],
+  advance: usize,
+) -> usize {
+  let mut max_pos = 0usize;
+  for (lane, &slot) in slots.iter().enumerate() {
+    match slot {
+      Some(st) => {
+        let p = st.pos + advance;
+        max_pos = max_pos.max(p);
+        pos_bits[lane] = f32::from_bits(p as u32);
+      }
+      None => pos_bits[lane] = 0.0,
+    }
+  }
+  max_pos
+}
+
+/// Writes active lane tokens into `tok_bits` in ascending physical-lane order (matching `mask`).
+pub(crate) fn write_active_tokens(
+  slots: &[Option<ActiveLane>],
+  mask: LaneMask,
+  tok_bits: &mut [f32],
+) {
+  mask.for_each_lane(|ci, lane| {
+    if let Some(st) = slots[lane] {
+      tok_bits[ci] = f32::from_bits(st.cur_tok);
+    }
+  });
+}
+
+/// Snapshot of the active lanes and positions for a recorded speculative decode batch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BatchPlan {
+  /// Number of decode steps recorded in this batch (`>= 1`).
+  pub steps: usize,
+  /// Maximum starting position across active lanes.
+  pub max_pos: usize,
+  /// Physical-lane mask owned by this batch.
+  pub mask: LaneMask,
+  /// Ping-pong buffer index (`0` or `1`) holding this batch's inputs and outputs.
+  pub ping: usize,
+}
+
+/// Family-specific hooks for [`drive_speculative`].
+pub(crate) trait SpeculativeLoop {
+  /// Recorded batch handle (e.g. `gpu::Recorded`, or a fake handle in unit tests).
+  type Recorded;
+  /// Readback output produced by executing a recorded batch.
+  type Output;
+  /// Error propagated from batch completion or slot refill.
+  type Error;
+
+  /// Current active physical-lane mask.
+  fn active_mask(&self) -> LaneMask;
+
+  /// Shared decode step budget across `mask` assuming `after` speculative steps are already
+  /// recorded (`0` stops fresh recording or skips speculative recording).
+  fn budget(&self, mask: LaneMask, after: usize) -> usize;
+
+  /// Maximum starting position across currently active lanes (`0` when empty).
+  fn max_pos(&self) -> usize;
+
+  /// Records a fresh (non-chained) batch of `plan.steps` steps from current lane state.
+  fn record_fresh(&mut self, plan: BatchPlan) -> Self::Recorded;
+
+  /// Records a speculative batch of `plan.steps` steps chained off `prev`'s final output row.
+  /// Returns `None` when the backend declines to speculate (e.g. KV-cache column limit).
+  fn record_spec(&mut self, prev: BatchPlan, plan: BatchPlan) -> Option<Self::Recorded>;
+
+  /// Runs optional CPU overlap work while the submitted batch executes, after speculative
+  /// recording.
+  fn on_wait(&mut self) {}
+
+  /// Accepts `plan.steps` tokens for `plan.mask` from `output`, returning whether any lane
+  /// stopped.
+  fn accept(&mut self, plan: BatchPlan, output: &Self::Output) -> bool;
+
+  /// Refills any freed slots from the pending queue, returning whether any lane was refilled.
+  fn refill(&mut self) -> Result<bool, Self::Error>;
+}
+
+/// Drives a ping-pong speculative batched decode loop over `state`.
+///
+/// Each iteration executes either the verified pending speculative batch or a freshly recorded
+/// batch, concurrently records the next speculative batch (and invokes
+/// [`SpeculativeLoop::on_wait`]) inside `finish`, accepts the returned tokens, refills freed
+/// slots, and keeps the speculative batch only when no lane stopped, no lane was refilled, the
+/// active mask is unchanged, and both `budget` and `max_pos` match what was recorded.
+pub(crate) fn drive_speculative<S: SpeculativeLoop>(
+  state: &mut S,
+  mut finish: impl FnMut(S::Recorded, &mut dyn FnMut()) -> Result<S::Output, S::Error>,
+) -> Result<(), S::Error> {
+  let mut pending: Option<(S::Recorded, BatchPlan)> = None;
+  let mut ping = 0usize;
+
+  loop {
+    let cur_mask = state.active_mask();
+    if cur_mask.is_empty() {
+      break;
+    }
+    let (rec, cur_plan) = if let Some(p) = pending.take() {
+      p
+    } else {
+      let steps = state.budget(cur_mask, 0);
+      if steps == 0 {
+        break;
+      }
+      let plan = BatchPlan { steps, max_pos: state.max_pos(), mask: cur_mask, ping };
+      (state.record_fresh(plan), plan)
+    };
+
+    let mut next: Option<(S::Recorded, BatchPlan)> = None;
+    let mut meanwhile = || {
+      let next_steps = state.budget(cur_plan.mask, cur_plan.steps);
+      if next_steps > 0 {
+        let spec = BatchPlan {
+          steps: next_steps,
+          max_pos: cur_plan.max_pos + cur_plan.steps,
+          mask: cur_plan.mask,
+          ping: 1 - cur_plan.ping,
+        };
+        if let Some(rec2) = state.record_spec(cur_plan, spec) {
+          next = Some((rec2, spec));
+        }
+      }
+      state.on_wait();
+    };
+    let output = finish(rec, &mut meanwhile)?;
+
+    let stopped = state.accept(cur_plan, &output);
+    let refilled = state.refill()?;
+
+    if let Some((nr_rec, nr)) = next {
+      let after_mask = state.active_mask();
+      let keep = !stopped
+        && !refilled
+        && !after_mask.is_empty()
+        && after_mask == nr.mask
+        && state.budget(after_mask, 0) == nr.steps
+        && state.max_pos() == nr.max_pos;
+      if keep {
+        pending = Some((nr_rec, nr));
+      } else {
+        drop(nr_rec);
+      }
+    }
+    ping = 1 - cur_plan.ping;
+  }
+
+  Ok(())
+}
+
 /// Appends `token` to `out` unless it stops the lane (`is_stop`, or `out` already at `cap`).
 /// Returns whether the lane should keep decoding.
 pub(crate) fn accept_token(
@@ -351,6 +517,21 @@ impl LaneScheduler<ActiveLane> {
     ahead: usize,
   ) -> usize {
     active_budget(&self.slots, out, cols, after, ahead)
+  }
+
+  /// Maximum starting position across all active lanes, via [`active_max_pos`].
+  pub(crate) fn max_pos(&self) -> usize {
+    active_max_pos(&self.slots)
+  }
+
+  /// Writes active lane positions (plus `advance`) into `pos_bits`, via [`write_active_positions`].
+  pub(crate) fn write_positions(&self, pos_bits: &mut [f32], advance: usize) -> usize {
+    write_active_positions(&self.slots, pos_bits, advance)
+  }
+
+  /// Writes active lane tokens in compact order into `tok_bits`, via [`write_active_tokens`].
+  pub(crate) fn write_tokens(&self, mask: LaneMask, tok_bits: &mut [f32]) {
+    write_active_tokens(&self.slots, mask, tok_bits);
   }
 }
 
@@ -578,5 +759,470 @@ mod tests {
     let mut out = Vec::new();
     assert!(!accept_token(&mut out, 1, 0, stop));
     assert!(out.is_empty());
+  }
+
+  #[test]
+  fn write_active_positions_and_tokens_match_compact_and_physical_layouts() {
+    let mut sched = LaneScheduler::<ActiveLane>::new(4, Vec::new());
+    sched.set(1, ActiveLane { item: 0, cur_tok: 42, pos: 5, limit: 10 });
+    sched.set(3, ActiveLane { item: 1, cur_tok: 99, pos: 8, limit: 10 });
+    assert_eq!(sched.max_pos(), 8);
+
+    let mut pos_bits = [1.0f32; 4];
+    assert_eq!(sched.write_positions(&mut pos_bits, 0), 8);
+    assert_eq!(pos_bits.map(f32::to_bits), [0, 5, 0, 8]);
+    assert_eq!(sched.write_positions(&mut pos_bits, 3), 11);
+    assert_eq!(pos_bits.map(f32::to_bits), [0, 8, 0, 11]);
+
+    let mask = sched.active_mask();
+    let mut tok_bits = [0.0f32; 4];
+    sched.write_tokens(mask, &mut tok_bits);
+    assert_eq!([tok_bits[0].to_bits(), tok_bits[1].to_bits()], [42, 99]);
+
+    let empty = LaneScheduler::<ActiveLane>::new(2, Vec::new());
+    assert_eq!(empty.max_pos(), 0);
+  }
+
+  #[derive(Clone, Debug, PartialEq, Eq)]
+  struct FakeRec {
+    id: usize,
+    spec_from: Option<usize>,
+    plan: BatchPlan,
+  }
+
+  #[derive(Clone, Debug, PartialEq, Eq)]
+  enum LoopEvent {
+    Fresh(BatchPlan),
+    Spec { prev: BatchPlan, plan: BatchPlan },
+    Wait,
+    DropUnfinished(usize),
+    Accept(BatchPlan),
+    Refill(bool),
+  }
+
+  struct TrackedRec {
+    rec: FakeRec,
+    consumed: bool,
+    dropped: std::rc::Rc<std::cell::RefCell<Vec<usize>>>,
+  }
+
+  impl Drop for TrackedRec {
+    fn drop(&mut self) {
+      if !self.consumed {
+        self.dropped.borrow_mut().push(self.rec.id);
+      }
+    }
+  }
+
+  type AcceptHook<'a> = Box<dyn FnMut(&mut SimLoop<'a>, BatchPlan)>;
+
+  /// Simulated batched decoder mirroring `gpu: &Gpu` split from `state: &mut S`.
+  struct SimLoop<'a> {
+    sched: LaneScheduler<ActiveLane>,
+    prompts: &'a [Vec<u32>],
+    caps: Vec<usize>,
+    out: Vec<Vec<u32>>,
+    ahead: usize,
+    cols: Option<usize>,
+    stop_tok: u32,
+    next_id: usize,
+    dropped: std::rc::Rc<std::cell::RefCell<Vec<usize>>>,
+    events: Vec<LoopEvent>,
+    fail_refill_at: Option<usize>,
+    refill_calls: usize,
+    spec_max_cols: Option<usize>,
+    probes: VecDeque<(usize, u32, usize)>,
+    on_accept_hook: Option<AcceptHook<'a>>,
+    /// Pre-computed outputs for each recorded batch id, modeling GPU output buffers.
+    outputs: std::rc::Rc<std::cell::RefCell<std::collections::BTreeMap<usize, Vec<u32>>>>,
+    scripted_tokens: std::collections::BTreeMap<usize, VecDeque<u32>>,
+  }
+
+  impl<'a> SimLoop<'a> {
+    fn new(
+      lanes: usize,
+      prompts: &'a [Vec<u32>],
+      caps: Vec<usize>,
+      ahead: usize,
+      stop_tok: u32,
+    ) -> Self {
+      let len = prompts.len();
+      let mut s = Self {
+        sched: LaneScheduler::from_lpt(lanes, len, |i| prompts[i].len()),
+        prompts,
+        caps,
+        out: vec![Vec::new(); len],
+        ahead,
+        cols: None,
+        stop_tok,
+        next_id: 1,
+        dropped: Default::default(),
+        events: Vec::new(),
+        fail_refill_at: None,
+        refill_calls: 0,
+        spec_max_cols: None,
+        probes: VecDeque::new(),
+        on_accept_hook: None,
+        outputs: Default::default(),
+        scripted_tokens: Default::default(),
+      };
+      let _ = s.refill_inner().unwrap();
+      s
+    }
+
+    fn synth_output(&mut self, id: usize, plan: BatchPlan, advance_from_prev: usize) {
+      let na = plan.mask.len();
+      let mut buf = vec![0u32; (plan.steps + 1) * na];
+      plan.mask.for_each_lane(|ci, lane| {
+        let st = self.sched.get(lane).unwrap();
+        for s in 0..plan.steps {
+          let step_pos = st.pos + advance_from_prev + s + 1;
+          let tok = self
+            .scripted_tokens
+            .get_mut(&st.item)
+            .and_then(VecDeque::pop_front)
+            .unwrap_or(((st.item + 1) * 100 + step_pos) as u32);
+          buf[(s + 1) * na + ci] = tok;
+        }
+      });
+      self.outputs.borrow_mut().insert(id, buf);
+    }
+
+    fn refill_inner(&mut self) -> Result<bool, &'static str> {
+      let mut filled_probe = false;
+      for slot in self.sched.slots_mut() {
+        if slot.is_none()
+          && let Some((item, tok, limit)) = self.probes.pop_front()
+          && limit > 0
+        {
+          *slot = Some(ActiveLane { item, cur_tok: tok, pos: 0, limit });
+          filled_probe = true;
+        }
+      }
+      let filled = self.sched.try_refill(|_lane, item| {
+        let prompt = &self.prompts[item];
+        let limit = self.caps[item];
+        if prompt.is_empty() || limit == 0 {
+          return Ok(None);
+        }
+        Ok(Some(ActiveLane {
+          item,
+          cur_tok: *prompt.last().unwrap(),
+          pos: prompt.len() - 1,
+          limit,
+        }))
+      })?;
+      Ok(filled_probe || !filled.is_empty())
+    }
+
+    fn drain_dropped(&mut self) {
+      let ids: Vec<usize> = self.dropped.borrow_mut().drain(..).collect();
+      for id in ids {
+        self.events.push(LoopEvent::DropUnfinished(id));
+      }
+    }
+  }
+
+  impl SpeculativeLoop for SimLoop<'_> {
+    type Recorded = TrackedRec;
+    type Output = Vec<u32>;
+    type Error = &'static str;
+
+    fn active_mask(&self) -> LaneMask {
+      self.sched.active_mask()
+    }
+
+    fn budget(&self, _mask: LaneMask, after: usize) -> usize {
+      self.sched.budget(&self.out, self.cols, after, self.ahead)
+    }
+
+    fn max_pos(&self) -> usize {
+      self.sched.max_pos()
+    }
+
+    fn record_fresh(&mut self, plan: BatchPlan) -> Self::Recorded {
+      let id = self.next_id;
+      self.next_id += 1;
+      self.events.push(LoopEvent::Fresh(plan));
+      self.synth_output(id, plan, 0);
+      TrackedRec {
+        rec: FakeRec { id, spec_from: None, plan },
+        consumed: false,
+        dropped: self.dropped.clone(),
+      }
+    }
+
+    fn record_spec(&mut self, prev: BatchPlan, plan: BatchPlan) -> Option<Self::Recorded> {
+      if let Some(max_cols) = self.spec_max_cols
+        && plan.max_pos + plan.steps >= max_cols
+      {
+        return None;
+      }
+      let id = self.next_id;
+      self.next_id += 1;
+      self.events.push(LoopEvent::Spec { prev, plan });
+      self.synth_output(id, plan, prev.steps);
+      Some(TrackedRec {
+        rec: FakeRec { id, spec_from: Some(prev.ping), plan },
+        consumed: false,
+        dropped: self.dropped.clone(),
+      })
+    }
+
+    fn on_wait(&mut self) {
+      self.events.push(LoopEvent::Wait);
+    }
+
+    fn accept(&mut self, plan: BatchPlan, output: &Self::Output) -> bool {
+      self.events.push(LoopEvent::Accept(plan));
+      let na = plan.mask.len();
+      let mut stopped = false;
+      plan.mask.for_each_lane(|ci, lane| {
+        let Some(mut st) = self.sched.take(lane) else { return };
+        let mut keep = true;
+        for s in 0..plan.steps {
+          let tok = output[(s + 1) * na + ci];
+          if !accept_token(&mut self.out[st.item], tok, st.limit, |id| id == self.stop_tok) {
+            stopped = true;
+            keep = false;
+            break;
+          }
+          st.cur_tok = tok;
+          st.pos += 1;
+        }
+        if keep {
+          self.sched.set(lane, st);
+        }
+      });
+      if let Some(mut hook) = self.on_accept_hook.take() {
+        hook(self, plan);
+      }
+      stopped
+    }
+
+    fn refill(&mut self) -> Result<bool, Self::Error> {
+      self.refill_calls += 1;
+      if self.fail_refill_at == Some(self.refill_calls) {
+        return Err("refill failed");
+      }
+      let refilled = self.refill_inner()?;
+      self.events.push(LoopEvent::Refill(refilled));
+      Ok(refilled)
+    }
+  }
+
+  #[test]
+  fn drive_speculative_handles_empty_and_zero_budget() {
+    let prompts: Vec<Vec<u32>> = Vec::new();
+    let mut sim = SimLoop::new(4, &prompts, vec![], 4, 999);
+    let outs = sim.outputs.clone();
+    drive_speculative(&mut sim, |mut r, m| {
+      r.consumed = true;
+      m();
+      Ok(outs.borrow_mut().remove(&r.rec.id).unwrap())
+    })
+    .unwrap();
+    assert!(sim.events.is_empty());
+
+    let prompts = vec![vec![1, 2], vec![3, 4]];
+    let mut sim = SimLoop::new(2, &prompts, vec![0, 0], 4, 999);
+    let outs = sim.outputs.clone();
+    drive_speculative(&mut sim, |mut r, m| {
+      r.consumed = true;
+      m();
+      Ok(outs.borrow_mut().remove(&r.rec.id).unwrap())
+    })
+    .unwrap();
+    assert!(sim.events.is_empty());
+  }
+
+  #[test]
+  fn drive_speculative_chains_single_lane_and_flips_ping_pong() {
+    let prompts = vec![vec![1, 2, 3]];
+    let mut sim = SimLoop::new(1, &prompts, vec![5], 2, 999);
+    let outs = sim.outputs.clone();
+    drive_speculative(&mut sim, |mut r, m| {
+      r.consumed = true;
+      m();
+      Ok(outs.borrow_mut().remove(&r.rec.id).unwrap())
+    })
+    .unwrap();
+    sim.drain_dropped();
+
+    assert_eq!(sim.out[0], vec![103, 104, 105, 106, 107]);
+    // Batch 1: fresh(steps=2, pos=2, ping=0), spec(steps=2, pos=4, ping=1)
+    // Batch 2: uses spec ping=1, spec(steps=1, pos=6, ping=0)
+    // Batch 3: uses spec ping=0, no spec (budget after=0)
+    assert_eq!(
+      sim.events,
+      vec![
+        LoopEvent::Fresh(BatchPlan { steps: 2, max_pos: 2, mask: LaneMask::first_n(1), ping: 0 }),
+        LoopEvent::Spec {
+          prev: BatchPlan { steps: 2, max_pos: 2, mask: LaneMask::first_n(1), ping: 0 },
+          plan: BatchPlan { steps: 2, max_pos: 4, mask: LaneMask::first_n(1), ping: 1 },
+        },
+        LoopEvent::Wait,
+        LoopEvent::Accept(BatchPlan { steps: 2, max_pos: 2, mask: LaneMask::first_n(1), ping: 0 }),
+        LoopEvent::Refill(false),
+        LoopEvent::Spec {
+          prev: BatchPlan { steps: 2, max_pos: 4, mask: LaneMask::first_n(1), ping: 1 },
+          plan: BatchPlan { steps: 1, max_pos: 6, mask: LaneMask::first_n(1), ping: 0 },
+        },
+        LoopEvent::Wait,
+        LoopEvent::Accept(BatchPlan { steps: 2, max_pos: 4, mask: LaneMask::first_n(1), ping: 1 }),
+        LoopEvent::Refill(false),
+        LoopEvent::Wait,
+        LoopEvent::Accept(BatchPlan { steps: 1, max_pos: 6, mask: LaneMask::first_n(1), ping: 0 }),
+        LoopEvent::Refill(false),
+      ]
+    );
+  }
+
+  #[test]
+  fn drive_speculative_rolls_back_on_eos_and_refills_in_lpt_order() {
+    // 3 prompts across 2 lanes: LPT picks item 1 (len 4) then item 2 (len 3); item 0 (len 2)
+    // waits in queue. Item 2 hits EOS on step 2 of the first batch, dropping the speculative
+    // batch and refilling slot 1 with item 0.
+    let prompts = vec![vec![1, 2], vec![10, 20, 30, 40], vec![5, 6, 7]];
+    let mut sim = SimLoop::new(2, &prompts, vec![2, 4, 4], 2, 999);
+    sim.scripted_tokens.insert(2, VecDeque::from([303, 999]));
+    let outs = sim.outputs.clone();
+    drive_speculative(&mut sim, |mut r, m| {
+      r.consumed = true;
+      m();
+      Ok(outs.borrow_mut().remove(&r.rec.id).unwrap())
+    })
+    .unwrap();
+    sim.drain_dropped();
+
+    assert_eq!(sim.out[0], vec![102, 103]);
+    assert_eq!(sim.out[1], vec![204, 205, 206, 207]);
+    assert_eq!(sim.out[2], vec![303]);
+    // Speculative batch id=2 must be dropped (never consumed) after item 2 stopped + refilled.
+    assert!(sim.events.contains(&LoopEvent::DropUnfinished(2)));
+    assert!(sim.events.contains(&LoopEvent::Refill(true)));
+  }
+
+  #[test]
+  fn drive_speculative_declined_spec_falls_back_to_fresh_on_flipped_ping() {
+    let prompts = vec![vec![1, 2]];
+    let mut sim = SimLoop::new(1, &prompts, vec![4], 2, 999);
+    // Allow pos 1+2=3 < 4, decline spec at pos 3+2=5 >= 4.
+    sim.spec_max_cols = Some(4);
+    let outs = sim.outputs.clone();
+    drive_speculative(&mut sim, |mut r, m| {
+      r.consumed = true;
+      m();
+      Ok(outs.borrow_mut().remove(&r.rec.id).unwrap())
+    })
+    .unwrap();
+    sim.drain_dropped();
+
+    assert_eq!(sim.out[0], vec![102, 103, 104, 105]);
+    assert_eq!(sim.events.iter().filter(|e| matches!(e, LoopEvent::Fresh(_))).count(), 2);
+    assert!(sim.events.contains(&LoopEvent::Fresh(BatchPlan {
+      steps: 2,
+      max_pos: 1,
+      mask: LaneMask::first_n(1),
+      ping: 0,
+    })));
+    assert!(sim.events.contains(&LoopEvent::Fresh(BatchPlan {
+      steps: 2,
+      max_pos: 3,
+      mask: LaneMask::first_n(1),
+      ping: 1,
+    })));
+    // `on_wait` still runs even when `record_spec` declines.
+    assert_eq!(sim.events.iter().filter(|e| matches!(e, LoopEvent::Wait)).count(), 2);
+  }
+
+  #[test]
+  fn drive_speculative_rolls_back_on_max_pos_or_budget_mismatch() {
+    let prompts = vec![vec![1, 2], vec![3, 4]];
+    let mut sim = SimLoop::new(2, &prompts, vec![4, 4], 2, 999);
+    // Simulate a lane position jump after the first accept without changing mask or stopping.
+    sim.on_accept_hook = Some(Box::new(|s, _| {
+      let mut st = s.sched.take(0).unwrap();
+      st.pos += 1;
+      s.sched.set(0, st);
+    }));
+    let outs = sim.outputs.clone();
+    drive_speculative(&mut sim, |mut r, m| {
+      r.consumed = true;
+      m();
+      Ok(outs.borrow_mut().remove(&r.rec.id).unwrap())
+    })
+    .unwrap();
+    sim.drain_dropped();
+
+    assert!(sim.events.contains(&LoopEvent::DropUnfinished(2)));
+    assert_eq!(sim.events.iter().filter(|e| matches!(e, LoopEvent::Fresh(_))).count(), 2);
+
+    // Budget mismatch: shrinking lane 0's cap after accept invalidates the spec batch's step count.
+    let prompts = vec![vec![1, 2], vec![3, 4]];
+    let mut sim = SimLoop::new(2, &prompts, vec![4, 4], 2, 999);
+    sim.on_accept_hook = Some(Box::new(|s, _| {
+      let mut st = s.sched.take(0).unwrap();
+      st.limit = 3; // remaining drops from 2 to 1 while spec batch recorded steps=2
+      s.sched.set(0, st);
+    }));
+    let outs = sim.outputs.clone();
+    drive_speculative(&mut sim, |mut r, m| {
+      r.consumed = true;
+      m();
+      Ok(outs.borrow_mut().remove(&r.rec.id).unwrap())
+    })
+    .unwrap();
+    sim.drain_dropped();
+    assert!(sim.events.contains(&LoopEvent::DropUnfinished(2)));
+    assert_eq!(sim.out[0], vec![102, 103, 104]);
+  }
+
+  #[test]
+  fn drive_speculative_handles_probe_window_transitions_and_errors() {
+    let prompts = vec![vec![1, 2, 3], vec![4, 5]];
+    let mut sim = SimLoop::new(2, &prompts, vec![2, 2], 2, 999);
+    // Reserve item slot 2 for a piggybacked probe injected when lane 0 finishes.
+    sim.out.push(Vec::new());
+    sim.probes.push_back((2, 77, 1));
+    let outs = sim.outputs.clone();
+    drive_speculative(&mut sim, |mut r, m| {
+      r.consumed = true;
+      m();
+      Ok(outs.borrow_mut().remove(&r.rec.id).unwrap())
+    })
+    .unwrap();
+    sim.drain_dropped();
+    assert_eq!(sim.out[0], vec![103, 104]);
+    assert_eq!(sim.out[1], vec![202, 203]);
+    assert_eq!(sim.out[2], vec![301]);
+
+    // Error in finish propagates immediately and drops any recorded speculative batch.
+    let prompts = vec![vec![1, 2]];
+    let mut sim = SimLoop::new(1, &prompts, vec![4], 2, 999);
+    let err = drive_speculative(&mut sim, |mut r, m| {
+      r.consumed = true;
+      m();
+      Err::<Vec<u32>, _>("gpu boom")
+    });
+    assert_eq!(err, Err("gpu boom"));
+    sim.drain_dropped();
+    assert!(sim.events.contains(&LoopEvent::DropUnfinished(2)));
+    assert!(sim.out[0].is_empty());
+
+    // Error in refill propagates after accepting current batch and drops pending spec batch.
+    let prompts = vec![vec![1, 2]];
+    let mut sim = SimLoop::new(1, &prompts, vec![6], 2, 999);
+    sim.fail_refill_at = Some(1);
+    let outs = sim.outputs.clone();
+    let err = drive_speculative(&mut sim, |mut r, m| {
+      r.consumed = true;
+      m();
+      Ok(outs.borrow_mut().remove(&r.rec.id).unwrap())
+    });
+    assert_eq!(err, Err("refill failed"));
+    sim.drain_dropped();
+    assert_eq!(sim.out[0], vec![102, 103]);
+    assert!(sim.events.contains(&LoopEvent::DropUnfinished(2)));
   }
 }
