@@ -40,12 +40,13 @@ fn layer_norm(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_in
   for (var i = lid; i < p.ch; i += 256u) {
     let d = i % p.head_dim;
     let f = d % half;
+    let cs = rope[t * p.head_dim + f];
     let sn = rope[t * p.head_dim + half + f];
-    var v = row[i] * rope[t * p.head_dim + f];
+    var v: f32;
     if (d < half) {
-      v -= row[i + half] * sn;
+      v = rope_rot(row[i], row[i + half], cs, sn).x;
     } else {
-      v += row[i - half] * sn;
+      v = rope_rot(row[i - half], row[i], cs, sn).y;
     }
     norm_yr[base + i] = v;
   }
@@ -248,22 +249,6 @@ fn argmax(@builtin(local_invocation_index) lid: u32) {
 // Two-stage parallel argmax for large vocabularies (n > 4096): 64 workgroups read x once in
 // parallel and emit (max_value_bits, lowest_index) pairs; argmax_merge reduces the 64 pairs.
 
-var<workgroup> am_v: array<f32, 256>;
-var<workgroup> am_i: array<u32, 256>;
-
-fn argmax_step(lid: u32, h: u32) {
-  if (lid < h) {
-    let rv = am_v[lid + h];
-    let ri = am_i[lid + h];
-    let lv = am_v[lid];
-    let li = am_i[lid];
-    if (rv > lv || (rv == lv && ri < li)) {
-      am_v[lid] = rv;
-      am_i[lid] = ri;
-    }
-  }
-}
-
 @compute @workgroup_size(256)
 fn argmax_part(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
   var best_v = -3.0e38;
@@ -276,13 +261,7 @@ fn argmax_part(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_i
       best_i = i;
     }
   }
-  am_v[lid] = best_v;
-  am_i[lid] = best_i;
-  workgroupBarrier();
-  for (var h = 128u; h > 0u; h >>= 1u) {
-    argmax_step(lid, h);
-    workgroupBarrier();
-  }
+  argmax_reduce256(best_v, best_i, lid);
   if (lid == 0u) {
     am_out[2u * wg.x] = bitcast<u32>(am_v[0]);
     am_out[2u * wg.x + 1u] = am_i[0];

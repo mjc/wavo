@@ -163,6 +163,30 @@ fn fx_sum(lx: u32, r0: u32, sum: vec2<f32>) -> vec2<f32> {
   return total;
 }
 
+struct OnlineSoftmax {
+  m: vec2<f32>,
+  alpha: vec2<f32>,
+  e0: vec4<f32>,
+  e1: vec4<f32>,
+  sum: vec2<f32>,
+}
+
+fn online_softmax_fx(
+  lx: u32,
+  r0: u32,
+  m: vec2<f32>,
+  sum: vec2<f32>,
+  x0: vec4<f32>,
+  x1: vec4<f32>,
+) -> OnlineSoftmax {
+  let top = fx_max(lx, r0, m, x0, x1);
+  let alpha = exp(m - top);
+  let e0 = exp(x0 - top.x);
+  let e1 = exp(x1 - top.y);
+  let next_sum = sum * alpha + vec2(dot(e0, vec4(1.0)), dot(e1, vec4(1.0)));
+  return OnlineSoftmax(top, alpha, e0, e1, next_sum);
+}
+
 // Without relative positions, head_dim ≤ 64 and a multiple of 4: attention without the scores in
 // memory. A workgroup takes 32 queries of one head and walks the keys in blocks of 32 with an online
 // softmax. Thread (x, y) scores queries 2y and 2y + 1 against keys 4x..4x + 3, then sums the
@@ -230,17 +254,14 @@ fn flash(
     let valid = keys < vec4(p.t - j0);
     let x0 = select(vec4(-3.0e38), s0 * p.scale, valid);
     let x1 = select(vec4(-3.0e38), s1 * p.scale, valid);
-    let top = fx_max(l.x, r0, m, x0, x1);
-    let alpha = exp(m - top);
-    m = top;
-    let e0 = exp(x0 - top.x);
-    let e1 = exp(x1 - top.y);
-    sum = sum * alpha + vec2(dot(e0, vec4(1.0)), dot(e1, vec4(1.0)));
-    oa0 *= alpha.x;
-    ob0 *= alpha.x;
-    oa1 *= alpha.y;
-    ob1 *= alpha.y;
-    store_fp(l.x, l.y, e0, e1);
+    let sm = online_softmax_fx(l.x, r0, m, sum, x0, x1);
+    m = sm.m;
+    sum = sm.sum;
+    oa0 *= sm.alpha.x;
+    ob0 *= sm.alpha.x;
+    oa1 *= sm.alpha.y;
+    ob1 *= sm.alpha.y;
+    store_fp(l.x, l.y, sm.e0, sm.e1);
     for (var e = lid; e < 512u; e += 128u) {
       let r = e / 16u;
       let c = e % 16u;
@@ -423,21 +444,18 @@ fn relative(
     let valid = keys < vec4(p.t - j0);
     let x0 = select(vec4(-3.0e38), (a0 + b0) * p.scale, valid);
     let x1 = select(vec4(-3.0e38), (a1 + b1) * p.scale, valid);
-    let top = fx_max(l.x, r0, m, x0, x1);
-    let alpha = exp(m - top);
-    m = top;
-    let e0 = exp(x0 - top.x);
-    let e1 = exp(x1 - top.y);
-    sum = sum * alpha + vec2(dot(e0, vec4(1.0)), dot(e1, vec4(1.0)));
-    oa0 *= alpha.x;
-    ob0 *= alpha.x;
-    oc0 *= alpha.x;
-    od0 *= alpha.x;
-    oa1 *= alpha.y;
-    ob1 *= alpha.y;
-    oc1 *= alpha.y;
-    od1 *= alpha.y;
-    store_fp(l.x, l.y, e0, e1);
+    let sm = online_softmax_fx(l.x, r0, m, sum, x0, x1);
+    m = sm.m;
+    sum = sm.sum;
+    oa0 *= sm.alpha.x;
+    ob0 *= sm.alpha.x;
+    oc0 *= sm.alpha.x;
+    od0 *= sm.alpha.x;
+    oa1 *= sm.alpha.y;
+    ob1 *= sm.alpha.y;
+    oc1 *= sm.alpha.y;
+    od1 *= sm.alpha.y;
+    store_fp(l.x, l.y, sm.e0, sm.e1);
     stage_v(0u, j0, head4, lid);
     let dv0 = pv_acc_rq(l.x, l.y);
     oa0 += dv0.a0;

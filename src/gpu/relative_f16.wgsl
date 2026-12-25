@@ -192,25 +192,18 @@ fn relative(
     let valid = keys < vec4(p.t - j0);
     let x0 = select(vec4(-3.0e38), (a0 + b0) * ls, valid);
     let x1 = select(vec4(-3.0e38), (a1 + b1) * ls, valid);
-    let row_max = vec2(
-      max(max(x0.x, x0.y), max(x0.z, x0.w)),
-      max(max(x1.x, x1.y), max(x1.z, x1.w)),
-    );
-    let top = max(m, max_lanes(row_max));
-    let alpha = exp2(m - top);
-    m = top;
-    let e0 = exp2(x0 - top.x);
-    let e1 = exp2(x1 - top.y);
-    sum = sum * alpha + vec2(dot(e0, vec4(1.0)), dot(e1, vec4(1.0)));
-    oa0 *= alpha.x;
-    ob0 *= alpha.x;
-    oc0 *= alpha.x;
-    od0 *= alpha.x;
-    oa1 *= alpha.y;
-    ob1 *= alpha.y;
-    oc1 *= alpha.y;
-    od1 *= alpha.y;
-    store_fp(l.x, l.y, e0, e1);
+    let sm = online_softmax_exp2(m, sum, x0, x1);
+    m = sm.m;
+    sum = sm.sum;
+    oa0 *= sm.alpha.x;
+    ob0 *= sm.alpha.x;
+    oc0 *= sm.alpha.x;
+    od0 *= sm.alpha.x;
+    oa1 *= sm.alpha.y;
+    ob1 *= sm.alpha.y;
+    oc1 *= sm.alpha.y;
+    od1 *= sm.alpha.y;
+    store_fp(l.x, l.y, sm.e0, sm.e1);
     workgroupBarrier();
     stage_v(0u, j0, head4, lid);
     let dv0 = pv_acc_rr2(l.x, l.y);
