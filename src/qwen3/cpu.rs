@@ -515,6 +515,27 @@ impl Lm {
     out
   }
 
+  /// Runs [`rows`](Self::rows) without computing vocabulary logits and returns the final-norm
+  /// hidden vectors at the requested `ts_rows` (`[ts_rows.len()][d]`).
+  #[cfg(test)]
+  pub(crate) fn rows_norm_at(
+    &self,
+    c: &mut Cache,
+    x: Vec<f32>,
+    pos: usize,
+    table: &[f32],
+    ts_rows: &[usize],
+  ) -> Vec<f32> {
+    let d = self.cfg.d;
+    let _ = self.rows(c, x, pos, table, false);
+    let mut out = vec![0.0; ts_rows.len() * d];
+    for (&row, dst) in ts_rows.iter().zip(out.chunks_exact_mut(d)) {
+      let src = &c.scratch.x[row * d..][..d];
+      rms_norm(src, &self.norm, dst, self.cfg.eps);
+    }
+    out
+  }
+
   fn rows_scratch(
     &self,
     c: &mut Cache,
