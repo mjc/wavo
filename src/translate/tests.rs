@@ -186,30 +186,30 @@ fn test_device(api: crate::gpu::Api) -> Device {
 fn prefix_key_fills_every_shared_field() {
   let cfg = test_config(Arch::Qwen3, 28, 8);
   let cpu = test_device(crate::gpu::Api::Cpu);
-  let key = prefix_key_for(&cfg.geom, cfg.arch(), &cpu, Some("ru"), "en", "client-a");
+  let key = prefix_key_for(&cfg.geom, cfg.arch(), &cpu, Some("ru"), "en", 1);
 
   assert_eq!(key.source_lang.as_deref(), Some("ru"));
   assert_eq!(key.target_lang, "en");
-  assert_eq!(key.client_scope, "client-a");
+  assert_eq!(key.client_scope, 1);
   assert_eq!(key.adapter_digest, None);
   assert_eq!(key.precision, "f16");
-  assert_eq!(key.backend, "Cpu");
+  assert_eq!(key.backend, crate::gpu::Api::Cpu);
   assert_eq!(key.template_id, "qwen3-chat");
   assert_eq!(key.model_id, model_id(&cfg.geom, cfg.arch()));
-  assert!(key.model_id.contains("Qwen3"));
-  assert!(key.model_id.contains("28L"));
+  assert_eq!(key.model_id.arch, Arch::Qwen3);
+  assert_eq!(key.model_id.layers, 28);
 
   // Same model and device give the same identity; each shared dimension changes it.
-  assert_eq!(key, prefix_key_for(&cfg.geom, cfg.arch(), &cpu, Some("ru"), "en", "client-a"));
-  assert_ne!(key, prefix_key_for(&cfg.geom, cfg.arch(), &cpu, Some("ru"), "en", "client-b"));
-  assert_ne!(key, prefix_key_for(&cfg.geom, cfg.arch(), &cpu, Some("ru"), "de", "client-a"));
-  assert_ne!(key, prefix_key_for(&cfg.geom, cfg.arch(), &cpu, None, "en", "client-a"));
+  assert_eq!(key, prefix_key_for(&cfg.geom, cfg.arch(), &cpu, Some("ru"), "en", 1));
+  assert_ne!(key, prefix_key_for(&cfg.geom, cfg.arch(), &cpu, Some("ru"), "en", 2));
+  assert_ne!(key, prefix_key_for(&cfg.geom, cfg.arch(), &cpu, Some("ru"), "de", 1));
+  assert_ne!(key, prefix_key_for(&cfg.geom, cfg.arch(), &cpu, None, "en", 1));
   let vulkan = test_device(crate::gpu::Api::Vulkan);
-  assert_ne!(key, prefix_key_for(&cfg.geom, cfg.arch(), &vulkan, Some("ru"), "en", "client-a"));
+  assert_ne!(key, prefix_key_for(&cfg.geom, cfg.arch(), &vulkan, Some("ru"), "en", 1));
   let wider = test_config(Arch::Qwen3, 36, 8);
-  assert_ne!(key, prefix_key_for(&wider.geom, wider.arch(), &cpu, Some("ru"), "en", "client-a"));
+  assert_ne!(key, prefix_key_for(&wider.geom, wider.arch(), &cpu, Some("ru"), "en", 1));
   let other = test_config(Arch::HunyuanDense, 28, 8);
-  assert_ne!(key, prefix_key_for(&other.geom, other.arch(), &cpu, Some("ru"), "en", "client-a"));
+  assert_ne!(key, prefix_key_for(&other.geom, other.arch(), &cpu, Some("ru"), "en", 1));
 }
 
 #[test]

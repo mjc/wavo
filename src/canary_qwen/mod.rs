@@ -211,35 +211,24 @@ impl CanaryQwen {
     Ok(self.text(&ids))
   }
 
-  /// Greedy decoding: `step(token, pos, room)` gives the token after `token` at `pos`, and may go
-  /// on with the ones after it, each from the one before, up to `room` in all; from the prompt's
-  /// last token, until `<|im_end|>` or `budget` tokens.
+  /// Greedy decoding: `step(token, pos, room, buf)` writes up to `room.min(AHEAD)` tokens after
+  /// `token` at `pos` into `buf` and returns how many it wrote; from the prompt's last token,
+  /// until `<|im_end|>` or `budget` tokens.
   fn greedy(
     &self,
     last: u32,
     pos: usize,
     budget: usize,
-    mut step: impl FnMut(u32, usize, usize) -> Result<Vec<u32>>,
+    step: impl FnMut(u32, usize, usize, &mut [u32; AHEAD]) -> Result<usize>,
   ) -> Result<Vec<u32>> {
     let mut ids = Vec::new();
-    let mut token = last;
-    while ids.len() < budget {
-      let before = ids.len();
-      for next in step(token, pos + ids.len(), budget - ids.len())? {
-        if next == self.eos {
-          return Ok(ids);
-        }
-        ids.push(next);
-        if ids.len() >= budget {
-          return Ok(ids);
-        }
+    crate::lanes::greedy_spec::<AHEAD, Error>(last, pos, budget, step, |next| {
+      if next == self.eos {
+        return false;
       }
-      // A step with nothing to add (no room) ends the decode.
-      if ids.len() == before {
-        return Ok(ids);
-      }
-      token = ids[ids.len() - 1];
-    }
+      ids.push(next);
+      ids.len() < budget
+    })?;
     Ok(ids)
   }
 
@@ -270,8 +259,9 @@ impl CanaryQwen {
     x.extend(on.lm.embed(&self.suffix[..self.suffix.len() - 1]));
     on.lm.rows(&mut cache, x, self.prefix.len(), &table, false);
     let last = *self.suffix.last().unwrap_or(&self.eos);
-    self.greedy(last, prompt_len - 1, budget, |token, pos, _| {
-      Ok(vec![argmax(&on.lm.step(&mut cache, token, pos, &table)) as u32])
+    self.greedy(last, prompt_len - 1, budget, |token, pos, _, buf| {
+      buf[0] = argmax(&on.lm.step(&mut cache, token, pos, &table)) as u32;
+      Ok(1)
     })
   }
 
@@ -352,7 +342,7 @@ impl CanaryQwen {
       })
     };
     let mut next: Option<(usize, Recorded)> = None;
-    self.greedy(self.suffix[s - 1], last_pos, budget, |token, pos, room| {
+    self.greedy(self.suffix[s - 1], last_pos, budget, |token, pos, room, buf| {
       let n = AHEAD.min(room);
       if pos == last_pos {
         let got = gpu.run(first_groups, ids, read, last_id + n + 1, |pass| {
@@ -363,7 +353,10 @@ impl CanaryQwen {
             pass.argmax(&lm.logits, (ids, last_id + i + 1), vocab);
           }
         })?;
-        return Ok(got[last_id + 1..].iter().map(|x| x.to_bits()).collect());
+        for (dst, &x) in buf[..n].iter_mut().zip(&got[last_id + 1..]) {
+          *dst = x.to_bits();
+        }
+        return Ok(n);
       }
       let r = match next.take() {
         Some((at, r)) if at == pos => r,
@@ -375,7 +368,10 @@ impl CanaryQwen {
           next = Some((pos + n, record(step_groups, 0, pos + n, AHEAD.min(room - n))));
         }
       })?;
-      Ok(got[1..].iter().map(|x| x.to_bits()).collect())
+      for (dst, &x) in buf[..n].iter_mut().zip(&got[1..]) {
+        *dst = x.to_bits();
+      }
+      Ok(n)
     })
   }
 }

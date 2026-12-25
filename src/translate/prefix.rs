@@ -1,17 +1,32 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
 //! Exact common-prefix KV reuse bookkeeping for consecutive translation sessions.
 
+use super::Arch;
+use crate::gpu::Api;
+
+/// Compact model identity for KV prefix sharing: family plus the geometry shaping its KV.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct ModelId {
+  pub(crate) arch: Arch,
+  pub(crate) layers: usize,
+  pub(crate) heads: usize,
+  pub(crate) kv_heads: usize,
+  pub(crate) head_dim: usize,
+  pub(crate) vocab_size: usize,
+}
+
 /// Identity of a KV prefix that may be shared between translation sessions.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct PrefixKey {
-  pub(crate) model_id: String,
-  pub(crate) adapter_digest: Option<String>,
-  pub(crate) template_id: String,
+  pub(crate) model_id: ModelId,
+  pub(crate) adapter_digest: Option<&'static str>,
+  pub(crate) template_id: &'static str,
   pub(crate) source_lang: Option<String>,
   pub(crate) target_lang: String,
-  pub(crate) backend: String,
-  pub(crate) precision: String,
-  pub(crate) client_scope: String,
+  pub(crate) backend: Api,
+  pub(crate) precision: &'static str,
+  /// Monotonic per-client identifier; `0` disables reuse.
+  pub(crate) client_scope: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,10 +97,7 @@ impl SessionPrefix {
   }
 
   pub(crate) fn plan(&self, key: &PrefixKey, prompt: &[u32]) -> PrefixReusePlan {
-    if self.key.as_ref() != Some(key)
-      || key.client_scope.is_empty()
-      || !self.budget.fits(prompt.len())
-    {
+    if self.key.as_ref() != Some(key) || key.client_scope == 0 || !self.budget.fits(prompt.len()) {
       return PrefixReusePlan::default();
     }
 
@@ -97,7 +109,7 @@ impl SessionPrefix {
   }
 
   pub(crate) fn commit(&mut self, key: PrefixKey, prompt: &[u32]) {
-    if key.client_scope.is_empty() || !self.budget.fits(prompt.len()) {
+    if key.client_scope == 0 || !self.budget.fits(prompt.len()) {
       self.clear();
       return;
     }
@@ -127,14 +139,21 @@ mod tests {
 
   fn key() -> PrefixKey {
     PrefixKey {
-      model_id: "wavo-translate".into(),
+      model_id: ModelId {
+        arch: Arch::Qwen3,
+        layers: 4,
+        heads: 4,
+        kv_heads: 2,
+        head_dim: 8,
+        vocab_size: 128,
+      },
       adapter_digest: None,
-      template_id: "chat".into(),
+      template_id: "chat",
       source_lang: Some("en".into()),
       target_lang: "de".into(),
-      backend: "cpu".into(),
-      precision: "f16".into(),
-      client_scope: "client-a".into(),
+      backend: Api::Cpu,
+      precision: "f16",
+      client_scope: 1,
     }
   }
 
@@ -205,12 +224,13 @@ mod tests {
     session.commit(base.clone(), &prompt);
 
     let variants = [
-      PrefixKey { adapter_digest: Some("adapter".into()), ..base.clone() },
+      PrefixKey { model_id: ModelId { layers: 8, ..base.model_id }, ..base.clone() },
+      PrefixKey { adapter_digest: Some("adapter"), ..base.clone() },
       PrefixKey { source_lang: Some("fr".into()), ..base.clone() },
       PrefixKey { target_lang: "es".into(), ..base.clone() },
-      PrefixKey { backend: "gpu".into(), ..base.clone() },
-      PrefixKey { precision: "q8".into(), ..base.clone() },
-      PrefixKey { client_scope: "client-b".into(), ..base.clone() },
+      PrefixKey { backend: Api::Vulkan, ..base.clone() },
+      PrefixKey { precision: "q8", ..base.clone() },
+      PrefixKey { client_scope: 2, ..base.clone() },
     ];
 
     for variant in variants {
@@ -219,13 +239,13 @@ mod tests {
   }
 
   #[test]
-  fn empty_client_scope_disables_and_invalidates_reuse() {
+  fn zero_client_scope_disables_and_invalidates_reuse() {
     let mut session = SessionPrefix::new(budget(8));
     let shared = key();
     session.commit(shared.clone(), &[1, 2, 3]);
 
     let mut private = shared.clone();
-    private.client_scope.clear();
+    private.client_scope = 0;
     session.commit(private.clone(), &[4, 5, 6]);
 
     assert_no_reuse(session.plan(&private, &[4, 5, 6]));

@@ -420,6 +420,41 @@ pub(crate) fn drive_speculative<S: SpeculativeLoop>(
   Ok(())
 }
 
+/// Single-lane greedy decode with a reusable stack buffer of up to `N` speculative tokens per
+/// step (no per-batch `Vec` allocation).
+///
+/// Starting from `last` at `pos`, calls `step(token, pos + emitted, budget - emitted, &mut buf)`
+/// where `step` writes up to `room.min(N)` next tokens into `buf` and returns how many it wrote.
+/// Calls `accept(next)` for each returned token; stops when `accept` returns `false`, `emitted`
+/// reaches `budget`, or `step` writes `0` tokens.
+pub(crate) fn greedy_spec<const N: usize, E>(
+  last: u32,
+  pos: usize,
+  budget: usize,
+  mut step: impl FnMut(u32, usize, usize, &mut [u32; N]) -> Result<usize, E>,
+  mut accept: impl FnMut(u32) -> bool,
+) -> Result<(), E> {
+  let mut buf = [0u32; N];
+  let mut token = last;
+  let mut emitted = 0usize;
+  while emitted < budget {
+    let room = budget - emitted;
+    let n = step(token, pos + emitted, room, &mut buf)?;
+    if n == 0 {
+      break;
+    }
+    assert!(n <= N && n <= room, "step returned {n} tokens for room {room} and buffer {N}");
+    for &next in &buf[..n] {
+      if !accept(next) {
+        return Ok(());
+      }
+      emitted += 1;
+      token = next;
+    }
+  }
+  Ok(())
+}
+
 /// Appends `token` to `out` unless it stops the lane (`is_stop`, or `out` already at `cap`).
 /// Returns whether the lane should keep decoding.
 pub(crate) fn accept_token(
@@ -464,6 +499,7 @@ impl<T> LaneScheduler<T> {
   }
 
   /// Whether any item is still queued or active in a slot.
+  #[cfg(test)]
   pub(crate) fn has_work(&self) -> bool {
     self.has_queued() || !self.active_mask().is_empty()
   }
@@ -759,6 +795,77 @@ mod tests {
     let mut out = Vec::new();
     assert!(!accept_token(&mut out, 1, 0, stop));
     assert!(out.is_empty());
+  }
+
+  #[test]
+  fn greedy_spec_covers_batches_stop_empty_and_budget() {
+    // Chains batches using the last emitted token and stops at EOS mid-batch.
+    let mut calls = Vec::new();
+    let mut out = Vec::new();
+    greedy_spec::<4, ()>(
+      10,
+      5,
+      6,
+      |tok, pos, room, buf| {
+        calls.push((tok, pos, room));
+        let n = room.min(3);
+        for (i, slot) in buf[..n].iter_mut().enumerate() {
+          let next = tok + i as u32 + 1;
+          *slot = if next == 15 { 99 } else { next };
+        }
+        Ok(n)
+      },
+      |next| {
+        if next == 99 {
+          return false;
+        }
+        out.push(next);
+        true
+      },
+    )
+    .unwrap();
+    assert_eq!(out, vec![11, 12, 13, 14]);
+    assert_eq!(calls, vec![(10, 5, 6), (13, 8, 3)]);
+
+    // Stops at budget without calling `step` again.
+    let mut calls = Vec::new();
+    let mut out = Vec::new();
+    greedy_spec::<4, ()>(
+      0,
+      2,
+      3,
+      |tok, pos, room, buf| {
+        calls.push((tok, pos, room));
+        let n = room.min(2);
+        for (i, slot) in buf[..n].iter_mut().enumerate() {
+          *slot = tok + i as u32 + 1;
+        }
+        Ok(n)
+      },
+      |next| {
+        out.push(next);
+        true
+      },
+    )
+    .unwrap();
+    assert_eq!(out, vec![1, 2, 3]);
+    assert_eq!(calls, vec![(0, 2, 3), (2, 4, 1)]);
+
+    // Zero tokens from `step` and zero budget both stop cleanly.
+    let mut out = Vec::new();
+    greedy_spec::<4, ()>(
+      1,
+      0,
+      4,
+      |_, _, _, _| Ok(0),
+      |next| {
+        out.push(next);
+        true
+      },
+    )
+    .unwrap();
+    assert!(out.is_empty());
+    greedy_spec::<4, ()>(1, 0, 0, |_, _, _, _| panic!("must not step"), |_| true).unwrap();
   }
 
   #[test]

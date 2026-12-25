@@ -15,7 +15,9 @@ use crate::cpu::{f16_to_f32, f32_to_f16, par_range};
 use crate::error::{Result, bail};
 use crate::gguf::Gguf;
 use crate::gpu::{Buffer, Channels, Epilogue, Gpu, Groups, Linear as GpuLinear, Pass, attend_len};
-use crate::lanes::{ActiveLane, LaneScheduler, sort_lpt_by};
+use crate::lanes::{
+  ActiveLane, BatchPlan, LaneMask, LaneScheduler, SpeculativeLoop, drive_speculative, sort_lpt_by,
+};
 use crate::transformer::{parallel, rope_table};
 
 /// Layers per sliding-window pattern: `layer % 6 == 5` is global, the rest local.
@@ -943,7 +945,7 @@ impl GpuModel {
   ) -> Result<Vec<Vec<u32>>> {
     assert_eq!(prompts.len(), max_new_per_prompt.len(), "one cap per prompt");
     let n_prompts = prompts.len();
-    let mut out: Vec<Vec<u32>> = vec![Vec::new(); n_prompts];
+    let out: Vec<Vec<u32>> = vec![Vec::new(); n_prompts];
     let max_ctx = self.cfg.max_pos.min(super::MAX_CTX);
     let limits: Vec<usize> = (0..n_prompts)
       .map(|i| max_new_per_prompt[i].min(max_ctx.saturating_sub(prompts[i].len())))
@@ -955,99 +957,214 @@ impl GpuModel {
     }
     // Longest first, so a long cue starts early instead of waiting behind short refills.
     sort_lpt_by(&mut order, |i| prompts[i].len());
-    const MAX_LANES: usize = 8;
-    let lanes = max_lanes.clamp(1, MAX_LANES).min(order.len());
+    let lanes = max_lanes.clamp(1, GEMMA3_MAX_LANES).min(order.len());
     let max_cols = order.iter().map(|&i| prompts[i].len() + limits[i]).max().unwrap().min(max_ctx);
     let max_prefill = order.iter().map(|&i| prompts[i].len() - 1).max().unwrap_or(0);
     let rows = max_prefill.max(lanes).max(1);
-    let b = self.batch_buffers(gpu, lanes, rows, max_cols, table);
+    let bufs = self.batch_buffers(gpu, lanes, rows, max_cols, table);
 
-    const AHEAD: usize = 4;
-    let chain = gpu.buffer((AHEAD + 1) * lanes);
-    let read = gpu.readback((AHEAD + 1) * lanes);
-    let id_buf = gpu.buffer((lanes * max_prefill).max(1));
-    let mut pre_groups = Groups::new();
-    let mut step_groups = Groups::new();
-    let mut sched = LaneScheduler::<ActiveLane>::new(lanes, order);
-    let mut prefix = PrefixCache::default();
-    let width = self.cfg.kv_heads * self.cfg.pairs();
+    let mut state = Gemma3BatchLoop {
+      gpu,
+      model: self,
+      bufs: &bufs,
+      prompts,
+      limits: &limits,
+      is_stop,
+      out,
+      sched: LaneScheduler::<ActiveLane>::new(lanes, order),
+      prefix: PrefixCache::default(),
+      width: self.cfg.kv_heads * self.cfg.pairs(),
+      max_cols,
+      id_buf: gpu.buffer((lanes * max_prefill).max(1)),
+      chain_bufs: [gpu.buffer((GEMMA3_AHEAD + 1) * lanes), gpu.buffer((GEMMA3_AHEAD + 1) * lanes)],
+      read_buf: gpu.readback((GEMMA3_AHEAD + 1) * lanes),
+      pre_groups: Groups::new(),
+      fresh_groups: [Groups::new(), Groups::new()],
+      spec_groups: [Groups::new(), Groups::new()],
+      active: [0; GEMMA3_MAX_LANES],
+      tok_bits: [0.0; GEMMA3_MAX_LANES],
+      base_pos: [0; GEMMA3_MAX_LANES],
+      pos_i: [0; GEMMA3_MAX_LANES],
+    };
+    state.refill()?;
+    drive_speculative(&mut state, |rec, meanwhile| gpu.finish(rec, meanwhile))?;
+    Ok(state.out)
+  }
+}
 
-    while sched.has_work() {
-      // Refill every free slot before decoding, so a finished lane never idles the batch.
-      let plan = plan_refill(&mut sched, prompts, &limits, &prefix);
-      if !plan.starts.is_empty() {
-        let work = !plan.copies.is_empty() || plan.starts.iter().any(|&(_, _, n, _)| n > 0);
-        if work {
-          if !plan.ids.is_empty() {
-            gpu.write(&id_buf, &plan.ids);
+const GEMMA3_AHEAD: usize = 4;
+const GEMMA3_MAX_LANES: usize = 8;
+
+struct Gemma3BatchLoop<'a, F> {
+  gpu: &'a Gpu,
+  model: &'a GpuModel,
+  bufs: &'a GpuBuffers,
+  prompts: &'a [&'a [u32]],
+  limits: &'a [usize],
+  is_stop: F,
+  out: Vec<Vec<u32>>,
+  sched: LaneScheduler<ActiveLane>,
+  prefix: PrefixCache,
+  width: usize,
+  max_cols: usize,
+  id_buf: Buffer,
+  chain_bufs: [Buffer; 2],
+  read_buf: Buffer,
+  pre_groups: Groups,
+  fresh_groups: [Groups; 2],
+  spec_groups: [Groups; 2],
+  active: [usize; GEMMA3_MAX_LANES],
+  tok_bits: [f32; GEMMA3_MAX_LANES],
+  base_pos: [usize; GEMMA3_MAX_LANES],
+  pos_i: [usize; GEMMA3_MAX_LANES],
+}
+
+impl<F: Fn(u32) -> bool> SpeculativeLoop for Gemma3BatchLoop<'_, F> {
+  type Recorded = crate::gpu::Recorded;
+  type Output = Vec<f32>;
+  type Error = crate::Error;
+
+  fn active_mask(&self) -> LaneMask {
+    self.sched.active_mask()
+  }
+
+  fn budget(&self, _mask: LaneMask, after: usize) -> usize {
+    self.sched.budget(&self.out, None, after, GEMMA3_AHEAD)
+  }
+
+  fn max_pos(&self) -> usize {
+    self.sched.max_pos()
+  }
+
+  fn record_fresh(&mut self, plan: BatchPlan) -> Self::Recorded {
+    let na = plan.mask.write_lanes(&mut self.active);
+    for r in 0..na {
+      let st = self.sched.get(self.active[r]).unwrap();
+      self.tok_bits[r] = f32::from_bits(st.cur_tok);
+      self.base_pos[r] = st.pos;
+    }
+    let chain = &self.chain_bufs[plan.ping];
+    self.gpu.write(chain, &self.tok_bits[..na]);
+    let (model, bufs) = (self.model, self.bufs);
+    let active = &self.active[..na];
+    let base = &self.base_pos[..na];
+    let pos_i = &mut self.pos_i[..na];
+    self.gpu.record(
+      &mut self.fresh_groups[plan.ping],
+      chain,
+      &self.read_buf,
+      (plan.steps + 1) * na,
+      |pass| {
+        for i in 0..plan.steps {
+          for r in 0..na {
+            pos_i[r] = base[r] + i;
           }
-          gpu.run(&mut pre_groups, &b.x, &read, 1, |pass| {
-            for &(owner, slot, n) in &plan.copies {
-              for li in 0..self.cfg.layers {
-                let (src, dst) = (&b.kv[owner][li], &b.kv[slot][li]);
-                pass.copy_rows(src, dst, &[(0, 0, n)], width);
-                pass.copy_rows(src, dst, &[(max_cols, max_cols, n)], width);
-              }
-            }
-            for &(slot, start, n, pos) in &plan.starts {
-              if n > 0 {
-                self.record_embed(pass, &b, (&id_buf, start), n, 0);
-                self.record_rows_kv(pass, &b, &b.kv[slot], n, pos);
-              }
-            }
-          })?;
-        }
-        // Only now are the wave's suffix rows on the GPU: a later wave may reuse them.
-        for (slot, item, last) in plan.offers {
-          prefix.offer(slot, prompts[item], last);
-        }
-      }
-
-      let cur_mask = sched.active_mask();
-      if cur_mask.is_empty() {
-        continue;
-      }
-      let steps = sched.budget(&out, None, 0, AHEAD);
-      if steps == 0 {
-        break;
-      }
-      let active: Vec<usize> = cur_mask.iter().collect();
-      let na = active.len();
-      let toks: Vec<f32> =
-        active.iter().map(|&r| f32::from_bits(sched.get(r).unwrap().cur_tok)).collect();
-      let base: Vec<usize> = active.iter().map(|&r| sched.get(r).unwrap().pos).collect();
-      gpu.write(&chain, &toks);
-      let data = gpu.run(&mut step_groups, &chain, &read, (steps + 1) * na, |pass| {
-        for i in 0..steps {
-          let pos_i: Vec<usize> = base.iter().map(|&p| p + i).collect();
-          self.record_step_batch(
+          model.record_step_batch(
             pass,
-            &b,
-            &active,
-            (&chain, i * na),
-            &pos_i,
-            (&chain, (i + 1) * na),
+            bufs,
+            active,
+            (chain, i * na),
+            pos_i,
+            (chain, (i + 1) * na),
           );
         }
-      })?;
-      for (r, &slot) in active.iter().enumerate() {
-        let mut s = *sched.get(slot).unwrap();
-        let mut retire = false;
-        for i in 0..steps {
-          let t = data[(i + 1) * na + r].to_bits();
-          if !accept_step(&mut out[s.item], &mut s, t, &is_stop) {
-            retire = true;
-            break;
-          }
-          sched.set(slot, s);
-        }
-        if retire {
-          sched.take(slot);
-          prefix.drop_slot(slot);
-        }
-      }
+      },
+    )
+  }
+
+  fn record_spec(&mut self, prev: BatchPlan, plan: BatchPlan) -> Option<Self::Recorded> {
+    if plan.max_pos + plan.steps >= self.bufs.cols {
+      return None;
     }
-    Ok(out)
+    let na = plan.mask.write_lanes(&mut self.active);
+    for r in 0..na {
+      self.base_pos[r] = self.sched.get(self.active[r]).unwrap().pos + prev.steps;
+    }
+    let (prev_chain, next_chain) = (&self.chain_bufs[prev.ping], &self.chain_bufs[plan.ping]);
+    let (model, bufs) = (self.model, self.bufs);
+    let active = &self.active[..na];
+    let base = &self.base_pos[..na];
+    let pos_i = &mut self.pos_i[..na];
+    Some(self.gpu.record(
+      &mut self.spec_groups[plan.ping],
+      next_chain,
+      &self.read_buf,
+      (plan.steps + 1) * na,
+      |pass| {
+        pass.copy_rows(prev_chain, next_chain, &[(prev.steps * na, 0, na)], 1);
+        for i in 0..plan.steps {
+          for r in 0..na {
+            pos_i[r] = base[r] + i;
+          }
+          model.record_step_batch(
+            pass,
+            bufs,
+            active,
+            (next_chain, i * na),
+            pos_i,
+            (next_chain, (i + 1) * na),
+          );
+        }
+      },
+    ))
+  }
+
+  fn accept(&mut self, plan: BatchPlan, output: &Self::Output) -> bool {
+    let na = plan.mask.len();
+    let mut stopped = false;
+    plan.mask.for_each_lane(|r, slot| {
+      let mut s = *self.sched.get(slot).unwrap();
+      let mut retire = false;
+      for i in 0..plan.steps {
+        let t = output[(i + 1) * na + r].to_bits();
+        if !accept_step(&mut self.out[s.item], &mut s, t, &self.is_stop) {
+          retire = true;
+          break;
+        }
+        self.sched.set(slot, s);
+      }
+      if retire {
+        stopped = true;
+        self.sched.take(slot);
+        self.prefix.drop_slot(slot);
+      }
+    });
+    stopped
+  }
+
+  fn refill(&mut self) -> Result<bool> {
+    let plan = plan_refill(&mut self.sched, self.prompts, self.limits, &self.prefix);
+    if plan.starts.is_empty() {
+      return Ok(false);
+    }
+    let work = !plan.copies.is_empty() || plan.starts.iter().any(|&(_, _, n, _)| n > 0);
+    if work {
+      if !plan.ids.is_empty() {
+        self.gpu.write(&self.id_buf, &plan.ids);
+      }
+      let (model, bufs, id_buf, max_cols, width) =
+        (self.model, self.bufs, &self.id_buf, self.max_cols, self.width);
+      self.gpu.run(&mut self.pre_groups, &bufs.x, &self.read_buf, 1, |pass| {
+        for &(owner, slot, n) in &plan.copies {
+          for li in 0..model.cfg.layers {
+            let (src, dst) = (&bufs.kv[owner][li], &bufs.kv[slot][li]);
+            pass.copy_rows(src, dst, &[(0, 0, n)], width);
+            pass.copy_rows(src, dst, &[(max_cols, max_cols, n)], width);
+          }
+        }
+        for &(slot, start, n, pos) in &plan.starts {
+          if n > 0 {
+            model.record_embed(pass, bufs, (id_buf, start), n, 0);
+            model.record_rows_kv(pass, bufs, &bufs.kv[slot], n, pos);
+          }
+        }
+      })?;
+    }
+    // Only now are the wave's suffix rows on the GPU: a later wave may reuse them.
+    for (slot, item, last) in plan.offers {
+      self.prefix.offer(slot, self.prompts[item], last);
+    }
+    Ok(true)
   }
 }
 

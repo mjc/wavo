@@ -166,8 +166,10 @@ impl Moonshine {
         let table = self.table(t.max(self.context));
         let enc = on.encoder.run(pcm, &table);
         let mut cache = on.decoder.cache(&enc, t);
-        self.greedy(|token, pos, _| {
-          Ok(vec![argmax(&on.decoder.step(&mut cache, token, pos, Some(&table), true))])
+        self.greedy(|token, pos, _, buf| {
+          buf[0] =
+            argmax(&on.decoder.step(&mut cache, token as usize, pos, Some(&table), true)) as u32;
+          Ok(1)
         })?
       }
     };
@@ -182,23 +184,23 @@ impl Moonshine {
     })
   }
 
-  /// As the reference's loop: `step(token, pos, room)` gives the tokens after `token` at `pos`,
-  /// each from the one before, up to `room` in all; until `</s>` (left out), a repeating block
-  /// (its repeats dropped), or the context's tokens (a repeating tail trimmed at the budget).
+  /// As the reference's loop: `step(token, pos, room, buf)` writes up to `room.min(AHEAD)` tokens
+  /// after `token` at `pos` into `buf` and returns how many it wrote; until `</s>` (left out), a
+  /// repeating block (its repeats dropped), or the context's tokens (a repeating tail trimmed at
+  /// the budget).
   fn greedy(
     &self,
-    mut step: impl FnMut(usize, usize, usize) -> Result<Vec<usize>>,
+    step: impl FnMut(u32, usize, usize, &mut [u32; AHEAD]) -> Result<usize>,
   ) -> Result<Vec<usize>> {
     let mut ids = Vec::new();
-    let mut token = self.bos;
-    loop {
-      let room = self.context - ids.len();
-      let batch = step(token, ids.len(), room)?;
-      if consume(&mut ids, &batch, self.eos, self.context) || batch.is_empty() {
-        return Ok(ids);
-      }
-      token = ids[ids.len() - 1];
-    }
+    crate::lanes::greedy_spec::<AHEAD, crate::Error>(
+      self.bos as u32,
+      0,
+      self.context,
+      step,
+      |next| !consume(&mut ids, &[next as usize], self.eos, self.context),
+    )?;
+    Ok(ids)
   }
 
   fn on_gpu(&self, gpu: &Gpu, on: &OnGpu, pcm: &[f32]) -> Result<Vec<usize>> {
@@ -224,7 +226,7 @@ impl Moonshine {
     };
     // The batch recorded while the GPU runs the one before it.
     let mut pending = None;
-    self.greedy(|token, pos, room| {
+    self.greedy(|token, pos, room, buf| {
       let n = AHEAD.min(room);
       if pos == 0 {
         // The encoder, the cross K/V and the first batch in one pass.
@@ -237,19 +239,25 @@ impl Moonshine {
             p.argmax(&dec.logits, (next, i + 1), vocab);
           }
         })?;
-        return Ok(got[1..].iter().map(|x| x.to_bits() as usize).collect());
+        for (dst, &x) in buf[..n].iter_mut().zip(&got[1..]) {
+          *dst = x.to_bits();
+        }
+        return Ok(n);
       }
       let r = match pending.take() {
         Some((at, r)) if at == pos => r,
         _ => record(steps, pos, n),
       };
-      gpu.write(next, &[f32::from_bits(token as u32)]);
+      gpu.write(next, &[f32::from_bits(token)]);
       let got = gpu.finish(r, || {
         if room > n {
           pending = Some((pos + n, record(steps, pos + n, AHEAD.min(room - n))));
         }
       })?;
-      Ok(got[1..].iter().map(|x| x.to_bits() as usize).collect())
+      for (dst, &x) in buf[..n].iter_mut().zip(&got[1..]) {
+        *dst = x.to_bits();
+      }
+      Ok(n)
     })
   }
 

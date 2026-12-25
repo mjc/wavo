@@ -111,6 +111,8 @@ struct Arena {
   ids: Buffer,
   len: usize,
   read: Buffer,
+  /// Prompt tokens as float bits, reused across calls.
+  bits: Vec<f32>,
   /// The prefix whose K and V the cache holds: the same in every call but for hotwords.
   prefix: Vec<u32>,
   first: Groups,
@@ -346,50 +348,49 @@ impl Qwen3 {
         let mut x = enc;
         x.extend(on.lm.embed(rest));
         on.lm.rows(&mut cache, x, p, &table, false);
-        self.greedy(last[0], prompt.len() - 1, budget, |token, pos, _| {
+        self.greedy(last[0], prompt.len() - 1, budget, |token, pos, _, buf| {
           if pos + 1 > table.len() / self.hd {
             let need = (pos + 1).max(table.len() / self.hd * 2).next_multiple_of(256);
             transformer::rope_table_extend(&mut table, self.theta, self.hd, need);
           }
-          Ok(vec![on.lm.step_argmax(&mut cache, &mut scratch, token, pos, &table)])
+          buf[0] = on.lm.step_argmax(&mut cache, &mut scratch, token, pos, &table);
+          Ok(1)
         })?
       }
     };
     Ok(self.text(&ids, language))
   }
 
-  /// As the reference's loop: `step(token, pos, room)` gives the token after `token` at `pos`, and
-  /// may go on with the ones after it, each from the one before, up to `room` in all; from the
-  /// prompt's last token at `pos`, until `<|im_end|>` (left out), `budget` tokens, or a repeating
-  /// block, whose repeats are dropped; past the budget, a repeating tail at a lower bar.
+  /// As the reference's loop: `step(token, pos, room, buf)` writes up to `room.min(AHEAD)` tokens
+  /// after `token` at `pos` into `buf` and returns how many it wrote; from the prompt's last token
+  /// at `pos`, until `<|im_end|>` (left out), `budget` tokens, or a repeating block, whose repeats
+  /// are dropped; past the budget, a repeating tail at a lower bar.
   fn greedy(
     &self,
     last: u32,
     pos: usize,
     budget: usize,
-    mut step: impl FnMut(u32, usize, usize) -> Result<Vec<u32>>,
+    step: impl FnMut(u32, usize, usize, &mut [u32; AHEAD]) -> Result<usize>,
   ) -> Result<Vec<u32>> {
     let mut ids = Vec::new();
-    let mut token = last;
-    loop {
-      for next in step(token, pos + ids.len(), budget - ids.len())? {
-        if next == self.eos {
-          return Ok(ids);
-        }
-        ids.push(next);
-        if let Some(block) = repeating(&ids, STOP) {
-          ids.truncate(trim(&ids, block));
-          return Ok(ids);
-        }
-        if ids.len() >= budget {
-          if let Some(block) = repeating(&ids, TRIM) {
-            ids.truncate(trim(&ids, block));
-          }
-          return Ok(ids);
-        }
+    crate::lanes::greedy_spec::<AHEAD, Error>(last, pos, budget, step, |next| {
+      if next == self.eos {
+        return false;
       }
-      token = ids[ids.len() - 1];
-    }
+      ids.push(next);
+      if let Some(block) = repeating(&ids, STOP) {
+        ids.truncate(trim(&ids, block));
+        return false;
+      }
+      if ids.len() >= budget {
+        if let Some(block) = repeating(&ids, TRIM) {
+          ids.truncate(trim(&ids, block));
+        }
+        return false;
+      }
+      true
+    })?;
+    Ok(ids)
   }
 
   /// The transcript of the generated `ids`: the text after `<asr_text>`, and the language it names
@@ -451,6 +452,7 @@ impl Qwen3 {
           ids: gpu.buffer(len),
           len,
           read: gpu.readback(len),
+          bits: Vec::new(),
           prefix: Vec::new(),
           first: Groups::new(),
           steps: Groups::new(),
@@ -462,9 +464,9 @@ impl Qwen3 {
     // The encoder's conv_out adds onto each chunk's positions.
     let positions = self.positions.repeat(chunks);
     gpu.write(&a.enc.t.x, &positions);
-    let bits: Vec<f32> =
-      prompt.prefix.iter().chain(&prompt.suffix).map(|&id| f32::from_bits(id)).collect();
-    gpu.write(&a.ids, &bits);
+    a.bits.clear();
+    a.bits.extend(prompt.prefix.iter().chain(&prompt.suffix).map(|&id| f32::from_bits(id)));
+    gpu.write(&a.ids, &a.bits);
     // The prefix's rows run when the cache doesn't hold them yet.
     let fresh = a.prefix != prompt.prefix;
     a.prefix.clear();
@@ -484,42 +486,47 @@ impl Qwen3 {
       })
     };
     let mut next = None;
-    let out = self.greedy(prompt.suffix[s - 1], prompt.len() - 1, budget, |token, pos, room| {
-      if pos == prompt.len() - 1 {
-        let n = AHEAD.min(room);
-        let got = gpu.run(first, ids, read, last + n + 1, |pass| {
-          if fresh {
-            // The prefix's rows go first, in the same pass of the weights: the encoder writes
-            // into `lm.y`, moved behind them.
-            on.encoder.record(pass, enc, chunks, t, &lm.y);
-            pass.flatten(&lm.y, (&lm.x, p), t, 1, on.lm.cfg.d);
-            on.lm.record_embed(pass, lm, (ids, 0), p, 0);
-            on.lm.record_embed(pass, lm, (ids, p), s - 1, p + t);
-            on.lm.record_rows(pass, lm, p + t + s - 1, 0);
-          } else {
-            on.encoder.record(pass, enc, chunks, t, &lm.x);
-            on.lm.record_embed(pass, lm, (ids, p), s - 1, t);
-            on.lm.record_rows(pass, lm, t + s - 1, p);
+    let out =
+      self.greedy(prompt.suffix[s - 1], prompt.len() - 1, budget, |token, pos, room, buf| {
+        if pos == prompt.len() - 1 {
+          let n = AHEAD.min(room);
+          let got = gpu.run(first, ids, read, last + n + 1, |pass| {
+            if fresh {
+              // The prefix's rows go first, in the same pass of the weights: the encoder writes
+              // into `lm.y`, moved behind them.
+              on.encoder.record(pass, enc, chunks, t, &lm.y);
+              pass.flatten(&lm.y, (&lm.x, p), t, 1, on.lm.cfg.d);
+              on.lm.record_embed(pass, lm, (ids, 0), p, 0);
+              on.lm.record_embed(pass, lm, (ids, p), s - 1, p + t);
+              on.lm.record_rows(pass, lm, p + t + s - 1, 0);
+            } else {
+              on.encoder.record(pass, enc, chunks, t, &lm.x);
+              on.lm.record_embed(pass, lm, (ids, p), s - 1, t);
+              on.lm.record_rows(pass, lm, t + s - 1, p);
+            }
+            for i in 0..n {
+              on.lm.record_step(pass, lm, (ids, last + i), pos + i);
+              pass.argmax(&lm.logits, (ids, last + i + 1), vocab);
+            }
+          })?;
+          for (dst, &x) in buf[..n].iter_mut().zip(&got[last + 1..]) {
+            *dst = x.to_bits();
           }
-          for i in 0..n {
-            on.lm.record_step(pass, lm, (ids, last + i), pos + i);
-            pass.argmax(&lm.logits, (ids, last + i + 1), vocab);
+          return Ok(n);
+        }
+        let r = match next.take() {
+          Some((at, r)) if at == pos => r,
+          _ => record(steps, pos),
+        };
+        gpu.write(ids, &[f32::from_bits(token)]);
+        let got = gpu.finish(r, || {
+          if room > 1 {
+            next = Some((pos + 1, record(steps, pos + 1)));
           }
         })?;
-        return Ok(got[last + 1..].iter().map(|x| x.to_bits()).collect());
-      }
-      let r = match next.take() {
-        Some((at, r)) if at == pos => r,
-        _ => record(steps, pos),
-      };
-      gpu.write(ids, &[f32::from_bits(token)]);
-      let got = gpu.finish(r, || {
-        if room > 1 {
-          next = Some((pos + 1, record(steps, pos + 1)));
-        }
+        buf[0] = got[1].to_bits();
+        Ok(1)
       })?;
-      Ok(vec![got[1].to_bits()])
-    })?;
     held.clone_from(&prompt.prefix);
     Ok(out)
   }
