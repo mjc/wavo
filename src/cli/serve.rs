@@ -3388,7 +3388,70 @@ mod tests {
        \"voices\": [{\"id\": \"v1\", \"embedding\": [1.0, 0.0]}]}",
     )
     .unwrap();
-    assert!(bad_pin.validate(pin.name, pin.revision()).is_err());
+    assert_eq!(
+      bad_pin.validate(pin.name, pin.revision()).unwrap_err().to_string(),
+      format!(
+        "invalid model: incompatible embedding pin: dictionary has {}@wrong, expected {}@{}",
+        pin.name,
+        pin.name,
+        pin.revision()
+      )
+    );
+  }
+
+  /// Exact HTTP status and message goldens for option validation rejections.
+  #[test]
+  fn option_errors_golden() {
+    let err = |f: Fail| (f.status, f.message);
+    assert_eq!(
+      err(parse_channel(Some("left")).unwrap_err()),
+      (400, "channel \"left\" is not one of mix, center, auto-center".into())
+    );
+    assert_eq!(
+      err(parse_bool("clean", Some("yes")).unwrap_err()),
+      (400, "clean \"yes\" is not true or false".into())
+    );
+    assert_eq!(
+      err(parse_bool("diarize", Some("1")).unwrap_err()),
+      (400, "diarize \"1\" is not true or false".into())
+    );
+    assert_eq!(
+      err(parse_bool("include_embeddings", Some("maybe")).unwrap_err()),
+      (400, "include_embeddings \"maybe\" is not true or false".into())
+    );
+    assert_eq!(
+      err(parse_window(Some("-5"), None).unwrap_err()),
+      (400, "window_ms \"-5\" is not a non-negative integer".into())
+    );
+    assert_eq!(
+      err(parse_window(None, Some("abc")).unwrap_err()),
+      (400, "segment \"abc\" is not a non-negative integer".into())
+    );
+    assert_eq!(parse_window(None, Some("5")).unwrap(), Some(5000));
+    assert_eq!(parse_window(Some("0"), Some("5")).unwrap(), Some(0));
+
+    let cohere = hub::lookup("cohere-v2").unwrap();
+    assert_eq!(
+      err(check_diarize(cohere, true).unwrap_err()),
+      (
+        400,
+        "diarization needs the time of each word, which cohere-v2 doesn't give: \
+         use Parakeet, GigaAM, Whisper or MOSS"
+          .into()
+      )
+    );
+    assert_eq!(
+      err(check_language("parakeet-ultra", &["en".into(), "de".into()], Some("ja")).unwrap_err()),
+      (400, "parakeet-ultra doesn't transcribe \"ja\": supported languages are en, de".into())
+    );
+    assert_eq!(
+      err(check_language("custom", &[], Some("en")).unwrap_err()),
+      (400, "custom doesn't transcribe \"en\": the model lists no languages".into())
+    );
+    assert_eq!(
+      err(parse_speaker_context("{\"version\": 2}").unwrap_err()),
+      (400, "unsupported speaker_context version 2".into())
+    );
   }
 
   /// Effective trailing form fields are fine when they match what the stream started with
