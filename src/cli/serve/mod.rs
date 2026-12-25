@@ -2059,6 +2059,37 @@ mod tests {
   }
 
   #[test]
+  fn resolves_channel_from_query_and_form() {
+    use audio::ChannelMode;
+    let form = |val: &str| vec![("channel".to_string(), val.as_bytes().to_vec())];
+
+    assert_eq!(parse_form_channel(&[]).unwrap(), None);
+    assert_eq!(parse_form_channel(&form("")).unwrap(), None);
+    assert_eq!(parse_form_channel(&form("auto-center")).unwrap(), Some(ChannelMode::AutoCenter));
+    assert_eq!(parse_form_channel(&form("bad")).unwrap_err().status, 400);
+
+    assert_eq!(resolve_channel(None, None).unwrap(), ChannelMode::Mix);
+    assert_eq!(
+      resolve_channel(Some(ChannelMode::AutoCenter), None).unwrap(),
+      ChannelMode::AutoCenter
+    );
+    assert_eq!(
+      resolve_channel(None, Some(ChannelMode::AutoCenter)).unwrap(),
+      ChannelMode::AutoCenter
+    );
+    assert_eq!(
+      resolve_channel(Some(ChannelMode::AutoCenter), Some(ChannelMode::AutoCenter)).unwrap(),
+      ChannelMode::AutoCenter
+    );
+    let err =
+      resolve_channel(Some(ChannelMode::Center), Some(ChannelMode::AutoCenter)).unwrap_err();
+    assert_eq!(err.status, 400);
+    assert!(err.message.contains("conflicts"), "{}", err.message);
+    let err = resolve_channel(Some(ChannelMode::AutoCenter), Some(ChannelMode::Mix)).unwrap_err();
+    assert_eq!(err.status, 400);
+  }
+
+  #[test]
   fn unescapes_form_encoded_query_values() {
     assert_eq!(unescape_query("mjc%2Fmodel.gguf"), "mjc/model.gguf");
     assert_eq!(unescape_query("New+York,Quirk%20Quid"), "New York,Quirk Quid");
