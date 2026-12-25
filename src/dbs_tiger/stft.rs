@@ -8,6 +8,8 @@
 
 use std::f64::consts::TAU;
 
+use crate::cpu::par_each;
+
 /// STFT geometry parameters.
 #[derive(Debug, Clone, Copy)]
 pub struct StftConfig {
@@ -51,6 +53,16 @@ pub struct StftPlan {
   tw_sin: Vec<f64>,
 }
 
+#[inline]
+fn reflect_index(idx: isize, n: usize) -> usize {
+  if n == 1 {
+    return 0;
+  }
+  let period = (2 * (n - 1)) as isize;
+  let m = idx.rem_euclid(period);
+  if m < n as isize { m as usize } else { (period - m) as usize }
+}
+
 impl StftPlan {
   /// Builds an STFT/iSTFT plan for a power-of-two `n_fft`.
   pub fn new(cfg: StftConfig) -> Self {
@@ -84,34 +96,6 @@ impl StftPlan {
     }
 
     Self { cfg, window, bitrev, tw_cos, tw_sin }
-  }
-
-  /// Reflect-pads `signal` by `pad = n_fft / 2` samples on both sides.
-  ///
-  /// Matches PyTorch `F.pad(x, (pad, pad), mode='reflect')` when `signal.len() > pad`, and
-  /// mirrors periodically for shorter inputs (`len <= pad`) so short signals remain valid without
-  /// panicking.
-  fn reflect_pad(&self, signal: &[f32]) -> Vec<f64> {
-    let pad = self.cfg.n_fft / 2;
-    let n = signal.len();
-    let total = n + 2 * pad;
-    let mut out = vec![0.0f64; total];
-    if n == 0 {
-      return out;
-    }
-    if n == 1 {
-      out.fill(signal[0] as f64);
-      return out;
-    }
-    let period = (2 * (n - 1)) as isize;
-    let n_i = n as isize;
-    for (i, dst) in out.iter_mut().enumerate() {
-      let idx = i as isize - pad as isize;
-      let m = idx.rem_euclid(period);
-      let src = if m < n_i { m } else { period - m } as usize;
-      *dst = signal[src] as f64;
-    }
-    out
   }
 
   /// In-place radix-2 complex FFT (`inverse = false` for forward, `true` for inverse with `1/N`).
@@ -162,33 +146,46 @@ impl StftPlan {
     }
   }
 
-  /// Forward STFT of mono PCM samples into a `[n_frames, n_fft / 2 + 1]` complex spectrogram.
+  /// Forward STFT of mono PCM samples into a `[n_frames, n_fft / 2 + 1]` complex spectrogram,
+  /// parallelized across frames with no full padded copy.
   pub fn stft(&self, signal: &[f32]) -> Spectrogram {
     let n = self.cfg.n_fft;
     let hop = self.cfg.hop_length;
+    let pad = n / 2;
     let n_bins = self.cfg.freq_bins();
     if signal.is_empty() {
       return Spectrogram::zeros(0, n_bins);
     }
-    let padded = self.reflect_pad(signal);
-    let n_frames = (padded.len() - n) / hop + 1;
+    let sig_len = signal.len();
+    let padded_len = sig_len + 2 * pad;
+    let n_frames = (padded_len - n) / hop + 1;
     let mut spec = Spectrogram::zeros(n_frames, n_bins);
-    let mut re = vec![0.0f64; n];
-    let mut im = vec![0.0f64; n];
 
-    for t in 0..n_frames {
-      let start = t * hop;
-      for i in 0..n {
-        re[i] = padded[start + i] * self.window[i];
-        im[i] = 0.0;
-      }
-      self.fft_inplace(&mut re, &mut im, false);
-      let row_off = t * n_bins;
-      for k in 0..n_bins {
-        spec.re[row_off + k] = re[k] as f32;
-        spec.im[row_off + k] = im[k] as f32;
-      }
-    }
+    par_each(
+      spec.re.chunks_exact_mut(n_bins).zip(spec.im.chunks_exact_mut(n_bins)).enumerate(),
+      || (vec![0.0f64; n], vec![0.0f64; n]),
+      |(re, im), (t, (dst_re, dst_im))| {
+        let start = t * hop;
+        if start >= pad && start + n <= pad + sig_len {
+          let src = &signal[start - pad..][..n];
+          for i in 0..n {
+            re[i] = src[i] as f64 * self.window[i];
+            im[i] = 0.0;
+          }
+        } else {
+          let start_i = start as isize - pad as isize;
+          for i in 0..n {
+            re[i] = signal[reflect_index(start_i + i as isize, sig_len)] as f64 * self.window[i];
+            im[i] = 0.0;
+          }
+        }
+        self.fft_inplace(re, im, false);
+        for k in 0..n_bins {
+          dst_re[k] = re[k] as f32;
+          dst_im[k] = im[k] as f32;
+        }
+      },
+    );
     spec
   }
 
@@ -241,6 +238,23 @@ impl StftPlan {
       }
     }
     result
+  }
+
+  /// Inverse STFT of multiple stem spectrograms in parallel.
+  pub fn istft_many<const N: usize>(
+    &self,
+    specs: &[Spectrogram; N],
+    length: usize,
+  ) -> [Vec<f32>; N] {
+    let mut outs: [Vec<f32>; N] = std::array::from_fn(|_| Vec::new());
+    par_each(
+      outs.iter_mut().enumerate(),
+      || (),
+      |_, (s, dst)| {
+        *dst = self.istft(&specs[s], length);
+      },
+    );
+    outs
   }
 }
 

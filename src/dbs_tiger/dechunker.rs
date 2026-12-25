@@ -1,81 +1,45 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
 //! DBS-TIGER-DnR dechunker (`JusperLee/DBS-TIGER-DnR`):
 //! For each coarse region:
-//! 1. Probability-guided recursive smoothing along the region's tokens using `token_probs` and
-//!    `token_mask`.
-//! 2. Gather from chunk tokens `[n_chunks, T, D]` to `[T, F_r, D]` (confidence path is identity
-//!    in forward).
-//! 3. One `freq_refine_block`: depthwise `k=(3, 1)` conv along frequency (no bias) + `PReLU(1)` +
-//!    pointwise `1x1` + residual + `GlobLN(D)`.
-//! 4. Tiled `mask_net` (`TILE_F = 64` bins): `PReLU(1) -> Conv1d(D -> 2*D, 1) -> PReLU(1) ->
-//!    Conv1d(2*D -> 4*S, 1, groups=S)`.
-//! 5. Gated complex mask (`raw * sigmoid(gate)`) with exact mixture consistency (`sum_s m_s = 1 +
-//!    0j`).
+//! 1. Probability-guided recursive smoothing along the region's tokens into `[T, n_chunks, D]`.
+//! 2. Deduplicate the 3-tap frequency neighborhood triples `(seg[f-1], seg[f], seg[f+1])` so
+//!    `freq_refine_block` and `mask_net` evaluate only distinct triples (~94 instead of 673 on
+//!    Region 3) without ever materializing `[T, F_r, D]`.
+//! 3. Two-pass exact `f64` `GlobLN(D)` via parallel per-frame Chan variance merging, reusing
+//!    per-worker L2-resident scratch.
+//! 4. Grouped `Conv1d(2*D -> 4*S, 1, groups=S)` via strided `product_bias`, gated complex mask
+//!    (`raw * sigmoid(gate)`), and exact mixture consistency (`sum_s m_s = 1 + 0j`).
 
-use super::router::{RegionPartition, sigmoid};
-use super::separator::{GlobLn, prelu_inplace};
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+use super::router::RegionPartition;
+use super::separator::{GlobLn, PackedLinear, fast_sigmoid, prelu_inplace};
 use super::stft::Spectrogram;
-use crate::cpu::gemm::{Linear, gemm};
+use crate::cpu::{ops, par_each};
 use crate::gpu::Epilogue;
 
-/// Frequency tile width for `mask_net` to bound intermediate memory.
-pub const MASK_TILE_F: usize = 64;
 /// Number of output stems (`[music, sfx, speech]`).
 pub const NUM_SOURCES: usize = 3;
 
 /// `freq_refine_block` parameters (depthwise `k=(3, 1)`, no bias + `PReLU` + pointwise `1x1` +
-/// `GlobLN`).
+/// `GlobLN`). `dw_weight` is stored transposed as `[3, D]` for contiguous SIMD.
 pub struct FreqRefineBlock {
   pub dim: usize,
-  pub dw_weight: Vec<f32>, // [D, 3]
+  pub dw_weight: Vec<f32>, // [3, D]
   pub prelu: f32,
-  pub pw: Linear, // D -> D
+  pub pw: PackedLinear, // D -> D
   pub norm: GlobLn,
-}
-
-impl FreqRefineBlock {
-  /// Applies the refinement block over `[t_len, f_r, dim]` with kernel size 3 along frequency.
-  pub fn forward(&self, x: &[f32], t_len: usize, f_r: usize) -> Vec<f32> {
-    let d = self.dim;
-    if t_len == 0 || f_r == 0 {
-      return Vec::new();
-    }
-    let mut dw = vec![0.0f32; t_len * f_r * d];
-    for t in 0..t_len {
-      for f in 0..f_r {
-        let dst = &mut dw[(t * f_r + f) * d..][..d];
-        for k in 0..3usize {
-          let fi = f as isize + k as isize - 1;
-          if fi < 0 || fi >= f_r as isize {
-            continue;
-          }
-          let src = &x[(t * f_r + fi as usize) * d..][..d];
-          for ch in 0..d {
-            dst[ch] += self.dw_weight[ch * 3 + k] * src[ch];
-          }
-        }
-      }
-    }
-    prelu_inplace(&mut dw, self.prelu);
-
-    let mut out = vec![0.0f32; t_len * f_r * d];
-    gemm(&dw, &self.pw, &mut out, t_len * f_r, Epilogue::Bias);
-    for (ov, &xv) in out.iter_mut().zip(x) {
-      *ov += xv;
-    }
-    self.norm.apply(&mut out);
-    out
-  }
 }
 
 /// Per-region `FreqDechunker` + mask head.
 pub struct RegionDechunker {
   pub refine: FreqRefineBlock,
   pub mask_prelu1: f32,
-  pub mask_conv1: Linear, // D -> 2*D
+  pub mask_conv1: PackedLinear, // D -> 2*D
   pub mask_prelu2: f32,
   /// Grouped `Conv1d(2*D -> 4*S, 1, groups=S)`, stored as `S` separate `(2*D/S) -> 4` linears.
-  pub mask_conv2: Vec<Linear>,
+  pub mask_conv2: Vec<PackedLinear>,
 }
 
 /// All per-region dechunkers.
@@ -83,6 +47,112 @@ pub struct Dechunker {
   pub dim: usize,
   pub num_sources: usize,
   pub regions: Vec<RegionDechunker>,
+}
+
+#[derive(Default)]
+struct FrameScratch {
+  dw: Vec<f32>,
+  refined: Vec<f32>,
+  hidden: Vec<f32>,
+  group_out: Vec<f32>,
+  masks: Vec<[[f32; 2]; NUM_SOURCES]>,
+}
+
+/// Chan's parallel online merge of `(count, mean, m2)` in `f64`.
+#[inline]
+fn merge_welford(acc: &mut (f64, f64, f64), n_b: f64, mean_b: f64, m2_b: f64) {
+  if n_b == 0.0 {
+    return;
+  }
+  if acc.0 == 0.0 {
+    *acc = (n_b, mean_b, m2_b);
+    return;
+  }
+  let n_a = acc.0;
+  let total = n_a + n_b;
+  let delta = mean_b - acc.1;
+  acc.1 += delta * (n_b / total);
+  acc.2 += m2_b + delta * delta * (n_a * n_b / total);
+  acc.0 = total;
+}
+
+/// Computes `refine` pre-norm outputs for one frame's unique `(left, center, right)` chunk
+/// triples into `out[..n_triples * d]`.
+fn compute_refine_frame(
+  refine: &FreqRefineBlock,
+  smoothed_t: &[f32],
+  triples: &[(i32, i32, i32)],
+  dw_buf: &mut [f32],
+  out: &mut [f32],
+) {
+  let d = refine.dim;
+  let n_tri = triples.len();
+  let w0 = &refine.dw_weight[..d];
+  let w1 = &refine.dw_weight[d..2 * d];
+  let w2 = &refine.dw_weight[2 * d..3 * d];
+
+  for (u, &(s0, s1, s2)) in triples.iter().enumerate() {
+    let dst = &mut dw_buf[u * d..][..d];
+    let c_src = &smoothed_t[s1 as usize * d..][..d];
+    for ch in 0..d {
+      dst[ch] = w1[ch] * c_src[ch];
+    }
+    if s0 >= 0 {
+      let l_src = &smoothed_t[s0 as usize * d..][..d];
+      for ch in 0..d {
+        dst[ch] = ops::fma(w0[ch], l_src[ch], dst[ch]);
+      }
+    }
+    if s2 >= 0 {
+      let r_src = &smoothed_t[s2 as usize * d..][..d];
+      for ch in 0..d {
+        dst[ch] = ops::fma(w2[ch], r_src[ch], dst[ch]);
+      }
+    }
+  }
+  prelu_inplace(&mut dw_buf[..n_tri * d], refine.prelu);
+
+  refine.pw.forward(&dw_buf[..n_tri * d], d, n_tri, &mut out[..n_tri * d], d, Epilogue::Bias);
+  for (u, &(_, s1, _)) in triples.iter().enumerate() {
+    let c_src = &smoothed_t[s1 as usize * d..][..d];
+    let dst = &mut out[u * d..][..d];
+    for (dv, &xv) in dst.iter_mut().zip(c_src) {
+      *dv += xv;
+    }
+  }
+}
+
+struct UniqueTriples {
+  triples: Vec<(i32, i32, i32)>,
+  triple_of_bin: Vec<usize>,
+  counts: Vec<usize>,
+}
+
+/// Deduplicates `(seg[f-1], seg[f], seg[f+1])` triples (`-1` sentinel for zero-padded ends).
+fn build_unique_triples(seg_of_bin: &[usize]) -> UniqueTriples {
+  let f_r = seg_of_bin.len();
+  let mut map: HashMap<(i32, i32, i32), usize> = HashMap::with_capacity(f_r.min(128));
+  let mut triples = Vec::new();
+  let mut counts = Vec::new();
+  let mut triple_of_bin = Vec::with_capacity(f_r);
+  for f in 0..f_r {
+    let s0 = if f == 0 { -1 } else { seg_of_bin[f - 1] as i32 };
+    let s1 = seg_of_bin[f] as i32;
+    let s2 = if f + 1 == f_r { -1 } else { seg_of_bin[f + 1] as i32 };
+    let key = (s0, s1, s2);
+    let idx = if let Some(&id) = map.get(&key) {
+      counts[id] += 1;
+      id
+    } else {
+      let id = triples.len();
+      map.insert(key, id);
+      triples.push(key);
+      counts.push(1usize);
+      id
+    };
+    triple_of_bin.push(idx);
+  }
+  UniqueTriples { triples, triple_of_bin, counts }
 }
 
 impl Dechunker {
@@ -111,117 +181,175 @@ impl Dechunker {
 
     let mut chunk_off = 0usize;
     let group_in = (2 * d) / NUM_SOURCES;
+    let mut smoothed = Vec::new();
 
     for (dechunk, part) in self.regions.iter().zip(partitions) {
       let n_chunks = part.n_chunks;
       let f_r = part.f_end - part.f_start;
       let region_toks = &tokens[chunk_off * t_len * d..][..n_chunks * t_len * d];
       chunk_off += n_chunks;
-
-      // 1. Probability-guided recursive smoothing along the region's chunks.
-      let mut smoothed = vec![0.0f32; n_chunks * t_len * d];
-      if n_chunks > 0 {
-        smoothed[..t_len * d].copy_from_slice(&region_toks[..t_len * d]);
-      }
-      for s in 1..n_chunks {
-        if !part.token_mask[s] {
-          continue;
-        }
-        let p = part.token_probs[s];
-        let one_minus_p = 1.0 - p;
-        let prev_off = (s - 1) * t_len * d;
-        let cur_off = s * t_len * d;
-        for i in 0..t_len * d {
-          smoothed[cur_off + i] =
-            p * region_toks[cur_off + i] + one_minus_p * smoothed[prev_off + i];
-        }
+      if n_chunks == 0 || f_r == 0 {
+        continue;
       }
 
-      // 2. Gather chunks back to [t_len, f_r, d].
-      let mut gathered = vec![0.0f32; t_len * f_r * d];
-      for t in 0..t_len {
-        for (f, &seg) in part.segment_of_bin.iter().enumerate() {
-          let src = &smoothed[(seg * t_len + t) * d..][..d];
-          let dst = &mut gathered[(t * f_r + f) * d..][..d];
-          dst.copy_from_slice(src);
-        }
-      }
-
-      // 3. One freq_refine_block over [t_len, f_r, d].
-      let refined = dechunk.refine.forward(&gathered, t_len, f_r);
-
-      // 4. Tiled mask_net (64 frequency bins per tile).
-      let mut f0 = 0usize;
-      let mut tile_in = Vec::new();
-      let mut tile_h = Vec::new();
-      let mut group_in_buf = Vec::new();
-      let mut group_out_buf = Vec::new();
-
-      while f0 < f_r {
-        let f_len = MASK_TILE_F.min(f_r - f0);
-        let rows = t_len * f_len;
-        tile_in.resize(rows * d, 0.0);
-        for t in 0..t_len {
-          let src = &refined[(t * f_r + f0) * d..][..f_len * d];
-          tile_in[t * f_len * d..][..f_len * d].copy_from_slice(src);
-        }
-        prelu_inplace(&mut tile_in, dechunk.mask_prelu1);
-
-        tile_h.resize(rows * 2 * d, 0.0);
-        gemm(&tile_in, &dechunk.mask_conv1, &mut tile_h, rows, Epilogue::Bias);
-        prelu_inplace(&mut tile_h, dechunk.mask_prelu2);
-
-        // Grouped Conv1d(2*D -> 12, 1, groups=3): evaluate each stem's group linear.
-        group_in_buf.resize(rows * group_in, 0.0);
-        group_out_buf.resize(rows * 4, 0.0);
-        let mut raw_masks = [[0.0f32; 2]; NUM_SOURCES];
-        let mut all_stem_masks = vec![[0.0f32; 2]; rows * NUM_SOURCES];
-
-        for s in 0..NUM_SOURCES {
-          let g_off = s * group_in;
-          for r in 0..rows {
-            group_in_buf[r * group_in..][..group_in]
-              .copy_from_slice(&tile_h[r * 2 * d + g_off..][..group_in]);
-          }
-          gemm(&group_in_buf, &dechunk.mask_conv2[s], &mut group_out_buf, rows, Epilogue::Bias);
-          for r in 0..rows {
-            let g = &group_out_buf[r * 4..][..4];
-            // Gated complex mask matching upstream FreqDechunker:
-            // params[..., source, re/im, raw/gate] -> raw * sigmoid(gate).
-            let m_re = g[0] * sigmoid(g[1]);
-            let m_im = g[2] * sigmoid(g[3]);
-            all_stem_masks[r * NUM_SOURCES + s] = [m_re, m_im];
-          }
-        }
-
-        // 5. Mixture consistency (sum_s m_s = 1 + 0j) and complex mask application.
-        for t in 0..t_len {
-          for lf in 0..f_len {
-            let r = t * f_len + lf;
-            let mut sum_re = 0.0f32;
-            let mut sum_im = 0.0f32;
-            for s in 0..NUM_SOURCES {
-              raw_masks[s] = all_stem_masks[r * NUM_SOURCES + s];
-              sum_re += raw_masks[s][0];
-              sum_im += raw_masks[s][1];
+      // 1. Recursive smoothing directly into frame-major `[t_len, n_chunks, d]` in parallel.
+      let sm_len = t_len * n_chunks * d;
+      smoothed.resize(sm_len, 0.0);
+      par_each(
+        smoothed[..sm_len].chunks_exact_mut(n_chunks * d).enumerate(),
+        || (),
+        |_, (t, sm_t)| {
+          sm_t[..d].copy_from_slice(&region_toks[t * d..][..d]);
+          for s in 1..n_chunks {
+            if !part.token_mask[s] {
+              sm_t[s * d..][..d].fill(0.0);
+              continue;
             }
+            let p = part.token_probs[s];
+            let one_minus_p = 1.0 - p;
+            let src = &region_toks[(s * t_len + t) * d..][..d];
+            let (prev_all, cur_all) = sm_t.split_at_mut(s * d);
+            let prev = &prev_all[(s - 1) * d..][..d];
+            let cur = &mut cur_all[..d];
+            for ((cv, &rv), &pv) in cur.iter_mut().zip(src).zip(prev) {
+              *cv = ops::fma(p, rv, one_minus_p * pv);
+            }
+          }
+        },
+      );
+
+      // 2. Deduplicate 3-tap frequency triples.
+      let UniqueTriples { triples, triple_of_bin, counts: triple_counts } =
+        build_unique_triples(&part.segment_of_bin);
+      let n_tri = triples.len();
+      let sm_ref = &smoothed[..sm_len];
+
+      // 3. Pass 1: exact weighted `f64` GlobLN moments over `[t_len, f_r, d]` using unique triples.
+      let stats = Mutex::new((0.0f64, 0.0f64, 0.0f64));
+      par_each(
+        sm_ref.chunks_exact(n_chunks * d),
+        || (vec![0.0f32; n_tri * d], vec![0.0f32; n_tri * d]),
+        |(dw_buf, out_buf), sm_t| {
+          compute_refine_frame(&dechunk.refine, sm_t, &triples, dw_buf, out_buf);
+          let mut n_f = 0.0f64;
+          let mut sum_f = 0.0f64;
+          for (u, &cnt) in triple_counts.iter().enumerate() {
+            let w = cnt as f64;
+            let mut s = 0.0f64;
+            for &v in &out_buf[u * d..][..d] {
+              s += v as f64;
+            }
+            n_f += w * d as f64;
+            sum_f += w * s;
+          }
+          let mean_f = sum_f / n_f;
+          let mut m2_f = 0.0f64;
+          for (u, &cnt) in triple_counts.iter().enumerate() {
+            let w = cnt as f64;
+            let mut s2 = 0.0f64;
+            for &v in &out_buf[u * d..][..d] {
+              let diff = v as f64 - mean_f;
+              s2 += diff * diff;
+            }
+            m2_f += w * s2;
+          }
+          let mut guard = stats.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+          merge_welford(&mut guard, n_f, mean_f, m2_f);
+        },
+      );
+      let (total_n, mean_d, m2_d) =
+        stats.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
+      let mean = mean_d as f32;
+      let rstd = 1.0 / ((m2_d / total_n) as f32 + 1e-8).sqrt();
+
+      // 4. Pass 2: refine -> GlobLN -> mask_net on unique triples, then apply masks to all bins.
+      let [s0, s1, s2] = &mut stems;
+      let f_start = part.f_start;
+      let iter = sm_ref
+        .chunks_exact(n_chunks * d)
+        .zip(mix_spec.re.chunks_exact(n_bins))
+        .zip(mix_spec.im.chunks_exact(n_bins))
+        .zip(s0.re.chunks_exact_mut(n_bins).zip(s0.im.chunks_exact_mut(n_bins)))
+        .zip(s1.re.chunks_exact_mut(n_bins).zip(s1.im.chunks_exact_mut(n_bins)))
+        .zip(s2.re.chunks_exact_mut(n_bins).zip(s2.im.chunks_exact_mut(n_bins)));
+
+      par_each(
+        iter,
+        FrameScratch::default,
+        |sc, (((((sm_t, mix_re), mix_im), (s0_re, s0_im)), (s1_re, s1_im)), (s2_re, s2_im))| {
+          let tri_d = n_tri * d;
+          let tri_2d = n_tri * 2 * d;
+          if sc.dw.len() < tri_d {
+            sc.dw.resize(tri_d, 0.0);
+            sc.refined.resize(tri_d, 0.0);
+            sc.hidden.resize(tri_2d, 0.0);
+            sc.group_out.resize(n_tri * 4, 0.0);
+            sc.masks.resize(n_tri, [[0.0; 2]; NUM_SOURCES]);
+          }
+          compute_refine_frame(&dechunk.refine, sm_t, &triples, &mut sc.dw, &mut sc.refined);
+
+          // Fuse GlobLN + mask_prelu1.
+          let refined = &mut sc.refined[..tri_d];
+          let p1 = dechunk.mask_prelu1;
+          for row in refined.chunks_exact_mut(d) {
+            for ((v, &nw), &nb) in
+              row.iter_mut().zip(&dechunk.refine.norm.weight).zip(&dechunk.refine.norm.bias)
+            {
+              let x = (*v - mean) * rstd * nw + nb;
+              *v = if x >= 0.0 { x } else { p1 * x };
+            }
+          }
+
+          // mask_conv1 + mask_prelu2.
+          let hidden = &mut sc.hidden[..tri_2d];
+          dechunk.mask_conv1.forward(refined, d, n_tri, hidden, 2 * d, Epilogue::Bias);
+          prelu_inplace(hidden, dechunk.mask_prelu2);
+
+          // Grouped Conv1d(2*D -> 12, 1, groups=3) via strided `lda = 2 * d` (zero copy).
+          let gout = &mut sc.group_out[..n_tri * 4];
+          let masks = &mut sc.masks[..n_tri];
+          for s in 0..NUM_SOURCES {
+            dechunk.mask_conv2[s].forward(
+              &hidden[s * group_in..],
+              2 * d,
+              n_tri,
+              gout,
+              4,
+              Epilogue::Bias,
+            );
+            for u in 0..n_tri {
+              let g = &gout[u * 4..][..4];
+              masks[u][s] = [g[0] * fast_sigmoid(g[1]), g[2] * fast_sigmoid(g[3])];
+            }
+          }
+
+          // Mixture consistency (sum_s m_s = 1 + 0j) per unique triple.
+          for m in masks.iter_mut() {
+            let sum_re = m[0][0] + m[1][0] + m[2][0];
+            let sum_im = m[0][1] + m[1][1] + m[2][1];
             let corr_re = (1.0 - sum_re) * (1.0 / NUM_SOURCES as f32);
             let corr_im = -sum_im * (1.0 / NUM_SOURCES as f32);
-
-            let spec_idx = t * n_bins + part.f_start + f0 + lf;
-            let xr = mix_spec.re[spec_idx];
-            let xi = mix_spec.im[spec_idx];
-            for (s, m) in raw_masks.iter().enumerate() {
-              let mr = m[0] + corr_re;
-              let mi = m[1] + corr_im;
-              stems[s].re[spec_idx] = mr * xr - mi * xi;
-              stems[s].im[spec_idx] = mr * xi + mi * xr;
+            for ms in m.iter_mut() {
+              ms[0] += corr_re;
+              ms[1] += corr_im;
             }
           }
-        }
 
-        f0 += f_len;
-      }
+          // Apply masks to every frequency bin in the region.
+          for (lf, &u) in triple_of_bin.iter().enumerate() {
+            let bin = f_start + lf;
+            let xr = mix_re[bin];
+            let xi = mix_im[bin];
+            let m = &masks[u];
+            s0_re[bin] = m[0][0] * xr - m[0][1] * xi;
+            s0_im[bin] = m[0][0] * xi + m[0][1] * xr;
+            s1_re[bin] = m[1][0] * xr - m[1][1] * xi;
+            s1_im[bin] = m[1][0] * xi + m[1][1] * xr;
+            s2_re[bin] = m[2][0] * xr - m[2][1] * xi;
+            s2_im[bin] = m[2][0] * xi + m[2][1] * xr;
+          }
+        },
+      );
     }
 
     stems
