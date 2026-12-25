@@ -7,6 +7,7 @@ use wavo::hub::ModelInfo;
 
 use super::batch::ShortBatcher;
 use super::options::{ResponseFormat, Speakers, Window, query_value, unescape_query};
+use super::reply::{Report, Translation};
 use super::slots::Loaded;
 use super::speaker_context::cluster_transcript;
 use super::transcribe::{diarize_pcm, transcribe_pcm};
@@ -205,20 +206,42 @@ fn json_u32(obj: &serde_json::Map<String, serde_json::Value>, key: &str) -> Opti
   obj.get(key).and_then(serde_json::Value::as_u64).and_then(|n| u32::try_from(n).ok())
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Request parameters for transcribing and translating a buffered audio clip.
+pub(super) struct TranslateJob {
+  pub(super) model: Arc<Loaded>,
+  pub(super) pcm: Vec<f32>,
+  pub(super) options: wavo::Options,
+  pub(super) window: Window,
+  pub(super) format: ResponseFormat,
+  pub(super) speakers: Speakers,
+  pub(super) translate_info: &'static ModelInfo,
+  pub(super) target: String,
+  pub(super) glossary: Vec<(String, String)>,
+}
+
+/// Target language, glossary, and ASR timing attached to a translated [`Report`].
+pub(super) struct TranslateSpec<'a> {
+  pub(super) target: &'a str,
+  pub(super) glossary: &'a [(String, String)],
+  pub(super) asr_ms: u128,
+}
+
 pub(super) fn reply_translate(
   batch: &Arc<ShortBatcher>,
-  m: Arc<Loaded>,
-  pcm: Vec<f32>,
-  o: wavo::Options,
-  window: Window,
-  format: ResponseFormat,
-  speakers: Speakers,
-  translate_info: &'static ModelInfo,
+  job: TranslateJob,
   load: impl FnOnce() -> Res<Arc<wavo::Translator>> + Send + 'static,
-  target: &str,
-  glossary: &[(String, String)],
 ) -> Res<Reply> {
+  let TranslateJob {
+    model: m,
+    pcm,
+    options: o,
+    window,
+    format,
+    speakers,
+    translate_info,
+    target,
+    glossary,
+  } = job;
   let samples = pcm.len();
   let diarize = speakers.is_diarized();
   let cluster = speakers.cluster().cloned();
@@ -245,49 +268,36 @@ pub(super) fn reply_translate(
   let ms = (pcm.len() / 16) as u32;
   // The audio is no longer needed: free it before the translation model loads.
   drop(pcm);
-  let target = target.to_string();
-  let glossary = glossary.to_vec();
   batch.run(translate_info, samples, move |_| {
-    reply_translate_transcript_with_profiles(
-      &m,
-      t,
-      &starts,
-      ms,
-      format,
+    let report = Report {
       diarize,
-      turns.as_deref(),
-      &o,
+      turns: turns.as_deref(),
+      profiles: profiles.as_deref(),
+      ..Report::new(&m, t, &starts, ms, &o)
+    };
+    reply_translate_report(
+      report,
+      format,
+      TranslateSpec { target: &target, glossary: &glossary, asr_ms },
       load,
-      &target,
-      &glossary,
-      asr_ms,
-      profiles.as_deref(),
     )
   })
 }
 
-/// The translation of an already transcribed `t`, with `starts` and `ms` as in [`reply`].
-#[allow(clippy::too_many_arguments)]
-pub(super) fn reply_translate_transcript_with_profiles(
-  m: &Loaded,
-  t: wavo::Transcript,
-  starts: &[usize],
-  ms: u32,
+/// Translates `report`'s transcript and renders it into `format` via [`Report::render`].
+pub(super) fn reply_translate_report(
+  report: Report<'_>,
   format: ResponseFormat,
-  diarize: bool,
-  turns: Option<&[wavo::Turn]>,
-  o: &wavo::Options,
+  spec: TranslateSpec<'_>,
   load: impl FnOnce() -> Res<Arc<wavo::Translator>>,
-  target: &str,
-  glossary: &[(String, String)],
-  asr_ms: u128,
-  profiles: Option<&[wavo::SpeakerProfile]>,
 ) -> Res<Reply> {
   let translator = load()?;
-  let mut t_in = t.clone();
-  if diarize {
+  let m = report.model;
+  let ms = report.ms;
+  let mut t_in = report.transcript.clone();
+  if report.diarize {
     if t_in.utterances.is_empty() {
-      t_in.utterances = t.utterances(turns.unwrap_or_default());
+      t_in.utterances = report.transcript.utterances(report.turns.unwrap_or_default());
     }
     if !m.timed && !m.model.has_speakers() {
       output::stretch(&mut t_in.utterances, ms);
@@ -296,47 +306,35 @@ pub(super) fn reply_translate_transcript_with_profiles(
   let input_cues = if !t_in.utterances.is_empty() {
     Vec::new()
   } else {
-    subtitles::cues(&t.tokens, starts, ms, m.timed)
+    subtitles::cues(&report.transcript.tokens, report.starts, ms, m.timed)
   };
   let cue_count =
     if !t_in.utterances.is_empty() { t_in.utterances.len() } else { input_cues.len() };
   let t_tr = Instant::now();
-  let translated =
-    translate::transcript(&t_in, &input_cues, &translator, target, o.language.as_deref(), glossary)
-      .map_err(|e| fail(500, format!("translating: {e:#}")))?;
+  let translated = translate::transcript(
+    &t_in,
+    &input_cues,
+    &translator,
+    spec.target,
+    report.options.language.as_deref(),
+    spec.glossary,
+  )
+  .map_err(|e| fail(500, format!("translating: {e:#}")))?;
   let tr_ms = t_tr.elapsed().as_millis();
 
-  let mut t_out = t.clone();
-  t_out.text = translated.text.clone();
-  t_out.utterances = translated.utterances.clone();
-  let (content_type, body) = match format {
-    ResponseFormat::Text if diarize && !translated.utterances.is_empty() => {
-      (TEXT, output::by_speaker(&translated.utterances))
-    }
-    ResponseFormat::Text => (TEXT, format!("{}\n", translated.text)),
-    ResponseFormat::Srt => (TEXT, subtitles::srt(&translated.cues)),
-    ResponseFormat::Vtt => ("text/vtt; charset=utf-8", subtitles::vtt(&translated.cues)),
-    ResponseFormat::DiarizedJson => (
-      JSON,
-      output::diarized_json_task_with_profiles(
-        &translated.text,
-        &translated.utterances,
-        &t.events,
-        ms,
-        "translate",
-        profiles,
-      ) + "\n",
-    ),
-    ResponseFormat::Json | ResponseFormat::VerboseJson => {
-      (JSON, output::verbose_json_task(&t_out, &translated.cues, target, ms, "translate") + "\n")
-    }
+  let rendered = Report {
+    translation: Some(Translation {
+      target: spec.target,
+      text: &translated.text,
+      utterances: &translated.utterances,
+      cues: &translated.cues,
+      cue_count,
+      asr_ms: spec.asr_ms,
+      tr_ms,
+    }),
+    ..report
   };
-  let note = format!(
-    "{} -> {target}, {:.1} s of audio ({cue_count} cues: asr {asr_ms} ms, translate {tr_ms} ms)",
-    m.info.name,
-    ms as f64 / 1000.0
-  );
-  Ok(Reply { content_type, body, note })
+  Ok(rendered.render(format))
 }
 
 impl Server {
