@@ -73,6 +73,7 @@ use std::time::Duration;
 
 use self::cache::Pin;
 use self::custom::Custom;
+use crate::meta::{self, Arch, FamilyMeta, ModelRole, Timing};
 use crate::{Error, PrepareStep, Result};
 
 /// How many more times [`Hub::pull`] tries again after failing on the network, after 1, 2 and
@@ -156,6 +157,26 @@ pub struct ModelInfo {
 }
 
 impl ModelInfo {
+  fn meta(&self) -> Option<&'static FamilyMeta> {
+    meta::by_family(self.family)
+  }
+
+  pub(crate) fn role(&self) -> ModelRole {
+    if self.custom.is_some() {
+      return ModelRole::Speech;
+    }
+    if self.name == "gigaam-vad" {
+      return ModelRole::Vad;
+    }
+    self.meta().map_or(ModelRole::Speech, |f| f.role)
+  }
+
+  /// The model's role, for the CLI; not part of the API.
+  #[doc(hidden)]
+  pub fn _role(&self) -> ModelRole {
+    self.role()
+  }
+
   /// The Hugging Face repository `<owner>/<full name>-gguf`, such as
   /// `handy-computer/parakeet-tdt-0.6b-v3-gguf`; `-GGUF` for `mudler` (parakeet.cpp's author),
   /// `mudler/Nemotron-3-Diarization-GGUF`. Downloads need the name's exact case.
@@ -165,17 +186,17 @@ impl ModelInfo {
     if let Some(c) = self.custom {
       return c.repo.into();
     }
-    if self.family == "MOSS" {
-      return format!("{}/{}.cpp-gguf", self.owner, self.full_name);
+    match self.role() {
+      ModelRole::Translation => format!("{}/{}-GGUF", self.owner, self.full_name),
+      ModelRole::SpeakerEmbedding => format!("{}/{}", self.owner, self.full_name),
+      ModelRole::Speech if self.meta().and_then(|f| f.arch) == Some(Arch::Moss) => {
+        format!("{}/{}.cpp-gguf", self.owner, self.full_name)
+      }
+      ModelRole::Speech | ModelRole::Diarization | ModelRole::Vad => {
+        let suffix = if self.owner == MU { "GGUF" } else { "gguf" };
+        format!("{}/{}-{suffix}", self.owner, self.full_name)
+      }
     }
-    if self.family == "Translation" {
-      return format!("{}/{}-GGUF", self.owner, self.full_name);
-    }
-    if self.family == "ReDimNet" {
-      return format!("{}/{}", self.owner, self.full_name);
-    }
-    let suffix = if self.owner == MU { "GGUF" } else { "gguf" };
-    format!("{}/{}-{suffix}", self.owner, self.full_name)
   }
 
   /// The file name in [`repo`](Self::repo), such as `parakeet-tdt-0.6b-v3-Q8_0.gguf`; lowercase
@@ -188,16 +209,18 @@ impl ModelInfo {
     if let Some(c) = self.custom {
       return c.file.into();
     }
-    if self.family == "Translation" {
-      let sep = if self.name == "index-translate-2b" { '.' } else { '-' };
-      return format!("{}{sep}Q8_0.gguf", self.full_name);
+    match self.role() {
+      ModelRole::Translation => {
+        let sep = if self.name == "index-translate-2b" { '.' } else { '-' };
+        format!("{}{sep}Q8_0.gguf", self.full_name)
+      }
+      ModelRole::SpeakerEmbedding => format!("{}-F32.gguf", self.full_name),
+      ModelRole::Vad => format!("{}-F16.gguf", self.full_name),
+      ModelRole::Diarization | ModelRole::Speech => {
+        let file = format!("{}-Q8_0.gguf", self.full_name);
+        if self.owner == MU { file.to_lowercase() } else { file }
+      }
     }
-    if self.family == "ReDimNet" {
-      return format!("{}-F32.gguf", self.full_name);
-    }
-    let quant = if self.vad() { "F16" } else { "Q8_0" };
-    let file = format!("{}-{quant}.gguf", self.full_name);
-    if self.owner == MU { file.to_lowercase() } else { file }
   }
 
   /// Whether it is a text translation model, for [`Translator::load`](crate::Translator::load)
@@ -210,7 +233,7 @@ impl ModelInfo {
   /// assert!(translators.contains(&"index-translate-2b"));
   /// ```
   pub fn translation(&self) -> bool {
-    self.family == "Translation"
+    self.role() == ModelRole::Translation
   }
 
   /// Whether it is a speaker diarization model, for [`Diarizer::load`](crate::Diarizer::load)
@@ -222,7 +245,7 @@ impl ModelInfo {
   /// assert!(speech_to_text.clone().all(|m| m.name != "nemotron-diarization"));
   /// ```
   pub fn diarization(&self) -> bool {
-    self.family == "Sortformer"
+    self.role() == ModelRole::Diarization
   }
 
   /// Whether it is a voice activity detector, for [`Vad::load`](crate::Vad::load) rather than
@@ -233,7 +256,7 @@ impl ModelInfo {
   /// assert_eq!(vad.map(|m| m.name).collect::<Vec<_>>(), ["gigaam-vad"]);
   /// ```
   pub fn vad(&self) -> bool {
-    self.name == "gigaam-vad"
+    self.role() == ModelRole::Vad
   }
 
   /// Whether it is a speaker-embedding model, for [`SpeakerEmbedder::load`](crate::SpeakerEmbedder::load)
@@ -244,7 +267,7 @@ impl ModelInfo {
   /// assert_eq!(emb.map(|m| m.name).collect::<Vec<_>>(), ["redimnet2-plus"]);
   /// ```
   pub fn speaker_embedding(&self) -> bool {
-    self.family == "ReDimNet"
+    self.role() == ModelRole::SpeakerEmbedding
   }
 
   /// Whether the model runs on the Neural Engine: Parakeet, GigaAM and Cohere Transcribe 2 nano,
@@ -254,11 +277,16 @@ impl ModelInfo {
     if let Some(c) = self.custom {
       return c.neural_engine;
     }
-    !self.vad()
-      && !self.translation()
-      && !self.speaker_embedding()
-      && self.name != "cohere-v2"
-      && crate::program(&self.arch()).is_some()
+    match self.role() {
+      ModelRole::Speech => {
+        self.name != "cohere-v2"
+          && self.meta().and_then(|f| f.arch).is_some_and(|a| crate::program(a).is_some())
+      }
+      ModelRole::Diarization
+      | ModelRole::Vad
+      | ModelRole::SpeakerEmbedding
+      | ModelRole::Translation => false,
+    }
   }
 
   /// Whether it is a custom model, from a link ([`Hub::inspect`]), rather than one of [`MODELS`].
@@ -299,10 +327,11 @@ impl ModelInfo {
     if let Some(c) = self.custom {
       return c.hotwords;
     }
-    match self.family {
-      "Parakeet" | "Qwen3-ASR" | "MOSS" => true,
-      "GigaAM" => self.full_name.ends_with("rnnt"),
-      _ => false,
+    match self.meta().and_then(|f| f.arch) {
+      Some(Arch::Parakeet | Arch::Qwen3 | Arch::Moss) => true,
+      Some(Arch::Gigaam) => self.role() == ModelRole::Speech && self.full_name.ends_with("rnnt"),
+      Some(Arch::Whisper | Arch::Moonshine | Arch::Cohere | Arch::Canary | Arch::CanaryQwen)
+      | None => false,
     }
   }
 
@@ -320,7 +349,7 @@ impl ModelInfo {
     if let Some(c) = self.custom {
       return c.speakers;
     }
-    self.family == "MOSS"
+    self.meta().is_some_and(|f| f.speakers)
   }
 
   /// Whether each word of its transcripts has its own time
@@ -331,18 +360,12 @@ impl ModelInfo {
     if let Some(c) = self.custom {
       return c.word_times;
     }
-    matches!(self.family, "Parakeet" | "GigaAM") && !self.vad()
-  }
-
-  /// The `general.architecture` of its GGUF: the family's name lowercased, Cohere Transcribe 2's
-  /// `cohere_v2`.
-  fn arch(&self) -> String {
-    match self.family {
-      "Cohere" => "cohere_v2".into(),
-      "Qwen3-ASR" => "qwen3_asr".into(),
-      "Canary-Qwen" => "canary_qwen".into(),
-      "MOSS" => "moss_transcribe_diarize".into(),
-      family => family.to_lowercase(),
+    match self.role() {
+      ModelRole::Speech => self.meta().is_some_and(|f| f.timing == Timing::Word),
+      ModelRole::Diarization
+      | ModelRole::Vad
+      | ModelRole::SpeakerEmbedding
+      | ModelRole::Translation => false,
     }
   }
 
@@ -564,7 +587,7 @@ pub fn lookup(name: &str) -> Result<&'static ModelInfo> {
 pub fn best_for(language: &str) -> Option<&'static ModelInfo> {
   let measured = MODELS
     .iter()
-    .filter(|m| !m.diarization() && !m.vad() && !m.translation())
+    .filter(|m| m.role() == ModelRole::Speech)
     .filter_map(|m| Some((m, m.wer(language)?)));
   measured.min_by(|a, b| a.1.total_cmp(&b.1)).map(|(m, _)| m)
 }
@@ -1187,12 +1210,7 @@ mod tests {
   fn langs() {
     for m in MODELS {
       let codes = m.langs;
-      assert_eq!(
-        codes.is_empty(),
-        m.diarization() || m.vad() || m.translation() || m.speaker_embedding(),
-        "{}",
-        m.name
-      );
+      assert_eq!(codes.is_empty(), m.role() != ModelRole::Speech, "{}", m.name);
       for c in codes {
         let ok = (2..=3).contains(&c.len()) && c.bytes().all(|b| b.is_ascii_lowercase());
         assert!(ok, "{}: {c:?}", m.name);
@@ -1210,20 +1228,7 @@ mod tests {
   #[test]
   fn catalog_fields() {
     for m in MODELS {
-      let families = [
-        "Parakeet",
-        "GigaAM",
-        "Whisper",
-        "Moonshine",
-        "Cohere",
-        "Qwen3-ASR",
-        "MOSS",
-        "Canary",
-        "Sortformer",
-        "Translation",
-        "ReDimNet",
-      ];
-      assert!(families.contains(&m.family), "{}", m.name);
+      assert!(meta::by_family(m.family).is_some(), "{}", m.name);
       assert!(!m.maker.is_empty() && !m.languages.is_empty(), "{}", m.name);
       let repo: Vec<&str> =
         m.card.strip_prefix("https://huggingface.co/").unwrap_or("").split('/').collect();
@@ -1232,9 +1237,13 @@ mod tests {
       assert!(cache::hex(m.commit, &[40]) && cache::hex(m.sha256, &[64]), "{}", m.name);
     }
 
-    // `neural_engine` looks a program up by `arch`: a renamed family fails here.
-    for (arch, _) in crate::NEURAL_ENGINE {
-      assert!(MODELS.iter().any(|m| m.arch() == *arch), "{arch}");
+    // `neural_engine` looks a program up by `Arch`: every program must match a catalog entry.
+    for &(arch, _) in crate::NEURAL_ENGINE {
+      assert!(
+        MODELS.iter().any(|m| m.meta().and_then(|f| f.arch) == Some(arch)),
+        "{}",
+        arch.name()
+      );
     }
 
     assert!(lookup("gigaam-v3").unwrap().neural_engine());
@@ -1244,6 +1253,75 @@ mod tests {
     assert!(!lookup("cohere-v2").unwrap().neural_engine());
     assert!(!lookup("moonshine-tiny").unwrap().neural_engine());
     assert!(!lookup("gigaam-vad").unwrap().neural_engine());
+  }
+
+  /// Every entry in `MODELS` agrees with the canonical family/role/timing table, and every role is
+  /// represented in the catalog.
+  #[test]
+  fn model_table_is_consistent() {
+    let mut seen_roles = [false; 5];
+    for m in MODELS {
+      let fam = meta::by_family(m.family).unwrap_or_else(|| panic!("missing family: {}", m.name));
+      let role = m.role();
+      match role {
+        ModelRole::Speech => {
+          seen_roles[0] = true;
+          assert!(fam.arch.is_some(), "{}", m.name);
+          assert_eq!(m.word_times(), fam.timing == Timing::Word, "{}", m.name);
+          assert_eq!(
+            (m.diarization(), m.vad(), m.translation(), m.speaker_embedding()),
+            (false, false, false, false),
+            "{}",
+            m.name
+          );
+          assert!(!m.langs.is_empty(), "{}", m.name);
+          let arch = fam.arch.unwrap();
+          assert_eq!(meta::by_arch(arch.name()), Some(fam), "{}", m.name);
+        }
+        ModelRole::Diarization => {
+          seen_roles[1] = true;
+          assert_eq!(
+            (m.diarization(), m.vad(), m.translation(), m.speaker_embedding()),
+            (true, false, false, false),
+            "{}",
+            m.name
+          );
+          assert!(!m.neural_engine() && !m.word_times() && m.langs.is_empty(), "{}", m.name);
+        }
+        ModelRole::Vad => {
+          seen_roles[2] = true;
+          assert_eq!(
+            (m.diarization(), m.vad(), m.translation(), m.speaker_embedding()),
+            (false, true, false, false),
+            "{}",
+            m.name
+          );
+          assert!(!m.neural_engine() && !m.word_times() && m.langs.is_empty(), "{}", m.name);
+        }
+        ModelRole::SpeakerEmbedding => {
+          seen_roles[3] = true;
+          assert_eq!(
+            (m.diarization(), m.vad(), m.translation(), m.speaker_embedding()),
+            (false, false, false, true),
+            "{}",
+            m.name
+          );
+          assert!(!m.neural_engine() && !m.word_times() && m.langs.is_empty(), "{}", m.name);
+        }
+        ModelRole::Translation => {
+          seen_roles[4] = true;
+          assert_eq!(
+            (m.diarization(), m.vad(), m.translation(), m.speaker_embedding()),
+            (false, false, true, false),
+            "{}",
+            m.name
+          );
+          assert!(!m.neural_engine() && !m.word_times() && m.langs.is_empty(), "{}", m.name);
+        }
+      }
+      assert_eq!(m.speakers(), fam.speakers, "{}", m.name);
+    }
+    assert!(seen_roles.into_iter().all(|s| s), "every ModelRole must appear in MODELS");
   }
 
   #[test]

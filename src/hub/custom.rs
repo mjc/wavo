@@ -104,18 +104,7 @@ pub(super) fn model(pin: &Pin, facts: Facts) -> &'static ModelInfo {
 
 /// The family's name in [`ModelInfo::family`] of a `general.architecture` wavo runs.
 fn family(arch: &str) -> &'static str {
-  match arch {
-    "gigaam" => "GigaAM",
-    "parakeet" => "Parakeet",
-    "whisper" => "Whisper",
-    "moonshine" => "Moonshine",
-    "cohere_v2" => "Cohere",
-    "qwen3_asr" => "Qwen3-ASR",
-    "moss_transcribe_diarize" => "MOSS",
-    "canary" => "Canary",
-    "canary_qwen" => "Canary-Qwen",
-    _ => "Other",
-  }
+  crate::meta::by_arch(arch).map_or("Other", |f| f.family)
 }
 
 /// `Model::load`'s checks of a file's header, its architecture first from the first 64 KiB: an

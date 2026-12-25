@@ -796,22 +796,25 @@ pub fn serve(args: &[&str]) -> Result<()> {
     names.push(crate::named(arg, read.then_some(&hub))?);
   }
 
-  if let Some((m, _)) = names.iter().find(|(m, _)| m.vad()) {
-    bail!("{} is a voice activity detector, used by --vad: wavo serve --vad", m.name);
-  }
-  if let Some((m, _)) = names.iter().find(|(m, _)| m.speaker_embedding()) {
-    bail!(
-      "{} is a speaker embedding model, used by --cluster-speakers: wavo serve --cluster-speakers",
-      m.name
-    );
-  }
-  if let Some((m, _)) = names.iter().find(|(m, _)| m.translation()) {
-    bail!("{} is a text translation model: pass it with --translate-model {}", m.name, m.name);
-  }
-
   // The diarization model given loads with the others, for `diarized_json`.
-  let diarize = names.iter().any(|(m, _)| m.diarization());
-  names.retain(|(m, _)| !m.diarization());
+  let mut diarize = false;
+  for (m, _) in &names {
+    match m._role() {
+      models::ModelRole::Speech => {}
+      models::ModelRole::Diarization => diarize = true,
+      models::ModelRole::Vad => {
+        bail!("{} is a voice activity detector, used by --vad: wavo serve --vad", m.name);
+      }
+      models::ModelRole::SpeakerEmbedding => bail!(
+        "{} is a speaker embedding model, used by --cluster-speakers: wavo serve --cluster-speakers",
+        m.name
+      ),
+      models::ModelRole::Translation => {
+        bail!("{} is a text translation model: pass it with --translate-model {}", m.name, m.name);
+      }
+    }
+  }
+  names.retain(|(m, _)| is_speech_model(m));
   let on = crate::target(on, gpu)?;
   let key = key.or_else(|| std::env::var("WAVO_API_KEY").ok()).filter(|k| !k.is_empty());
   if names.is_empty() {
@@ -1895,7 +1898,7 @@ impl Server {
       return Ok(detected(&by, top));
     }
 
-    if by.info.family == "Whisper" {
+    if models::family_meta(by.info.family).and_then(|f| f.arch) == Some(models::Arch::Whisper) {
       let pcm =
         stream_form_audio(r, w, head, "audio_file", raw, audio::ChannelMode::Mix, &mut fields)?;
       let ranked = by.model.detect_language(&pcm).map_err(failed)?;
@@ -2239,7 +2242,13 @@ fn duration(s: &str) -> Option<Duration> {
 
 /// Whether `m` is a speech-to-text model selectable for transcription requests.
 fn is_speech_model(m: &ModelInfo) -> bool {
-  !m.diarization() && !m.vad() && !m.translation() && !m.speaker_embedding()
+  match m._role() {
+    models::ModelRole::Speech => true,
+    models::ModelRole::Diarization
+    | models::ModelRole::Vad
+    | models::ModelRole::SpeakerEmbedding
+    | models::ModelRole::Translation => false,
+  }
 }
 
 /// The wavo model a request's `model` names exactly, by its short or full name, or a custom
@@ -3104,17 +3113,18 @@ fn translate_name(name: &str) -> &str {
 /// hints (multilingual Whisper, Cohere Transcribe, Qwen3-ASR, MOSS, Canary) and single-language
 /// models.
 fn takes_language(m: &ModelInfo) -> bool {
-  let tokens = match m.family {
-    "Whisper" => !m.variant().ends_with(".en"),
-    "Cohere" | "Qwen3-ASR" | "MOSS" | "Canary" => true,
-    _ => false,
+  let hint = models::family_meta(m.family).map_or(models::LanguageHint::None, |f| f.language_hint);
+  let tokens = match hint {
+    models::LanguageHint::None => false,
+    models::LanguageHint::Multilingual => !m.variant().ends_with(".en"),
+    models::LanguageHint::Always => true,
   };
   tokens || m.langs.len() == 1
 }
 
 /// Whether `m` provides word or segment timings usable for `diarized_json`.
 fn supports_diarize(m: &ModelInfo) -> bool {
-  models::Timing::of_family(m.family) != models::Timing::None
+  models::supports_diarize(m)
 }
 
 /// Rejects `diarized_json` / `diarize=true` before loading models whose tokens have no timings.

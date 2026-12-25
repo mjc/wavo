@@ -977,36 +977,28 @@ fn run(args: &[&str]) -> Result<()> {
   // The model, from its name, the cache or a .gguf file's header, so that wrong options fail
   // before a download is offered; a link not downloaded yet, after it.
   let known = Hub::new().lookup(model).ok();
-  // Moonshine, Cohere Transcribe, Qwen3-ASR, Canary and Canary-Qwen time no words.
-  let untimed = |arch: Option<String>| {
-    matches!(
-      arch.as_deref(),
-      Some("moonshine" | "cohere_v2" | "qwen3_asr" | "canary" | "canary_qwen")
-    )
-  };
   let words = match known {
-    Some(m) => !matches!(m.family, "Moonshine" | "Cohere" | "Qwen3-ASR" | "Canary" | "Canary-Qwen"),
-    None => !untimed(models::architecture(Path::new(model))),
+    Some(m) => models::supports_diarize(m),
+    None => models::supports_diarize_path(Path::new(model)),
   };
-  let (diarizer, detector, clusterer_model, translator_model) = match known {
-    Some(m) => (m.diarization(), m.vad(), m.speaker_embedding(), m.translation()),
-    None => (
-      models::diarization(Path::new(model)),
-      models::detector(Path::new(model)),
-      models::speaker_embedding(Path::new(model)),
-      models::translation(Path::new(model)),
+  let model_role = match known {
+    Some(m) => m._role(),
+    None => models::role(Path::new(model)),
+  };
+  let diarizer = match model_role {
+    models::ModelRole::Speech => false,
+    models::ModelRole::Diarization => true,
+    models::ModelRole::Vad => {
+      bail!("{model} is a voice activity detector, used by --vad: wavo run AUDIO --vad");
+    }
+    models::ModelRole::SpeakerEmbedding => bail!(
+      "{model} is a speaker embedding model, used by --cluster-speakers: \
+       wavo run moss-transcribe AUDIO --cluster-speakers"
     ),
+    models::ModelRole::Translation => {
+      bail!("{model} is a text translation model: use wavo translate or --translate-to");
+    }
   };
-  ensure!(!detector, "{model} is a voice activity detector, used by --vad: wavo run AUDIO --vad");
-  ensure!(
-    !clusterer_model,
-    "{model} is a speaker embedding model, used by --cluster-speakers: \
-     wavo run moss-transcribe AUDIO --cluster-speakers"
-  );
-  ensure!(
-    !translator_model,
-    "{model} is a text translation model: use wavo translate or --translate-to"
-  );
   if diarizer {
     ensure!(on != Backend::NeuralEngine, "{model} runs on the GPU or the CPU, not --backend ane");
     let plain = !diarize && !vad && segment.is_none() && translate_to.is_none();
@@ -1026,7 +1018,7 @@ fn run(args: &[&str]) -> Result<()> {
     "--segment 0 runs one pass, and --vad cuts the audio: drop one of them"
   );
   let path = model_path(model, download, on)?;
-  ensure!(!diarize || !untimed(models::architecture(&path)), "{timed}");
+  ensure!(!diarize || models::supports_diarize_path(&path), "{timed}");
   let native_speakers = known.is_some_and(hub::ModelInfo::speakers) || models::speakers(&path);
   let speakers = match diarize && !diarizer && !native_speakers {
     true => Some(model_path(DIARIZER, download, Backend::Gpu)?),
@@ -1494,8 +1486,9 @@ fn bench(model: &str, audio: Option<&str>, opts: &[&str]) -> Result<()> {
   }
 
   let on = target(on, gpu)?;
-  let known_translation = Hub::new().lookup(model).ok().is_some_and(hub::ModelInfo::translation)
-    || models::translation(Path::new(model));
+  let known_translation =
+    Hub::new().lookup(model).ok().is_some_and(|m| m._role() == models::ModelRole::Translation)
+      || models::role(Path::new(model)) == models::ModelRole::Translation;
   if audio.is_none() && !known_translation {
     bail!(BENCH);
   }
@@ -1503,7 +1496,7 @@ fn bench(model: &str, audio: Option<&str>, opts: &[&str]) -> Result<()> {
   let path = model_path(model, Download::Never, on)?;
   let ms = |t: Instant| t.elapsed().as_secs_f64() * 1e3;
 
-  if models::translation(&path) {
+  if models::role(&path) == models::ModelRole::Translation {
     ensure!(on != Backend::NeuralEngine, "{model} runs on the GPU or CPU, not --backend ane");
     let before = amd_vram_cards();
     let t = Instant::now();
@@ -1599,26 +1592,29 @@ fn bench(model: &str, audio: Option<&str>, opts: &[&str]) -> Result<()> {
   // The call: `diarize` for a diarization model, `speech` for a voice activity detector.
   let pcm = &pcm;
   let ane = "runs on the GPU or the CPU, not --backend ane";
-  let (call, device): (Box<dyn Fn() -> wavo::Result<()>>, String) = match path.as_path() {
-    path if models::diarization(path) => {
-      ensure!(on != Backend::NeuralEngine, "{model} {ane}");
-      let d = wavo::Diarizer::load_with(path, on)?;
-      let device = d.device().to_string();
-      (Box::new(move || d.diarize(pcm).map(drop)), device)
-    }
-    path if models::detector(path) => {
-      ensure!(on != Backend::NeuralEngine, "{model} {ane}");
-      let vad = wavo::Vad::load_with(path, on)?;
-      let device = vad.device().to_string();
-      // The longest segment costs nothing next to the detector itself.
-      (Box::new(move || vad.speech(pcm, 30_000).map(drop)), device)
-    }
-    _ => {
-      let m = load(&path, on)?;
-      let device = m.device().to_string();
-      (Box::new(move || m.transcribe(pcm).map(drop)), device)
-    }
-  };
+  let (call, device): (Box<dyn Fn() -> wavo::Result<()>>, String) =
+    match models::role(path.as_path()) {
+      models::ModelRole::Diarization => {
+        ensure!(on != Backend::NeuralEngine, "{model} {ane}");
+        let d = wavo::Diarizer::load_with(&path, on)?;
+        let device = d.device().to_string();
+        (Box::new(move || d.diarize(pcm).map(drop)), device)
+      }
+      models::ModelRole::Vad => {
+        ensure!(on != Backend::NeuralEngine, "{model} {ane}");
+        let vad = wavo::Vad::load_with(&path, on)?;
+        let device = vad.device().to_string();
+        // The longest segment costs nothing next to the detector itself.
+        (Box::new(move || vad.speech(pcm, 30_000).map(drop)), device)
+      }
+      models::ModelRole::Speech
+      | models::ModelRole::SpeakerEmbedding
+      | models::ModelRole::Translation => {
+        let m = load(&path, on)?;
+        let device = m.device().to_string();
+        (Box::new(move || m.transcribe(pcm).map(drop)), device)
+      }
+    };
   let load = ms(t);
   eprintln!("device: {device}");
   let mut calls = (0..=n).map(|_| {
