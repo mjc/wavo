@@ -2,8 +2,12 @@
 //! Pure-Rust ReDimNet2+ speaker-embedding encoder (`redimnet2-plus-F32.gguf`, 192-d L2-normalized
 //! voiceprints) and episode-level cosine agglomerative clustering.
 
+mod reservoir;
+
 use std::collections::HashMap;
 use std::path::Path;
+
+pub use reservoir::SpanReservoir;
 
 use crate::error::{Result, bail};
 use crate::gguf::{Gguf, Type};
@@ -715,6 +719,19 @@ impl SpeakerEmbedder {
     events: &mut [AcousticEvent],
   ) -> Result<((usize, usize), Vec<SpeakerProfile>)> {
     relink_speakers(self, pcm, utterances, events, DEFAULT_CLUSTER_COS, true)
+  }
+
+  /// Like [`Self::relink_profiles`], consuming a streaming [`SpanReservoir`] instead of full PCM.
+  /// Not part of wavo's public API.
+  #[doc(hidden)]
+  pub fn _relink_reservoir(
+    &self,
+    reservoir: &SpanReservoir,
+    utterances: &mut [Utterance],
+    events: &mut [AcousticEvent],
+    want_profiles: bool,
+  ) -> Result<((usize, usize), Vec<SpeakerProfile>)> {
+    relink_from_reservoir(self, reservoir, utterances, events, DEFAULT_CLUSTER_COS, want_profiles)
   }
 
   /// Computes `[t][72]` mean-normalized log-mel spectrogram into `sc.spec` using the GGUF's bundled
@@ -1684,8 +1701,100 @@ fn relink_speakers(
   }
   embed_jobs(embedder, &jobs, &mut embs)?;
 
-  let remap =
-    if before <= 1 { (0..n as u32).collect() } else { cluster_embeddings(&embs, min_cos) };
+  finish_relink(
+    utterances,
+    events,
+    &raw_present,
+    &raw_speech_ms,
+    &embs,
+    &clean_ms,
+    &sampled_spans,
+    before,
+    min_cos,
+    want_profiles,
+  )
+}
+
+/// Clusters and optionally builds [`SpeakerProfile`]s from pre-collected streaming audio spans.
+fn relink_from_reservoir(
+  embedder: &SpeakerEmbedder,
+  reservoir: &SpanReservoir,
+  utterances: &mut [Utterance],
+  events: &mut [AcousticEvent],
+  min_cos: f64,
+  want_profiles: bool,
+) -> Result<((usize, usize), Vec<SpeakerProfile>)> {
+  let max_id = utterances
+    .iter()
+    .filter_map(|u| u.speaker)
+    .chain(events.iter().filter_map(|e| e.speaker))
+    .max();
+  let Some(max_id) = max_id else {
+    return Ok(((0, 0), Vec::new()));
+  };
+  let n = max_id as usize + 1;
+  let mut raw_present = vec![false; n];
+  let mut raw_speech_ms = vec![0u64; n];
+  for u in utterances.iter() {
+    if let Some(s) = u.speaker {
+      raw_present[s as usize] = true;
+      raw_speech_ms[s as usize] += u.end_ms.saturating_sub(u.start_ms) as u64;
+    }
+  }
+  for e in events.iter() {
+    if let Some(s) = e.speaker {
+      raw_present[s as usize] = true;
+    }
+  }
+  let before =
+    utterances.iter().filter_map(|u| u.speaker).collect::<std::collections::HashSet<_>>().len();
+  if before <= 1 && !want_profiles {
+    return Ok(((before, before), Vec::new()));
+  }
+
+  let clips = reservoir.build_clips(n);
+  let mut embs: Vec<Option<Vec<f32>>> = vec![None; n];
+  let mut clean_ms: Vec<u64> = Vec::with_capacity(n);
+  let mut sampled_spans: Vec<Vec<(u32, u32)>> = Vec::with_capacity(n);
+  let mut jobs: Vec<(usize, Vec<f32>)> = Vec::new();
+  for (idx, clip) in clips.into_iter().enumerate() {
+    clean_ms.push(clip.clean_ms);
+    sampled_spans.push(clip.spans);
+    if let Some(pcm) = clip.pcm {
+      jobs.push((idx, pcm));
+    }
+  }
+  embed_jobs(embedder, &jobs, &mut embs)?;
+
+  finish_relink(
+    utterances,
+    events,
+    &raw_present,
+    &raw_speech_ms,
+    &embs,
+    &clean_ms,
+    &sampled_spans,
+    before,
+    min_cos,
+    want_profiles,
+  )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_relink(
+  utterances: &mut [Utterance],
+  events: &mut [AcousticEvent],
+  raw_present: &[bool],
+  raw_speech_ms: &[u64],
+  embs: &[Option<Vec<f32>>],
+  clean_ms: &[u64],
+  sampled_spans: &[Vec<(u32, u32)>],
+  before: usize,
+  min_cos: f64,
+  want_profiles: bool,
+) -> Result<((usize, usize), Vec<SpeakerProfile>)> {
+  let n = raw_present.len();
+  let remap = if before <= 1 { (0..n as u32).collect() } else { cluster_embeddings(embs, min_cos) };
   let dense = apply_speaker_map_slice(utterances, events, &remap);
   let mut seen: HashMap<u32, ()> = HashMap::new();
   for u in utterances.iter() {
@@ -1696,11 +1805,11 @@ fn relink_speakers(
   let profiles = if want_profiles {
     build_speaker_profiles(
       utterances,
-      &raw_present,
-      &raw_speech_ms,
-      &embs,
-      &clean_ms,
-      &sampled_spans,
+      raw_present,
+      raw_speech_ms,
+      embs,
+      clean_ms,
+      sampled_spans,
       &remap,
       &dense,
     )

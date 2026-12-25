@@ -7,7 +7,8 @@ use std::ops::{ControlFlow, Range};
 use super::Moss;
 use super::parse::{Segment, SpeakerId, to_transcript};
 use crate::error::{Error, Result};
-use crate::speakers::apply_speaker_map;
+use crate::redimnet::SpanReservoir;
+use crate::speakers::{apply_speaker_map, apply_speaker_map_slice};
 use crate::split::{MIN_MS, MIN_TAIL};
 use crate::whisper::frontend::HOP;
 use crate::{Piece, Transcript, Utterance};
@@ -1020,10 +1021,15 @@ struct Stitcher {
   last_fallback: Option<String>,
   out: Transcript,
   language: Option<String>,
+  reservoir: Option<SpanReservoir>,
 }
 
 impl Stitcher {
   fn new(mels: usize, language: Option<String>) -> Self {
+    Self::with_reservoir(mels, language, false)
+  }
+
+  fn with_reservoir(mels: usize, language: Option<String>, capture_spans: bool) -> Self {
     Self {
       tracker: SpeakerTracker::new(mels),
       prev_all_global: Vec::new(),
@@ -1033,6 +1039,7 @@ impl Stitcher {
       last_fallback: None,
       out: Transcript { language: language.clone(), ..Default::default() },
       language,
+      reservoir: capture_spans.then(SpanReservoir::new),
     }
   }
 
@@ -1048,6 +1055,30 @@ impl Stitcher {
     raw: String,
     raw_segs: Vec<Segment>,
     profiles: WindowProfiles,
+  ) -> Transcript {
+    self.window_with_audio(
+      win_start_ms,
+      win_end_ms,
+      cut_left_ms,
+      cut_right_ms,
+      raw,
+      raw_segs,
+      profiles,
+      None,
+    )
+  }
+
+  #[allow(clippy::too_many_arguments)]
+  fn window_with_audio(
+    &mut self,
+    win_start_ms: u32,
+    win_end_ms: u32,
+    cut_left_ms: Option<u32>,
+    cut_right_ms: Option<u32>,
+    raw: String,
+    raw_segs: Vec<Segment>,
+    profiles: WindowProfiles,
+    audio: Option<(&[f32], usize)>,
   ) -> Transcript {
     let (local_profiles, win_speech) = profiles.into_parts();
 
@@ -1085,6 +1116,9 @@ impl Stitcher {
       cut_left_ms,
       cut_right_ms,
     );
+    if let (Some(reservoir), Some((buf, buf_start))) = (self.reservoir.as_mut(), audio) {
+      capture_clean_window_spans(reservoir, &global_segs, &kept, buf, buf_start);
+    }
     let piece_start_ms = cut_left_ms.unwrap_or(0);
     let piece_transcript = finish_window_transcript(
       &kept,
@@ -1104,11 +1138,51 @@ impl Stitcher {
     piece_transcript
   }
 
-  fn finish(mut self) -> Transcript {
+  fn finish(self) -> Transcript {
+    self.finish_with_reservoir().0
+  }
+
+  fn finish_with_reservoir(mut self) -> (Transcript, Option<SpanReservoir>) {
     sort_transcript(&mut self.out);
     let remap = self.tracker.episode_merge_map();
-    apply_speaker_map(&mut self.out, &remap);
-    self.out
+    let dense = apply_speaker_map_slice(&mut self.out.utterances, &mut self.out.events, &remap);
+    if let Some(reservoir) = self.reservoir.as_mut() {
+      reservoir.remap_and_merge(&remap, &dense);
+    }
+    (self.out, self.reservoir)
+  }
+}
+
+/// Inserts non-overlapping `kept` segment audio into `reservoir`, checking cross-speaker
+/// overlaps against the full window's `global_segs` (including segments past `cut_right_ms`).
+fn capture_clean_window_spans(
+  reservoir: &mut SpanReservoir,
+  global_segs: &[Segment],
+  kept: &[Segment],
+  buf: &[f32],
+  buf_start: usize,
+) {
+  let buf_end = buf_start.saturating_add(buf.len());
+  for seg in kept {
+    if seg.end_ms <= seg.start_ms || seg.speaker.0 == 0 {
+      continue;
+    }
+    let overlaps = global_segs
+      .iter()
+      .any(|o| o.speaker != seg.speaker && o.start_ms < seg.end_ms && seg.start_ms < o.end_ms);
+    if overlaps {
+      continue;
+    }
+    let a = (seg.start_ms as usize).saturating_mul(16);
+    let b = (seg.end_ms as usize).saturating_mul(16);
+    if a >= buf_start && b <= buf_end && b > a {
+      reservoir.push(
+        seg.speaker.0 - 1,
+        seg.start_ms,
+        seg.end_ms,
+        &buf[a - buf_start..b - buf_start],
+      );
+    }
   }
 }
 
@@ -1206,12 +1280,13 @@ pub struct Stream {
 }
 
 impl Stream {
-  pub(crate) fn new(
+  pub(crate) fn with_reservoir(
     moss: &Moss,
     window_ms: u32,
     language: Option<&str>,
     hotwords: &[String],
     auto: bool,
+    capture_spans: bool,
   ) -> Self {
     let overlap_ms = OVERLAP_MS.min(window_ms / 4);
     let half = ((overlap_ms as usize / 2) * 16 / HOP) * HOP;
@@ -1227,7 +1302,7 @@ impl Stream {
       base_start: 0,
       ready: Vec::new(),
       buf,
-      stitcher: Stitcher::new(moss.cfg.audio.mel_bins, lang.clone()),
+      stitcher: Stitcher::with_reservoir(moss.cfg.audio.mel_bins, lang.clone(), capture_spans),
       language: lang,
       hotwords: hotwords.to_vec(),
       window_ms,
@@ -1353,7 +1428,7 @@ impl Stream {
     for (plan, (raw, segs, profiles)) in plans.iter().zip(results) {
       let start = (self.buf_start + plan.samples.start) / 16;
       let end = (self.buf_start + plan.samples.end) / 16;
-      let piece = self.stitcher.window(
+      let piece = self.stitcher.window_with_audio(
         start as u32,
         end as u32,
         plan.cut_left_ms,
@@ -1361,6 +1436,7 @@ impl Stream {
         raw,
         segs,
         profiles,
+        Some((&self.buf, self.buf_start)),
       );
       self.starts.push(self.tokens);
       self.tokens += piece.tokens.len();
@@ -1370,22 +1446,43 @@ impl Stream {
   }
 
   /// Transcribes what is left and returns the transcript and the first token of each piece.
-  pub fn finish(mut self, moss: &Moss) -> Result<(Transcript, Vec<usize>)> {
+  pub fn finish(self, moss: &Moss) -> Result<(Transcript, Vec<usize>)> {
+    let (t, starts, _) = self.finish_with_reservoir(moss)?;
+    Ok((t, starts))
+  }
+
+  /// Like [`Self::finish`], also returning the captured [`SpanReservoir`] when enabled.
+  pub fn finish_with_reservoir(
+    mut self,
+    moss: &Moss,
+  ) -> Result<(Transcript, Vec<usize>, Option<SpanReservoir>)> {
+    let capture = self.stitcher.reservoir.is_some();
     if self.windows == 0 && self.ready.is_empty() && self.buf.len() <= self.window_samples() {
       let t = moss.transcribe(&self.buf, self.language.as_deref(), &self.hotwords)?;
       self.starts.push(0);
-      return Ok((t, self.starts));
+      let res = capture.then(|| {
+        let mut r = SpanReservoir::new();
+        r.capture_utterances(&self.buf, &t.utterances, &t.events);
+        r
+      });
+      return Ok((t, self.starts, res));
     }
     let rest = self.remaining_plans();
     if self.windows == 0 && self.ready.is_empty() && rest.len() <= 1 {
       let t = moss.transcribe(&self.buf, self.language.as_deref(), &self.hotwords)?;
       self.starts.push(0);
-      return Ok((t, self.starts));
+      let res = capture.then(|| {
+        let mut r = SpanReservoir::new();
+        r.capture_utterances(&self.buf, &t.utterances, &t.events);
+        r
+      });
+      return Ok((t, self.starts, res));
     }
     self.ready.extend(rest);
     let plans = std::mem::take(&mut self.ready);
     self.run(moss, &plans)?;
-    Ok((self.stitcher.finish(), self.starts))
+    let (t, res) = self.stitcher.finish_with_reservoir();
+    Ok((t, self.starts, res))
   }
 }
 
@@ -1480,6 +1577,28 @@ pub(super) fn transcribe_pieces(
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn capture_clean_window_spans_skips_cross_speaker_and_out_of_buf_overlaps() {
+    let seg = |spk, start_ms, end_ms| Segment {
+      speaker: SpeakerId(spk),
+      start_ms,
+      end_ms,
+      granularity: crate::moss::parse::Granularity::Segment,
+      text: String::new(),
+      events: Vec::new(),
+    };
+    let buf: Vec<f32> = (0..(10_000 * 16)).map(|i| i as f32).collect();
+    let global = vec![seg(1, 0, 2000), seg(2, 1500, 3000), seg(1, 4000, 6000), seg(2, 6000, 8000)];
+    let kept = vec![seg(1, 0, 2000), seg(1, 4000, 6000), seg(2, 6000, 8000)];
+    let mut r = SpanReservoir::new();
+    capture_clean_window_spans(&mut r, &global, &kept, &buf, 0);
+    let clips = r.build_clips(2);
+    assert_eq!(clips[0].clean_ms, 2000);
+    assert_eq!(clips[0].spans, vec![(4000, 6000)]);
+    assert_eq!(clips[1].clean_ms, 2000);
+    assert_eq!(clips[1].spans, vec![(6000, 8000)]);
+  }
   use crate::moss::parse::Granularity;
 
   fn seg(start_ms: u32, end_ms: u32, speaker: u32, text: &str) -> Segment {

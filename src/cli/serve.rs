@@ -565,6 +565,7 @@ struct Rolled {
   starts: Vec<usize>,
   total: usize,
   used: Used,
+  reservoir: Option<wavo::SpanReservoir>,
 }
 
 /// The model and options a rolling transcription starts with.
@@ -572,6 +573,7 @@ struct StreamStart {
   model: Arc<Loaded>,
   options: wavo::Options,
   used: Used,
+  capture_spans: bool,
 }
 
 /// Whether an upload streams window-by-window or buffers the full PCM before transcribing.
@@ -584,7 +586,7 @@ enum UploadMode {
 fn upload_needs_full_audio(
   seen: &[(String, Vec<u8>)],
   vad_default: bool,
-  cluster_default: bool,
+  _cluster_default: bool,
 ) -> Res<bool> {
   let field = |name| form_field(seen, name);
   let segment_ms = parse_window(field("window_ms")?.as_deref(), field("segment")?.as_deref())?;
@@ -597,15 +599,9 @@ fn upload_needs_full_audio(
   if parse_channel(field("channel")?.as_deref())? != audio::ChannelMode::Mix {
     return Ok(true);
   }
-  if parse_bool("include_embeddings", field("include_embeddings")?.as_deref())?.unwrap_or(false) {
-    return Ok(true);
-  }
-  if seen.iter().any(|(name, _)| name == SPEAKER_CONTEXT_FIELD) {
-    return Ok(true);
-  }
-  // `response_format=diarized_json` or `diarize=true` may arrive after `file`, and speaker
-  // clustering needs the full PCM after transcription, so buffer whenever enabled.
-  Ok(cluster_default)
+  // Models with native speakers (MOSS) capture a bounded clean-span reservoir while streaming;
+  // `stream_start` still falls back to buffering for models without native speakers.
+  Ok(false)
 }
 
 fn parse_speaker_context(raw: &str) -> Res<wavo::VoiceDictionary> {
@@ -1260,13 +1256,14 @@ impl Server {
             Ok(UploadMode::Stream(start)) => {
               rolling_model = Some(start.model);
               let model = &rolling_model.as_ref().unwrap().model;
-              let mut stream = match model._stream(&start.options) {
-                Ok(stream) => stream,
-                Err(e) => {
-                  failure = Some(transcribe_error(e));
-                  return ControlFlow::Break(());
-                }
-              };
+              let mut stream =
+                match model._stream_with_reservoir(&start.options, start.capture_spans) {
+                  Ok(stream) => stream,
+                  Err(e) => {
+                    failure = Some(transcribe_error(e));
+                    return ControlFlow::Break(());
+                  }
+                };
               if let Err(e) = stream.push_owned(model, std::mem::take(&mut pending)) {
                 failure = Some(transcribe_error(e));
                 return ControlFlow::Break(());
@@ -1297,14 +1294,15 @@ impl Server {
           Some(stream) => {
             let model = rolling_model.take().expect("a started stream has its model");
             let total = stream.total_samples();
-            match stream.finish(&model.model) {
-              Ok((transcript, starts)) => {
+            match stream._finish_with_reservoir(&model.model) {
+              Ok((transcript, starts, reservoir)) => {
                 rolled = Some(Rolled {
                   model,
                   transcript,
                   starts,
                   total,
                   used: used.expect("a started stream has its settings"),
+                  reservoir,
                 });
               }
               Err(e) => failure = Some(transcribe_error(e)),
@@ -1371,7 +1369,7 @@ impl Server {
     }
 
     // The audio streamed through: only the fields after the file still wait to be applied.
-    if let Some(rolled) = rolled {
+    if let Some(mut rolled) = rolled {
       let speakers = rolled.model.model.has_speakers();
       let takes_language = rolled.model.model.takes_language();
       let langs = rolled.model.model.languages();
@@ -1386,7 +1384,39 @@ impl Server {
       )?;
       let mut options = wavo::Options::default();
       options.language = field("language")?.filter(|l| !l.is_empty());
-      return Ok(reply_transcript(
+      let profiles = match (
+        diarize && (self.cluster_default || include_embeddings),
+        rolled.reservoir.as_ref(),
+      ) {
+        (true, Some(reservoir)) => {
+          let clusterer = self.clusterer()?;
+          cluster_transcript_reservoir(
+            &mut rolled.transcript,
+            reservoir,
+            rolled.total,
+            &clusterer,
+            include_embeddings,
+          )?
+        }
+        _ => None,
+      };
+      let matches = match (speaker_context.as_deref(), profiles.as_deref()) {
+        (Some(dict), Some(profs)) => {
+          let pin = hub::lookup(crate::CLUSTERER).expect("the clusterer is a catalog model");
+          Some(
+            wavo::match_profiles(
+              profs,
+              pin.name,
+              pin.revision(),
+              dict,
+              &wavo::MatchOptions::default(),
+            )
+            .map_err(|e| fail(400, e.to_string()))?,
+          )
+        }
+        _ => None,
+      };
+      return Ok(reply_transcript_with_matches(
         &rolled.model,
         &rolled.transcript,
         &rolled.starts,
@@ -1395,6 +1425,8 @@ impl Server {
         diarize,
         None,
         &options,
+        profiles.as_deref(),
+        matches.as_deref(),
       ));
     }
 
@@ -1574,16 +1606,18 @@ impl Server {
     let mut fields = Vec::new();
 
     // Everything here is known before the body: stream the pieces as they arrive, keeping only a
-    // rolling window of audio.
+    // rolling window of audio (and a bounded clean-span reservoir for MOSS clustering/profiles).
+    let want_cluster = diarize && (self.cluster_default || include_embeddings);
     let streamable = channel == audio::ChannelMode::Mix
       && !use_vad
-      && !include_embeddings
-      && (!diarize || (model.model.has_speakers() && !self.cluster_default))
+      && (!diarize || model.model.has_speakers())
+      && (!(include_embeddings || want_cluster) || model.model.has_speakers())
       && !matches!(segment_ms, Some(0 | u32::MAX));
     if streamable {
       let stream_opts = stream_options(&model, &options, segment_ms);
       let t_asr = Instant::now();
-      let mut stream = model.model._stream(&stream_opts).map_err(transcribe_error)?;
+      let mut stream =
+        model.model._stream_with_reservoir(&stream_opts, want_cluster).map_err(transcribe_error)?;
       let mut failure = None;
       stream_form_audio_into(r, w, head, "audio_file", raw, channel, &mut fields, |samples| {
         match stream.push(&model.model, samples) {
@@ -1597,11 +1631,20 @@ impl Server {
       if let Some(e) = failure {
         return Err(transcribe_error(e));
       }
-      let ms = (stream.total_samples() / 16) as u32;
-      let (t, starts) = stream.finish(&model.model).map_err(transcribe_error)?;
+      let total = stream.total_samples();
+      let ms = (total / 16) as u32;
+      let (mut t, starts, reservoir) =
+        stream._finish_with_reservoir(&model.model).map_err(transcribe_error)?;
       let asr_ms = t_asr.elapsed().as_millis();
+      let profiles = match (want_cluster, reservoir.as_ref()) {
+        (true, Some(reservoir)) => {
+          let clusterer = self.clusterer()?;
+          cluster_transcript_reservoir(&mut t, reservoir, total, &clusterer, include_embeddings)?
+        }
+        _ => None,
+      };
       return match translate_to.as_deref() {
-        Some(target) => reply_translate_transcript(
+        Some(target) => reply_translate_transcript_with_profiles(
           &model,
           t,
           &starts,
@@ -1614,8 +1657,19 @@ impl Server {
           target,
           &glossary,
           asr_ms,
+          profiles.as_deref(),
         ),
-        None => Ok(reply_transcript(&model, &t, &starts, ms, format, diarize, None, &options)),
+        None => Ok(reply_transcript_with_profiles(
+          &model,
+          &t,
+          &starts,
+          ms,
+          format,
+          diarize,
+          None,
+          &options,
+          profiles.as_deref(),
+        )),
       };
     }
 
@@ -2064,8 +2118,13 @@ impl Server {
     options.window_ms = segment_ms;
 
     let name = field("model")?.unwrap_or_default();
+    let explicit_embeddings =
+      parse_bool("include_embeddings", field("include_embeddings")?.as_deref())?.unwrap_or(false);
+    let has_context = seen.iter().any(|(name, _)| name == SPEAKER_CONTEXT_FIELD);
     let model = self.select(&name, options.language.as_deref(), diarize)?;
-    if diarize && !model.model.has_speakers() {
+    if !model.model.has_speakers()
+      && (diarize || explicit_embeddings || has_context || self.cluster_default)
+    {
       return Ok(UploadMode::Buffer);
     }
 
@@ -2077,8 +2136,10 @@ impl Server {
       clean: options.clean,
       diarize,
     };
+    let capture_spans =
+      model.model.has_speakers() && (self.cluster_default || explicit_embeddings || has_context);
     let options = stream_options(&model, &options, segment_ms);
-    Ok(UploadMode::Stream(StreamStart { model, options, used }))
+    Ok(UploadMode::Stream(StreamStart { model, options, used, capture_spans }))
   }
 
   /// Loads `m`, using a CLI-given slot when present, else the on-demand cache. 404 when not
@@ -2576,6 +2637,30 @@ fn parse_window(window_ms: Option<&str>, segment: Option<&str>) -> Res<Option<u3
 
 type Clustered<'a> = (Option<&'a [wavo::Turn]>, Option<Vec<wavo::SpeakerProfile>>);
 
+fn cluster_transcript_reservoir(
+  t: &mut wavo::Transcript,
+  reservoir: &wavo::SpanReservoir,
+  total_samples: usize,
+  clusterer: &wavo::SpeakerEmbedder,
+  want_profiles: bool,
+) -> Res<Option<Vec<wavo::SpeakerProfile>>> {
+  let mut utterances = t.utterances(&[]);
+  if utterances.is_empty() && !want_profiles {
+    return Ok(None);
+  }
+  let t0 = Instant::now();
+  let ((before, after), profiles) = clusterer
+    ._relink_reservoir(reservoir, &mut utterances, &mut t.events, want_profiles)
+    .map_err(|e| fail(500, format!("clustering speakers: {e}")))?;
+  eprintln!(
+    "cluster {before} -> {after} speakers ({:.1} s of audio, {} ms)",
+    total_samples as f64 / 16_000.0,
+    t0.elapsed().as_millis()
+  );
+  t.utterances = utterances;
+  Ok(want_profiles.then_some(profiles))
+}
+
 fn cluster_transcript<'a>(
   t: &mut wavo::Transcript,
   pcm: &[f32],
@@ -2887,26 +2972,6 @@ fn reply_translate(
 }
 
 /// The translation of an already transcribed `t`, with `starts` and `ms` as in [`reply`].
-#[allow(clippy::too_many_arguments)]
-fn reply_translate_transcript(
-  m: &Loaded,
-  t: wavo::Transcript,
-  starts: &[usize],
-  ms: u32,
-  format: &str,
-  diarize: bool,
-  turns: Option<&[wavo::Turn]>,
-  o: &wavo::Options,
-  load: impl FnOnce() -> Res<Arc<wavo::Translator>>,
-  target: &str,
-  glossary: &[(String, String)],
-  asr_ms: u128,
-) -> Res<Reply> {
-  reply_translate_transcript_with_profiles(
-    m, t, starts, ms, format, diarize, turns, o, load, target, glossary, asr_ms, None,
-  )
-}
-
 #[allow(clippy::too_many_arguments)]
 fn reply_translate_transcript_with_profiles(
   m: &Loaded,
@@ -3410,23 +3475,24 @@ mod tests {
       pairs.iter().map(|&(k, v)| (k.to_string(), v.as_bytes().to_vec())).collect()
     };
     assert!(!upload_needs_full_audio(&fields(&[]), false, false).unwrap());
-    // When `--cluster-speakers` is on, even empty pre-file fields must buffer because
-    // `response_format=diarized_json` or `diarize=true` may arrive after `file`.
-    assert!(upload_needs_full_audio(&fields(&[]), false, true).unwrap());
+    // Native-speaker models stream with `--cluster-speakers`, `include_embeddings`, and
+    // `speaker_context` via a bounded clean-span reservoir; `stream_start` still buffers
+    // models without native speakers.
+    assert!(!upload_needs_full_audio(&fields(&[]), false, true).unwrap());
     assert!(
-      upload_needs_full_audio(&fields(&[("model", "moss-transcribe")]), false, true).unwrap()
+      !upload_needs_full_audio(&fields(&[("model", "moss-transcribe")]), false, true).unwrap()
     );
     assert!(upload_needs_full_audio(&fields(&[]), true, false).unwrap());
     assert!(!upload_needs_full_audio(&fields(&[("vad", "false")]), true, false).unwrap());
     assert!(upload_needs_full_audio(&fields(&[("window_ms", "0")]), false, false).unwrap());
     assert!(upload_needs_full_audio(&fields(&[("channel", "center")]), false, false).unwrap());
     assert!(
-      upload_needs_full_audio(&fields(&[("include_embeddings", "true")]), false, false).unwrap()
+      !upload_needs_full_audio(&fields(&[("include_embeddings", "true")]), false, false).unwrap()
     );
     assert!(
       !upload_needs_full_audio(&fields(&[("include_embeddings", "false")]), false, false).unwrap()
     );
-    assert!(upload_needs_full_audio(&fields(&[("speaker_context", "{}")]), false, false).unwrap());
+    assert!(!upload_needs_full_audio(&fields(&[("speaker_context", "{}")]), false, false).unwrap());
   }
 
   #[test]
