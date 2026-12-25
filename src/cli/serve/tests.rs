@@ -564,6 +564,36 @@ fn speaker_context_boundary_rejects_bad_dims_and_post_match_errors_are_500() {
   assert_eq!(match_err.status, 500);
 }
 
+#[test]
+fn speaker_context_validated_proposals_match_context_entries() {
+  let pin = output::clusterer_pin();
+  let mut emb = vec![0.0f32; wavo::_SPEAKER_EMB_DIM];
+  emb[0] = 1.0;
+  let emb_json = serde_json::to_string(&emb).unwrap();
+  let raw = format!(
+    "{{\"version\": 1, \"embedding_model\": {:?}, \"embedding_revision\": {:?}, \
+     \"voices\": [{{\"id\": \"v1\", \"embedding\": {emb_json}}}], \
+     \"characters\": [{{\"id\": \"c1\", \"name\": \"Alice\", \"aliases\": [\"Al\"]}}]}}",
+    pin.model, pin.revision
+  );
+  let validated = validate_speaker_context(&raw, pin, wavo::_SPEAKER_EMB_DIM).unwrap();
+  let mut profile = wavo::SpeakerProfile::default();
+  profile.id = 0;
+  profile.clean_ms = 5_000;
+  profile.merged_from = 1;
+  profile.embedding = Some(emb);
+  let matches = match_validated_profiles(Some(&validated), Some(&[profile])).unwrap().unwrap();
+  let mut u = wavo::Utterance::default();
+  u.speaker = Some(0);
+  u.end_ms = 2_000;
+  u.text = "Hello, I'm Al.".into();
+  let proposals = validated.propose_character_associations(&[u], &matches);
+  assert_eq!(proposals.len(), 1);
+  assert_eq!(proposals[0].voice_id, "v1");
+  assert_eq!(proposals[0].character_id, "c1");
+  assert_eq!(proposals[0].character_name, "Alice");
+}
+
 /// Exact HTTP status and message goldens for option validation rejections.
 #[test]
 fn option_errors_golden() {

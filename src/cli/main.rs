@@ -243,8 +243,10 @@ embedding_model, embedding_revision (required when voices is non-empty),
 voices (max 256), characters (max 512, unassociated guests allowed), and
 associations (max 512, status confirmed|rejected|proposed). Each speaker then
 includes match (voice_id, cosine, second_cosine, margin, abstain_reason,
-character_id, name, association_status) and top-level proposed_updates lists
-conservative enrollment proposals without modifying the input dictionary.";
+character_id, name, association_status), top-level proposed_updates lists
+conservative enrollment proposals, and proposed_associations lists conservative
+character-name proposals from self-introductions without modifying the input
+dictionary.";
 
 const PULL_HELP: &str = "\
 Usage: wavo pull MODEL...

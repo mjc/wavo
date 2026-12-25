@@ -370,8 +370,8 @@ pub use translate::{TranslateOptions, Translator};
 pub use vad::Vad;
 pub use voice_match::{
   AbstainReason, AssociationStatus, CharacterEntry, EmbeddingPin, EnrollAction, EnrollReason,
-  KnownVoice, MatchOptions, MatchOutcome, ProfileMatch, ValidatedDictionary, VoiceAssociation,
-  VoiceDictionary, match_profiles,
+  KnownVoice, MatchOptions, MatchOutcome, ProfileMatch, ProposedAssociation, ValidatedDictionary,
+  VoiceAssociation, VoiceDictionary, match_profiles, propose_character_associations,
 };
 pub use words::Word;
 

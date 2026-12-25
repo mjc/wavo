@@ -30,6 +30,7 @@ pub(super) struct Report<'a> {
   pub(super) turns: Option<&'a [wavo::Turn]>,
   pub(super) profiles: Option<&'a [wavo::SpeakerProfile]>,
   pub(super) matches: Option<&'a [wavo::ProfileMatch]>,
+  pub(super) speaker_context: Option<&'a wavo::ValidatedDictionary>,
   pub(super) channel_selection: Option<&'a audio::ChannelSelection>,
   pub(super) separation: Option<&'a output::SeparationMeta>,
   pub(super) translation: Option<Translation<'a>>,
@@ -53,6 +54,7 @@ impl<'a> Report<'a> {
       turns: None,
       profiles: None,
       matches: None,
+      speaker_context: None,
       channel_selection: None,
       separation: None,
       translation: None,
@@ -134,6 +136,10 @@ impl<'a> Report<'a> {
             (t.text.as_str(), owned_utterances.as_slice(), "transcribe")
           }
         };
+        let proposals = match (tr, self.speaker_context, self.matches) {
+          (None, Some(dict), Some(ms)) => Some(dict.propose_character_associations(utterances, ms)),
+          _ => None,
+        };
         let body = output::diarized_json(&Diarized {
           text,
           utterances,
@@ -142,6 +148,7 @@ impl<'a> Report<'a> {
           task,
           profiles: self.profiles,
           matches: self.matches,
+          proposed_associations: proposals.as_deref(),
           channel_selection: self.channel_selection,
           separation: self.separation,
         }) + "\n";
@@ -218,13 +225,14 @@ pub(super) fn finish_reply(
     cluster.map(|c| c.embedder.as_ref()),
     cluster.is_some_and(|c| c.include_embeddings),
   )?;
-  let matches =
-    match_validated_profiles(cluster.and_then(|c| c.context.as_deref()), profiles.as_deref())?;
+  let speaker_context = cluster.and_then(|c| c.context.as_deref());
+  let matches = match_validated_profiles(speaker_context, profiles.as_deref())?;
   let finished = Report {
     diarize: speakers.is_diarized(),
     turns,
     profiles: profiles.as_deref(),
     matches: matches.as_deref(),
+    speaker_context,
     ..report
   };
   Ok(finished.render(format))

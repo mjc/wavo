@@ -346,6 +346,7 @@ pub struct Diarized<'a> {
   pub task: &'a str,
   pub profiles: Option<&'a [wavo::SpeakerProfile]>,
   pub matches: Option<&'a [wavo::ProfileMatch]>,
+  pub proposed_associations: Option<&'a [wavo::ProposedAssociation]>,
   pub channel_selection: Option<&'a crate::audio::ChannelSelection>,
   pub separation: Option<&'a SeparationMeta>,
 }
@@ -509,11 +510,40 @@ fn write_members(out: &mut String, members: &[wavo::SpeakerMember]) {
   out.push(']');
 }
 
+fn write_proposed_associations(out: &mut String, proposals: &[wavo::ProposedAssociation]) {
+  out.push('[');
+  for (i, p) in proposals.iter().enumerate() {
+    if i > 0 {
+      out.push(',');
+    }
+    out.push_str("\n  {\"speaker\": \"");
+    write_speaker_tag(out, Some(p.speaker_id));
+    out.push_str("\", \"voice_id\": ");
+    push_quoted(out, &p.voice_id);
+    out.push_str(", \"character_id\": ");
+    push_quoted(out, &p.character_id);
+    out.push_str(", \"character_name\": ");
+    push_quoted(out, &p.character_name);
+    write!(out, ", \"confidence\": {:.2}, \"uncertainty\": ", p.confidence).unwrap();
+    push_quoted(out, p.uncertainty);
+    out.push_str(", \"evidence\": [");
+    for (j, e) in p.evidence.iter().enumerate() {
+      if j > 0 {
+        out.push_str(", ");
+      }
+      push_quoted(out, e);
+    }
+    out.push_str("]}");
+  }
+  out.push_str(if proposals.is_empty() { "]" } else { "\n]" });
+}
+
 /// OpenAI's `diarized_json`: the text, and the utterances as segments with times in seconds and
 /// speakers as `S1`, `S2`, … (`S1` for the first to talk and when there were no turns), plus
 /// non-speech `events` when present, optional `"speakers"` voiceprint profiles (with the
 /// clusterer's catalog pin), and, when `matches` is `Some`, `"match"` on each speaker entry plus
-/// top-level `"proposed_updates"`.
+/// top-level `"proposed_updates"`, and, when `proposed_associations` is `Some`, top-level
+/// `"proposed_associations"`.
 pub fn diarized_json(d: &Diarized<'_>) -> String {
   let mut out = String::with_capacity(d.text.len() + d.utterances.len().saturating_mul(128) + 128);
   out.push_str("{\"task\": ");
@@ -593,6 +623,10 @@ pub fn diarized_json(d: &Diarized<'_>) -> String {
       out.push_str(", \"proposed_updates\": ");
       write_proposed_updates(&mut out, profiles, matches);
     }
+  }
+  if let Some(proposals) = d.proposed_associations {
+    out.push_str(", \"proposed_associations\": ");
+    write_proposed_associations(&mut out, proposals);
   }
   if let Some(sel) = d.channel_selection {
     out.push_str(", \"channel_selection\": ");
@@ -706,6 +740,7 @@ mod tests {
         task: "transcribe",
         profiles: None,
         matches: None,
+        proposed_associations: None,
         channel_selection: None,
         separation: None,
       }),
@@ -727,6 +762,7 @@ mod tests {
         task: "transcribe",
         profiles: None,
         matches: None,
+        proposed_associations: None,
         channel_selection: None,
         separation: None,
       })
@@ -741,6 +777,7 @@ mod tests {
         task: "transcribe",
         profiles: None,
         matches: None,
+        proposed_associations: None,
         channel_selection: None,
         separation: None,
       })
@@ -756,6 +793,7 @@ mod tests {
       task: "translate",
       profiles: Some(&[]),
       matches: None,
+      proposed_associations: None,
       channel_selection: None,
       separation: None,
     });
@@ -790,6 +828,7 @@ mod tests {
       task: "transcribe",
       profiles: Some(&[p0, p1]),
       matches: None,
+      proposed_associations: None,
       channel_selection: None,
       separation: None,
     });
@@ -827,6 +866,7 @@ mod tests {
       task: "transcribe",
       profiles: None,
       matches: None,
+      proposed_associations: None,
       channel_selection: None,
       separation: None,
     });
@@ -951,6 +991,7 @@ mod tests {
       task: "transcribe",
       profiles: Some(&[p0, p1]),
       matches: Some(&matches),
+      proposed_associations: None,
       channel_selection: None,
       separation: None,
     });
@@ -1036,6 +1077,7 @@ mod tests {
         task: "transcribe",
         profiles: None,
         matches: None,
+        proposed_associations: None,
         channel_selection: None,
         separation: None,
       }),
@@ -1065,6 +1107,7 @@ mod tests {
         task: "transcribe",
         profiles: Some(&profiles),
         matches: None,
+        proposed_associations: None,
         channel_selection: None,
         separation: None,
       }),
@@ -1119,6 +1162,7 @@ mod tests {
         task: "transcribe",
         profiles: Some(&profiles),
         matches: Some(&matches),
+        proposed_associations: None,
         channel_selection: None,
         separation: None,
       }),
@@ -1205,6 +1249,7 @@ mod tests {
       task: "transcribe",
       profiles: None,
       matches: None,
+      proposed_associations: None,
       channel_selection: None,
       separation: None,
     });
@@ -1267,6 +1312,7 @@ mod tests {
       task: "transcribe",
       profiles: None,
       matches: None,
+      proposed_associations: None,
       channel_selection: Some(&clean),
       separation: None,
     }))
@@ -1292,6 +1338,7 @@ mod tests {
       task: "transcribe",
       profiles: None,
       matches: None,
+      proposed_associations: None,
       channel_selection: Some(&whole),
       separation: None,
     }))
@@ -1383,6 +1430,7 @@ mod tests {
       task: "transcribe",
       profiles: None,
       matches: None,
+      proposed_associations: None,
       channel_selection: Some(&sel),
       separation: Some(&sep),
     }))
@@ -1393,5 +1441,93 @@ mod tests {
     assert_eq!(d_both["separation"]["duration_ms"], 1234);
     assert_eq!(d_both["separation"]["stems"], serde_json::json!(["music", "sfx", "speech"]));
     assert!((d_both["separation"]["speech_rms"].as_f64().unwrap() - 0.4).abs() < 1e-6);
+  }
+
+  #[test]
+  fn diarized_json_renders_and_omits_proposed_associations() {
+    let pin = clusterer_pin();
+    let mut p0 = wavo::SpeakerProfile::default();
+    p0.id = 0;
+    p0.speech_ms = 5000;
+    p0.clean_ms = 5000;
+    p0.merged_from = 1;
+    p0.embedding = Some(vec![1.0, 0.0, 0.0]);
+    let mut dict = wavo::VoiceDictionary::default();
+    dict.embedding_model = pin.model.into();
+    dict.embedding_revision = pin.revision.into();
+    let mut v = wavo::KnownVoice::default();
+    v.id = "v1".into();
+    v.embedding = vec![0.96, 0.28, 0.0];
+    dict.voices.push(v);
+    let mut c = wavo::CharacterEntry::default();
+    c.id = "c1".into();
+    c.name = "Alice".into();
+    c.aliases = vec!["Al".into()];
+    dict.characters.push(c);
+
+    let mut u = Utterance::default();
+    u.speaker = Some(0);
+    u.start_ms = 0;
+    u.end_ms = 2000;
+    u.text = "Hello, I'm Al.".into();
+    let utts = vec![u];
+    let validated = wavo::ValidatedDictionary::new(&dict, pin).unwrap();
+    let matches =
+      validated.match_profiles(std::slice::from_ref(&p0), &wavo::MatchOptions::default()).unwrap();
+    let proposals = validated.propose_character_associations(&utts, &matches);
+
+    let omitted = diarized_json(&Diarized {
+      text: "Hello, I'm Al.",
+      utterances: &utts,
+      events: &[],
+      audio_ms: 5000,
+      task: "transcribe",
+      profiles: Some(std::slice::from_ref(&p0)),
+      matches: Some(&matches),
+      proposed_associations: None,
+      channel_selection: None,
+      separation: None,
+    });
+    assert!(!omitted.contains("proposed_associations"), "{omitted}");
+
+    let rendered = diarized_json(&Diarized {
+      text: "Hello, I'm Al.",
+      utterances: &utts,
+      events: &[],
+      audio_ms: 5000,
+      task: "transcribe",
+      profiles: Some(std::slice::from_ref(&p0)),
+      matches: Some(&matches),
+      proposed_associations: Some(&proposals),
+      channel_selection: None,
+      separation: None,
+    });
+    assert!(
+      rendered.ends_with(
+        "\"proposed_associations\": [\
+         \n  {\"speaker\": \"S1\", \"voice_id\": \"v1\", \"character_id\": \"c1\", \
+         \"character_name\": \"Alice\", \"confidence\": 0.85, \
+         \"uncertainty\": \"single_self_intro\", \"evidence\": [\"self_intro:S1:seg_0\"]}\n]}"
+      ),
+      "{rendered}"
+    );
+    let parsed: serde_json::Value = serde_json::from_str(&rendered).unwrap();
+    assert_eq!(parsed["proposed_associations"].as_array().unwrap().len(), 1);
+    assert_eq!(parsed["segments"][0]["speaker"], "S1");
+    assert_eq!(parsed["segments"][0]["text"], "Hello, I'm Al.");
+
+    let empty = diarized_json(&Diarized {
+      text: "Hello, I'm Al.",
+      utterances: &utts,
+      events: &[],
+      audio_ms: 5000,
+      task: "transcribe",
+      profiles: Some(&[p0]),
+      matches: Some(&matches),
+      proposed_associations: Some(&[]),
+      channel_selection: None,
+      separation: None,
+    });
+    assert!(empty.ends_with("\"proposed_associations\": []}"), "{empty}");
   }
 }
