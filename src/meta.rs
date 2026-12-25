@@ -17,6 +17,8 @@ pub enum ModelRole {
   SpeakerEmbedding,
   /// Text translation model, loaded with [`crate::Translator`].
   Translation,
+  /// Soundtrack separation model, loaded with [`crate::Separator`].
+  Separation,
 }
 
 impl ModelRole {
@@ -30,6 +32,7 @@ impl ModelRole {
     }
     match header.architecture.as_deref() {
       Some(SPEAKER_EMBEDDING_ARCH) => Self::SpeakerEmbedding,
+      Some(SEPARATION_ARCH) => Self::Separation,
       Some(arch) if TRANSLATION_ARCHS.contains(&arch) => Self::Translation,
       _ => Self::Speech,
     }
@@ -247,6 +250,14 @@ pub const FAMILIES: &[FamilyMeta] = &[
     language_hint: LanguageHint::None,
     speakers: false,
   },
+  FamilyMeta {
+    family: "DBS-TIGER",
+    arch: None,
+    role: ModelRole::Separation,
+    timing: Timing::None,
+    language_hint: LanguageHint::None,
+    speakers: false,
+  },
 ];
 
 /// GGUF `general.architecture` values recognized by the CLI as text translation models.
@@ -255,6 +266,9 @@ pub const TRANSLATION_ARCHS: &[&str] = &["qwen35", "hunyuan-dense", "qwen3", "ge
 
 /// GGUF `general.architecture` value for speaker-embedding models.
 pub const SPEAKER_EMBEDDING_ARCH: &str = "redimnet";
+
+/// GGUF `general.architecture` value for soundtrack separation models.
+pub const SEPARATION_ARCH: &str = "dbs_tiger";
 
 /// Family metadata for a GGUF `general.architecture` name.
 pub fn by_arch(arch: &str) -> Option<&'static FamilyMeta> {
@@ -326,6 +340,10 @@ mod tests {
     assert_eq!(
       ModelRole::from_header(&hdr(Some(SPEAKER_EMBEDDING_ARCH), false, false)),
       ModelRole::SpeakerEmbedding
+    );
+    assert_eq!(
+      ModelRole::from_header(&hdr(Some(SEPARATION_ARCH), false, false)),
+      ModelRole::Separation
     );
     for &arch in TRANSLATION_ARCHS {
       assert_eq!(

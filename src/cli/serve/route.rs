@@ -18,7 +18,8 @@ pub(super) fn is_speech_model(m: &ModelInfo) -> bool {
     models::ModelRole::Diarization
     | models::ModelRole::Vad
     | models::ModelRole::SpeakerEmbedding
-    | models::ModelRole::Translation => false,
+    | models::ModelRole::Translation
+    | models::ModelRole::Separation => false,
   }
 }
 

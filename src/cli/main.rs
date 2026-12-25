@@ -105,6 +105,8 @@ Options:
                                mix averages channels, center picks FRONT_CENTER
                                if present and non-silent, auto-center falls
                                back to mix when dialogue is missing from center
+  --separate PATH              separate soundtrack stems with a local dbs_tiger
+                               GGUF before transcribing the speech stem
 {hotwords}
 {clean}
   --diarize                    tell who speaks with nemotron-diarization
@@ -935,7 +937,8 @@ fn readability_summary(r: &metrics::ReadabilityReport) -> String {
 
 fn run(args: &[&str]) -> Result<()> {
   const USAGE: &str = "usage: wavo run [MODEL] AUDIO [--json | --srt] [--segment SECS] \
-                       [--language CODE] [--channel MODE] [--hotwords TERMS|@FILE] [--clean] \
+                       [--language CODE] [--channel MODE] [--separate PATH] \
+                       [--hotwords TERMS|@FILE] [--clean] \
                        [--diarize] [--cluster-speakers] [--vad] [--translate-to CODE] \
                        [--translate-model MODEL] [--glossary TERMS|@FILE] [--backend B] \
                        [--device D] [-y]";
@@ -944,6 +947,7 @@ fn run(args: &[&str]) -> Result<()> {
 
   let mut common = CommonOpts::default();
   let (mut format, mut segment, mut channel_mode, mut rest) = (None, None, None, Vec::new());
+  let mut separate_path: Option<&str> = None;
   let (mut diarize, mut cluster_speakers, mut vad) = (false, false, false);
   let (mut translate_to, mut translate_model) =
     (None::<String>, models::DEFAULT_TRANSLATOR.to_string());
@@ -978,6 +982,11 @@ fn run(args: &[&str]) -> Result<()> {
         options.language = Some(code.to_string());
       }
       "--channel" if channel_mode.is_none() => channel_mode = Some(channel(args.next())?),
+      "--separate" if separate_path.is_none() => {
+        let p = args.next().context("--separate takes a path to a dbs_tiger .gguf file")?;
+        ensure!(!p.is_empty(), "--separate takes a path to a dbs_tiger .gguf file");
+        separate_path = Some(p);
+      }
 
       "--clean" if !options.clean => options.clean = true,
       "--diarize" if !diarize => diarize = true,
@@ -1037,6 +1046,10 @@ fn run(args: &[&str]) -> Result<()> {
     models::ModelRole::Translation => {
       bail!("{model} is a text translation model: use wavo translate or --translate-to");
     }
+    models::ModelRole::Separation => bail!(
+      "{model} is a soundtrack separation model, used by --separate: \
+       wavo run AUDIO --separate {model}"
+    ),
   };
   if diarizer {
     ensure!(on != Backend::NeuralEngine, "{model} runs on the GPU or the CPU, not --backend ane");
@@ -1045,6 +1058,10 @@ fn run(args: &[&str]) -> Result<()> {
       plain && options.language.is_none() && options.hotwords.is_empty(),
       "--diarize, --vad, --segment, --language and {HOTWORDS} are for speech-to-text models; \
        {model} only tells who speaks when"
+    );
+    ensure!(
+      separate_path.is_none(),
+      "--separate is for speech-to-text models; {model} only tells who speaks when"
     );
     ensure!(format != Some("--srt"), "{model} prints its turns as text or --json, not --srt");
   }
@@ -1056,6 +1073,7 @@ fn run(args: &[&str]) -> Result<()> {
     !vad || segment != Some(0),
     "--segment 0 runs one pass, and --vad cuts the audio: drop one of them"
   );
+  let separator = separate_path.map(|p| load_separator(Path::new(p), on)).transpose()?;
   let path = model_path(model, download, on)?;
   ensure!(!diarize || models::supports_diarize_path(&path), "{timed}");
   let native_speakers = known.is_some_and(hub::ModelInfo::speakers) || models::speakers(&path);
@@ -1087,7 +1105,18 @@ fn run(args: &[&str]) -> Result<()> {
   };
   let bar = spinner(); // cleared on errors too
   bar.set_message("decoding the audio");
-  let pcm = if channel_mode == audio::ChannelMode::Mix {
+  let pcm = if let Some(sep) = separator {
+    let selected = audio::read_at_rate_with_mode(audio, channel_mode, sep.sample_rate())?;
+    if let Some(note) = selected.selection.fallback_note() {
+      bar.suspend(|| eprintln!("{note}"));
+    }
+    bar.set_message("separating soundtrack stems");
+    let t_sep = Instant::now();
+    let stems = sep.separate(&selected.pcm);
+    let sep_ms = t_sep.elapsed().as_secs_f64() * 1e3;
+    bar.suspend(|| eprintln!("{}", separation_summary(&stems, sep_ms, sep.device())));
+    audio::resample_mono(&stems[2], sep.sample_rate(), 16_000)?
+  } else if channel_mode == audio::ChannelMode::Mix {
     audio::read(audio)?
   } else {
     let selected = audio::read_with_mode(audio, channel_mode)?;
@@ -1238,6 +1267,41 @@ fn load_vad(path: &Path, on: Backend) -> Result<wavo::Vad> {
 /// The speaker-embedding model at `path`, run on the CPU with zero extra GPU VRAM.
 fn load_clusterer(path: &Path) -> Result<wavo::SpeakerEmbedder> {
   wavo::SpeakerEmbedder::load(path).with_context(|| format!("loading {}", path.display()))
+}
+
+/// The soundtrack separator at `path`, on the GPU `on` names (falling back from ANE to GPU) or
+/// on the CPU.
+fn load_separator(path: &Path, on: Backend) -> Result<wavo::Separator> {
+  let on = if on == Backend::NeuralEngine { Backend::Gpu } else { on };
+  wavo::Separator::load_with(path, on).with_context(|| format!("loading {}", path.display()))
+}
+
+/// Compact stderr summary for `--separate`: elapsed time, stem count, RMS and energy shares (no
+/// dialogue text).
+fn separation_summary(
+  stems: &[Vec<f32>; 3],
+  elapsed_ms: f64,
+  device: impl std::fmt::Display,
+) -> String {
+  let energies: [f64; 3] =
+    std::array::from_fn(|i| stems[i].iter().map(|&s| (s as f64) * (s as f64)).sum::<f64>());
+  let rms: [f64; 3] = std::array::from_fn(|i| {
+    if stems[i].is_empty() { 0.0 } else { (energies[i] / stems[i].len() as f64).sqrt() }
+  });
+  let total: f64 = energies.iter().sum();
+  let share = |e: f64| if total > 0.0 { 100.0 * e / total } else { 0.0 };
+  format!(
+    "separation ({device}): {:.1} ms, {} stems, \
+     music rms {:.4} ({:.1}%), sfx rms {:.4} ({:.1}%), speech rms {:.4} ({:.1}%)",
+    elapsed_ms,
+    stems.len(),
+    rms[0],
+    share(energies[0]),
+    rms[1],
+    share(energies[1]),
+    rms[2],
+    share(energies[2]),
+  )
 }
 
 /// A model by name or link, for the commands that manage the cache: one of `MODELS`, a custom
@@ -1657,7 +1721,8 @@ fn bench(model: &str, audio: Option<&str>, opts: &[&str]) -> Result<()> {
       }
       models::ModelRole::Speech
       | models::ModelRole::SpeakerEmbedding
-      | models::ModelRole::Translation => {
+      | models::ModelRole::Translation
+      | models::ModelRole::Separation => {
         let m = load(&path, on)?;
         let device = m.device().to_string();
         (Box::new(move || m.transcribe(pcm).map(drop)), device)
@@ -1963,5 +2028,39 @@ mod tests {
         .starts_with("unknown or repeated option --channel\nusage: wavo run")
     );
     assert!(help(Some("run")).unwrap().contains("--channel mix|center|auto-center"));
+  }
+
+  #[test]
+  fn run_separate_flag_parses_validates_and_is_documented() {
+    let missing = "--separate takes a path to a dbs_tiger .gguf file";
+    assert_eq!(error("run gigaam-v3 Cargo.toml --separate"), missing);
+    assert_eq!(
+      cli(&["run", "gigaam-v3", "Cargo.toml", "--separate", ""]).unwrap_err().to_string(),
+      missing
+    );
+    assert!(
+      error("run gigaam-v3 Cargo.toml --separate a.gguf --separate b.gguf")
+        .starts_with("unknown or repeated option --separate\nusage: wavo run")
+    );
+    assert_eq!(
+      error("run nemotron-diarization Cargo.toml --separate a.gguf"),
+      "--separate is for speech-to-text models; nemotron-diarization only tells who speaks when"
+    );
+
+    // Valid flag syntax combined with --channel fails gracefully on missing weights.
+    let err = error("run gigaam-v3 Cargo.toml --channel auto-center --separate /no/such/sep.gguf");
+    assert!(err.contains("loading /no/such/sep.gguf"), "{err}");
+
+    // Summary reports elapsed ms, stem count, and RMS/energy shares cleanly including silence.
+    let summary = separation_summary(&[vec![0.0; 10], vec![0.5; 10], vec![0.5; 10]], 12.3, "test");
+    assert!(summary.contains("12.3 ms"), "{summary}");
+    assert!(summary.contains("3 stems"), "{summary}");
+    assert!(summary.contains("music rms 0.0000 (0.0%)"), "{summary}");
+    assert!(summary.contains("speech rms 0.5000 (50.0%)"), "{summary}");
+
+    let sil = separation_summary(&[Vec::new(), Vec::new(), Vec::new()], 0.0, "test");
+    assert!(!sil.contains("NaN"), "{sil}");
+
+    assert!(help(Some("run")).unwrap().contains("--separate PATH"));
   }
 }

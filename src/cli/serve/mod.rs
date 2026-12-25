@@ -213,6 +213,9 @@ pub fn serve(args: &[&str]) -> Result<()> {
       models::ModelRole::Translation => {
         bail!("{} is a text translation model: pass it with --translate-model {}", m.name, m.name);
       }
+      models::ModelRole::Separation => {
+        bail!("{} is a soundtrack separation model, used by wavo run --separate", m.name);
+      }
     }
   }
   names.retain(|(m, _)| is_speech_model(m));

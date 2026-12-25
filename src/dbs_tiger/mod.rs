@@ -1,8 +1,6 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
-//! Standalone pure-Rust CPU reference prototype for `JusperLee/DBS-TIGER-DnR` soundtrack
-//! separation (`[music, sfx, speech]` at 44.1 kHz mono).
-//!
-//! Internal module only — not yet exposed in the public API, CLI, or `hub::MODELS`.
+//! Pure-Rust implementation of `JusperLee/DBS-TIGER-DnR` soundtrack separation
+//! (`[music, sfx, speech]` at 44.1 kHz mono), with CPU and portable GPU separator backends.
 
 mod dechunker;
 mod gpu;
@@ -10,6 +8,7 @@ mod router;
 mod separator;
 mod stft;
 
+#[cfg(test)]
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -26,6 +25,7 @@ use stft::{StftConfig, StftPlan};
 use crate::cpu::gemm::Linear;
 use crate::error::{Result, bail};
 use crate::gguf::Gguf;
+use crate::{Device, meta};
 
 /// Verified production architecture constants for `JusperLee/DBS-TIGER-DnR`
 /// (`22da7d4cd3ea63f9365181008bff1c0d2ab6fb2b`).
@@ -52,18 +52,20 @@ pub struct Config {
   pub regions: Vec<RegionSpec>,
 }
 
-/// Pure-Rust CPU runtime for DBS-TIGER-DnR, with optional GPU separator acceleration.
+/// Pure-Rust runtime for DBS-TIGER-DnR, with optional GPU separator acceleration.
 pub struct DbsTiger {
   pub config: Config,
   stft: StftPlan,
   router: Router,
   separator: Separator,
   gpu_separator: Option<Mutex<GpuSeparator>>,
+  device: Device,
   dechunker: Dechunker,
 }
 
 impl DbsTiger {
   /// Loads and validates a `general.architecture = "dbs_tiger"` GGUF file for CPU execution.
+  #[cfg(test)]
   pub fn load(path: impl AsRef<Path>) -> Result<Self> {
     let g = Gguf::open(path.as_ref())?;
     Self::from_gguf(&g)
@@ -76,11 +78,20 @@ impl DbsTiger {
     let router = load_router(g, &cfg)?;
     let separator = load_separator(g, &cfg)?;
     let dechunker = load_dechunker(g, &cfg)?;
-    Ok(Self { config: cfg, stft, router, separator, gpu_separator: None, dechunker })
+    Ok(Self {
+      config: cfg,
+      stft,
+      router,
+      separator,
+      gpu_separator: None,
+      device: crate::cpu::device().clone(),
+      dechunker,
+    })
   }
 
   /// Loads and validates a `general.architecture = "dbs_tiger"` GGUF file with the separator on
   /// a GPU adapter (`index` from `crate::devices()`).
+  #[cfg(test)]
   pub fn load_gpu(path: impl AsRef<Path>, fast: bool, index: Option<usize>) -> Result<Self> {
     let g = Gguf::open(path.as_ref())?;
     Self::from_gguf_gpu(&g, fast, index)
@@ -92,11 +103,20 @@ impl DbsTiger {
     let stft = StftPlan::new(cfg.stft);
     let router = load_router(g, &cfg)?;
     let separator = load_separator(g, &cfg)?;
-    let gpu_separator = (cfg.depth >= 3 && cfg.hidden_dim.is_multiple_of(64))
-      .then(|| GpuSeparator::load(g, &cfg, fast, index).map(Mutex::new))
-      .transpose()?;
+    let (gpu_separator, device) = if cfg.depth >= 3 && cfg.hidden_dim.is_multiple_of(64) {
+      let gpu = GpuSeparator::load(g, &cfg, fast, index)?;
+      let device = gpu.device().clone();
+      (Some(Mutex::new(gpu)), device)
+    } else {
+      (None, crate::cpu::device().clone())
+    };
     let dechunker = load_dechunker(g, &cfg)?;
-    Ok(Self { config: cfg, stft, router, separator, gpu_separator, dechunker })
+    Ok(Self { config: cfg, stft, router, separator, gpu_separator, device, dechunker })
+  }
+
+  /// The device the separator runs on (GPU adapter or CPU fallback).
+  pub fn device(&self) -> &Device {
+    &self.device
   }
 
   /// Separates a single chunk of mono PCM samples into `[music, sfx, speech]`, each matching
@@ -171,7 +191,7 @@ fn read_u32(g: &Gguf, key: &str) -> Result<usize> {
 }
 
 fn read_config(g: &Gguf) -> Result<Config> {
-  g.check("general.architecture", &["dbs_tiger"])?;
+  g.check("general.architecture", &[meta::SEPARATION_ARCH])?;
   let p = "stt.dbs_tiger";
 
   let sample_rate = read_u32(g, &format!("{p}.sample_rate"))?;
@@ -546,7 +566,6 @@ fn load_path(g: &Gguf, cfg: &Config, name: &str) -> Result<SeparatorPath> {
 
   let attn = Mhsa2d {
     dim: d,
-    n_head: cfg.n_head,
     hid_chan: cfg.hid_chan,
     v_head: cfg.v_head,
     heads,

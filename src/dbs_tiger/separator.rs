@@ -1181,7 +1181,6 @@ struct ScoreVScratch {
 /// preceding `UConvBlock` runs contiguously with only one full transpose per path.
 pub struct Mhsa2d {
   pub dim: usize,
-  pub n_head: usize,
   pub hid_chan: usize,
   pub v_head: usize,
   pub heads: Vec<AttentionHead2d>,

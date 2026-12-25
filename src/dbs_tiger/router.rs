@@ -770,12 +770,6 @@ pub fn physics_term_time(mag_ft: &[f32], f_r: usize, t_len: usize) -> Vec<f32> {
   out
 }
 
-/// Wraps an angle in radians into `[-pi, pi)`.
-#[inline]
-pub fn wrap_to_pi(x: f32) -> f32 {
-  (x + PI).rem_euclid(TAU) - PI
-}
-
 /// `term_phase[f]` = unbiased sample std (`correction=1`) of wrapped phase differences
 /// `wrap_to_pi(phase[f, t] - phase[f-1, t])`, bin 0 = `1.0`.
 pub fn physics_term_phase(phase_ft: &[f32], f_r: usize, t_len: usize) -> Vec<f32> {
