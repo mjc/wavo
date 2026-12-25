@@ -210,10 +210,12 @@ pub fn chr_fpp() -> ChrfConfig {
 
 /// Corpus chrF or chrF++ over `(reference, hypothesis)` rows.
 ///
-/// Both sides are NFC-folded, optionally lowercased, and character n-grams are counted for orders
-/// `1..=max_order`; word n-grams use [`tokenize_ja`] for orders `1..=word_order`. Matches and
-/// denominators are summed per order over all rows, precision and recall are averaged over orders
-/// that have reference n-grams, and `F_beta` is scaled to 0..=100.
+/// Follows the standard Popović/SacreBLEU formulation: precision and recall are computed per
+/// order (`1..=max_order` for characters, `1..=word_order` for words from [`tokenize_ja`]) and
+/// averaged over orders that have reference n-grams, then combined as `F_beta` scaled to 0..=100.
+/// This intentionally differs from `translate::score_chrf`, which pools counts across orders
+/// 1..=6 and uses a smaller NFC folding table to keep the classic `wavo eval-translation` output
+/// unchanged.
 pub fn corpus_chrf(pairs: &[(&str, &str)], cfg: ChrfConfig) -> f64 {
   let mut orders = vec![OrderCounts::default(); cfg.max_order + cfg.word_order];
   for &(reference, hypothesis) in pairs {
@@ -553,23 +555,14 @@ fn widest_line(text: &str) -> usize {
   text.lines().map(width).max().unwrap_or(0)
 }
 
+/// Display column width excluding `\r` and `\n`, reusing [`crate::subtitles::wide`] (unlike
+/// `subtitles::width`, which counts line breaks as one column).
 fn width(text: &str) -> usize {
-  text.chars().filter(|c| !matches!(c, '\r' | '\n')).map(|c| if wide(c) { 2 } else { 1 }).sum()
-}
-
-/// Whether `c` is as wide as two characters: Chinese, Japanese, Korean and their punctuation.
-fn wide(c: char) -> bool {
-  matches!(
-    c,
-    '\u{1100}'..='\u{115f}'
-      | '\u{2e80}'..='\u{a4cf}'
-      | '\u{ac00}'..='\u{d7a3}'
-      | '\u{f900}'..='\u{faff}'
-      | '\u{fe30}'..='\u{fe4f}'
-      | '\u{ff00}'..='\u{ff60}'
-      | '\u{ffe0}'..='\u{ffe6}'
-      | '\u{20000}'..='\u{3fffd}'
-  )
+  text
+    .chars()
+    .filter(|c| !matches!(c, '\r' | '\n'))
+    .map(|c| if crate::subtitles::wide(c) { 2 } else { 1 })
+    .sum()
 }
 
 #[cfg(test)]
@@ -779,5 +772,57 @@ mod tests {
     let report = readability(&["abcd", "東"], &cues);
     close(report.length_ratio, 8.0 / 6.0);
     close(readability(&[], &cues).length_ratio, 0.0);
+  }
+
+  #[test]
+  fn width_reuses_subtitles_wide_and_skips_line_breaks() {
+    assert_eq!(width(""), 0);
+    assert_eq!(width("a\nb"), 2);
+    assert_eq!(width("a\r\nb"), 2);
+    assert_eq!(width("\r\n"), 0);
+    assert_eq!(width("漢\n字"), 4);
+    assert_eq!(width("東京\r\nTower"), 9);
+    assert_eq!(widest_line("ab\r\n漢漢\r\nx"), 4);
+
+    // Every CJK/fullwidth range boundary agrees with subtitles::wide.
+    for (ch, expected) in [
+      ('\u{10ff}', false),
+      ('\u{1100}', true),
+      ('\u{115f}', true),
+      ('\u{1160}', false),
+      ('\u{2e7f}', false),
+      ('\u{2e80}', true),
+      ('\u{a4cf}', true),
+      ('\u{a4d0}', false),
+      ('\u{abff}', false),
+      ('\u{ac00}', true),
+      ('\u{d7a3}', true),
+      ('\u{d7a4}', false),
+      ('\u{f8ff}', false),
+      ('\u{f900}', true),
+      ('\u{faff}', true),
+      ('\u{fb00}', false),
+      ('\u{fe2f}', false),
+      ('\u{fe30}', true),
+      ('\u{fe4f}', true),
+      ('\u{fe50}', false),
+      ('\u{feff}', false),
+      ('\u{ff00}', true),
+      ('\u{ff60}', true),
+      ('\u{ff61}', false),
+      ('\u{ffdf}', false),
+      ('\u{ffe0}', true),
+      ('\u{ffe6}', true),
+      ('\u{ffe7}', false),
+      ('\u{1ffff}', false),
+      ('\u{20000}', true),
+      ('\u{3fffd}', true),
+      ('\u{3fffe}', false),
+    ] {
+      assert_eq!(crate::subtitles::wide(ch), expected, "U+{:04X}", ch as u32);
+      assert_eq!(width(&ch.to_string()), if expected { 2 } else { 1 }, "U+{:04X}", ch as u32);
+    }
+    assert_eq!(width("\n"), 0);
+    assert_eq!(width("\r"), 0);
   }
 }
