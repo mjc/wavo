@@ -146,6 +146,7 @@ pub(crate) fn q6k_codes(block: &[u8; 210]) -> [i8; 256] {
 }
 
 /// Q6_K codes in weight order as i8, already minus 32. 256 bytes per block.
+#[cfg(test)]
 pub(crate) fn q6k_packed(block: &[u8; 210]) -> [u8; 256] {
   q6k_codes(block).map(|c| c as u8)
 }
@@ -166,18 +167,85 @@ pub(crate) fn q5k_codes(block: &[u8; 176]) -> [u8; 256] {
   codes
 }
 
+/// Packs 256 low 4-bit nibbles into 128 bytes so each `u32` word holds 8 weights: byte `b`
+/// holds weight `b` in its low nibble and weight `b + 4` in its high nibble, letting the GPU
+/// unpack two consecutive `vec4`s with `unpack4xU8(w & 0x0f0f0f0f)` and `(w >> 4) & 0x0f0f0f0f`.
+fn pack_low4_interleaved(codes: &[u8; 256], out: &mut [u8]) {
+  for g in 0..32 {
+    for b in 0..4 {
+      let lo = codes[8 * g + b] & 0x0f;
+      let hi = codes[8 * g + 4 + b] & 0x0f;
+      out[4 * g + b] = lo | (hi << 4);
+    }
+  }
+}
+
+/// Q4_K low nibbles in interleaved 8-weight word order (`pack_low4_interleaved`), 128 bytes.
+pub(crate) fn q4k_packed_gpu(block: &[u8; 144]) -> [u8; 128] {
+  let qs: &[u8; 128] = block[16..].try_into().unwrap();
+  let codes = q4k_codes(qs);
+  let mut out = [0u8; 128];
+  pack_low4_interleaved(&codes, &mut out);
+  out
+}
+
+/// Packs the upper bits (`bits` = 1 for Q5_K, 2 for Q6_K) of 256 codes into a planar tail:
+/// each `u32` covers `32 / bits` weights, with byte `b` holding weights `4 * g + b`.
+fn pack_high_plane(codes: &[u8; 256], out: &mut [u8], bits: usize) {
+  let per_word = 32 / bits;
+  let groups = 8 / bits;
+  let mask = (1u8 << bits) - 1;
+  for sub in 0..(256 / per_word) {
+    for b in 0..4 {
+      let mut byte = 0u8;
+      for g in 0..groups {
+        byte |= ((codes[per_word * sub + 4 * g + b] >> 4) & mask) << (g * bits);
+      }
+      out[4 * sub + b] = byte;
+    }
+  }
+}
+
+/// Q5_K codes packed planar for the GPU: 128 bytes of interleaved low nibbles, then 32 bytes of
+/// high bits (one `u32` per 32 weights: byte `b`, bit `g` holds weight `4 * g + b`).
+pub(crate) fn q5k_packed_gpu(block: &[u8; 176]) -> [u8; 160] {
+  let codes = q5k_codes(block);
+  let mut out = [0u8; 160];
+  pack_low4_interleaved(&codes, &mut out[..128]);
+  pack_high_plane(&codes, &mut out[128..], 1);
+  out
+}
+
+/// Q6_K unsigned codes (`code + 32`, 0..63) packed planar for the GPU: 128 bytes of interleaved
+/// low nibbles, then 64 bytes of high 2-bit crumbs (one `u32` per 16 weights: byte `b`, bits
+/// `2 * g .. 2 * g + 2` hold weight `4 * g + b`).
+pub(crate) fn q6k_packed_gpu(block: &[u8; 210]) -> [u8; 192] {
+  let codes = q6k_codes(block).map(|c| (c + 32) as u8);
+  let mut out = [0u8; 192];
+  pack_low4_interleaved(&codes, &mut out[..128]);
+  pack_high_plane(&codes, &mut out[128..], 2);
+  out
+}
+
 /// Superblock f16 scale and minimum, then the eight decoded scales and eight decoded minimums.
-/// The first 16 bytes match a Q4_K block.
-pub(crate) fn q5k_scales(block: &[u8; 176]) -> [u8; 20] {
+/// Shared by Q4_K and Q5_K, whose first 16 bytes match.
+pub(crate) fn q4k_q5k_scales(first16: &[u8; 16]) -> [u8; 20] {
   let mut out = [0u8; 20];
-  out[..4].copy_from_slice(&block[..4]);
-  let scales: &[u8; 12] = block[4..16].try_into().unwrap();
+  out[..4].copy_from_slice(&first16[..4]);
+  let scales: &[u8; 12] = first16[4..16].try_into().unwrap();
   for j in 0..8 {
     let (scale, min) = scale_min_k4(scales, j);
     out[4 + j] = scale;
     out[12 + j] = min;
   }
   out
+}
+
+/// Superblock f16 scale and minimum, then the eight decoded scales and eight decoded minimums.
+/// The first 16 bytes match a Q4_K block.
+#[cfg(test)]
+pub(crate) fn q5k_scales(block: &[u8; 176]) -> [u8; 20] {
+  q4k_q5k_scales(block[..16].try_into().unwrap())
 }
 
 /// `(d · scale, dmin · min)` for each group of 32 in one Q4_K block.
@@ -192,6 +260,7 @@ pub(crate) fn q4k_group_dm(block: &[u8; 144]) -> [(f32, f32); 8] {
 }
 
 /// [`q4k_group_dm`] as little-endian f32 pairs, 8 bytes per group, group order.
+#[cfg(test)]
 pub(crate) fn q4k_dm_bytes(block: &[u8; 144]) -> [u8; 64] {
   let mut out = [0u8; 64];
   for (j, (d, m)) in q4k_group_dm(block).into_iter().enumerate() {

@@ -611,11 +611,12 @@ impl LinearWeight {
 /// A linear layer `y = x·Wᵀ + b` with `W` row-major `[n][k]`, kept in its GGUF type. Q8_0 is
 /// int8 data (4 per u32) plus one f16 scale per 32 weights. Q5_0 and Q5_1 are 5-bit codes in
 /// weight order, 24 bytes per 32. Q4_0 and Q4_1 are nibbles in weight order, 16 bytes per 32.
-/// Q4_K is nibbles in weight order, 128 bytes per 256, plus eight f32 pairs per block
-/// (`d·scale`, `dmin·min`, 64 bytes). Q6_K is i8 codes in weight order, already minus
-/// 32, 256 bytes per 256, plus an f16 superblock scale and sixteen i8 scales (20 bytes). Q5_K is
-/// codes 0..31 in weight order, 256 bytes per 256, plus the 20-byte record of a superblock scale
-/// and minimum with eight decoded scales and minimums.
+/// Q4_K is interleaved 8-weight nibble words (`byte b` = weights `b` low, `b + 4` high; 128 bytes
+/// per 256), plus a 20-byte scale record (f16 scale, f16 minimum, eight decoded scales and eight
+/// minimums). Q6_K is planar unsigned 6-bit codes (`code + 32`: 128 bytes of interleaved nibbles,
+/// 64 bytes of high 2-bit crumbs, 192 bytes per 256), plus an f16 superblock scale and sixteen i8
+/// scales (20 bytes). Q5_K is planar 5-bit codes 0..31 (128 bytes of interleaved nibbles, 32 bytes
+/// of high bits, 160 bytes per 256), plus the 20-byte scale record.
 /// The file's 5-bit codes are expanded at upload.
 /// Q8_0, Q5_0 and Q4_0 share one f16 scale per block. Q4_1 and Q5_1 store an f16 minimum beside it.
 pub struct Linear {

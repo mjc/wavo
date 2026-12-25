@@ -588,11 +588,15 @@ impl<'a> Pass<'a> {
     let params = [1, l.cols as u32, l.k as u32, mode, alpha, 0, offset as u32, l.src_k as u32];
     let buffers = [a, &l.bias, c, l.weight.buffer(), l.weight.scales().unwrap_or(&l.bias)];
     let dec = self.gpu.decoder();
-    if l.cols <= 8192 && l.k >= 512 {
-      let k = dec.gemvs.get(&self.gpu.device, GemvOp::Wide, l.weight.kind());
+    let kind = l.weight.kind();
+    if kind.is_kquant() && l.k.is_multiple_of(256) && l.cols.is_multiple_of(32) && l.src_k == 0 {
+      let k = dec.gemvs.get(&self.gpu.device, GemvOp::KQuant, kind);
+      self.run_shared(k, dec.gemvs.shared_layout(), &buffers, &params, [l.cols / 32, 1, 1]);
+    } else if l.cols <= 8192 && l.k >= 512 {
+      let k = dec.gemvs.get(&self.gpu.device, GemvOp::Wide, kind);
       self.run_shared(k, dec.gemvs.shared_layout(), &buffers, &params, [l.cols, 1, 1]);
     } else {
-      let k = dec.gemvs.get(&self.gpu.device, GemvOp::Plain, l.weight.kind());
+      let k = dec.gemvs.get(&self.gpu.device, GemvOp::Plain, kind);
       self.run_shared(k, dec.gemvs.shared_layout(), &buffers, &params, [l.cols / 8, 1, 1]);
     }
   }

@@ -27,16 +27,16 @@ override WT: u32 = 1024u;
 @group(0) @binding(1) var<storage, read> bias: array<f32>;
 @group(0) @binding(2) var<storage, read_write> c: array<f32>;
 // F32 as bits, F16 as pairs, Q8_0 as 4 int8 per word, Q4 as nibbles (16 bytes per 32), Q5 as
-// 5-bit codes (24 bytes per 32), Q4_K as nibbles (128 bytes per 256), Q6_K as i8 codes already
-// minus 32 (256 bytes per 256), Q5_K as bytes 0..31 (256 bytes per 256).
+// 5-bit codes (24 bytes per 32), Q4_K interleaved nibbles (128 bytes per 256), Q6_K planar
+// (128 B interleaved nibbles + 64 B high 2-bit crumbs = 192 bytes per 256), Q5_K planar (128 B
+// interleaved nibbles + 32 B high bits = 160 bytes per 256).
 @group(0) @binding(3) var<storage, read> w: array<u32>;
 // Q8_0 64-bit coalesced pair alias (8 int8 weights per lane per load).
 @group(0) @binding(3) var<storage, read> w2: array<vec2<u32>>;
 // Q8_0, Q5_0 and Q4_0: one f16 scale per block, two per word. Q4_1 and Q5_1: an f16 scale and an
-// f16 minimum, one pair per word. Q4_K: eight f32 pairs per 256 weights, `d·scale` and `dmin·min`
-// for each group of 32, formed at upload. Q6_K: 20 bytes per 256 (f16 scale, sixteen i8 scales,
-// two pad bytes). Q5_K: 20 bytes per 256 (f16 scale, f16 minimum, eight scales, eight minimums).
-// Any buffer for the other types.
+// f16 minimum, one pair per word. Q4_K and Q5_K: 20 bytes per 256 (f16 scale, f16 minimum, eight
+// decoded scales, eight decoded minimums). Q6_K: 20 bytes per 256 (f16 scale, sixteen i8 scales,
+// two pad bytes). Any buffer for the other types.
 @group(0) @binding(4) var<storage, read> scales: array<u32>;
 // `a` for the GEMM's 16-byte loads.
 @group(0) @binding(0) var<storage, read> a4: array<vec4<f32>>;
@@ -235,6 +235,14 @@ fn gemm(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
   }
 }
 
+fn dot_k8(c: vec2<u32>, a0: vec4<f32>, a1: vec4<f32>) -> f32 {
+  return dot(vec4<f32>(unpack4xU8(c.x)), a0) + dot(vec4<f32>(unpack4xU8(c.y)), a1);
+}
+
+fn dot_k16_codes(c: vec4<u32>, a0: vec4<f32>, a1: vec4<f32>, a2: vec4<f32>, a3: vec4<f32>) -> f32 {
+  return dot_k8(c.xy, a0, a1) + dot_k8(c.zw, a2, a3);
+}
+
 // a[8j..8j + 8]·W[row][8j..8j + 8]. Q8_0 scales the int8 sum once per 8 weights, as ggml's
 // `mul_mv` does; Q4 and Q5 dequantize each code. W is not rounded.
 fn dot8(row: u32, j: u32, a0: vec4<f32>, a1: vec4<f32>) -> f32 {
@@ -255,15 +263,33 @@ fn dot8(row: u32, j: u32, a0: vec4<f32>, a1: vec4<f32>) -> f32 {
       let d = dot(vec4<f32>(unpack4xI8(w[q])), a0) + dot(vec4<f32>(unpack4xI8(w[q + 1u])), a1);
       return d * scale(x / 32u);
     }
+    case 7u: {
+      // x is a multiple of 8: one interleaved word holds all eight nibbles.
+      let c = q4k_u8x8(w[x >> 3u]);
+      let s = q4k_q5k_dm(x);
+      let sa = a0 + a1;
+      return dot_k8(c, a0, a1) * s.x - (sa.x + sa.y + sa.z + sa.w) * s.y;
+    }
+    case 8u: {
+      // x is a multiple of 8: one interleaved low word and 16 high bits hold the eight codes.
+      let block = x >> 8u;
+      let local = x & 255u;
+      let base_w = block * 48u;
+      let qh = w[base_w + 32u + (local >> 4u)] >> ((local & 8u) >> 1u);
+      let c = q6k_u8x8(w[base_w + (local >> 3u)], qh);
+      let sa = a0 + a1;
+      return (dot_k8(c, a0, a1) - 32.0 * (sa.x + sa.y + sa.z + sa.w)) * q6k_scale(x);
+    }
     case 9u: {
-      // x is a multiple of 8, so two words hold the eight codes and one group of 32 holds the scale.
-      let block = x / 256u;
-      let local = x % 256u;
-      let c0 = vec4<f32>(unpack4xI8(w[block * 64u + local / 4u]));
-      let c1 = vec4<f32>(unpack4xI8(w[block * 64u + local / 4u + 1u]));
-      let s = q5k_dm(x);
-      return dot(c0, a0) * s.x - (a0.x + a0.y + a0.z + a0.w) * s.y
-        + dot(c1, a1) * s.x - (a1.x + a1.y + a1.z + a1.w) * s.y;
+      // x is a multiple of 8: one interleaved low word and 8 high bits hold the eight codes.
+      let block = x >> 8u;
+      let local = x & 255u;
+      let base_w = block * 40u;
+      let qh = w[base_w + 32u + (local >> 5u)] >> ((local >> 2u) & 6u);
+      let c = q5k_u8x8(w[base_w + (local >> 3u)], qh);
+      let s = q4k_q5k_dm(x);
+      let sa = a0 + a1;
+      return dot_k8(c, a0, a1) * s.x - (sa.x + sa.y + sa.z + sa.w) * s.y;
     }
     default: {
       return dot(packed_at(row, 8u * j, p.src_k), a0) + dot(packed_at(row, 8u * j + 4u, p.src_k), a1);
@@ -319,6 +345,108 @@ fn gemv_wide(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_ind
   let t = sum64(s, lid);
   if (lid == 0u) {
     store_one(p.offset + row, t + bias[row]);
+  }
+}
+
+struct KCol {
+  bl: u32,
+  ql_off: u32,
+  qh_off: u32,
+  qh_sh: u32,
+  g_off: u32,
+  g_sh: u32,
+  s_off: u32,
+  s_sh: u32,
+}
+
+fn k_col(col: u32) -> KCol {
+  let local = col & 255u;
+  let g = (local >> 4u) + 2u;
+  let sub = local >> 5u;
+  return KCol(
+    col >> 8u,
+    local >> 3u,
+    32u + select(sub, local >> 4u, WTYPE == 8u),
+    (local >> 2u) & 4u,
+    g >> 2u,
+    (g & 3u) * 8u,
+    sub >> 2u,
+    (sub & 3u) * 8u,
+  );
+}
+
+fn dot_k16(row: u32, bpr: u32, kc: KCol,
+           a0: vec4<f32>, a1: vec4<f32>, a2: vec4<f32>, a3: vec4<f32>, sum_a: f32) -> f32 {
+  let block = row * bpr + kc.bl;
+  let sb = block * 5u;
+  switch WTYPE {
+    case 7u: {
+      let q = block * 32u + kc.ql_off;
+      let s = q4k_q5k_dm_at(sb, kc.s_off, kc.s_sh);
+      return dot_k16_codes(q4k_u8x16(w[q], w[q + 1u]), a0, a1, a2, a3) * s.x - sum_a * s.y;
+    }
+    case 8u: {
+      let bw = block * 48u;
+      let q = bw + kc.ql_off;
+      let d_sc = q6k_scale_at(sb, kc.g_off, kc.g_sh);
+      let d = dot_k16_codes(q6k_u8x16(w[q], w[q + 1u], w[bw + kc.qh_off]), a0, a1, a2, a3);
+      return (d - 32.0 * sum_a) * d_sc;
+    }
+    default: {
+      let bw = block * 40u;
+      let q = bw + kc.ql_off;
+      let qh = w[bw + kc.qh_off] >> kc.qh_sh;
+      let s = q4k_q5k_dm_at(sb, kc.s_off, kc.s_sh);
+      return dot_k16_codes(q5k_u8x16(w[q], w[q + 1u], qh), a0, a1, a2, a3) * s.x - sum_a * s.y;
+    }
+  }
+}
+
+// K-quant GEMV for k % 256 == 0 and cols % 32 == 0: 8 groups of 32 lanes, 4 rows per group
+// (32 rows per workgroup), 16 weights per lane. Hoists `a`, `sum_a`, and column-derived scale
+// and high-bit offsets across all 4 rows, looping `ri = 0..4` to keep VGPR pressure low.
+@compute @workgroup_size(256)
+fn gemv_k(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+  let lane = lid & 31u;
+  let row0 = (wg.x * 8u + (lid >> 5u)) * 4u;
+  let nj = p.k >> 4u;
+  let bpr = p.k >> 8u;
+  var acc0 = 0.0;
+  var acc1 = 0.0;
+  var acc2 = 0.0;
+  var acc3 = 0.0;
+  for (var j = lane; j < nj; j += 32u) {
+    let a0 = a4[4u * j];
+    let a1 = a4[4u * j + 1u];
+    let a2 = a4[4u * j + 2u];
+    let a3 = a4[4u * j + 3u];
+    let sa = (a0 + a1) + (a2 + a3);
+    let sum_a = sa.x + sa.y + sa.z + sa.w;
+    let kc = k_col(j << 4u);
+    var r0 = row0;
+    for (var ri = 0u; ri < 4u; ri++) {
+      let v = dot_k16(r0, bpr, kc, a0, a1, a2, a3, sum_a);
+      if (ri == 0u) {
+        acc0 += v;
+      } else if (ri == 1u) {
+        acc1 += v;
+      } else if (ri == 2u) {
+        acc2 += v;
+      } else {
+        acc3 += v;
+      }
+      r0 += 1u;
+    }
+  }
+  let t0 = group_sum(acc0, lid);
+  let t1 = group_sum(acc1, lid);
+  let t2 = group_sum(acc2, lid);
+  let t3 = group_sum(acc3, lid);
+  if (lane == 0u) {
+    store_one(p.offset + row0, t0 + bias[row0]);
+    store_one(p.offset + row0 + 1u, t1 + bias[row0 + 1u]);
+    store_one(p.offset + row0 + 2u, t2 + bias[row0 + 2u]);
+    store_one(p.offset + row0 + 3u, t3 + bias[row0 + 3u]);
   }
 }
 
@@ -520,32 +648,27 @@ fn load_w8(row: u32, j: u32) -> W8 {
       return W8(codes4(g.x) * s.x + s.y, codes4(g.y) * s.x + s.y);
     }
     case 7u: {
-      let c = nibbles8(w2_word(x >> 3u));
-      let i = (x >> 5u) << 1u;
-      let ds = bitcast<f32>(scales[i]);
-      let mn = bitcast<f32>(scales[i + 1u]);
-      return W8(c.a * ds - mn, c.b * ds - mn);
+      let c = q4k_u8x8(w2_word(x >> 3u));
+      let s = q4k_q5k_dm(x);
+      return W8(vec4<f32>(unpack4xU8(c.x)) * s.x - s.y, vec4<f32>(unpack4xU8(c.y)) * s.x - s.y);
     }
     case 8u: {
-      // The 16-weight scale group: an i8 in the record's bytes 2.., sign-extended by unpack4xI8.
-      let wp = w2[x >> 3u];
-      let base = (x >> 8u) * 5u;
-      let g = ((x >> 4u) & 15u) + 2u;
-      let d = unpack2x16float(scales[base]).x;
-      let sc = f32(unpack4xI8(scales[base + (g >> 2u)] >> ((g & 3u) * 8u)).x);
-      let s = d * sc;
-      return W8(vec4<f32>(unpack4xI8(wp.x)) * s, vec4<f32>(unpack4xI8(wp.y)) * s);
+      let block = x >> 8u;
+      let local = x & 255u;
+      let base_w = block * 48u;
+      let qh = w2_word(base_w + 32u + (local >> 4u)) >> ((local & 8u) >> 1u);
+      let c = q6k_u8x8(w2_word(base_w + (local >> 3u)), qh);
+      let s = q6k_scale(x);
+      return W8((vec4<f32>(unpack4xU8(c.x)) - 32.0) * s, (vec4<f32>(unpack4xU8(c.y)) - 32.0) * s);
     }
     case 9u: {
-      let wp = w2[x >> 3u];
-      let base = (x >> 8u) * 5u;
-      let sub = (x >> 5u) & 7u;
-      let hd = unpack2x16float(scales[base]);
-      let sh = (sub & 3u) * 8u;
-      let i = base + (sub >> 2u);
-      let s = hd.x * f32((scales[i + 1u] >> sh) & 255u);
-      let t = hd.y * f32((scales[i + 3u] >> sh) & 255u);
-      return W8(vec4<f32>(unpack4xI8(wp.x)) * s - t, vec4<f32>(unpack4xI8(wp.y)) * s - t);
+      let block = x >> 8u;
+      let local = x & 255u;
+      let base_w = block * 40u;
+      let qh = w2_word(base_w + 32u + (local >> 5u)) >> ((local >> 2u) & 6u);
+      let c = q5k_u8x8(w2_word(base_w + (local >> 3u)), qh);
+      let s = q4k_q5k_dm(x);
+      return W8(vec4<f32>(unpack4xU8(c.x)) * s.x - s.y, vec4<f32>(unpack4xU8(c.y)) * s.x - s.y);
     }
     default: {
       let wp = w2[x >> 3u];

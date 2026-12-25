@@ -65,6 +65,7 @@ impl BatchCap {
 pub(super) enum GemvOp {
   Plain,
   Wide,
+  KQuant,
   WideRms,
   WideRmsSwiGlu,
   Batch(BatchCap),
@@ -75,7 +76,7 @@ pub(super) enum GemvOp {
 
 impl GemvOp {
   /// Number of distinct `(op, batch ceiling)` specializations.
-  pub(super) const COUNT: usize = 14;
+  pub(super) const COUNT: usize = 15;
 
   /// This op's slot in [`GemvCache`]'s table; every variant maps to a distinct index below
   /// [`Self::COUNT`].
@@ -83,12 +84,13 @@ impl GemvOp {
     match self {
       Self::Plain => 0,
       Self::Wide => 1,
-      Self::WideRms => 2,
-      Self::WideRmsSwiGlu => 3,
-      Self::Embed => 4,
-      Self::Batch(c) => 5 + c as usize,
-      Self::BatchRms(c) => 8 + c as usize,
-      Self::BatchRmsSwiGlu(c) => 11 + c as usize,
+      Self::KQuant => 2,
+      Self::WideRms => 3,
+      Self::WideRmsSwiGlu => 4,
+      Self::Embed => 5,
+      Self::Batch(c) => 6 + c as usize,
+      Self::BatchRms(c) => 9 + c as usize,
+      Self::BatchRmsSwiGlu(c) => 12 + c as usize,
     }
   }
 
@@ -96,6 +98,7 @@ impl GemvOp {
     match self {
       Self::Plain => "gemv",
       Self::Wide => "gemv_wide",
+      Self::KQuant => "gemv_k",
       Self::WideRms => "gemv_wide_rms",
       Self::WideRmsSwiGlu => "gemv_wide_rms_swiglu",
       Self::Batch(_) => "gemv_b8",
@@ -108,7 +111,12 @@ impl GemvOp {
   const fn batch_cap(self) -> Option<BatchCap> {
     match self {
       Self::Batch(c) | Self::BatchRms(c) | Self::BatchRmsSwiGlu(c) => Some(c),
-      Self::Plain | Self::Wide | Self::WideRms | Self::WideRmsSwiGlu | Self::Embed => None,
+      Self::Plain
+      | Self::Wide
+      | Self::KQuant
+      | Self::WideRms
+      | Self::WideRmsSwiGlu
+      | Self::Embed => None,
     }
   }
 }

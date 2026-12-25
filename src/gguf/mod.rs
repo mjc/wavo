@@ -24,10 +24,12 @@ use blocks::{
   decode_q5_1, decode_q5_k, decode_q6_k, decode_q8_0,
 };
 pub(crate) use blocks::{
-  q4_0_packed, q4_1_packed, q4_codes, q4k_codes, q4k_dm_bytes, q4k_group_dm, q4k_packed,
-  q5_1_packed, q5_codes, q5_packed, q5k_codes, q5k_scales, q6k_codes, q6k_packed, q6k_scales,
-  scale_min_k4,
+  q4_0_packed, q4_1_packed, q4_codes, q4k_codes, q4k_group_dm, q4k_packed, q4k_packed_gpu,
+  q4k_q5k_scales, q5_1_packed, q5_codes, q5_packed, q5k_codes, q5k_packed_gpu, q6k_codes,
+  q6k_packed_gpu, q6k_scales, scale_min_k4,
 };
+#[cfg(test)]
+use blocks::{q4k_dm_bytes, q5k_scales, q6k_packed};
 #[cfg(test)]
 pub(crate) use testing::{
   TestValue, pack_scales_k4, q5k_block, quantize_q4_0, quantize_q4_1, quantize_q4_k,
