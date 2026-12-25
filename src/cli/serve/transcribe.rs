@@ -11,14 +11,14 @@ use super::options::{
   ResponseFormat, SpeakerCluster, Speakers, TranscribeRequest, Window, extension, parse_channel,
   parse_form_channel, query_value, resolve_channel, stream_options, upload_needs_full_audio,
 };
-use super::reply::{finish_reply, reply_transcript_with_matches, reply_transcript_with_profiles};
+use super::reply::{Report, finish_reply};
 use super::route::Route;
 use super::slots::{Loaded, load_translator_in};
 use super::speaker_context::{
   check_speaker_context_opts, cluster_transcript_reservoir, match_validated_profiles,
   validate_speaker_context,
 };
-use super::translate::{reply_translate, reply_translate_transcript_with_profiles};
+use super::translate::{TranslateJob, TranslateSpec, reply_translate, reply_translate_report};
 use super::upload::{
   extend_capped, stream_audio, stream_audio_into, stream_form_audio, stream_form_audio_into,
 };
@@ -226,6 +226,13 @@ impl<M, S> Upload<M, S> {
   }
 }
 
+/// Window, format, and speaker configuration for a buffered `run_short` call.
+struct ShortConfig {
+  window: Window,
+  format: ResponseFormat,
+  speakers: Speakers,
+}
+
 /// Metadata and finalized upload state returned by the multipart `file` callback.
 struct FileOutcome {
   upload: FinishedUpload,
@@ -384,18 +391,21 @@ impl Server {
           _ => None,
         };
         let matches = match_validated_profiles(speaker_context.as_deref(), profiles.as_deref())?;
-        return Ok(reply_transcript_with_matches(
-          &rolled.model,
-          &rolled.transcript,
-          &rolled.starts,
-          (rolled.total / 16) as u32,
-          req.format,
-          diarize,
-          None,
-          &options,
-          profiles.as_deref(),
-          matches.as_deref(),
-        ));
+        return Ok(
+          Report {
+            diarize,
+            profiles: profiles.as_deref(),
+            matches: matches.as_deref(),
+            ..Report::new(
+              &rolled.model,
+              rolled.transcript,
+              &rolled.starts,
+              (rolled.total / 16) as u32,
+              &options,
+            )
+          }
+          .render(req.format),
+        );
       }
       FinishedUpload::Buffered { pcm, stream_context } => {
         let speaker_context =
@@ -426,7 +436,12 @@ impl Server {
       None
     };
     let speakers = Speakers::from_parts(diarize, has_speakers, diarizer, cluster);
-    self.run_short(model, pcm, options, req.window, req.format, speakers)
+    self.run_short(
+      model,
+      pcm,
+      options,
+      ShortConfig { window: req.window, format: req.format, speakers },
+    )
   }
 
   fn run_short(
@@ -434,10 +449,9 @@ impl Server {
     model: Arc<Loaded>,
     pcm: Vec<f32>,
     options: wavo::Options,
-    window: Window,
-    format: ResponseFormat,
-    speakers: Speakers,
+    cfg: ShortConfig,
   ) -> Res<Reply> {
+    let ShortConfig { window, format, speakers } = cfg;
     let samples = pcm.len();
     if self.batch.enabled
       && samples <= SHORT_MAX
@@ -462,7 +476,11 @@ impl Server {
         Ok((pcm, turns, t, starts, model, options))
       })?;
     // CPU clustering and profile matching run after the lane is released.
-    finish_reply(&model, t, &starts, &pcm, &options, format, &speakers, turns.as_deref())
+    let report = Report {
+      turns: turns.as_deref(),
+      ..Report::new(&model, t, &starts, (pcm.len() / 16) as u32, &options)
+    };
+    finish_reply(report, &pcm, format, &speakers)
   }
 
   /// `POST /asr` of whisper-asr-webservice, as Bazarr calls it: the form field `audio_file`, and
@@ -542,33 +560,19 @@ impl Server {
         }
         _ => None,
       };
+      let report = Report {
+        diarize,
+        profiles: profiles.as_deref(),
+        ..Report::new(&model, t, &starts, ms, &options)
+      };
       return match translate_to.as_deref() {
-        Some(target) => reply_translate_transcript_with_profiles(
-          &model,
-          t,
-          &starts,
-          ms,
+        Some(target) => reply_translate_report(
+          report,
           req.format,
-          diarize,
-          None,
-          &options,
+          TranslateSpec { target, glossary: &glossary, asr_ms },
           || self.translator(),
-          target,
-          &glossary,
-          asr_ms,
-          profiles.as_deref(),
         ),
-        None => Ok(reply_transcript_with_profiles(
-          &model,
-          &t,
-          &starts,
-          ms,
-          req.format,
-          diarize,
-          None,
-          &options,
-          profiles.as_deref(),
-        )),
+        None => Ok(report.render(req.format)),
       };
     }
 
@@ -588,19 +592,26 @@ impl Server {
         let translate_info = hub::lookup(&translate_model).unwrap_or(model.info);
         reply_translate(
           &self.batch,
-          model,
-          pcm,
-          options,
-          req.window,
-          req.format,
-          speakers,
-          translate_info,
+          TranslateJob {
+            model,
+            pcm,
+            options,
+            window: req.window,
+            format: req.format,
+            speakers,
+            translate_info,
+            target: target.to_string(),
+            glossary,
+          },
           move || load_translator_in(&translator, &translate_model, backend),
-          target,
-          &glossary,
         )
       }
-      None => self.run_short(model, pcm, options, req.window, req.format, speakers),
+      None => self.run_short(
+        model,
+        pcm,
+        options,
+        ShortConfig { window: req.window, format: req.format, speakers },
+      ),
     }
   }
 

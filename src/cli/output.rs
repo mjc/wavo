@@ -102,27 +102,24 @@ pub fn quote(s: &str) -> String {
 }
 
 /// OpenAI's `verbose_json`: the text, the cues as segments and, from token times, the words, with
-/// times in seconds. `language` is the code asked for, or empty.
-pub fn verbose_json(t: &Transcript, cues: &[Cue], language: &str, audio_ms: u32) -> String {
-  verbose_json_task(t, cues, language, audio_ms, "transcribe")
-}
-
-/// Like [`verbose_json`], with an explicit `"task"` field (`"transcribe"` or `"translate"`).
-pub fn verbose_json_task(
-  t: &Transcript,
+/// times in seconds. `language` is the code asked for, or empty; `task` is `"transcribe"` or
+/// `"translate"`.
+pub fn verbose_json(
+  text: &str,
+  tokens: &[wavo::Token],
   cues: &[Cue],
   language: &str,
   audio_ms: u32,
   task: &str,
 ) -> String {
   let (task, language, duration, text) =
-    (quote(task), quote(language), secs(audio_ms), quote(&t.text));
+    (quote(task), quote(language), secs(audio_ms), quote(text));
   let mut out = format!(
     "{{\"task\": {task}, \"language\": {language}, \"duration\": {duration}, \
      \"text\": {text}, \"segments\": ["
   );
   for (i, c) in cues.iter().enumerate() {
-    let ids: Vec<String> = t.tokens[c.tokens.clone()].iter().map(|t| t.id.to_string()).collect();
+    let ids: Vec<String> = tokens[c.tokens.clone()].iter().map(|t| t.id.to_string()).collect();
     let (sep, start, end, text) =
       (if i == 0 { "" } else { "," }, secs(c.start), secs(c.end), quote(&c.text));
     write!(
@@ -161,39 +158,15 @@ fn speaker_tag(speaker: Option<u32>) -> String {
   format!("S{}", speaker.unwrap_or(0) + 1)
 }
 
-/// OpenAI's `diarized_json`: the text, and the utterances as segments with times in seconds and
-/// speakers as `S1`, `S2`, … (`S1` for the first to talk and when there were no turns), plus
-/// non-speech `events` when present.
-#[cfg(test)]
-pub fn diarized_json(
-  text: &str,
-  utterances: &[Utterance],
-  events: &[AcousticEvent],
-  audio_ms: u32,
-) -> String {
-  diarized_json_task_with_profiles(text, utterances, events, audio_ms, "transcribe", None)
-}
-
-/// Like [`diarized_json`], optionally including a `"speakers"` array with per-speaker voiceprint
-/// profiles matching `segments[*].speaker`, and, when `matches` is `Some`, `"match"` on each
-/// speaker entry plus top-level `"proposed_updates"`.
-pub fn diarized_json_with_matches(
-  text: &str,
-  utterances: &[Utterance],
-  events: &[AcousticEvent],
-  audio_ms: u32,
-  profiles: Option<&[wavo::SpeakerProfile]>,
-  matches: Option<&[wavo::ProfileMatch]>,
-) -> String {
-  diarized_json_task_with_matches(
-    text,
-    utterances,
-    events,
-    audio_ms,
-    "transcribe",
-    profiles,
-    matches,
-  )
+/// Inputs for OpenAI's `diarized_json` response format.
+pub struct Diarized<'a> {
+  pub text: &'a str,
+  pub utterances: &'a [Utterance],
+  pub events: &'a [AcousticEvent],
+  pub audio_ms: u32,
+  pub task: &'a str,
+  pub profiles: Option<&'a [wavo::SpeakerProfile]>,
+  pub matches: Option<&'a [wavo::ProfileMatch]>,
 }
 
 fn format_opt_f64(val: Option<f64>) -> String {
@@ -303,34 +276,16 @@ fn format_members(members: &[wavo::SpeakerMember]) -> String {
   format!("[{}]", parts.join(", "))
 }
 
-/// Both tasks use the same speaker embedder. Include its catalog pin once per response,
-/// alongside the profiles keyed by `segments[*].speaker`.
-pub fn diarized_json_task_with_profiles(
-  text: &str,
-  utterances: &[Utterance],
-  events: &[AcousticEvent],
-  audio_ms: u32,
-  task: &str,
-  profiles: Option<&[wavo::SpeakerProfile]>,
-) -> String {
-  diarized_json_task_with_matches(text, utterances, events, audio_ms, task, profiles, None)
-}
-
-/// Like [`diarized_json_task_with_profiles`], adding `"match"` per speaker and top-level
-/// `"proposed_updates"` when `matches` is provided.
-pub fn diarized_json_task_with_matches(
-  text: &str,
-  utterances: &[Utterance],
-  events: &[AcousticEvent],
-  audio_ms: u32,
-  task: &str,
-  profiles: Option<&[wavo::SpeakerProfile]>,
-  matches: Option<&[wavo::ProfileMatch]>,
-) -> String {
-  let (task, duration, text) = (quote(task), secs(audio_ms), quote(text));
+/// OpenAI's `diarized_json`: the text, and the utterances as segments with times in seconds and
+/// speakers as `S1`, `S2`, … (`S1` for the first to talk and when there were no turns), plus
+/// non-speech `events` when present, optional `"speakers"` voiceprint profiles (with the
+/// clusterer's catalog pin), and, when `matches` is `Some`, `"match"` on each speaker entry plus
+/// top-level `"proposed_updates"`.
+pub fn diarized_json(d: &Diarized<'_>) -> String {
+  let (task, duration, text) = (quote(d.task), secs(d.audio_ms), quote(d.text));
   let mut out =
     format!("{{\"task\": {task}, \"duration\": {duration}, \"text\": {text}, \"segments\": [");
-  for (i, u) in utterances.iter().enumerate() {
+  for (i, u) in d.utterances.iter().enumerate() {
     let speaker = speaker_tag(u.speaker);
     let (sep, start, end, text) =
       (if i == 0 { "" } else { "," }, secs(u.start_ms), secs(u.end_ms), quote(&u.text));
@@ -342,10 +297,10 @@ pub fn diarized_json_task_with_matches(
     .unwrap();
   }
 
-  out += if utterances.is_empty() { "]" } else { "\n]" };
-  if !events.is_empty() {
+  out += if d.utterances.is_empty() { "]" } else { "\n]" };
+  if !d.events.is_empty() {
     out += ", \"events\": [";
-    for (i, e) in events.iter().enumerate() {
+    for (i, e) in d.events.iter().enumerate() {
       let speaker = speaker_tag(e.speaker);
       let (sep, start, end, label) =
         (if i == 0 { "" } else { "," }, secs(e.start_ms), secs(e.end_ms), quote(&e.label));
@@ -358,7 +313,7 @@ pub fn diarized_json_task_with_matches(
     }
     out += "\n]";
   }
-  if let Some(profiles) = profiles {
+  if let Some(profiles) = d.profiles {
     let pin = clusterer_pin();
     write!(
       out,
@@ -373,7 +328,7 @@ pub fn diarized_json_task_with_matches(
       let min_cos = format_opt_f64(p.min_pair_cos);
       let emb = format_embedding(p.embedding.as_deref());
       let members = format_members(&p.members);
-      let match_field = match matches.and_then(|ms| ms.get(i)) {
+      let match_field = match d.matches.and_then(|ms| ms.get(i)) {
         Some(m) => format!(", \"match\": {}", format_match(m)),
         None => String::new(),
       };
@@ -386,7 +341,7 @@ pub fn diarized_json_task_with_matches(
       .unwrap();
     }
     out += if profiles.is_empty() { "]" } else { "\n]" };
-    if let Some(matches) = matches {
+    if let Some(matches) = d.matches {
       write!(out, ", \"proposed_updates\": {}", format_proposed_updates(profiles, matches))
         .unwrap();
     }
@@ -424,7 +379,7 @@ mod tests {
     (t.text, t.tokens) = ("Hello you. Go".into(), tokens(&pieces));
     let cues = cues(&t.tokens, &[], 4500, true);
     assert_eq!(
-      verbose_json(&t, &cues, "en", 4500),
+      verbose_json(&t.text, &t.tokens, &cues, "en", 4500, "transcribe"),
       "{\"task\": \"transcribe\", \"language\": \"en\", \"duration\": 4.5, \"text\": \"Hello you. Go\", \"segments\": [\
        \n  {\"id\": 0, \"seek\": 0, \"start\": 0.0, \"end\": 1.4, \"text\": \"Hello you.\", \"tokens\": [0, 1, 2], \"temperature\": 0.0},\
        \n  {\"id\": 1, \"seek\": 0, \"start\": 4.0, \"end\": 4.5, \"text\": \"Go\", \"tokens\": [3], \"temperature\": 0.0}\
@@ -436,10 +391,10 @@ mod tests {
     );
     // Segment times only: no words.
     let cues = crate::subtitles::cues(&t.tokens, &[], 4500, false);
-    let json = verbose_json(&t, &cues, "", 4500);
+    let json = verbose_json(&t.text, &t.tokens, &cues, "", 4500, "transcribe");
     assert!(json.contains("\"language\": \"\"") && !json.contains("words"), "{json}");
     assert!(json.ends_with("\"temperature\": 0.0}\n]}"), "{json}");
-    let empty = verbose_json(&Transcript::default(), &[], "", 40);
+    let empty = verbose_json("", &[], &[], "", 40, "transcribe");
     assert!(empty.ends_with("\"duration\": 0.04, \"text\": \"\", \"segments\": []}"), "{empty}");
   }
 
@@ -478,7 +433,15 @@ mod tests {
     assert!(json(&t, Some(&none)).contains("\"speaker\": null"));
     // OpenAI's diarized_json: consistent 1-based speaker tags, times in seconds.
     assert_eq!(
-      diarized_json(&t.text, &u, &[], 6000),
+      diarized_json(&Diarized {
+        text: &t.text,
+        utterances: &u,
+        events: &[],
+        audio_ms: 6000,
+        task: "transcribe",
+        profiles: None,
+        matches: None,
+      }),
       "{\"task\": \"transcribe\", \"duration\": 6.0, \"text\": \"Hi. Yes. And then\", \
        \"segments\": [\
        \n  {\"type\": \"transcript.text.segment\", \"id\": \"seg_0\", \"start\": 0.0, \"end\": 0.2, \
@@ -488,11 +451,41 @@ mod tests {
        \n  {\"type\": \"transcript.text.segment\", \"id\": \"seg_2\", \"start\": 4.0, \"end\": 4.4, \
        \"text\": \"And then\", \"speaker\": \"S1\"}\n]}"
     );
-    assert!(diarized_json(&t.text, &none, &[], 6000).contains("\"speaker\": \"S1\""));
-    assert!(diarized_json("", &[], &[], 40).ends_with("\"segments\": []}"));
+    assert!(
+      diarized_json(&Diarized {
+        text: &t.text,
+        utterances: &none,
+        events: &[],
+        audio_ms: 6000,
+        task: "transcribe",
+        profiles: None,
+        matches: None,
+      })
+      .contains("\"speaker\": \"S1\"")
+    );
+    assert!(
+      diarized_json(&Diarized {
+        text: "",
+        utterances: &[],
+        events: &[],
+        audio_ms: 40,
+        task: "transcribe",
+        profiles: None,
+        matches: None,
+      })
+      .ends_with("\"segments\": []}")
+    );
 
     let pin = clusterer_pin();
-    let empty = diarized_json_task_with_profiles("", &[], &[], 40, "translate", Some(&[]));
+    let empty = diarized_json(&Diarized {
+      text: "",
+      utterances: &[],
+      events: &[],
+      audio_ms: 40,
+      task: "translate",
+      profiles: Some(&[]),
+      matches: None,
+    });
     let empty: serde_json::Value = serde_json::from_str(&empty).unwrap();
     assert_eq!(empty["embedding_model"], pin.model);
     assert_eq!(empty["embedding_revision"], pin.revision);
@@ -516,7 +509,15 @@ mod tests {
     p0.members = vec![m0];
     p1.speech_ms = 500;
     p1.merged_from = 1;
-    let with_sp = diarized_json_with_matches(&t.text, &u, &[], 6000, Some(&[p0, p1]), None);
+    let with_sp = diarized_json(&Diarized {
+      text: &t.text,
+      utterances: &u,
+      events: &[],
+      audio_ms: 6000,
+      task: "transcribe",
+      profiles: Some(&[p0, p1]),
+      matches: None,
+    });
     let parsed: serde_json::Value = serde_json::from_str(&with_sp).unwrap();
     assert_eq!(parsed["embedding_model"], pin.model);
     assert_eq!(parsed["embedding_revision"], pin.revision);
@@ -543,7 +544,15 @@ mod tests {
       ),
       "{rendered}"
     );
-    let diar = diarized_json(&t.text, &u, &t.events, 6000);
+    let diar = diarized_json(&Diarized {
+      text: &t.text,
+      utterances: &u,
+      events: &t.events,
+      audio_ms: 6000,
+      task: "transcribe",
+      profiles: None,
+      matches: None,
+    });
     assert!(
       diar.contains(
         "\"events\": [\n  {\"speaker\": \"S27\", \"start\": 0.5, \"end\": 1.2, \"label\": \"laughter\"}\n]"
@@ -600,7 +609,7 @@ mod tests {
       "WEBVTT\n\n00:00:43.800 --> 00:00:46.400\nStraddling utterance.\n\n\
        00:00:45.000 --> 00:01:35.000\nPlain fallback.\n\n"
     );
-    let verbose = verbose_json(&t, &cues, "en", 95_000);
+    let verbose = verbose_json(&t.text, &t.tokens, &cues, "en", 95_000, "transcribe");
     assert!(verbose.contains("\"text\": \"Plain fallback.\", \"tokens\": []"), "{verbose}");
     assert!(!verbose.contains("\"words\""), "{verbose}");
     let rendered = json(&t, Some(&t.utterances));
@@ -656,8 +665,15 @@ mod tests {
       &wavo::MatchOptions::default(),
     )
     .unwrap();
-    let rendered =
-      diarized_json_with_matches("hi", &[], &[], 8000, Some(&[p0, p1]), Some(&matches));
+    let rendered = diarized_json(&Diarized {
+      text: "hi",
+      utterances: &[],
+      events: &[],
+      audio_ms: 8000,
+      task: "transcribe",
+      profiles: Some(&[p0, p1]),
+      matches: Some(&matches),
+    });
     let parsed: serde_json::Value = serde_json::from_str(&rendered).unwrap();
     assert_eq!(parsed["speakers"][0]["match"]["voice_id"], "v1");
     assert_eq!(parsed["speakers"][0]["match"]["character_id"], "c1");
@@ -719,7 +735,7 @@ mod tests {
        00:00:01.500 --> 00:00:02.500\nWait.\n\n"
     );
     assert_eq!(
-      verbose_json(&t, &cues, "en", 3000),
+      verbose_json(&t.text, &t.tokens, &cues, "en", 3000, "transcribe"),
       "{\"task\": \"transcribe\", \"language\": \"en\", \"duration\": 3.0, \
        \"text\": \"Hello world. Wait.\", \"segments\": [\
        \n  {\"id\": 0, \"seek\": 0, \"start\": 0.0, \"end\": 1.3, \"text\": \"Hello world.\", \
@@ -732,7 +748,15 @@ mod tests {
        \n  {\"word\": \"Wait.\", \"start\": 1.5, \"end\": 2.5}\n]}"
     );
     assert_eq!(
-      diarized_json(&t.text, &u, &t.events, 3000),
+      diarized_json(&Diarized {
+        text: &t.text,
+        utterances: &u,
+        events: &t.events,
+        audio_ms: 3000,
+        task: "transcribe",
+        profiles: None,
+        matches: None,
+      }),
       "{\"task\": \"transcribe\", \"duration\": 3.0, \"text\": \"Hello world. Wait.\", \
        \"segments\": [\
        \n  {\"type\": \"transcript.text.segment\", \"id\": \"seg_0\", \"start\": 0.0, \"end\": 0.5, \
@@ -751,7 +775,15 @@ mod tests {
     (p1.id, p1.speech_ms, p1.clean_ms, p1.merged_from) = (1, 800, 500, 1);
     let profiles = [p0, p1];
     assert_eq!(
-      diarized_json_with_matches(&t.text, &u, &t.events, 3000, Some(&profiles), None),
+      diarized_json(&Diarized {
+        text: &t.text,
+        utterances: &u,
+        events: &t.events,
+        audio_ms: 3000,
+        task: "transcribe",
+        profiles: Some(&profiles),
+        matches: None,
+      }),
       format!(
         "{{\"task\": \"transcribe\", \"duration\": 3.0, \"text\": \"Hello world. Wait.\", \
          \"segments\": [\
@@ -795,7 +827,15 @@ mod tests {
       wavo::MatchOutcome::Abstained { reason: wavo::AbstainReason::NoEmbedding, .. }
     ));
     assert_eq!(
-      diarized_json_with_matches(&t.text, &u, &t.events, 3000, Some(&profiles), Some(&matches)),
+      diarized_json(&Diarized {
+        text: &t.text,
+        utterances: &u,
+        events: &t.events,
+        audio_ms: 3000,
+        task: "transcribe",
+        profiles: Some(&profiles),
+        matches: Some(&matches),
+      }),
       format!(
         "{{\"task\": \"transcribe\", \"duration\": 3.0, \"text\": \"Hello world. Wait.\", \
          \"segments\": [\
