@@ -350,3 +350,235 @@ fn add_inplace(@builtin(global_invocation_id) id: vec3<u32>) {
   let idx = t * p.ch + c;
   add_dst[idx] += add_src[idx];
 }
+
+// Causal 3x3 stride-2 Conv2D (left pad 2, right pad 1, out = floor(in / 2) + 1) for Parakeet
+// streaming subsampling. `p.kernel == 1` selects single-channel input (`conv0`); otherwise
+// depthwise over `p.ch` channels. `p.layer_norm == 1` applies ReLU.
+// Params: t=in_t, ch=ch, head_dim=in_f, kernel=is_conv0, layer_norm=relu, stride=out_t, pad=out_f.
+// Grid: (out_f, out_t, 1).
+@group(0) @binding(0) var<storage, read> cc2_x: array<f32>;
+@group(0) @binding(1) var<storage, read> cc2_w: array<f32>;
+@group(0) @binding(2) var<storage, read> cc2_b: array<f32>;
+@group(0) @binding(3) var<storage, read_write> cc2_y: array<f32>;
+
+@compute @workgroup_size(256)
+fn causal_conv2d(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+  let fo = wg.x;
+  let to = wg.y;
+  if (fo >= p.pad || to >= p.stride) {
+    return;
+  }
+  let in_t = i32(p.t);
+  let in_f = i32(p.head_dim);
+  for (var c = lid; c < p.ch; c += 256u) {
+    var acc = cc2_b[c];
+    for (var i = 0u; i < 3u; i++) {
+      let ti = i32(2u * to + i) - 2;
+      if (ti >= 0 && ti < in_t) {
+        for (var j = 0u; j < 3u; j++) {
+          let fi = i32(2u * fo + j) - 2;
+          if (fi >= 0 && fi < in_f) {
+            let tap = i * 3u + j;
+            var xv = 0.0;
+            if (p.kernel != 0u) {
+              xv = cc2_x[u32(ti) * p.head_dim + u32(fi)];
+            } else {
+              xv = cc2_x[(u32(ti) * p.head_dim + u32(fi)) * p.ch + c];
+            }
+            acc += cc2_w[tap * p.ch + c] * xv;
+          }
+        }
+      }
+    }
+    if (p.layer_norm != 0u) {
+      acc = max(acc, 0.0);
+    }
+    cc2_y[(to * p.pad + fo) * p.ch + c] = acc;
+  }
+}
+
+// Per-frame row scaling: sr_y[t][c] = sr_x[t][c] * sr_m[t].
+// Grid: (ceil(ch / 256), t, 1).
+@group(0) @binding(0) var<storage, read> sr_x: array<f32>;
+@group(0) @binding(1) var<storage, read> sr_m: array<f32>;
+@group(0) @binding(2) var<storage, read_write> sr_y: array<f32>;
+
+@compute @workgroup_size(256)
+fn scale_rows(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+  let c = wg.x * 256u + lid;
+  let t = wg.y;
+  if (c >= p.ch || t >= p.t) {
+    return;
+  }
+  let idx = t * p.ch + c;
+  sr_y[idx] = sr_x[idx] * sr_m[t];
+}
+
+// Streaming causal Conformer conv module: GLU -> causal depthwise 1D conv (left pad K-1, right
+// pad 0) reading prior frames from `ccg_cache` `[K-1][ch]` -> LayerNorm (eps in p.scale) -> SiLU.
+// Also writes the trailing `K-1` GLU frames to `ccg_cache_out` `[K-1][ch]` (distinct buffer).
+// Params: t=T_q, ch=ch, scale=eps, kernel=K.
+// Grid: (T_q, 1, 1).
+@group(0) @binding(0) var<storage, read> ccg_h: array<f32>;
+@group(0) @binding(1) var<storage, read> ccg_cache: array<f32>;
+@group(0) @binding(2) var<storage, read> ccg_w: array<f32>;
+@group(0) @binding(3) var<storage, read> ccg_g: array<f32>;
+@group(0) @binding(4) var<storage, read> ccg_beta: array<f32>;
+@group(0) @binding(5) var<storage, read_write> ccg_y: array<f32>;
+@group(0) @binding(6) var<storage, read_write> ccg_cache_out: array<f32>;
+
+fn ccg_glu(frame: u32, c: u32) -> f32 {
+  let base = frame * 2u * p.ch;
+  return ccg_h[base + c] / (1.0 + exp(-ccg_h[base + p.ch + c]));
+}
+
+@compute @workgroup_size(256)
+fn causal_conv_glu(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+  let t = wg.x;
+  let k_pad = p.kernel - 1u;
+  var s = 0.0;
+  for (var i = lid; i < p.ch; i += 256u) {
+    var acc = 0.0;
+    for (var k = 0u; k < p.kernel; k++) {
+      let vidx = t + k;
+      var xv = 0.0;
+      if (vidx < k_pad) {
+        xv = ccg_cache[vidx * p.ch + i];
+      } else {
+        xv = ccg_glu(vidx - k_pad, i);
+      }
+      acc += ccg_w[i * p.kernel + k] * xv;
+    }
+    row[i] = acc;
+    s += acc;
+  }
+  let mean = reduce(s, lid, false) / f32(p.ch);
+  var q = 0.0;
+  for (var i = lid; i < p.ch; i += 256u) {
+    let d = row[i] - mean;
+    q += d * d;
+  }
+  let rstd = inverseSqrt(reduce(q, lid, false) / f32(p.ch) + p.scale);
+  for (var i = lid; i < p.ch; i += 256u) {
+    ccg_y[t * p.ch + i] = silu((row[i] - mean) * rstd * ccg_g[i] + ccg_beta[i]);
+  }
+  if (t == 0u) {
+    let total = k_pad + p.t;
+    for (var r = 0u; r < k_pad; r++) {
+      let src = total - k_pad + r;
+      for (var i = lid; i < p.ch; i += 256u) {
+        var xv = 0.0;
+        if (src < k_pad) {
+          xv = ccg_cache[src * p.ch + i];
+        } else {
+          xv = ccg_glu(src - k_pad, i);
+        }
+        ccg_cache_out[r * p.ch + i] = xv;
+      }
+    }
+  }
+}
+
+// Streaming Transformer-XL relative-position attention over `[T_cache | T_q]` virtual keys/values.
+// `ra_qkv` is `[T_q][4*ch]` (`[q+u | k_new | v_new | q+v]`), `ra_kc`/`ra_vc` are `[T_cache][ch]`,
+// `ra_pos` is `[T_cache + 2*T_q - 1][ch]` (row r is rel pos `T_virt - 1 - r`), output `ra_o` is
+// `[T_q][ch]`. Params: t=T_q, ch=ch, head_dim=hd, scale=1/sqrt(hd), stride=T_cache, pad=valid_cache.
+// Grid: (T_q, heads, 1).
+@group(0) @binding(0) var<storage, read> ra_qkv: array<f32>;
+@group(0) @binding(1) var<storage, read> ra_kc: array<f32>;
+@group(0) @binding(2) var<storage, read> ra_vc: array<f32>;
+@group(0) @binding(3) var<storage, read> ra_pos: array<f32>;
+@group(0) @binding(4) var<storage, read_write> ra_o: array<f32>;
+
+@compute @workgroup_size(256)
+fn rel_attn_stream(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+  let qi = wg.x;
+  let h = wg.y;
+  let hd = p.head_dim;
+  let t_cache = p.stride;
+  let t_virt = t_cache + p.t;
+  let first_valid = t_cache - p.pad;
+  let h_off = h * hd;
+  let q_base = qi * 4u * p.ch;
+
+  // Stage q+u in row[0..hd] and q+v in row[hd..2*hd].
+  for (var c = lid; c < hd; c += 256u) {
+    row[c] = ra_qkv[q_base + h_off + c];
+    row[hd + c] = ra_qkv[q_base + 3u * p.ch + h_off + c];
+  }
+  workgroupBarrier();
+
+  var m = -3.0e38;
+  var denom = 0.0;
+  var acc = 0.0;
+  for (var j = 0u; j < t_virt; j++) {
+    var dot = 0.0;
+    let valid = j >= first_valid;
+    if (valid) {
+      let pr = (p.t - 1u - qi + j) * p.ch + h_off;
+      for (var c = lid; c < hd; c += 256u) {
+        var kv = 0.0;
+        if (j < t_cache) {
+          kv = ra_kc[j * p.ch + h_off + c];
+        } else {
+          kv = ra_qkv[(j - t_cache) * 4u * p.ch + p.ch + h_off + c];
+        }
+        dot += row[c] * kv + row[hd + c] * ra_pos[pr + c];
+      }
+    }
+    let score = reduce(dot, lid, false) * p.scale;
+    if (valid) {
+      let nm = max(m, score);
+      let alpha = exp(m - nm);
+      let beta = exp(score - nm);
+      denom = denom * alpha + beta;
+      m = nm;
+      if (lid < hd) {
+        var vv = 0.0;
+        if (j < t_cache) {
+          vv = ra_vc[j * p.ch + h_off + lid];
+        } else {
+          vv = ra_qkv[(j - t_cache) * 4u * p.ch + 2u * p.ch + h_off + lid];
+        }
+        acc = acc * alpha + beta * vv;
+      }
+    }
+  }
+  if (lid < hd && denom > 0.0) {
+    ra_o[qi * p.ch + h_off + lid] = acc / denom;
+  }
+}
+
+// Shifts rolling K/V caches `[t_cache][ch]` left by `append = min(t_q, t_cache)` and appends the
+// newest `append` rows of K (col offset `ch`) and V (col offset `2*ch`) from `sk_qkv` `[t_q][4*ch]`
+// into distinct temporary buffers `sk_ko`/`sk_vo` `[t_cache][ch]`.
+// Params: t=t_q, ch=ch, stride=t_cache.
+// Grid: (ceil(ch / 256), t_cache, 1).
+@group(0) @binding(0) var<storage, read> sk_qkv: array<f32>;
+@group(0) @binding(1) var<storage, read> sk_kc: array<f32>;
+@group(0) @binding(2) var<storage, read> sk_vc: array<f32>;
+@group(0) @binding(3) var<storage, read_write> sk_ko: array<f32>;
+@group(0) @binding(4) var<storage, read_write> sk_vo: array<f32>;
+
+@compute @workgroup_size(256)
+fn shift_kv_cache(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+  let c = wg.x * 256u + lid;
+  let r = wg.y;
+  let t_cache = p.stride;
+  if (c >= p.ch || r >= t_cache) {
+    return;
+  }
+  let append = min(p.t, t_cache);
+  let keep = t_cache - append;
+  let dst = r * p.ch + c;
+  if (r < keep) {
+    let src = (r + append) * p.ch + c;
+    sk_ko[dst] = sk_kc[src];
+    sk_vo[dst] = sk_vc[src];
+  } else {
+    let qi = p.t - append + (r - keep);
+    let base = qi * 4u * p.ch;
+    sk_ko[dst] = sk_qkv[base + p.ch + c];
+    sk_vo[dst] = sk_qkv[base + 2u * p.ch + c];
+  }
+}
