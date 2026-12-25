@@ -280,10 +280,8 @@ impl Moss {
   fn collapse(&self, item: &mut WaveItem<'_>) -> bool {
     if let Some(tx) = item.probe.take() {
       let retry_mel = match &mut item.state {
-        WindowState::Active { mel, out, .. }
-          if out.len() >= item.budget
-            && item.budget < item.max_budget
-            && out.last().copied() != Some(self.cfg.eos_token_id) =>
+        WindowState::Active { mel, guard, out }
+          if guard.should_retry(out.len(), item.max_budget) =>
         {
           Some(std::mem::take(mel))
         }
@@ -309,11 +307,7 @@ impl Moss {
       return true;
     }
     let output = match &item.state {
-      WindowState::Active { out, .. }
-        if out.len() >= item.budget
-          && item.budget < item.max_budget
-          && out.last().copied() != Some(self.cfg.eos_token_id) =>
-      {
+      WindowState::Active { guard, out, .. } if guard.should_retry(out.len(), item.max_budget) => {
         // Drop mel frames now and retry at `max_budget` via the single-window path once the wave
         // finishes, keeping batched and singleton decode semantics identical.
         item.state = WindowState::Retry;
@@ -886,7 +880,7 @@ impl Moss {
           let mut finished = false;
           for s in 0..cur_n {
             let token = got[(s + 1) * na + ci].to_bits();
-            if guard.push(out, token) {
+            if guard.push(out, token).is_some() {
               finished = true;
               break;
             }

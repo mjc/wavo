@@ -270,31 +270,25 @@ impl Moss {
     (String::new(), Vec::new(), long::WindowProfiles::empty(self.cfg.audio.mel_bins))
   }
 
-  /// Runs one prepared window to its decode (retrying at the full budget when a dense window
-  /// filled its scaled one), computing its mel frames once.
-  pub(super) fn decode_prepared(&self, mut prep: Prepared<'_>) -> Result<Decoded> {
-    let mel = self.compute_window_mel(prep.pcm);
+  /// Runs one decode pass with `run`, retrying at `max_budget` when a dense window fills its
+  /// scaled budget without EOS, a repeat stop, or a trimmed budget tail.
+  fn decode_with_retry(
+    &self,
+    mut prep: Prepared<'_>,
+    mel: Vec<f32>,
+    mut run: impl FnMut(&Prepared<'_>, &[f32], &mut DecodeGuard<'_>) -> Result<Vec<u32>>,
+  ) -> Result<Decoded> {
     let max_budget =
       (self.cfg.default_max_new_tokens as usize).min(self.max_ctx - prep.plan.prompt_len);
     loop {
-      let mut guard = DecodeGuard::new(
+      let mut decode_guard = DecodeGuard::new(
         &self.tok,
         self.cfg.eos_token_id,
         prep.budget,
         Some(prep.max_duration_ms.get()),
       );
-      let ids = match &self.backend {
-        Compute::Gpu(b) => {
-          self.on_gpu(&b.0, &b.1, &mel, &prep.chunk_toks, &prep.plan, prep.budget, &mut guard)?
-        }
-        Compute::Cpu(on) => {
-          on.run(&self.cfg, &mel, &prep.chunk_toks, &prep.plan, prep.budget, &mut guard)?
-        }
-      };
-      if ids.len() >= prep.budget
-        && prep.budget < max_budget
-        && ids.last().copied() != Some(self.cfg.eos_token_id)
-      {
+      let ids = run(&prep, &mel, &mut decode_guard)?;
+      if decode_guard.should_retry(ids.len(), max_budget) {
         // Rare hyper-dense window filled its scaled budget without EOS: retry at full budget.
         prep.budget = max_budget;
         continue;
@@ -308,27 +302,31 @@ impl Moss {
     }
   }
 
+  /// Runs one prepared window to its decode (retrying at the full budget when a dense window
+  /// filled its scaled one), computing its mel frames once.
+  pub(super) fn decode_prepared(&self, prep: Prepared<'_>) -> Result<Decoded> {
+    let mel = self.compute_window_mel(prep.pcm);
+    self.decode_with_retry(prep, mel, |prep, mel, guard| match &self.backend {
+      Compute::Gpu(b) => {
+        self.on_gpu(&b.0, &b.1, mel, &prep.chunk_toks, &prep.plan, prep.budget, guard)
+      }
+      Compute::Cpu(on) => on.run(&self.cfg, mel, &prep.chunk_toks, &prep.plan, prep.budget, guard),
+    })
+  }
+
   /// Runs one prepared window with precomputed `mel` on an already-locked GPU arena (retrying at
   /// full budget when a dense window filled its scaled one).
   pub(super) fn decode_prepared_on_gpu(
     &self,
     batched: Batched<'_>,
     mut guard: MutexGuard<'_, Option<Arena>>,
-    mut prep: Prepared<'_>,
+    prep: Prepared<'_>,
     mel: Vec<f32>,
   ) -> Result<Decoded> {
-    let max_budget =
-      (self.cfg.default_max_new_tokens as usize).min(self.max_ctx - prep.plan.prompt_len);
-    loop {
-      let mut decode_guard = DecodeGuard::new(
-        &self.tok,
-        self.cfg.eos_token_id,
-        prep.budget,
-        Some(prep.max_duration_ms.get()),
-      );
+    self.decode_with_retry(prep, mel, |prep, mel, decode_guard| {
       let enc_input =
-        EncoderInput::Gpu { encoder: batched.encoder, adaptor: batched.adaptor, mel_all: &mel };
-      let ids = self.on_gpu_locked(
+        EncoderInput::Gpu { encoder: batched.encoder, adaptor: batched.adaptor, mel_all: mel };
+      self.on_gpu_locked(
         batched.gpu,
         batched.lm,
         &mut guard,
@@ -336,22 +334,9 @@ impl Moss {
         &prep.chunk_toks,
         &prep.plan,
         prep.budget,
-        &mut decode_guard,
-      )?;
-      if ids.len() >= prep.budget
-        && prep.budget < max_budget
-        && ids.last().copied() != Some(self.cfg.eos_token_id)
-      {
-        prep.budget = max_budget;
-        continue;
-      }
-      return Ok(Decoded {
-        clip_ms: prep.clip_ms,
-        max_duration_ms: prep.max_duration_ms,
-        mel,
-        out: ids,
-      });
-    }
+        decode_guard,
+      )
+    })
   }
 
   /// The window's text and clipped segments from its decoded tokens.
@@ -560,7 +545,7 @@ impl Moss {
     let mut out = Vec::new();
     let start_pos = plan.prompt_len - 1;
     let mut push_batch = |out: &mut Vec<u32>, vals: &[f32]| -> bool {
-      vals.iter().any(|&val| decode_guard.push(out, val.to_bits()))
+      vals.iter().any(|&val| decode_guard.push(out, val.to_bits()).is_some())
     };
 
     if budget == 0 {
