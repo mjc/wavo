@@ -1,0 +1,458 @@
+// Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
+
+use super::super::{Buffer, Gpu, Linear, LinearWeight, Pipeline, module, pipeline};
+use super::Pass;
+
+/// `tiger.wgsl` portable FXC-safe kernels for DBS-TIGER-DnR separator.
+pub(in crate::gpu) struct Tiger {
+  pub(super) glob_ln: Pipeline,
+  pub(super) dw_conv_norm: Pipeline,
+  pub(super) dw_conv_norm_pair: Pipeline,
+  pub(super) dw_conv_norm_ims: Pipeline,
+  pub(super) avg_pool5: Pipeline,
+  pub(super) avg_pool_add: Pipeline,
+  pub(super) concat_transpose: Pipeline,
+  pub(super) add_pack_res: Pipeline,
+  pub(super) qkv_post: Pipeline,
+  pub(super) qkv_post_tiled: Pipeline,
+  pub(super) softmax_rows: Pipeline,
+  pub(super) scatter_ctx: Pipeline,
+  pub(super) out_proj_post: Pipeline,
+  pub(super) ln_add_res_transpose: Pipeline,
+  pub(super) ln_add_res_inplace: Pipeline,
+  pub(super) ln_add_res_pack: Pipeline,
+}
+
+impl Tiger {
+  pub(super) fn compile(gpu: &Gpu) -> Self {
+    let m = module(&gpu.device, include_str!("../tiger.wgsl"));
+    let k = |entry: &str| pipeline(&gpu.device, &m, entry, &[]);
+    Self {
+      glob_ln: k("glob_ln"),
+      dw_conv_norm: k("dw_conv_norm"),
+      dw_conv_norm_pair: k("dw_conv_norm_pair"),
+      dw_conv_norm_ims: k("dw_conv_norm_ims"),
+      avg_pool5: k("avg_pool5"),
+      avg_pool_add: k("avg_pool_add"),
+      concat_transpose: k("concat_transpose"),
+      add_pack_res: k("add_pack_res"),
+      qkv_post: k("qkv_post"),
+      qkv_post_tiled: k("qkv_post_tiled"),
+      softmax_rows: k("softmax_rows"),
+      scatter_ctx: k("scatter_ctx"),
+      out_proj_post: k("out_proj_post"),
+      ln_add_res_transpose: k("ln_add_res_transpose"),
+      ln_add_res_inplace: k("ln_add_res_inplace"),
+      ln_add_res_pack: k("ln_add_res_pack"),
+    }
+  }
+
+  fn get(gpu: &Gpu) -> &Self {
+    gpu.kernels.tiger.get_or_init(|| Self::compile(gpu))
+  }
+}
+
+/// Constructs a temporary [`Linear`] view over an activation buffer `[n_pad, k]` (already padded
+/// to `k % 32 == 0` and `n_pad % 64 == 0`) with zeroed `bias` for `Pass::gemm`.
+pub(crate) fn tiger_linear_view(weight: &Buffer, bias: &Buffer, cols: usize, k: usize) -> Linear {
+  assert!(k.is_multiple_of(32), "tiger_linear_view k={k} must be a multiple of 32");
+  let n = cols.next_multiple_of(64);
+  let out_cols = if cols.is_multiple_of(32) { cols } else { n };
+  Linear {
+    n,
+    cols: out_cols,
+    k,
+    src_k: 0,
+    dual: 0,
+    fits_f16: true,
+    weight: LinearWeight::F32(weight.clone()),
+    bias: bias.clone(),
+  }
+}
+
+fn grid_2d(groups: usize) -> [usize; 3] {
+  [groups.clamp(1, 65535), groups.div_ceil(65535).max(1), 1]
+}
+
+impl<'a> Pass<'a> {
+  /// Per-sequence `GlobLN(1, c, eps)` in place over `x` `[other, len, c]`, with optional `PReLU`.
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn tiger_glob_ln(
+    &mut self,
+    x: &Buffer,
+    nw: &Buffer,
+    nb: &Buffer,
+    other: usize,
+    len: usize,
+    c: usize,
+    eps: f32,
+    prelu: Option<f32>,
+  ) {
+    let (do_prelu, alpha) = match prelu {
+      Some(a) => (1u32, a.to_bits()),
+      None => (0u32, 0u32),
+    };
+    let params = [len as u32, c as u32, eps.to_bits(), do_prelu, alpha, other as u32, 0, 0];
+    self.run(&Tiger::get(self.gpu).glob_ln, &[x, nw, nb], &params, grid_2d(other));
+  }
+
+  /// Depthwise `Conv1d` (`k=1|5`, `stride=1|2`, `pad=k/2`) + optional `GlobLN` + optional
+  /// `sigmoid` / `ReLU` over `[other, in_len, c]`.
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn tiger_dw_conv_norm(
+    &mut self,
+    x: &Buffer,
+    dw_w: &Buffer,
+    dw_b: Option<&Buffer>,
+    norm: Option<(&Buffer, &Buffer)>,
+    out: &Buffer,
+    other: usize,
+    in_len: usize,
+    c: usize,
+    kernel: usize,
+    stride: usize,
+    sigmoid: bool,
+    relu: bool,
+  ) {
+    let flags = (stride as u32)
+      | ((kernel as u32) << 4)
+      | ((dw_b.is_some() as u32) << 8)
+      | ((sigmoid as u32) << 9)
+      | ((relu as u32) << 10)
+      | ((norm.is_none() as u32) << 11);
+    let b_buf = dw_b.unwrap_or(&self.gpu.spare);
+    let (nw, nb) = norm.unwrap_or((&self.gpu.spare, &self.gpu.spare));
+    let params = [in_len as u32, c as u32, flags, other as u32, 1e-8f32.to_bits(), 0, 0, 0];
+    self.run(
+      &Tiger::get(self.gpu).dw_conv_norm,
+      &[x, dw_w, b_buf, nw, nb, out],
+      &params,
+      grid_2d(other),
+    );
+  }
+
+  /// Fused IMS `gate` + `val` depthwise conv (no bias, `stride=1`, `k=1|5`) + `GlobLN` +
+  /// `sigmoid(gate)`, sharing one read pass over `x`.
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn tiger_dw_conv_norm_pair(
+    &mut self,
+    x: &Buffer,
+    params_buf: &Buffer,
+    out_g: &Buffer,
+    out_v: &Buffer,
+    other: usize,
+    in_len: usize,
+    c: usize,
+    kernel: usize,
+  ) {
+    let params = [in_len as u32, c as u32, kernel as u32, other as u32, 1e-8f32.to_bits(), 0, 0, 0];
+    self.run(
+      &Tiger::get(self.gpu).dw_conv_norm_pair,
+      &[x, params_buf, out_g, out_v],
+      &params,
+      grid_2d(other),
+    );
+  }
+
+  /// Fused `InjectionMultiSum`: local depthwise conv (`k=1|5`, no bias, `stride=1`) + `GlobLN` +
+  /// nearest-upsampled `normed * gate + val`.
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn tiger_dw_conv_norm_ims(
+    &mut self,
+    local: &Buffer,
+    dw_w: &Buffer,
+    nw: &Buffer,
+    nb: &Buffer,
+    g_gate: &Buffer,
+    g_val: &Buffer,
+    out: &Buffer,
+    other: usize,
+    local_len: usize,
+    global_len: usize,
+    c: usize,
+    kernel: usize,
+  ) {
+    let params = [
+      local_len as u32,
+      global_len as u32,
+      c as u32,
+      kernel as u32,
+      other as u32,
+      1e-8f32.to_bits(),
+      0,
+      0,
+    ];
+    self.run(
+      &Tiger::get(self.gpu).dw_conv_norm_ims,
+      &[local, dw_w, nw, nb, g_gate, g_val, out],
+      &params,
+      grid_2d(other),
+    );
+  }
+
+  /// Sums 5 `adaptive_avg_pool1d` pyramid levels into `out` `[other, dst_len, c]`.
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn tiger_avg_pool5(
+    &mut self,
+    levels: [&Buffer; 5],
+    lens: [usize; 5],
+    out: &Buffer,
+    other: usize,
+    c: usize,
+    dst_len: usize,
+  ) {
+    let params = [
+      other as u32,
+      c as u32,
+      dst_len as u32,
+      lens[0] as u32,
+      lens[1] as u32,
+      lens[2] as u32,
+      lens[3] as u32,
+      lens[4] as u32,
+    ];
+    self.run(
+      &Tiger::get(self.gpu).avg_pool5,
+      &[levels[0], levels[1], levels[2], levels[3], levels[4], out],
+      &params,
+      [c.div_ceil(256), dst_len, other],
+    );
+  }
+
+  /// Accumulates one `adaptive_avg_pool1d` level into `out` (`overwrite = true` for level 0).
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn tiger_avg_pool_add(
+    &mut self,
+    src: &Buffer,
+    out: &Buffer,
+    other: usize,
+    c: usize,
+    src_len: usize,
+    dst_len: usize,
+    overwrite: bool,
+  ) {
+    let params =
+      [other as u32, c as u32, dst_len as u32, src_len as u32, overwrite as u32, 0, 0, 0];
+    self.run(
+      &Tiger::get(self.gpu).avg_pool_add,
+      &[src, out],
+      &params,
+      [c.div_ceil(256), dst_len, other],
+    );
+  }
+
+  /// Optional `concat_block` fused with `[d0, d1, d_k] -> [d1, d0, d_k]` transpose.
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn tiger_concat_transpose(
+    &mut self,
+    mixture: &Buffer,
+    x: &Buffer,
+    concat: Option<(&Buffer, &Buffer, f32)>,
+    dst: &Buffer,
+    d0: usize,
+    d1: usize,
+    d: usize,
+    d_k: usize,
+  ) {
+    let (w, b, do_concat, prelu_bits) = match concat {
+      Some((w, b, p)) => (w, b, 1u32, p.to_bits()),
+      None => (&self.gpu.spare, &self.gpu.spare, 0u32, 0u32),
+    };
+    let params = [d0 as u32, d1 as u32, d as u32, d_k as u32, prelu_bits, do_concat, d as u32, 0];
+    self.run(
+      &Tiger::get(self.gpu).concat_transpose,
+      &[mixture, x, w, b, dst],
+      &params,
+      [d1, d0, 1],
+    );
+  }
+
+  /// Residual add and stride pack from `src` (`d_n`) + `res` (`d_k`) -> `dst` (`d_k`).
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn tiger_add_pack_res(
+    &mut self,
+    src: &Buffer,
+    res: &Buffer,
+    dst: &Buffer,
+    rows: usize,
+    d: usize,
+    d_n: usize,
+    d_k: usize,
+  ) {
+    let params = [rows as u32, d as u32, d_n as u32, d_k as u32, 0, 0, 0, 0];
+    self.run(
+      &Tiger::get(self.gpu).add_pack_res,
+      &[src, res, dst],
+      &params,
+      grid_2d(rows.div_ceil(4)),
+    );
+  }
+
+  /// Fused Q/K/V `PReLU` + `LayerNorm4D(eps=1e-5)` straight into padded `q_pack`, `k_pack`, `v_t`.
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn tiger_qkv_post(
+    &mut self,
+    qkv_all: &Buffer,
+    head_params: &Buffer,
+    q_pack: &Buffer,
+    k_pack: &Buffer,
+    v_t: &Buffer,
+    seq_len: usize,
+    other_len: usize,
+    hc: usize,
+    vh: usize,
+    qkv_all_n: usize,
+    qk_dim_p: usize,
+    seq_len_k: usize,
+    head_idx: usize,
+  ) {
+    let params = [
+      seq_len as u32,
+      other_len as u32,
+      hc as u32,
+      vh as u32,
+      qkv_all_n as u32,
+      qk_dim_p as u32,
+      seq_len_k as u32,
+      head_idx as u32,
+    ];
+    let t = Tiger::get(self.gpu);
+    if 2 * hc + vh <= 48 && hc <= 16 && vh <= 48 {
+      self.run(
+        &t.qkv_post_tiled,
+        &[qkv_all, head_params, q_pack, k_pack, v_t],
+        &params,
+        [seq_len.div_ceil(32), other_len, 1],
+      );
+    } else {
+      let total = other_len * seq_len;
+      self.run(
+        &t.qkv_post,
+        &[qkv_all, head_params, q_pack, k_pack, v_t],
+        &params,
+        grid_2d(total.div_ceil(64)),
+      );
+    }
+  }
+
+  /// Row softmax over `scores [seq_len, scores_ld]`, zeroing `[seq_len..seq_len_k)`.
+  pub(crate) fn tiger_softmax_rows(
+    &mut self,
+    scores: &Buffer,
+    seq_len: usize,
+    scores_ld: usize,
+    seq_len_k: usize,
+    scale: f32,
+  ) {
+    let params = [seq_len as u32, scores_ld as u32, seq_len_k as u32, scale.to_bits(), 0, 0, 0, 0];
+    self.run(&Tiger::get(self.gpu).softmax_rows, &[scores], &params, [seq_len, 1, 1]);
+  }
+
+  /// Scatters head context `ctx [seq_len, v_dim_n]` into `concat [other_len, seq_len, d_k]`.
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn tiger_scatter_ctx(
+    &mut self,
+    ctx: &Buffer,
+    concat: &Buffer,
+    seq_len: usize,
+    other_len: usize,
+    vh: usize,
+    v_dim_n: usize,
+    d: usize,
+    d_k: usize,
+    head_idx: usize,
+    is_last: bool,
+  ) {
+    let h_flag = ((head_idx * vh) as u32) | ((is_last as u32) << 16);
+    let params = [
+      seq_len as u32,
+      other_len as u32,
+      vh as u32,
+      v_dim_n as u32,
+      d_k as u32,
+      h_flag,
+      d as u32,
+      0,
+    ];
+    self.run(&Tiger::get(self.gpu).scatter_ctx, &[ctx, concat], &params, [seq_len, other_len, 1]);
+  }
+
+  /// Fused `out_proj` `PReLU` + `LayerNorm4D(eps=1e-5)` + residual add into `dst`.
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn tiger_out_proj_post(
+    &mut self,
+    src: &Buffer,
+    nw: &Buffer,
+    nb: &Buffer,
+    dst: &Buffer,
+    rows: usize,
+    d: usize,
+    d_n: usize,
+    d_k: usize,
+    prelu: f32,
+  ) {
+    let params = [rows as u32, d as u32, d_n as u32, d_k as u32, prelu.to_bits(), 0, 0, 0];
+    self.run(&Tiger::get(self.gpu).out_proj_post, &[src, nw, nb, dst], &params, grid_2d(rows));
+  }
+
+  /// `LayerNorm4D(src, eps=1e-5) + res` written transposed `[d0, d1, d_k] -> [d1, d0, d_k]`.
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn tiger_ln_add_res_transpose(
+    &mut self,
+    src: &Buffer,
+    res: &Buffer,
+    nw: &Buffer,
+    nb: &Buffer,
+    dst: &Buffer,
+    d0: usize,
+    d1: usize,
+    d: usize,
+    d_k: usize,
+  ) {
+    let params = [d0 as u32, d1 as u32, d as u32, d_k as u32, 0, 0, 0, 0];
+    self.run(
+      &Tiger::get(self.gpu).ln_add_res_transpose,
+      &[src, res, nw, nb, dst],
+      &params,
+      [d1, d0, 1],
+    );
+  }
+
+  /// In-place `dst += LayerNorm4D(src, eps=1e-5)` (intermediate separator iterations).
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn tiger_ln_add_res_inplace(
+    &mut self,
+    src: &Buffer,
+    nw: &Buffer,
+    nb: &Buffer,
+    dst: &Buffer,
+    rows: usize,
+    d: usize,
+    d_k: usize,
+  ) {
+    let params = [rows as u32, d as u32, d_k as u32, 0, 0, 0, 0, 0];
+    self.run(&Tiger::get(self.gpu).ln_add_res_inplace, &[src, nw, nb, dst], &params, grid_2d(rows));
+  }
+
+  /// Final-iteration `dst = res + LayerNorm4D(src, eps=1e-5)` written unpadded `[rows, d]`.
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn tiger_ln_add_res_pack(
+    &mut self,
+    src: &Buffer,
+    res: &Buffer,
+    nw: &Buffer,
+    nb: &Buffer,
+    dst: &Buffer,
+    rows: usize,
+    d: usize,
+    d_k: usize,
+  ) {
+    let params = [rows as u32, d as u32, d_k as u32, 0, 0, 0, 0, 0];
+    self.run(
+      &Tiger::get(self.gpu).ln_add_res_pack,
+      &[src, res, nw, nb, dst],
+      &params,
+      grid_2d(rows),
+    );
+  }
+}
