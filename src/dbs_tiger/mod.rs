@@ -11,11 +11,11 @@ mod stft;
 
 use std::path::Path;
 
-use dechunker::{Dechunker, FreqRefineBlock, NUM_SOURCES};
-use router::{Conv2d, ENERGY_HIDDEN, LstmDir, RegionSpec, Router};
+use dechunker::{Dechunker, FreqRefineBlock, NUM_SOURCES, RegionDechunker};
+use router::{Conv2d, ENERGY_HIDDEN, LstmDir, RegionChunker, RegionSpec, Router};
 use separator::{
-  AttentionHead2d, ConcatBlock, DwConv1d, DwConvNorm, GlobLn, InjectionMultiSum, Mhsa2d, Separator,
-  SeparatorPath, UConvBlock,
+  AttConvActNorm, AttentionHead2d, ConcatBlock, DwConv1d, DwConvNorm, GlobLn, GlobalAttMlp,
+  InjectionMultiSum, Mhsa2d, Separator, SeparatorPath, UConvBlock,
 };
 use stft::{StftConfig, StftPlan};
 
@@ -261,6 +261,11 @@ fn load_linear(g: &Gguf, w_name: &str, b_name: &str, k: usize, n: usize) -> Resu
   Linear::new(&[w], bias)
 }
 
+fn load_linear_nobias(g: &Gguf, w_name: &str, k: usize, n: usize) -> Result<Linear> {
+  let w = g.tensor(w_name, &[k, n])?;
+  Linear::new(&[w], Vec::new())
+}
+
 fn load_glob_ln(g: &Gguf, prefix: &str, c: usize) -> Result<GlobLn> {
   let weight = load_f32(g, &format!("{prefix}.weight"), &[c])?;
   let bias = load_f32(g, &format!("{prefix}.bias"), &[c])?;
@@ -273,9 +278,10 @@ fn load_dw_conv_norm(
   c: usize,
   kernel: usize,
   stride: usize,
+  has_bias: bool,
 ) -> Result<DwConvNorm> {
-  let weight = load_f32(g, &format!("{prefix}.dw.weight"), &[kernel, c])?;
-  let bias = load_f32(g, &format!("{prefix}.dw.bias"), &[c])?;
+  let weight = load_f32(g, &format!("{prefix}.weight"), &[kernel, c])?;
+  let bias = if has_bias { load_f32(g, &format!("{prefix}.bias"), &[c])? } else { vec![0.0; c] };
   let norm = load_glob_ln(g, &format!("{prefix}.norm"), c)?;
   Ok(DwConvNorm {
     conv: DwConv1d { channels: c, kernel, stride, pad: kernel / 2, weight, bias },
@@ -283,21 +289,20 @@ fn load_dw_conv_norm(
   })
 }
 
-fn load_ims(g: &Gguf, prefix: &str, c: usize) -> Result<InjectionMultiSum> {
-  let load_branch = |tag: &str| -> Result<DwConvNorm> {
-    let bp = format!("{prefix}.{tag}");
-    let weight = load_f32(g, &format!("{bp}.weight"), &[1, c])?;
-    let bias = load_f32(g, &format!("{bp}.bias"), &[c])?;
-    let norm = load_glob_ln(g, &format!("{bp}.norm"), c)?;
-    Ok(DwConvNorm {
-      conv: DwConv1d { channels: c, kernel: 1, stride: 1, pad: 0, weight, bias },
-      norm,
-    })
-  };
+fn load_ims(g: &Gguf, prefix: &str, c: usize, kernel: usize) -> Result<InjectionMultiSum> {
   Ok(InjectionMultiSum {
-    local: load_branch("local")?,
-    gate: load_branch("gate")?,
-    val: load_branch("val")?,
+    local: load_dw_conv_norm(g, &format!("{prefix}.local"), c, kernel, 1, false)?,
+    gate: load_dw_conv_norm(g, &format!("{prefix}.gate"), c, kernel, 1, false)?,
+    val: load_dw_conv_norm(g, &format!("{prefix}.val"), c, kernel, 1, false)?,
+  })
+}
+
+fn load_att_block(g: &Gguf, prefix: &str, k: usize, n: usize) -> Result<AttConvActNorm> {
+  Ok(AttConvActNorm {
+    linear: load_linear(g, &format!("{prefix}.weight"), &format!("{prefix}.bias"), k, n)?,
+    norm_w: load_f32(g, &format!("{prefix}.norm.weight"), &[n])?,
+    norm_b: load_f32(g, &format!("{prefix}.norm.bias"), &[n])?,
+    prelu: load_scalar(g, &format!("{prefix}.prelu"))?,
   })
 }
 
@@ -316,10 +321,10 @@ fn load_router(g: &Gguf, cfg: &Config) -> Result<Router> {
     in_ch: 2,
     kh: 3,
     kw: 3,
-    stride_t: 1,
-    stride_f: 2,
-    pad_t: 1,
+    stride_f: 1,
+    stride_t: 2,
     pad_f: 1,
+    pad_t: 1,
     weight: load_f32(g, "router.conv1.weight", &[3, 3, 2, c1_out])?,
     bias: load_f32(g, "router.conv1.bias", &[c1_out])?,
   };
@@ -334,10 +339,10 @@ fn load_router(g: &Gguf, cfg: &Config) -> Result<Router> {
     in_ch: c1_out,
     kh: 3,
     kw: 3,
-    stride_t: 1,
-    stride_f: 2,
-    pad_t: 1,
+    stride_f: 1,
+    stride_t: 2,
     pad_f: 1,
+    pad_t: 1,
     weight: load_f32(g, "router.conv2.weight", &[3, 3, c1_out, c2_out])?,
     bias: load_f32(g, "router.conv2.bias", &[c2_out])?,
   };
@@ -357,7 +362,30 @@ fn load_router(g: &Gguf, cfg: &Config) -> Result<Router> {
     })
   };
 
-  let lw = load_f32(g, "router.chunker.logit_weight", &[4])?;
+  let attn_h = (d / 2).max(1);
+  let chunkers = cfg
+    .regions
+    .iter()
+    .enumerate()
+    .map(|(r, reg)| {
+      let p = format!("router.chunker.{r}");
+      Ok(RegionChunker {
+        alpha: load_scalar(g, &format!("{p}.alpha"))?,
+        beta: load_scalar(g, &format!("{p}.beta"))?,
+        gamma: load_scalar(g, &format!("{p}.gamma"))?,
+        residual_scale: load_scalar(g, &format!("{p}.residual_scale"))?,
+        boundary_pool_gain: load_scalar(g, &format!("{p}.boundary_pool_gain"))?,
+        interior_pool_gain: load_scalar(g, &format!("{p}.interior_pool_gain"))?,
+        bias: load_f32(g, &format!("{p}.bias"), &[reg.width()])?,
+        gn_w: load_f32(g, &format!("{p}.gn.weight"), &[2])?,
+        gn_b: load_f32(g, &format!("{p}.gn.bias"), &[2])?,
+        proj: load_linear(g, &format!("{p}.proj.weight"), &format!("{p}.proj.bias"), 2, d)?,
+        attn0: load_linear(g, &format!("{p}.attn0.weight"), &format!("{p}.attn0.bias"), d, attn_h)?,
+        attn2: load_linear(g, &format!("{p}.attn2.weight"), &format!("{p}.attn2.bias"), attn_h, 1)?,
+      })
+    })
+    .collect::<Result<Vec<_>>>()?;
+
   Ok(Router {
     embed_dim: d,
     max_chunks: cfg.max_chunks,
@@ -369,14 +397,10 @@ fn load_router(g: &Gguf, cfg: &Config) -> Result<Router> {
     lstm_fwd: load_dir("fwd")?,
     lstm_bwd: load_dir("bwd")?,
     band_emb: load_f32(g, "router.sim.band_emb", &[d, cfg.regions.len()])?,
-    sim_q: load_linear(g, "router.sim.w_q", "router.sim.b_q", d, d)?,
-    sim_k: load_linear(g, "router.sim.w_k", "router.sim.b_k", d, d)?,
+    sim_q: load_linear_nobias(g, "router.sim.w_q", d, d)?,
+    sim_k: load_linear_nobias(g, "router.sim.w_k", d, d)?,
     energy_strength: load_scalar(g, "router.sim.energy_strength")?,
-    chunker_gn_w: load_f32(g, "router.chunker.gn.weight", &[2])?,
-    chunker_gn_b: load_f32(g, "router.chunker.gn.bias", &[2])?,
-    chunker_proj: load_linear(g, "router.chunker.proj.weight", "router.chunker.proj.bias", 2, d)?,
-    logit_weight: [lw[0], lw[1], lw[2], lw[3]],
-    logit_bias: load_scalar(g, "router.chunker.logit_bias")?,
+    chunkers,
   })
 }
 
@@ -387,14 +411,30 @@ fn load_path(g: &Gguf, cfg: &Config, name: &str) -> Result<SeparatorPath> {
   let up = format!("{p}.uconv");
 
   let spp = (0..cfg.depth)
-    .map(|l| load_dw_conv_norm(g, &format!("{up}.spp.{l}"), h, 5, if l == 0 { 1 } else { 2 }))
+    .map(|l| load_dw_conv_norm(g, &format!("{up}.spp.{l}"), h, 5, if l == 0 { 1 } else { 2 }, true))
     .collect::<Result<Vec<_>>>()?;
   let fuse = (0..cfg.depth)
-    .map(|l| load_ims(g, &format!("{up}.fuse.{l}"), h))
+    .map(|l| load_ims(g, &format!("{up}.fuse.{l}"), h, 1))
     .collect::<Result<Vec<_>>>()?;
   let last = (0..cfg.depth - 1)
-    .map(|l| load_ims(g, &format!("{up}.last.{l}"), h))
+    .map(|l| load_ims(g, &format!("{up}.last.{l}"), h, 5))
     .collect::<Result<Vec<_>>>()?;
+
+  let gp = format!("{up}.global");
+  let globalatt = GlobalAttMlp {
+    fc1: load_linear_nobias(g, &format!("{gp}.fc1.weight"), h, h)?,
+    fc1_norm: load_glob_ln(g, &format!("{gp}.fc1.norm"), h)?,
+    dw: DwConv1d {
+      channels: h,
+      kernel: 5,
+      stride: 1,
+      pad: 2,
+      weight: load_f32(g, &format!("{gp}.dw.weight"), &[5, h])?,
+      bias: load_f32(g, &format!("{gp}.dw.bias"), &[h])?,
+    },
+    fc2: load_linear_nobias(g, &format!("{gp}.fc2.weight"), h, h)?,
+    fc2_norm: load_glob_ln(g, &format!("{gp}.fc2.norm"), h)?,
+  };
 
   let uconv = UConvBlock {
     dim: d,
@@ -404,10 +444,10 @@ fn load_path(g: &Gguf, cfg: &Config, name: &str) -> Result<SeparatorPath> {
     in_norm: load_glob_ln(g, &format!("{up}.in.norm"), h)?,
     in_prelu: load_scalar(g, &format!("{up}.in.prelu"))?,
     spp,
+    globalatt,
     fuse,
     last,
     proj_out: load_linear(g, &format!("{up}.out.weight"), &format!("{up}.out.bias"), h, d)?,
-    out_norm: load_glob_ln(g, &format!("{up}.out.norm"), d)?,
   };
 
   let ap = format!("{p}.attn");
@@ -415,9 +455,9 @@ fn load_path(g: &Gguf, cfg: &Config, name: &str) -> Result<SeparatorPath> {
     .map(|hi| {
       let hp = format!("{ap}.h{hi}");
       Ok(AttentionHead2d {
-        q: load_linear(g, &format!("{hp}.q.weight"), &format!("{hp}.q.bias"), d, cfg.hid_chan)?,
-        k: load_linear(g, &format!("{hp}.k.weight"), &format!("{hp}.k.bias"), d, cfg.hid_chan)?,
-        v: load_linear(g, &format!("{hp}.v.weight"), &format!("{hp}.v.bias"), d, cfg.v_head)?,
+        q: load_att_block(g, &format!("{hp}.q"), d, cfg.hid_chan)?,
+        k: load_att_block(g, &format!("{hp}.k"), d, cfg.hid_chan)?,
+        v: load_att_block(g, &format!("{hp}.v"), d, cfg.v_head)?,
       })
     })
     .collect::<Result<Vec<_>>>()?;
@@ -427,11 +467,8 @@ fn load_path(g: &Gguf, cfg: &Config, name: &str) -> Result<SeparatorPath> {
     n_head: cfg.n_head,
     hid_chan: cfg.hid_chan,
     v_head: cfg.v_head,
-    in_norm_w: load_f32(g, &format!("{ap}.in_norm.weight"), &[d])?,
-    in_norm_b: load_f32(g, &format!("{ap}.in_norm.bias"), &[d])?,
     heads,
-    out_proj: load_linear(g, &format!("{ap}.out.weight"), &format!("{ap}.out.bias"), d, d)?,
-    out_prelu: load_scalar(g, &format!("{ap}.out.prelu"))?,
+    out_proj: load_att_block(g, &format!("{ap}.out"), d, d)?,
   };
 
   Ok(SeparatorPath {
@@ -462,37 +499,50 @@ fn load_dechunker(g: &Gguf, cfg: &Config) -> Result<Dechunker> {
   let d = cfg.embed_dim;
   let group_in = (2 * d) / cfg.num_sources;
 
-  let refine = FreqRefineBlock {
-    dim: d,
-    dw_weight: load_f32(g, "dechunk.refine.dw.weight", &[3, d])?,
-    dw_bias: load_f32(g, "dechunk.refine.dw.bias", &[d])?,
-    prelu: load_scalar(g, "dechunk.refine.prelu")?,
-    pw: load_linear(g, "dechunk.refine.pw.weight", "dechunk.refine.pw.bias", d, d)?,
-    norm: load_glob_ln(g, "dechunk.refine.norm", d)?,
-  };
-
-  let mask_conv2 = (0..cfg.num_sources)
-    .map(|s| {
-      load_linear(
-        g,
-        &format!("dechunk.mask.conv2.g{s}.weight"),
-        &format!("dechunk.mask.conv2.g{s}.bias"),
-        group_in,
-        4,
-      )
+  let regions = (0..cfg.regions.len())
+    .map(|r| {
+      let dp = format!("dechunk.{r}");
+      let refine = FreqRefineBlock {
+        dim: d,
+        dw_weight: load_f32(g, &format!("{dp}.refine.dw.weight"), &[3, d])?,
+        prelu: load_scalar(g, &format!("{dp}.refine.prelu"))?,
+        pw: load_linear(
+          g,
+          &format!("{dp}.refine.pw.weight"),
+          &format!("{dp}.refine.pw.bias"),
+          d,
+          d,
+        )?,
+        norm: load_glob_ln(g, &format!("{dp}.refine.norm"), d)?,
+      };
+      let mask_conv2 = (0..cfg.num_sources)
+        .map(|s| {
+          load_linear(
+            g,
+            &format!("{dp}.mask.conv2.g{s}.weight"),
+            &format!("{dp}.mask.conv2.g{s}.bias"),
+            group_in,
+            4,
+          )
+        })
+        .collect::<Result<Vec<_>>>()?;
+      Ok(RegionDechunker {
+        refine,
+        mask_prelu1: load_scalar(g, &format!("{dp}.mask.prelu1"))?,
+        mask_conv1: load_linear(
+          g,
+          &format!("{dp}.mask.conv1.weight"),
+          &format!("{dp}.mask.conv1.bias"),
+          d,
+          2 * d,
+        )?,
+        mask_prelu2: load_scalar(g, &format!("{dp}.mask.prelu2"))?,
+        mask_conv2,
+      })
     })
     .collect::<Result<Vec<_>>>()?;
 
-  Ok(Dechunker {
-    dim: d,
-    num_sources: cfg.num_sources,
-    ema_logit: load_f32(g, "dechunk.ema_logit", &[d])?,
-    refine,
-    mask_prelu1: load_scalar(g, "dechunk.mask.prelu1")?,
-    mask_conv1: load_linear(g, "dechunk.mask.conv1.weight", "dechunk.mask.conv1.bias", d, 2 * d)?,
-    mask_prelu2: load_scalar(g, "dechunk.mask.prelu2")?,
-    mask_conv2,
-  })
+  Ok(Dechunker { dim: d, num_sources: cfg.num_sources, regions })
 }
 
 #[cfg(test)]
@@ -546,13 +596,19 @@ mod tests {
     b
   }
 
-  fn add_ims(mut b: Builder, rng: &mut Lcg, prefix: &str, c: usize) -> Builder {
+  fn add_ims(mut b: Builder, rng: &mut Lcg, prefix: &str, c: usize, k: usize) -> Builder {
     for tag in ["local", "gate", "val"] {
       let bp = format!("{prefix}.{tag}");
-      b = b.raw(&format!("{bp}.weight"), &[1, c], 0, f32_bytes(rng, c, 0.2));
-      b = b.raw(&format!("{bp}.bias"), &[c], 0, f32_bytes(rng, c, 0.05));
+      b = b.raw(&format!("{bp}.weight"), &[k, c], 0, f32_bytes(rng, k * c, 0.2));
       b = add_gn(b, &format!("{bp}.norm"), c);
     }
+    b
+  }
+
+  fn add_att(mut b: Builder, rng: &mut Lcg, prefix: &str, k: usize, n: usize) -> Builder {
+    b = add_lin(b, rng, &format!("{prefix}.weight"), &format!("{prefix}.bias"), k, n);
+    b = add_gn(b, &format!("{prefix}.norm"), n);
+    b = b.raw(&format!("{prefix}.prelu"), &[1], 0, 0.25f32.to_le_bytes().to_vec());
     b
   }
 
@@ -563,6 +619,8 @@ mod tests {
     let (c1, c2) = (4usize, 8usize);
     let lstm_in = d + ENERGY_HIDDEN;
     let lstm_h = d / 2;
+    let reg_starts = [0u32, 16, 32, 64];
+    let reg_ends = [16u32, 32, 64, 129];
 
     let mut b = Builder::default()
       .str("general.architecture", "dbs_tiger")
@@ -581,8 +639,8 @@ mod tests {
       .u32("stt.dbs_tiger.max_chunks", max_chunks as u32)
       .u32("stt.dbs_tiger.chunk_samples", chunk_samples as u32)
       .u32("stt.dbs_tiger.hop_samples", hop_samples as u32)
-      .u32s("stt.dbs_tiger.region_starts", &[0, 16, 32, 64])
-      .u32s("stt.dbs_tiger.region_ends", &[16, 32, 64, 129])
+      .u32s("stt.dbs_tiger.region_starts", &reg_starts)
+      .u32s("stt.dbs_tiger.region_ends", &reg_ends)
       .u32s("stt.dbs_tiger.region_energy", &[1, 1, 0, 0])
       .strs("stt.dbs_tiger.stems", &["music", "sfx", "speech"]);
 
@@ -615,13 +673,26 @@ mod tests {
     }
 
     b = b.raw("router.sim.band_emb", &[d, 4], 0, f32_bytes(&mut rng, d * 4, 0.1));
-    b = add_lin(b, &mut rng, "router.sim.w_q", "router.sim.b_q", d, d);
-    b = add_lin(b, &mut rng, "router.sim.w_k", "router.sim.b_k", d, d);
+    b = b.raw("router.sim.w_q", &[d, d], 1, f16_bytes(&mut rng, d * d, 0.1));
+    b = b.raw("router.sim.w_k", &[d, d], 1, f16_bytes(&mut rng, d * d, 0.1));
     b = b.raw("router.sim.energy_strength", &[1], 0, 0.25f32.to_le_bytes().to_vec());
-    b = add_gn(b, "router.chunker.gn", 2);
-    b = add_lin(b, &mut rng, "router.chunker.proj.weight", "router.chunker.proj.bias", 2, d);
-    b = b.raw("router.chunker.logit_weight", &[4], 0, f32_bytes(&mut rng, 4, 0.5));
-    b = b.raw("router.chunker.logit_bias", &[1], 0, 0.0f32.to_le_bytes().to_vec());
+
+    for r in 0..4 {
+      let rp = format!("router.chunker.{r}");
+      let width = (reg_ends[r] - reg_starts[r]) as usize;
+      for s in
+        ["alpha", "beta", "gamma", "residual_scale", "boundary_pool_gain", "interior_pool_gain"]
+      {
+        b = b.raw(&format!("{rp}.{s}"), &[1], 0, 0.5f32.to_le_bytes().to_vec());
+      }
+      b = b.raw(&format!("{rp}.bias"), &[width], 0, vec![0; width * 4]);
+      b = add_gn(b, &format!("{rp}.gn"), 2);
+      b = add_lin(b, &mut rng, &format!("{rp}.proj.weight"), &format!("{rp}.proj.bias"), 2, d);
+      b =
+        add_lin(b, &mut rng, &format!("{rp}.attn0.weight"), &format!("{rp}.attn0.bias"), d, d / 2);
+      b =
+        add_lin(b, &mut rng, &format!("{rp}.attn2.weight"), &format!("{rp}.attn2.bias"), d / 2, 1);
+    }
 
     b = b.raw("sep.concat.dw.weight", &[1, d], 0, f32_bytes(&mut rng, d, 0.2));
     b = b.raw("sep.concat.dw.bias", &[d], 0, f32_bytes(&mut rng, d, 0.05));
@@ -633,49 +704,68 @@ mod tests {
       b = add_gn(b, &format!("{up}.in.norm"), h);
       b = b.raw(&format!("{up}.in.prelu"), &[1], 0, 0.25f32.to_le_bytes().to_vec());
       for l in 0..depth {
-        b = b.raw(&format!("{up}.spp.{l}.dw.weight"), &[5, h], 0, f32_bytes(&mut rng, 5 * h, 0.1));
-        b = b.raw(&format!("{up}.spp.{l}.dw.bias"), &[h], 0, f32_bytes(&mut rng, h, 0.05));
+        b = b.raw(&format!("{up}.spp.{l}.weight"), &[5, h], 0, f32_bytes(&mut rng, 5 * h, 0.1));
+        b = b.raw(&format!("{up}.spp.{l}.bias"), &[h], 0, f32_bytes(&mut rng, h, 0.05));
         b = add_gn(b, &format!("{up}.spp.{l}.norm"), h);
-        b = add_ims(b, &mut rng, &format!("{up}.fuse.{l}"), h);
+        b = add_ims(b, &mut rng, &format!("{up}.fuse.{l}"), h, 1);
       }
+      let gp = format!("{up}.global");
+      b = b.raw(&format!("{gp}.fc1.weight"), &[h, h], 1, f16_bytes(&mut rng, h * h, 0.1));
+      b = add_gn(b, &format!("{gp}.fc1.norm"), h);
+      b = b.raw(&format!("{gp}.dw.weight"), &[5, h], 0, f32_bytes(&mut rng, 5 * h, 0.1));
+      b = b.raw(&format!("{gp}.dw.bias"), &[h], 0, f32_bytes(&mut rng, h, 0.05));
+      b = b.raw(&format!("{gp}.fc2.weight"), &[h, h], 1, f16_bytes(&mut rng, h * h, 0.1));
+      b = add_gn(b, &format!("{gp}.fc2.norm"), h);
       for l in 0..depth - 1 {
-        b = add_ims(b, &mut rng, &format!("{up}.last.{l}"), h);
+        b = add_ims(b, &mut rng, &format!("{up}.last.{l}"), h, 5);
       }
       b = add_lin(b, &mut rng, &format!("{up}.out.weight"), &format!("{up}.out.bias"), h, d);
-      b = add_gn(b, &format!("{up}.out.norm"), d);
 
       let ap = format!("sep.{path}.attn");
-      b = add_gn(b, &format!("{ap}.in_norm"), d);
       for hi in 0..n_head {
         let hp = format!("{ap}.h{hi}");
-        b = add_lin(b, &mut rng, &format!("{hp}.q.weight"), &format!("{hp}.q.bias"), d, hid_chan);
-        b = add_lin(b, &mut rng, &format!("{hp}.k.weight"), &format!("{hp}.k.bias"), d, hid_chan);
-        b = add_lin(b, &mut rng, &format!("{hp}.v.weight"), &format!("{hp}.v.bias"), d, v_head);
+        b = add_att(b, &mut rng, &format!("{hp}.q"), d, hid_chan);
+        b = add_att(b, &mut rng, &format!("{hp}.k"), d, hid_chan);
+        b = add_att(b, &mut rng, &format!("{hp}.v"), d, v_head);
       }
-      b = add_lin(b, &mut rng, &format!("{ap}.out.weight"), &format!("{ap}.out.bias"), d, d);
-      b = b.raw(&format!("{ap}.out.prelu"), &[1], 0, 0.25f32.to_le_bytes().to_vec());
+      b = add_att(b, &mut rng, &format!("{ap}.out"), d, d);
       b = add_gn(b, &format!("sep.{path}.norm"), d);
     }
 
-    b = b.raw("dechunk.ema_logit", &[d], 0, f32_bytes(&mut rng, d, 0.5));
-    b = b.raw("dechunk.refine.dw.weight", &[3, d], 0, f32_bytes(&mut rng, 3 * d, 0.1));
-    b = b.raw("dechunk.refine.dw.bias", &[d], 0, f32_bytes(&mut rng, d, 0.05));
-    b = b.raw("dechunk.refine.prelu", &[1], 0, 0.25f32.to_le_bytes().to_vec());
-    b = add_lin(b, &mut rng, "dechunk.refine.pw.weight", "dechunk.refine.pw.bias", d, d);
-    b = add_gn(b, "dechunk.refine.norm", d);
-    b = b.raw("dechunk.mask.prelu1", &[1], 0, 0.25f32.to_le_bytes().to_vec());
-    b = add_lin(b, &mut rng, "dechunk.mask.conv1.weight", "dechunk.mask.conv1.bias", d, 2 * d);
-    b = b.raw("dechunk.mask.prelu2", &[1], 0, 0.25f32.to_le_bytes().to_vec());
     let group_in = (2 * d) / 3;
-    for s in 0..3 {
+    for r in 0..4 {
+      let dp = format!("dechunk.{r}");
+      b = b.raw(&format!("{dp}.refine.dw.weight"), &[3, d], 0, f32_bytes(&mut rng, 3 * d, 0.1));
+      b = b.raw(&format!("{dp}.refine.prelu"), &[1], 0, 0.25f32.to_le_bytes().to_vec());
       b = add_lin(
         b,
         &mut rng,
-        &format!("dechunk.mask.conv2.g{s}.weight"),
-        &format!("dechunk.mask.conv2.g{s}.bias"),
-        group_in,
-        4,
+        &format!("{dp}.refine.pw.weight"),
+        &format!("{dp}.refine.pw.bias"),
+        d,
+        d,
       );
+      b = add_gn(b, &format!("{dp}.refine.norm"), d);
+      b = b.raw(&format!("{dp}.mask.prelu1"), &[1], 0, 0.25f32.to_le_bytes().to_vec());
+      b = add_lin(
+        b,
+        &mut rng,
+        &format!("{dp}.mask.conv1.weight"),
+        &format!("{dp}.mask.conv1.bias"),
+        d,
+        2 * d,
+      );
+      b = b.raw(&format!("{dp}.mask.prelu2"), &[1], 0, 0.25f32.to_le_bytes().to_vec());
+      for s in 0..3 {
+        b = add_lin(
+          b,
+          &mut rng,
+          &format!("{dp}.mask.conv2.g{s}.weight"),
+          &format!("{dp}.mask.conv2.g{s}.bias"),
+          group_in,
+          4,
+        );
+      }
     }
 
     b.build()
@@ -815,13 +905,12 @@ mod tests {
       .build();
     assert!(load_from_bytes("bad-attn", bad_attn).is_err());
 
-    // Valid metadata but missing tensors.
-    let missing_tensors = Builder::default()
+    let bad_n_fft = Builder::default()
       .str("general.architecture", "dbs_tiger")
       .u32("stt.dbs_tiger.sample_rate", 44_100)
-      .u32("stt.dbs_tiger.n_fft", 256)
+      .u32("stt.dbs_tiger.n_fft", 300) // not power of two
       .u32("stt.dbs_tiger.hop_length", 64)
-      .u32("stt.dbs_tiger.win_length", 256)
+      .u32("stt.dbs_tiger.win_length", 300)
       .u32("stt.dbs_tiger.num_sources", 3)
       .u32("stt.dbs_tiger.embed_dim", 12)
       .u32("stt.dbs_tiger.hidden_dim", 16)
@@ -838,10 +927,9 @@ mod tests {
       .u32s("stt.dbs_tiger.region_energy", &[1, 1, 0, 0])
       .strs("stt.dbs_tiger.stems", &["music", "sfx", "speech"])
       .build();
-    assert!(load_from_bytes("missing-tensors", missing_tensors).is_err());
+    assert!(load_from_bytes("bad-nfft", bad_n_fft).is_err());
 
-    // Valid metadata with wrong router.conv1.weight shape.
-    let bad_shape = Builder::default()
+    let bad_stems = Builder::default()
       .str("general.architecture", "dbs_tiger")
       .u32("stt.dbs_tiger.sample_rate", 44_100)
       .u32("stt.dbs_tiger.n_fft", 256)
@@ -861,9 +949,8 @@ mod tests {
       .u32s("stt.dbs_tiger.region_starts", &[0, 16, 32, 64])
       .u32s("stt.dbs_tiger.region_ends", &[16, 32, 64, 129])
       .u32s("stt.dbs_tiger.region_energy", &[1, 1, 0, 0])
-      .strs("stt.dbs_tiger.stems", &["music", "sfx", "speech"])
-      .raw("router.conv1.weight", &[5, 5, 2, 4], 0, vec![0; 5 * 5 * 2 * 4 * 4])
+      .strs("stt.dbs_tiger.stems", &["vocals", "drums", "other"])
       .build();
-    assert!(load_from_bytes("bad-shape", bad_shape).is_err());
+    assert!(load_from_bytes("bad-stems", bad_stems).is_err());
   }
 }

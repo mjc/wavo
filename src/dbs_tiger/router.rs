@@ -1,16 +1,17 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
-//! Dynamic Band Splitting router for DBS-TIGER-DnR:
+//! Dynamic Band Splitting router for DBS-TIGER-DnR (`JusperLee/DBS-TIGER-DnR`):
 //! - `SharedChunkRouterBackbone`: folded `Conv2d(2->32, 3x3, s=(1,2), p=1)` + ReLU, folded
-//!   `Conv2d(32->64, 3x3, s=(1,2), p=1)` + ReLU, `Conv2d(64->132, 1x1)`, optional energy feature
-//!   `Linear(3->33)` + ReLU, and 1-layer BiLSTM (`input=165, hidden=66` per dir) keeping
-//!   `[h_fwd_last, h_bwd_last]` (`132`).
-//! - `SharedBandSimilarityProjection`: `feat = router_feat + band_embedding[band_id]`, L2-norm
-//!   `W_q(feat)` and `W_k(feat)`, `0.5 * (1 - dot(q[f], k[f-1]))` scaled by `1 +
-//!   sigmoid(energy_strength) * sigmoid(mean|delta_energy|)` clamped to `<= 1.0`, bin 0 = `1.0`.
-//! - `PhysicsChunker`: `term_time`, `term_phase` (unbiased std with `correction=1`, wrapped to
-//!   `[-pi, pi)`), `term_peak` (relu discrete Laplacian with replicate pad), `logits[0] = 10.0`,
-//!   hard top-K (bin 0 forced + top `K - 1` of `1..`), `GroupNorm(1, 2, eps=1e-8)` +
-//!   `Conv2d(2->132, 1x1)`, and segment softmax pooling.
+//!   `Conv2d(32->64, 3x3, s=(1,2), p=1)` + ReLU, `Conv2d(64->132, 1x1)` yielding `[F, T2, D]`,
+//!   optional per-bin energy feature `Linear(3->33)` + ReLU broadcast across `T2`, and 1-layer
+//!   BiLSTM (`input=165, hidden=66` per dir) run per frequency bin keeping `[h_fwd, h_bwd]` (`132`).
+//! - `SharedBandSimilarityProjection`: `feat[f] = router_feat[f] + band_embedding[band_id]`,
+//!   L2-norm `W_q(feat)` and `W_k(feat)` (no bias), `0.5 * (1 - dot(q[f], k[f-1]))`, gated by
+//!   `1 + sigmoid(energy_strength) * sigmoid(mean|delta_energy|)` clamped to `<= 1.0`, bin 0 = `1`.
+//! - Per-region `PhysicsChunker`: `term_time`, `term_phase` (unbiased std, wrapped to `[-pi, pi)`),
+//!   `term_peak`, `alpha * term_time + beta * term_phase + gamma * term_peak + residual_scale * sim
+//!   + bias[f]`, `logits[0] = 10.0`, hard top-K (bin 0 forced + top `K - 1` of `1..`),
+//!   `GroupNorm(1, 2, eps=1e-8)` + `Conv2d(2->132, 1x1)`, confidence-weighted `chunk_attn` pooling,
+//!   and per-token `token_probs` for the dechunker's recursive smoothing.
 
 use std::f32::consts::{PI, TAU};
 
@@ -19,11 +20,7 @@ use crate::cpu::gemm::{Linear, gemm, gemv};
 use crate::cpu::ops::{group_norm, softmax_row};
 use crate::gpu::Epilogue;
 
-pub const ROUTER_C1: usize = 32;
-pub const ROUTER_C2: usize = 64;
 pub const ENERGY_HIDDEN: usize = 33;
-pub const LSTM_HIDDEN: usize = 66;
-pub const LSTM_INPUT: usize = 132 + ENERGY_HIDDEN; // 165
 
 /// One coarse frequency region `[f_start, f_end)`.
 #[derive(Debug, Clone, Copy)]
@@ -46,49 +43,49 @@ pub struct Conv2d {
   pub in_ch: usize,
   pub kh: usize,
   pub kw: usize,
-  pub stride_t: usize,
   pub stride_f: usize,
-  pub pad_t: usize,
+  pub stride_t: usize,
   pub pad_f: usize,
+  pub pad_t: usize,
   pub weight: Vec<f32>,
   pub bias: Vec<f32>,
 }
 
 impl Conv2d {
-  /// Runs 2D convolution over `[t_in, f_in, in_ch]` into `[t_out, f_out, out_ch]`.
+  /// Runs 2D convolution over `[f_in, t_in, in_ch]` into `[f_out, t_out, out_ch]`.
   pub fn forward(
     &self,
     x: &[f32],
-    t_in: usize,
     f_in: usize,
+    t_in: usize,
     relu: bool,
   ) -> (Vec<f32>, usize, usize) {
-    let t_out = (t_in + 2 * self.pad_t - self.kh) / self.stride_t + 1;
-    let f_out = (f_in + 2 * self.pad_f - self.kw) / self.stride_f + 1;
-    let mut out = vec![0.0f32; t_out * f_out * self.out_ch];
+    let f_out = (f_in + 2 * self.pad_f - self.kh) / self.stride_f + 1;
+    let t_out = (t_in + 2 * self.pad_t - self.kw) / self.stride_t + 1;
+    let mut out = vec![0.0f32; f_out * t_out * self.out_ch];
     let k_area = self.kh * self.kw;
 
-    for to in 0..t_out {
-      let t_base = to * self.stride_t;
-      for fo in 0..f_out {
-        let f_base = fo * self.stride_f;
-        let out_row = &mut out[(to * f_out + fo) * self.out_ch..][..self.out_ch];
+    for fo in 0..f_out {
+      let f_base = fo * self.stride_f;
+      for to in 0..t_out {
+        let t_base = to * self.stride_t;
+        let out_row = &mut out[(fo * t_out + to) * self.out_ch..][..self.out_ch];
         for (co, dst) in out_row.iter_mut().enumerate() {
           let mut acc = self.bias[co];
           let w_co = &self.weight[co * self.in_ch * k_area..];
           for kh in 0..self.kh {
-            let ti = (t_base + kh) as isize - self.pad_t as isize;
-            if ti < 0 || ti >= t_in as isize {
+            let fi = (f_base + kh) as isize - self.pad_f as isize;
+            if fi < 0 || fi >= f_in as isize {
               continue;
             }
-            let ti = ti as usize;
+            let fi = fi as usize;
             for kw in 0..self.kw {
-              let fi = (f_base + kw) as isize - self.pad_f as isize;
-              if fi < 0 || fi >= f_in as isize {
+              let ti = (t_base + kw) as isize - self.pad_t as isize;
+              if ti < 0 || ti >= t_in as isize {
                 continue;
               }
-              let fi = fi as usize;
-              let x_row = &x[(ti * f_in + fi) * self.in_ch..][..self.in_ch];
+              let ti = ti as usize;
+              let x_row = &x[(fi * t_in + ti) * self.in_ch..][..self.in_ch];
               let k_idx = kh * self.kw + kw;
               for (ci, &xv) in x_row.iter().enumerate() {
                 acc += w_co[ci * k_area + k_idx] * xv;
@@ -99,7 +96,7 @@ impl Conv2d {
         }
       }
     }
-    (out, t_out, f_out)
+    (out, f_out, t_out)
   }
 }
 
@@ -141,6 +138,22 @@ impl LstmDir {
   }
 }
 
+/// Per-region `PhysicsChunker` parameters.
+pub struct RegionChunker {
+  pub alpha: f32,
+  pub beta: f32,
+  pub gamma: f32,
+  pub residual_scale: f32,
+  pub boundary_pool_gain: f32,
+  pub interior_pool_gain: f32,
+  pub bias: Vec<f32>, // [F_r]
+  pub gn_w: Vec<f32>, // [2]
+  pub gn_b: Vec<f32>, // [2]
+  pub proj: Linear,   // 2 -> embed_dim
+  pub attn0: Linear,  // embed_dim -> embed_dim / 2
+  pub attn2: Linear,  // embed_dim / 2 -> 1
+}
+
 /// Complete DBS chunk router weights.
 pub struct Router {
   pub embed_dim: usize,
@@ -156,27 +169,22 @@ pub struct Router {
   pub sim_q: Linear,
   pub sim_k: Linear,
   pub energy_strength: f32,
-  pub chunker_gn_w: Vec<f32>, // [2]
-  pub chunker_gn_b: Vec<f32>, // [2]
-  pub chunker_proj: Linear,   // 2 -> embed_dim
-  pub logit_weight: [f32; 4], // [sim, time, phase, peak]
-  pub logit_bias: f32,
+  pub chunkers: Vec<RegionChunker>,
 }
 
 /// Partition metadata for one coarse region, used by the dechunker to gather back to `F_r`.
 #[derive(Debug, Clone)]
 pub struct RegionPartition {
-  pub region_idx: usize,
   pub f_start: usize,
   pub f_end: usize,
   /// Number of chunks produced for this region (`<= max_chunks`).
   pub n_chunks: usize,
-  /// Sorted boundary indices inside `0..F_r`, starting with `0`.
-  pub boundaries: Vec<usize>,
   /// Segment index in `0..n_chunks` for each local frequency bin `0..F_r`.
   pub segment_of_bin: Vec<usize>,
-  /// Softmax pooling weights per local frequency bin (summing to 1 within each segment).
-  pub pool_weights: Vec<f32>,
+  /// Per-token smoothing probability (`0.5 * (boundary_p + conf_mean)`).
+  pub token_probs: Vec<f32>,
+  /// Validity mask for each token slot.
+  pub token_mask: Vec<bool>,
 }
 
 /// Output of routing all coarse regions.
@@ -198,205 +206,253 @@ impl Router {
     let mut partitions = Vec::with_capacity(self.regions.len());
     let mut total_chunks = 0usize;
 
-    for (r_idx, &region) in self.regions.iter().enumerate() {
+    for (r_idx, (&region, chunker)) in self.regions.iter().zip(&self.chunkers).enumerate() {
       let f_r = region.width();
-      let mut re_r = vec![0.0f32; t_len * f_r];
-      let mut im_r = vec![0.0f32; t_len * f_r];
-      let mut mag_r = vec![0.0f32; t_len * f_r];
-      let mut phase_r = vec![0.0f32; t_len * f_r];
-      let mut ri_r = vec![0.0f32; t_len * f_r * 2];
+      // Layout `[f_r, t_len, 2]` (matches PyTorch `[1, 2, F_r, T]` with stride=(1, 2) on T).
+      let mut ri_ft = vec![0.0f32; f_r * t_len * 2];
+      let mut mag_ft = vec![0.0f32; f_r * t_len];
+      let mut mag_phys_ft = vec![0.0f32; f_r * t_len];
+      let mut phase_ft = vec![0.0f32; f_r * t_len];
 
-      for t in 0..t_len {
-        let src_off = t * spec.n_bins + region.f_start;
-        let dst_off = t * f_r;
-        for f in 0..f_r {
-          let rv = spec.re[src_off + f];
-          let iv = spec.im[src_off + f];
-          re_r[dst_off + f] = rv;
-          im_r[dst_off + f] = iv;
-          mag_r[dst_off + f] = rv.hypot(iv);
-          phase_r[dst_off + f] = iv.atan2(rv);
-          ri_r[(dst_off + f) * 2] = rv;
-          ri_r[(dst_off + f) * 2 + 1] = iv;
+      for f in 0..f_r {
+        for t in 0..t_len {
+          let idx = t * spec.n_bins + region.f_start + f;
+          let rv = spec.re[idx];
+          let iv = spec.im[idx];
+          let ft = f * t_len + t;
+          ri_ft[ft * 2] = rv;
+          ri_ft[ft * 2 + 1] = iv;
+          let m = rv.hypot(iv);
+          mag_ft[ft] = m;
+          mag_phys_ft[ft] = m + 1e-6;
+          phase_ft[ft] = iv.atan2(rv);
         }
       }
 
-      // 1. SharedChunkRouterBackbone.
-      let router_feat = self.run_backbone(&ri_r, &mag_r, t_len, f_r, region.use_energy);
+      let energies =
+        if region.use_energy { Some(compute_region_energy(&mag_ft, f_r, t_len)) } else { None };
 
-      // 2. SharedBandSimilarityProjection (adjacent bins within region).
-      let sim_dist = self.similarity_projection(&router_feat, r_idx, &mag_r, t_len, f_r);
+      // 1. SharedChunkRouterBackbone -> [f_r, d].
+      let router_feat = self.run_backbone(&ri_ft, energies.as_deref(), f_r, t_len);
 
-      // 3. PhysicsChunker terms.
-      let term_time = physics_term_time(&mag_r, t_len, f_r);
-      let term_phase = physics_term_phase(&phase_r, t_len, f_r);
-      let term_peak = physics_term_peak(&mag_r, t_len, f_r);
+      // 2. SharedBandSimilarityProjection -> [f_r].
+      let sim = self.similarity_projection(&router_feat, r_idx, energies.as_deref(), f_r);
+
+      // 3. PhysicsChunker terms (match upstream PhysicsChunker.physics_features).
+      let term_time = physics_term_time(&mag_phys_ft, f_r, t_len);
+      let term_phase = physics_term_phase(&phase_ft, f_r, t_len);
+      let term_peak = physics_term_peak(&mag_phys_ft, f_r, t_len);
 
       let mut logits = vec![0.0f32; f_r];
       for f in 0..f_r {
-        logits[f] = self.logit_weight[0] * sim_dist[f]
-          + self.logit_weight[1] * term_time[f]
-          + self.logit_weight[2] * term_phase[f]
-          + self.logit_weight[3] * term_peak[f]
-          + self.logit_bias;
+        logits[f] = chunker.alpha * term_time[f]
+          + chunker.beta * term_phase[f]
+          + chunker.gamma * term_peak[f]
+          + chunker.residual_scale * sim[f]
+          + chunker.bias[f];
       }
       logits[0] = 10.0;
       let probs: Vec<f32> = logits.iter().map(|&v| sigmoid(v)).collect();
 
-      // Hard top-K: force bin 0, take top (K - 1) from 1..f_r, then sort ascending.
       let k = self.max_chunks.min(f_r);
       let boundaries = select_top_k_boundaries(&probs, k);
       let n_chunks = boundaries.len();
 
+      let mut is_boundary = vec![false; f_r];
+      for &b in &boundaries {
+        is_boundary[b] = true;
+      }
+
       let mut segment_of_bin = vec![0usize; f_r];
-      let mut pool_weights = vec![0.0f32; f_r];
       for s in 0..n_chunks {
         let start = boundaries[s];
         let end = if s + 1 < n_chunks { boundaries[s + 1] } else { f_r };
-        let seg_slice = &mut pool_weights[start..end];
-        seg_slice.copy_from_slice(&logits[start..end]);
-        softmax_row(seg_slice, 1.0);
         for bin in &mut segment_of_bin[start..end] {
           *bin = s;
         }
       }
 
-      // GroupNorm(1, 2, eps=1e-8) + Conv2d(2 -> embed_dim, 1x1).
-      group_norm(&mut ri_r, (&self.chunker_gn_w, &self.chunker_gn_b), 1e-8);
-      let mut emb = vec![0.0f32; t_len * f_r * d];
-      gemm(&ri_r, &self.chunker_proj, &mut emb, t_len * f_r, Epilogue::Bias);
+      // Per-region encoder_proj: GroupNorm(1, 2, eps=1e-8) + Conv2d(2 -> D, 1x1).
+      group_norm(&mut ri_ft, (&chunker.gn_w, &chunker.gn_b), 1e-8);
+      let mut feat_ft = vec![0.0f32; f_r * t_len * d];
+      gemm(&ri_ft, &chunker.proj, &mut feat_ft, f_r * t_len, Epilogue::Bias);
 
-      // Segment softmax pool -> [n_chunks, t_len, d].
+      // chunk_attn(mean_t(features)) + log(pool_weights).
+      let inv_t = if t_len > 0 { 1.0 / t_len as f32 } else { 0.0 };
+      let b_gain = sigmoid(chunker.boundary_pool_gain);
+      let i_gain = sigmoid(chunker.interior_pool_gain);
+      let attn_h = chunker.attn0.n;
+      let mut mean_f = vec![0.0f32; d];
+      let mut h_buf = vec![0.0f32; attn_h];
+      let mut out_1 = [0.0f32; 1];
+      let mut scores = vec![0.0f32; f_r];
+      for f in 0..f_r {
+        mean_f.fill(0.0);
+        for t in 0..t_len {
+          let src = &feat_ft[(f * t_len + t) * d..][..d];
+          for (mv, &sv) in mean_f.iter_mut().zip(src) {
+            *mv += sv;
+          }
+        }
+        for mv in &mut mean_f {
+          *mv *= inv_t;
+        }
+        gemv(&mean_f, &chunker.attn0, &mut h_buf, Epilogue::Bias);
+        for hv in &mut h_buf {
+          *hv = hv.tanh();
+        }
+        gemv(&h_buf, &chunker.attn2, &mut out_1, Epilogue::Bias);
+        let p = probs[f];
+        let pw = 1.0 + if is_boundary[f] { b_gain * p } else { i_gain * p };
+        scores[f] = out_1[0] + pw.max(1e-6).ln();
+      }
+
+      // Segment softmax pool -> [n_chunks, t_len, d], plus token_probs / token_mask.
       let mut region_tokens = vec![0.0f32; n_chunks * t_len * d];
+      let mut token_probs = vec![0.0f32; n_chunks];
+      let mut token_mask = vec![false; n_chunks];
+      let mut seg_weights = Vec::new();
       for s in 0..n_chunks {
         let start = boundaries[s];
         let end = if s + 1 < n_chunks { boundaries[s + 1] } else { f_r };
-        for t in 0..t_len {
-          let dst = &mut region_tokens[(s * t_len + t) * d..][..d];
-          for f in start..end {
-            let w = pool_weights[f];
-            let src = &emb[(t * f_r + f) * d..][..d];
+        if end <= start {
+          continue;
+        }
+        seg_weights.resize(end - start, 0.0);
+        seg_weights.copy_from_slice(&scores[start..end]);
+        softmax_row(&mut seg_weights, 1.0);
+
+        let mut conf_sum = 0.0f32;
+        for (offset, f) in (start..end).enumerate() {
+          let w = seg_weights[offset];
+          conf_sum += if is_boundary[f] { probs[f] } else { 1.0 - probs[f] };
+          for t in 0..t_len {
+            let src = &feat_ft[(f * t_len + t) * d..][..d];
+            let dst = &mut region_tokens[(s * t_len + t) * d..][..d];
             for (dv, &sv) in dst.iter_mut().zip(src) {
               *dv += w * sv;
             }
           }
         }
+        let conf_mean = conf_sum / (end - start) as f32;
+        let boundary_p = probs[start];
+        token_probs[s] = 0.5 * (boundary_p + conf_mean);
+        token_mask[s] = true;
       }
 
       all_tokens.extend_from_slice(&region_tokens);
       total_chunks += n_chunks;
       partitions.push(RegionPartition {
-        region_idx: r_idx,
         f_start: region.f_start,
         f_end: region.f_end,
         n_chunks,
-        boundaries,
         segment_of_bin,
-        pool_weights,
+        token_probs,
+        token_mask,
       });
     }
 
     RouterOutput { tokens: all_tokens, total_chunks, partitions }
   }
 
-  /// Runs the folded 2D CNN, optional per-frame energy MLP, and BiLSTM over time, returning
-  /// `[h_fwd_last, h_bwd_last]` of length `embed_dim` (`132`).
+  /// Runs the folded 2D CNN (`stride=(1, 2)` along time), optional per-bin energy MLP, and
+  /// per-bin BiLSTM over time, returning `[f_r, embed_dim]`.
   fn run_backbone(
     &self,
-    ri: &[f32],
-    mag: &[f32],
-    t_len: usize,
+    ri_ft: &[f32],
+    energies: Option<&[[f32; 3]]>,
     f_r: usize,
-    use_energy: bool,
+    t_len: usize,
   ) -> Vec<f32> {
     let d = self.embed_dim;
     if t_len == 0 || f_r == 0 {
-      return vec![0.0f32; d];
+      return vec![0.0f32; f_r * d];
     }
 
-    let (c1, t1, f1) = self.conv1.forward(ri, t_len, f_r, true);
-    let (c2, t2, f2) = self.conv2.forward(&c1, t1, f1, true);
-    let mut c3 = vec![0.0f32; t2 * f2 * d];
-    gemm(&c2, &self.conv3, &mut c3, t2 * f2, Epilogue::Bias);
+    let (c1, f1, t1) = self.conv1.forward(ri_ft, f_r, t_len, true);
+    let (c2, f2, t2) = self.conv2.forward(&c1, f1, t1, true);
+    debug_assert_eq!(f2, f_r);
+    let mut c3 = vec![0.0f32; f2 * t2 * d];
+    gemm(&c2, &self.conv3, &mut c3, f2 * t2, Epilogue::Bias);
 
-    // Mean-pool over downsampled frequency dimension -> [t2, d].
-    let inv_f2 = 1.0 / f2 as f32;
-    let mut lstm_in = vec![0.0f32; t2 * (d + ENERGY_HIDDEN)];
+    let in_dim = d + ENERGY_HIDDEN;
+    let mut seq = vec![0.0f32; t2 * in_dim];
     let mut e_out = [0.0f32; ENERGY_HIDDEN];
-    for t in 0..t2 {
-      let row_in = &mut lstm_in[t * (d + ENERGY_HIDDEN)..][..d + ENERGY_HIDDEN];
-      for f in 0..f2 {
-        let src = &c3[(t * f2 + f) * d..][..d];
-        for (dst, &sv) in row_in[..d].iter_mut().zip(src) {
-          *dst += sv;
-        }
-      }
-      for dst in &mut row_in[..d] {
-        *dst *= inv_f2;
-      }
+    let mut out = vec![0.0f32; f_r * d];
 
-      if use_energy {
-        let mag_t = &mag[t.min(t_len - 1) * f_r..][..f_r];
-        let stats = energy_stats(mag_t);
-        gemv(&stats, &self.energy_proj, &mut e_out, Epilogue::Bias);
-        for (dst, &ev) in row_in[d..].iter_mut().zip(&e_out) {
-          *dst = ev.max(0.0);
+    for f in 0..f_r {
+      if let Some(en) = energies {
+        gemv(&en[f], &self.energy_proj, &mut e_out, Epilogue::Bias);
+        for ev in &mut e_out {
+          *ev = ev.max(0.0);
         }
+      } else {
+        e_out.fill(0.0);
       }
+      for t in 0..t2 {
+        let row = &mut seq[t * in_dim..][..in_dim];
+        row[..d].copy_from_slice(&c3[(f * t2 + t) * d..][..d]);
+        row[d..].copy_from_slice(&e_out);
+      }
+      let h_fwd = self.lstm_fwd.forward_last(&seq, t2, false);
+      let h_bwd = self.lstm_bwd.forward_last(&seq, t2, true);
+      let dst = &mut out[f * d..][..d];
+      let half = d / 2;
+      dst[..half].copy_from_slice(&h_fwd);
+      dst[half..].copy_from_slice(&h_bwd);
     }
-
-    let h_fwd = self.lstm_fwd.forward_last(&lstm_in, t2, false);
-    let h_bwd = self.lstm_bwd.forward_last(&lstm_in, t2, true);
-    let mut out = Vec::with_capacity(d);
-    out.extend_from_slice(&h_fwd);
-    out.extend_from_slice(&h_bwd);
     out
   }
 
-  /// `SharedBandSimilarityProjection`: `0.5 * (1 - dot(q[f], k[f-1]))` scaled by
-  /// `1 + sigmoid(energy_strength) * sigmoid(mean|delta_energy|)` clamped to `<= 1.0`, bin 0 = `1`.
+  /// `SharedBandSimilarityProjection`: `0.5 * (1 - dot(q[f], k[f-1]))` gated by energy delta.
   fn similarity_projection(
     &self,
     router_feat: &[f32],
     band_id: usize,
-    mag: &[f32],
-    t_len: usize,
+    energies: Option<&[[f32; 3]]>,
     f_r: usize,
   ) -> Vec<f32> {
     let d = self.embed_dim;
     let emb = &self.band_emb[band_id * d..][..d];
-    let mut feat = vec![0.0f32; d];
-    for ((dst, &rv), &ev) in feat.iter_mut().zip(router_feat).zip(emb) {
-      *dst = rv + ev;
-    }
-
-    let mut q = vec![0.0f32; d];
-    let mut k = vec![0.0f32; d];
-    gemv(&feat, &self.sim_q, &mut q, Epilogue::Bias);
-    gemv(&feat, &self.sim_k, &mut k, Epilogue::Bias);
-    l2_normalize_inplace(&mut q);
-    l2_normalize_inplace(&mut k);
-
-    let base_dist = 0.5 * (1.0 - dot_f32(&q, &k));
-    let strength = sigmoid(self.energy_strength);
-
-    let mut out = vec![1.0f32; f_r];
-    if t_len == 0 {
-      return out;
-    }
-    let inv_t = 1.0 / t_len as f32;
-    for (f, dst) in out.iter_mut().enumerate().skip(1) {
-      let mut mean_delta = 0.0f32;
-      for t in 0..t_len {
-        let row = &mag[t * f_r..][..f_r];
-        mean_delta += (row[f] - row[f - 1]).abs();
+    let mut feat = vec![0.0f32; f_r * d];
+    for f in 0..f_r {
+      let src = &router_feat[f * d..][..d];
+      let dst = &mut feat[f * d..][..d];
+      for ((dv, &rv), &ev) in dst.iter_mut().zip(src).zip(emb) {
+        *dv = rv + ev;
       }
-      mean_delta *= inv_t;
-      let scale = 1.0 + strength * sigmoid(mean_delta);
-      *dst = (base_dist * scale).min(1.0);
+    }
+
+    let mut q = vec![0.0f32; f_r * d];
+    let mut k = vec![0.0f32; f_r * d];
+    gemm(&feat, &self.sim_q, &mut q, f_r, Epilogue::Bias);
+    gemm(&feat, &self.sim_k, &mut k, f_r, Epilogue::Bias);
+    for f in 0..f_r {
+      l2_normalize_inplace(&mut q[f * d..][..d], 1e-12);
+      l2_normalize_inplace(&mut k[f * d..][..d], 1e-12);
+    }
+
+    let strength = sigmoid(self.energy_strength);
+    let mut out = vec![1.0f32; f_r];
+    for (f, dst) in out.iter_mut().enumerate().skip(1) {
+      let mut score = 0.5 * (1.0 - dot_f32(&q[f * d..][..d], &k[(f - 1) * d..][..d]));
+      if let Some(en) = energies {
+        let delta = ((en[f][0] - en[f - 1][0]).abs()
+          + (en[f][1] - en[f - 1][1]).abs()
+          + (en[f][2] - en[f - 1][2]).abs())
+          * (1.0 / 3.0);
+        score = (score * (1.0 + strength * sigmoid(delta))).min(1.0);
+      }
+      *dst = score;
     }
     out
   }
+}
+
+/// Computes `[log1p(mean), log1p(max / max(mean, 1e-6)), log1p(std_ddof0 / max(mean, 1e-6))]`
+/// for each frequency bin across time (`mag_ft` laid out `[f_r, t_len]`).
+fn compute_region_energy(mag_ft: &[f32], f_r: usize, t_len: usize) -> Vec<[f32; 3]> {
+  (0..f_r).map(|f| energy_stats(&mag_ft[f * t_len..][..t_len])).collect()
 }
 
 /// `[log1p(mean), log1p(max / max(mean, 1e-6)), log1p(std_ddof0 / max(mean, 1e-6))]`.
@@ -413,37 +469,25 @@ pub fn energy_stats(mag: &[f32]) -> [f32; 3] {
   [mean.ln_1p(), (max_val / denom).ln_1p(), (std_pop / denom).ln_1p()]
 }
 
-/// `term_time[f] = 1 - cos_sim(centered_mag[:, f], centered_mag[:, f-1])`.
-pub fn physics_term_time(mag: &[f32], t_len: usize, f_r: usize) -> Vec<f32> {
-  let mut out = vec![0.0f32; f_r];
+/// `term_time[f] = 1 - dot(norm(centered_mag[f]), norm(centered_mag[f-1]))`, bin 0 = `1.0`.
+pub fn physics_term_time(mag_ft: &[f32], f_r: usize, t_len: usize) -> Vec<f32> {
+  let mut out = vec![1.0f32; f_r];
   if t_len == 0 || f_r <= 1 {
     return out;
   }
   let inv_t = 1.0 / t_len as f32;
-  let mut means = vec![0.0f32; f_r];
-  for t in 0..t_len {
-    let row = &mag[t * f_r..][..f_r];
-    for (m, &v) in means.iter_mut().zip(row) {
-      *m += v;
+  let mut normed = vec![0.0f32; f_r * t_len];
+  for f in 0..f_r {
+    let src = &mag_ft[f * t_len..][..t_len];
+    let mean = src.iter().copied().sum::<f32>() * inv_t;
+    let dst = &mut normed[f * t_len..][..t_len];
+    for (dv, &sv) in dst.iter_mut().zip(src) {
+      *dv = sv - mean;
     }
+    l2_normalize_inplace(dst, 1e-12);
   }
-  for m in &mut means {
-    *m *= inv_t;
-  }
-
   for (f, dst) in out.iter_mut().enumerate().skip(1) {
-    let (mut num, mut na, mut nb) = (0.0f32, 0.0f32, 0.0f32);
-    let (ma, mb) = (means[f], means[f - 1]);
-    for t in 0..t_len {
-      let row = &mag[t * f_r..][..f_r];
-      let a = row[f] - ma;
-      let b = row[f - 1] - mb;
-      num += a * b;
-      na += a * a;
-      nb += b * b;
-    }
-    let denom = (na * nb).sqrt().max(1e-8);
-    *dst = 1.0 - (num / denom).clamp(-1.0, 1.0);
+    *dst = 1.0 - dot_f32(&normed[(f - 1) * t_len..][..t_len], &normed[f * t_len..][..t_len]);
   }
   out
 }
@@ -454,10 +498,10 @@ pub fn wrap_to_pi(x: f32) -> f32 {
   (x + PI).rem_euclid(TAU) - PI
 }
 
-/// `term_phase[f]` = unbiased sample std (`correction=1`, denominator `T - 1`) of wrapped phase
-/// differences `wrap_to_pi(phase[t, f] - phase[t, f-1])`.
-pub fn physics_term_phase(phase: &[f32], t_len: usize, f_r: usize) -> Vec<f32> {
-  let mut out = vec![0.0f32; f_r];
+/// `term_phase[f]` = unbiased sample std (`correction=1`) of wrapped phase differences
+/// `wrap_to_pi(phase[f, t] - phase[f-1, t])`, bin 0 = `1.0`.
+pub fn physics_term_phase(phase_ft: &[f32], f_r: usize, t_len: usize) -> Vec<f32> {
+  let mut out = vec![1.0f32; f_r];
   if t_len <= 1 || f_r <= 1 {
     return out;
   }
@@ -465,11 +509,12 @@ pub fn physics_term_phase(phase: &[f32], t_len: usize, f_r: usize) -> Vec<f32> {
   let inv_t = 1.0 / t_len as f32;
   let inv_tm1 = 1.0 / (t_len - 1) as f32;
   for (f, dst) in out.iter_mut().enumerate().skip(1) {
+    let prev = &phase_ft[(f - 1) * t_len..][..t_len];
+    let cur = &phase_ft[f * t_len..][..t_len];
     let mut sum = 0.0f32;
-    for (t, d) in diffs.iter_mut().enumerate() {
-      let row = &phase[t * f_r..][..f_r];
-      let v = wrap_to_pi(row[f] - row[f - 1]);
-      *d = v;
+    for t in 0..t_len {
+      let v = wrap_to_pi(cur[t] - prev[t]);
+      diffs[t] = v;
       sum += v;
     }
     let mean = sum * inv_t;
@@ -480,22 +525,14 @@ pub fn physics_term_phase(phase: &[f32], t_len: usize, f_r: usize) -> Vec<f32> {
 }
 
 /// `term_peak[f] = relu(2 * m[f] - m[f-1] - m[f+1])` with replicate padding at boundaries.
-pub fn physics_term_peak(mag: &[f32], t_len: usize, f_r: usize) -> Vec<f32> {
+pub fn physics_term_peak(mag_ft: &[f32], f_r: usize, t_len: usize) -> Vec<f32> {
   let mut out = vec![0.0f32; f_r];
   if t_len == 0 || f_r == 0 {
     return out;
   }
   let inv_t = 1.0 / t_len as f32;
-  let mut m = vec![0.0f32; f_r];
-  for t in 0..t_len {
-    let row = &mag[t * f_r..][..f_r];
-    for (dst, &v) in m.iter_mut().zip(row) {
-      *dst += v;
-    }
-  }
-  for v in &mut m {
-    *v *= inv_t;
-  }
+  let m: Vec<f32> =
+    (0..f_r).map(|f| mag_ft[f * t_len..][..t_len].iter().copied().sum::<f32>() * inv_t).collect();
   for f in 0..f_r {
     let left = if f == 0 { m[0] } else { m[f - 1] };
     let right = if f + 1 == f_r { m[f_r - 1] } else { m[f + 1] };
@@ -534,8 +571,8 @@ fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
 }
 
 #[inline]
-fn l2_normalize_inplace(x: &mut [f32]) {
-  let norm = x.iter().map(|&v| v * v).sum::<f32>().sqrt().max(1e-8);
+fn l2_normalize_inplace(x: &mut [f32], eps: f32) {
+  let norm = x.iter().map(|&v| v * v).sum::<f32>().sqrt().max(eps);
   let inv = 1.0 / norm;
   for v in x {
     *v *= inv;
@@ -548,22 +585,20 @@ mod tests {
 
   #[test]
   fn phase_std_uses_bessel_correction_and_wrapping() {
-    // 4 frames, 2 bins: wrapped diffs should be [0.1, -0.1, 0.2, -0.2]
-    // even when raw differences jump across +-pi.
-    let phase = vec![
+    // 2 bins x 4 frames (`[f_r, t_len]`): wrapped diffs = [0.1, 0.1, -0.1, 0.2]
+    let phase_ft = vec![
       0.0,
-      0.1,
       PI - 0.05,
-      -PI + 0.05, // diff = -2*pi + 0.1 -> wraps to +0.1
       -PI + 0.05,
-      PI - 0.05, // diff = 2*pi - 0.1 -> wraps to -0.1
-      0.0,
-      0.2,
+      0.0, // bin 0
+      0.1,
+      -PI + 0.05,
+      PI - 0.05,
+      0.2, // bin 1
     ];
-    let term = physics_term_phase(&phase, 4, 2);
-    assert_eq!(term[0], 0.0);
+    let term = physics_term_phase(&phase_ft, 2, 4);
+    assert_eq!(term[0], 1.0);
 
-    // diffs = [0.1, 0.1, -0.1, 0.2], mean = 0.075
     let diffs = [0.1f32, 0.1, -0.1, 0.2];
     let mean = diffs.iter().sum::<f32>() / 4.0;
     let ss: f32 = diffs.iter().map(|&v| (v - mean) * (v - mean)).sum();

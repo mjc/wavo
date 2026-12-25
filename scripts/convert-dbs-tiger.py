@@ -31,7 +31,7 @@ REVISION = "22da7d4cd3ea63f9365181008bff1c0d2ab6fb2b"
 
 # GGUF types and value tags.
 GGML_F32, GGML_F16 = 0, 1
-UINT32, INT32, FLOAT32, BOOL, STRING, ARRAY = 4, 5, 6, 7, 8, 9
+UINT32, STRING, ARRAY = 4, 8, 9
 
 DEFAULT_CFG = {
     "sample_rate": 44100,
@@ -85,6 +85,10 @@ class Safetensors:
     def optional_f32(self, key: str, default: np.ndarray) -> np.ndarray:
         return self.f32(key) if key in self.header else default.astype(np.float32, copy=True)
 
+    def skip(self, key: str):
+        if key in self.header:
+            self.read.add(key)
+
     def scalar(self, key: str) -> np.ndarray:
         return self.f32(key).reshape(1)
 
@@ -131,6 +135,7 @@ def fold_conv2d_bn(
     beta = sd.f32(f"{bn_prefix}.bias")
     mean = sd.f32(f"{bn_prefix}.running_mean")
     var = sd.f32(f"{bn_prefix}.running_var")
+    sd.skip(f"{bn_prefix}.num_batches_tracked")
     scale = gamma / np.sqrt(var + np.float32(eps))
     w_folded = w * scale[:, None, None, None]
     b_folded = (b - mean) * scale + beta
@@ -144,7 +149,6 @@ def is_f16_tensor(name: str, arr: np.ndarray) -> bool:
     if (
         ".norm." in name
         or ".gn." in name
-        or ".in_norm." in name
         or name.endswith(".bias")
         or ".dw." in name
         or ".local." in name
@@ -185,42 +189,84 @@ def write_gguf(path: Path, kv: Metadata, tensors: dict[str, np.ndarray]):
 def load_cfg(source: Path) -> dict:
     cfg = dict(DEFAULT_CFG)
     cfg_path = source / "config.json"
-    if cfg_path.exists():
-        overrides = json.loads(cfg_path.read_text())
-        for key in cfg:
-            if key in overrides:
-                cfg[key] = overrides[key]
+    if not cfg_path.exists():
+        return cfg
+    raw = json.loads(cfg_path.read_text())
+    key_map = {
+        "win": "n_fft",
+        "stride": "hop_length",
+        "out_channels": "embed_dim",
+        "in_channels": "hidden_dim",
+        "upsampling_depth": "depth",
+        "num_blocks": "n_iter",
+        "sample_rate": "sample_rate",
+        "num_sources": "num_sources",
+    }
+    for src_k, dst_k in key_map.items():
+        if src_k in raw:
+            cfg[dst_k] = raw[src_k]
+    if "win" in raw:
+        cfg["win_length"] = raw["win"]
+    if "out_channels" in raw and "n_head" in cfg:
+        cfg["v_head"] = int(cfg["embed_dim"]) // int(cfg["n_head"])
+    if "region_configs" in raw:
+        regs = raw["region_configs"]
+        cfg["region_starts"] = [int(r["start"]) for r in regs]
+        cfg["region_ends"] = [int(r["end"]) for r in regs]
+        cfg["region_energy"] = [1 if r.get("use_energy", True) else 0 for r in regs]
+        cfg["max_chunks"] = max(int(r["max_chunks"]) for r in regs)
+    for key in cfg:
+        if key in raw:
+            cfg[key] = raw[key]
     return cfg
 
 
-def copy_linear(dst: dict[str, np.ndarray], sd: Safetensors, src: str, name: str):
-    w = sd.f32(f"{src}.weight")
+def squeeze_weight(w: np.ndarray) -> np.ndarray:
     if w.ndim == 4 and w.shape[2:] == (1, 1):
-        w = w.reshape(w.shape[0], w.shape[1])
-    elif w.ndim == 3 and w.shape[2] == 1:
-        w = w.reshape(w.shape[0], w.shape[1])
-    dst[f"{name}.weight"] = w
-    dst[f"{name}.bias"] = sd.f32(f"{src}.bias")
+        return w.reshape(w.shape[0], w.shape[1])
+    if w.ndim == 3 and w.shape[2] == 1:
+        return w.reshape(w.shape[0], w.shape[1])
+    return w
+
+
+def copy_linear(dst: dict[str, np.ndarray], sd: Safetensors, src: str, name: str, bias: bool = True):
+    dst[f"{name}.weight"] = squeeze_weight(sd.f32(f"{src}.weight"))
+    if bias:
+        dst[f"{name}.bias"] = sd.f32(f"{src}.bias")
 
 
 def copy_glob_ln(dst: dict[str, np.ndarray], sd: Safetensors, src: str, name: str):
-    dst[f"{name}.weight"] = sd.f32(f"{src}.weight")
-    dst[f"{name}.bias"] = sd.f32(f"{src}.bias")
+    dst[f"{name}.weight"] = sd.f32(f"{src}.weight").reshape(-1)
+    dst[f"{name}.bias"] = sd.f32(f"{src}.bias").reshape(-1)
 
 
-def copy_dw_norm(dst: dict[str, np.ndarray], sd: Safetensors, src: str, name: str):
-    w = sd.f32(f"{src}.dw.weight")
-    dst[f"{name}.dw.weight"] = w.reshape(w.shape[0], w.shape[-1])
-    dst[f"{name}.dw.bias"] = sd.f32(f"{src}.dw.bias")
+def copy_ln4d(dst: dict[str, np.ndarray], sd: Safetensors, src: str, name: str):
+    dst[f"{name}.weight"] = sd.f32(f"{src}.gamma").reshape(-1)
+    dst[f"{name}.bias"] = sd.f32(f"{src}.beta").reshape(-1)
+
+
+def copy_dw_norm(dst: dict[str, np.ndarray], sd: Safetensors, src: str, name: str, bias: bool):
+    w = sd.f32(f"{src}.conv.weight")
+    dst[f"{name}.weight"] = w.reshape(w.shape[0], w.shape[-1])
+    if bias:
+        dst[f"{name}.bias"] = sd.f32(f"{src}.conv.bias")
     copy_glob_ln(dst, sd, f"{src}.norm", f"{name}.norm")
 
 
 def copy_ims(dst: dict[str, np.ndarray], sd: Safetensors, src: str, name: str):
-    for tag in ("local", "gate", "val"):
-        w = sd.f32(f"{src}.{tag}.conv.weight")
-        dst[f"{name}.{tag}.weight"] = w.reshape(w.shape[0], 1)
-        dst[f"{name}.{tag}.bias"] = sd.f32(f"{src}.{tag}.conv.bias")
-        copy_glob_ln(dst, sd, f"{src}.{tag}.norm", f"{name}.{tag}.norm")
+    mapping = (
+        ("local_embedding", "local"),
+        ("global_act", "gate"),
+        ("global_embedding", "val"),
+    )
+    for src_tag, dst_tag in mapping:
+        copy_dw_norm(dst, sd, f"{src}.{src_tag}", f"{name}.{dst_tag}", bias=False)
+
+
+def copy_att_block(dst: dict[str, np.ndarray], sd: Safetensors, src: str, name: str):
+    copy_linear(dst, sd, f"{src}.conv", name, bias=True)
+    copy_ln4d(dst, sd, f"{src}.norm", f"{name}.norm")
+    dst[f"{name}.prelu"] = sd.scalar(f"{src}.act.weight")
 
 
 def convert(source: Path, out: Path):
@@ -231,6 +277,7 @@ def convert(source: Path, out: Path):
     depth = int(cfg["depth"])
     n_head = int(cfg["n_head"])
     num_sources = int(cfg["num_sources"])
+    n_regions = len(cfg["region_starts"])
     if d != n_head * int(cfg["v_head"]):
         sys.exit(f"embed_dim {d} != n_head * v_head ({n_head * int(cfg['v_head'])})")
     if num_sources != 3:
@@ -275,91 +322,110 @@ def convert(source: Path, out: Path):
 
     # SharedChunkRouterBackbone (BN2d folded into conv1 and conv2).
     t["router.conv1.weight"], t["router.conv1.bias"] = fold_conv2d_bn(
-        sd, "router.backbone.conv1", "router.backbone.bn1"
+        sd, "shared_router_backbone.cnn_extractor.0", "shared_router_backbone.cnn_extractor.1"
     )
     t["router.conv2.weight"], t["router.conv2.bias"] = fold_conv2d_bn(
-        sd, "router.backbone.conv2", "router.backbone.bn2"
+        sd, "shared_router_backbone.cnn_extractor.3", "shared_router_backbone.cnn_extractor.4"
     )
-    copy_linear(t, sd, "router.backbone.conv3", "router.conv3")
-    copy_linear(t, sd, "router.backbone.energy_proj", "router.energy")
+    copy_linear(t, sd, "shared_router_backbone.cnn_extractor.6", "router.conv3")
+    copy_linear(t, sd, "shared_router_backbone.energy_proj.0", "router.energy")
 
     # 1-layer BiLSTM (PyTorch gate order (i, f, g, o), bias_ih + bias_hh).
     for tag, suffix in (("fwd", ""), ("bwd", "_reverse")):
-        t[f"router.lstm.{tag}.w_ih"] = sd.f32(f"router.backbone.lstm.weight_ih_l0{suffix}")
-        t[f"router.lstm.{tag}.w_hh"] = sd.f32(f"router.backbone.lstm.weight_hh_l0{suffix}")
+        t[f"router.lstm.{tag}.w_ih"] = sd.f32(f"shared_router_backbone.lstm.weight_ih_l0{suffix}")
+        t[f"router.lstm.{tag}.w_hh"] = sd.f32(f"shared_router_backbone.lstm.weight_hh_l0{suffix}")
         t[f"router.lstm.{tag}.bias"] = (
-            sd.f32(f"router.backbone.lstm.bias_ih_l0{suffix}")
-            + sd.f32(f"router.backbone.lstm.bias_hh_l0{suffix}")
+            sd.f32(f"shared_router_backbone.lstm.bias_ih_l0{suffix}")
+            + sd.f32(f"shared_router_backbone.lstm.bias_hh_l0{suffix}")
         )
 
-    # SharedBandSimilarityProjection.
-    t["router.sim.band_emb"] = sd.f32("router.sim.band_embedding.weight")
-    t["router.sim.w_q"] = sd.f32("router.sim.w_q.weight")
-    t["router.sim.b_q"] = sd.f32("router.sim.w_q.bias")
-    t["router.sim.w_k"] = sd.f32("router.sim.w_k.weight")
-    t["router.sim.b_k"] = sd.f32("router.sim.w_k.bias")
-    t["router.sim.energy_strength"] = sd.scalar("router.sim.energy_strength")
+    # SharedBandSimilarityProjection (no biases on W_q / W_k).
+    t["router.sim.band_emb"] = sd.f32("shared_similarity_projection.band_embedding.weight")
+    t["router.sim.w_q"] = sd.f32("shared_similarity_projection.W_q.weight")
+    t["router.sim.w_k"] = sd.f32("shared_similarity_projection.W_k.weight")
+    t["router.sim.energy_strength"] = sd.scalar("shared_similarity_projection.energy_strength")
 
-    # PhysicsChunker.
-    copy_glob_ln(t, sd, "router.chunker.gn", "router.chunker.gn")
-    copy_linear(t, sd, "router.chunker.proj", "router.chunker.proj")
-    t["router.chunker.logit_weight"] = sd.f32("router.chunker.logit_weight")
-    t["router.chunker.logit_bias"] = sd.scalar("router.chunker.logit_bias")
+    # Per-region PhysicsChunker.
+    for r in range(n_regions):
+        sp = f"chunkers.{r}"
+        dp = f"router.chunker.{r}"
+        for s in (
+            "alpha",
+            "beta",
+            "gamma",
+            "residual_scale",
+            "boundary_pool_gain",
+            "interior_pool_gain",
+        ):
+            t[f"{dp}.{s}"] = sd.scalar(f"{sp}.{s}")
+        t[f"{dp}.bias"] = sd.f32(f"{sp}.bias")
+        copy_glob_ln(t, sd, f"{sp}.encoder_proj.0", f"{dp}.gn")
+        copy_linear(t, sd, f"{sp}.encoder_proj.1", f"{dp}.proj")
+        copy_linear(t, sd, f"{sp}.chunk_attn.0", f"{dp}.attn0")
+        copy_linear(t, sd, f"{sp}.chunk_attn.2", f"{dp}.attn2")
 
     # Separator (weight-shared freq_path and frame_path).
-    w_cat = sd.f32("separator.concat_block.conv.weight")
+    w_cat = sd.f32("separator.concat_block.0.weight")
     t["sep.concat.dw.weight"] = w_cat.reshape(d, 1)
-    t["sep.concat.dw.bias"] = sd.f32("separator.concat_block.conv.bias")
-    t["sep.concat.prelu"] = sd.scalar("separator.concat_block.prelu.weight")
+    t["sep.concat.dw.bias"] = sd.f32("separator.concat_block.0.bias")
+    t["sep.concat.prelu"] = sd.scalar("separator.concat_block.1.weight")
 
     for path in ("freq", "frame"):
         sp = f"separator.{path}_path"
         dp = f"sep.{path}"
-        copy_linear(t, sd, f"{sp}.uconv.proj_in", f"{dp}.uconv.in")
-        copy_glob_ln(t, sd, f"{sp}.uconv.in_norm", f"{dp}.uconv.in.norm")
-        t[f"{dp}.uconv.in.prelu"] = sd.scalar(f"{sp}.uconv.in_prelu.weight")
+        copy_linear(t, sd, f"{sp}.0.proj_1x1.conv", f"{dp}.uconv.in")
+        copy_glob_ln(t, sd, f"{sp}.0.proj_1x1.norm", f"{dp}.uconv.in.norm")
+        t[f"{dp}.uconv.in.prelu"] = sd.scalar(f"{sp}.0.proj_1x1.act.weight")
+
         for l in range(depth):
-            copy_dw_norm(t, sd, f"{sp}.uconv.spp_dw.{l}", f"{dp}.uconv.spp.{l}")
-            copy_ims(t, sd, f"{sp}.uconv.fuse.{l}", f"{dp}.uconv.fuse.{l}")
+            copy_dw_norm(t, sd, f"{sp}.0.spp_dw.{l}", f"{dp}.uconv.spp.{l}", bias=True)
+            copy_ims(t, sd, f"{sp}.0.loc_glo_fus.{l}", f"{dp}.uconv.fuse.{l}")
+
+        # globalatt MLP (fc1 -> dwconv -> ReLU -> fc2).
+        copy_linear(t, sd, f"{sp}.0.globalatt.fc1.conv", f"{dp}.uconv.global.fc1", bias=False)
+        copy_glob_ln(t, sd, f"{sp}.0.globalatt.fc1.norm", f"{dp}.uconv.global.fc1.norm")
+        w_gdw = sd.f32(f"{sp}.0.globalatt.dwconv.weight")
+        t[f"{dp}.uconv.global.dw.weight"] = w_gdw.reshape(w_gdw.shape[0], w_gdw.shape[-1])
+        t[f"{dp}.uconv.global.dw.bias"] = sd.f32(f"{sp}.0.globalatt.dwconv.bias")
+        copy_linear(t, sd, f"{sp}.0.globalatt.fc2.conv", f"{dp}.uconv.global.fc2", bias=False)
+        copy_glob_ln(t, sd, f"{sp}.0.globalatt.fc2.norm", f"{dp}.uconv.global.fc2.norm")
+
         for l in range(depth - 1):
-            copy_ims(t, sd, f"{sp}.uconv.last_layer.{l}", f"{dp}.uconv.last.{l}")
-        copy_linear(t, sd, f"{sp}.uconv.proj_out", f"{dp}.uconv.out")
-        copy_glob_ln(t, sd, f"{sp}.uconv.out_norm", f"{dp}.uconv.out.norm")
+            copy_ims(t, sd, f"{sp}.0.last_layer.{l}", f"{dp}.uconv.last.{l}")
+        copy_linear(t, sd, f"{sp}.0.res_conv", f"{dp}.uconv.out")
 
-        copy_glob_ln(t, sd, f"{sp}.attn.in_norm", f"{dp}.attn.in_norm")
         for h in range(n_head):
-            copy_linear(t, sd, f"{sp}.attn.heads.{h}.q", f"{dp}.attn.h{h}.q")
-            copy_linear(t, sd, f"{sp}.attn.heads.{h}.k", f"{dp}.attn.h{h}.k")
-            copy_linear(t, sd, f"{sp}.attn.heads.{h}.v", f"{dp}.attn.h{h}.v")
-        copy_linear(t, sd, f"{sp}.attn.out_proj", f"{dp}.attn.out")
-        t[f"{dp}.attn.out.prelu"] = sd.scalar(f"{sp}.attn.out_prelu.weight")
-        copy_glob_ln(t, sd, f"{sp}.norm", f"{dp}.norm")
+            copy_att_block(t, sd, f"{sp}.1.Queries.{h}", f"{dp}.attn.h{h}.q")
+            copy_att_block(t, sd, f"{sp}.1.Keys.{h}", f"{dp}.attn.h{h}.k")
+            copy_att_block(t, sd, f"{sp}.1.Values.{h}", f"{dp}.attn.h{h}.v")
+        copy_att_block(t, sd, f"{sp}.1.attn_concat_proj", f"{dp}.attn.out")
+        copy_ln4d(t, sd, f"{sp}.2", f"{dp}.norm")
 
-    # Dechunker & tiled mask_net (conv2 split into groups=3).
-    t["dechunk.ema_logit"] = sd.f32("dechunker.ema_logit")
-    w_ref = sd.f32("dechunker.freq_refine.dw.weight")
-    t["dechunk.refine.dw.weight"] = w_ref.reshape(d, 3)
-    t["dechunk.refine.dw.bias"] = sd.f32("dechunker.freq_refine.dw.bias")
-    t["dechunk.refine.prelu"] = sd.scalar("dechunker.freq_refine.prelu.weight")
-    copy_linear(t, sd, "dechunker.freq_refine.pw", "dechunk.refine.pw")
-    copy_glob_ln(t, sd, "dechunker.freq_refine.norm", "dechunk.refine.norm")
-    t["dechunk.mask.prelu1"] = sd.scalar("dechunker.mask_net.prelu1.weight")
-    copy_linear(t, sd, "dechunker.mask_net.conv1", "dechunk.mask.conv1")
-    t["dechunk.mask.prelu2"] = sd.scalar("dechunker.mask_net.prelu2.weight")
-    conv2_w = sd.f32("dechunker.mask_net.conv2.weight")
-    if conv2_w.ndim == 3 and conv2_w.shape[2] == 1:
-        conv2_w = conv2_w.reshape(conv2_w.shape[0], conv2_w.shape[1])
-    conv2_b = sd.f32("dechunker.mask_net.conv2.bias")
-    out_per = conv2_w.shape[0] // num_sources
-    for s in range(num_sources):
-        t[f"dechunk.mask.conv2.g{s}.weight"] = conv2_w[s * out_per : (s + 1) * out_per, :]
-        t[f"dechunk.mask.conv2.g{s}.bias"] = conv2_b[s * out_per : (s + 1) * out_per]
+    # Per-region FreqDechunker & tiled mask_net (conv2 split into groups=3).
+    for r in range(n_regions):
+        sp = f"dechunkers.{r}"
+        dp = f"dechunk.{r}"
+        w_ref = sd.f32(f"{sp}.freq_refine_blocks.0.dw.weight")
+        t[f"{dp}.refine.dw.weight"] = w_ref.reshape(d, w_ref.shape[2])
+        t[f"{dp}.refine.prelu"] = sd.scalar(f"{sp}.freq_refine_blocks.0.act.weight")
+        copy_linear(t, sd, f"{sp}.freq_refine_blocks.0.pw", f"{dp}.refine.pw")
+        copy_glob_ln(t, sd, f"{sp}.freq_refine_blocks.0.norm", f"{dp}.refine.norm")
+        t[f"{dp}.mask.prelu1"] = sd.scalar(f"{sp}.mask_net.0.weight")
+        copy_linear(t, sd, f"{sp}.mask_net.1", f"{dp}.mask.conv1")
+        t[f"{dp}.mask.prelu2"] = sd.scalar(f"{sp}.mask_net.2.weight")
+        conv2_w = squeeze_weight(sd.f32(f"{sp}.mask_net.3.weight"))
+        conv2_b = sd.f32(f"{sp}.mask_net.3.bias")
+        out_per = conv2_w.shape[0] // num_sources
+        for s in range(num_sources):
+            t[f"{dp}.mask.conv2.g{s}.weight"] = conv2_w[s * out_per : (s + 1) * out_per, :]
+            t[f"{dp}.mask.conv2.g{s}.bias"] = conv2_b[s * out_per : (s + 1) * out_per]
 
     unused = sorted(sd.header.keys() - sd.read)
     if unused:
         sys.exit(f"{len(unused)} checkpoint tensors were not converted, e.g. {unused[:5]}")
 
     write_gguf(out, kv, t)
+    return len(t)
 
 
 def main():
@@ -369,9 +435,10 @@ def main():
     parser.add_argument("source", type=Path, help="checkpoint snapshot directory")
     parser.add_argument("out", type=Path, help="output GGUF file path")
     args = parser.parse_args()
-    convert(args.source, args.out)
+    n_tensors = convert(args.source, args.out)
     sha = hashlib.sha256(args.out.read_bytes()).hexdigest()
     print(f"file: {args.out}")
+    print(f"tensors: {n_tensors}")
     print(f"size: {args.out.stat().st_size}")
     print(f"sha256: {sha}")
 
