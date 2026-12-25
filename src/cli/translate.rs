@@ -1,7 +1,10 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
 //! CLI subtitle translation helpers and pure-Rust corpus chrF evaluator.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::ops::Range;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -53,8 +56,13 @@ pub fn parse_glossary(raw: &str, out: &mut Vec<(String, String)>) -> Result<()> 
 }
 
 /// The primary subtag of `code`, lowercase (`en-US` -> `en`).
-fn normalize_code(code: &str) -> String {
-  code.split(['-', '_']).next().unwrap_or(code).to_ascii_lowercase()
+fn normalize_code(code: &str) -> Cow<'_, str> {
+  let base = code.split(['-', '_']).next().unwrap_or(code);
+  if base.bytes().any(|b| b.is_ascii_uppercase()) {
+    Cow::Owned(base.to_ascii_lowercase())
+  } else {
+    Cow::Borrowed(base)
+  }
 }
 
 /// The script `code` is normally written in, as `lid::script_hint` names scripts.
@@ -72,12 +80,12 @@ fn target_script(code: &str) -> &'static str {
   }
 }
 
-/// Whether `text` is written in a script `target` is not, so short or ambiguous text still needs
-/// translating. Han-only text counts as Japanese when the target is Japanese.
-fn script_mismatch(text: &str, target: &str) -> bool {
-  let cleaned = lid::strip_markup_and_events(text);
-  let target = target_script(target);
-  match lid::script_hint(&cleaned) {
+/// Whether `cleaned` text (after `lid::strip_markup_and_events`) is written in a script
+/// `target_norm` is not, so short or ambiguous text still needs translating. Han-only text counts
+/// as Japanese when the target is Japanese.
+fn script_mismatch(cleaned: &str, target_norm: &str) -> bool {
+  let target = target_script(target_norm);
+  match lid::script_hint(cleaned) {
     Some("zh") => target != "zh" && target != "ja",
     Some(script) => script != target,
     None => cleaned.chars().any(char::is_alphabetic) && target != "lat",
@@ -94,26 +102,27 @@ fn decide_source(
   source_hint: Option<&str>,
 ) -> Option<Option<String>> {
   let res = lid::classify_utterance(text, prev_speaker_lang);
-  decide_from_lid(&res, text, target, source_hint)
+  let target_norm = normalize_code(target);
+  let hint = source_hint.map(normalize_code).filter(|s| s.as_ref() != target_norm.as_ref());
+  decide_from_lid(&res, text, target_norm.as_ref(), hint.as_deref()).map(|s| s.map(str::to_string))
 }
 
 /// `decide_source` for an already classified utterance: `None` keeps the text untouched,
 /// `Some(None)` translates without a source hint, and `Some(Some(src))` translates from `src`.
-fn decide_from_lid(
+fn decide_from_lid<'a>(
   res: &lid::LidResult,
   text: &str,
-  target: &str,
-  source_hint: Option<&str>,
-) -> Option<Option<String>> {
-  let target_norm = normalize_code(target);
-  let hint = source_hint.map(normalize_code).filter(|s| s != &target_norm);
+  target_norm: &str,
+  hint: Option<&'a str>,
+) -> Option<Option<&'a str>> {
   if let Some(code) = res.code {
-    return (code != target_norm.as_str()).then(|| Some(code.to_string()));
+    return (code != target_norm).then_some(Some(code));
   }
   if res.evidence == "no-letters" {
     return None;
   }
-  if !script_mismatch(text, &target_norm) {
+  let cleaned = lid::strip_markup_and_events(text);
+  if !script_mismatch(&cleaned, target_norm) {
     // When `classify_utterance` abstained below 0.5 confidence in the target's script:
     // - An explicit differing `--from` hint (`en -> es`) translates it directly.
     // - Without a hint targeting English, keep the line untouched so low-confidence whatlang noise
@@ -124,9 +133,9 @@ fn decide_from_lid(
         return Some(hint);
       }
       if target_norm != "en"
-        && let Some(src) = lid::should_translate(&lid::strip_markup_and_events(text), &target_norm)
+        && let Some(src) = lid::should_translate(&cleaned, target_norm)
       {
-        return Some(Some(src.to_string()));
+        return Some(Some(src));
       }
     }
     return None;
@@ -146,8 +155,14 @@ fn confident_lang(res: &lid::LidResult) -> Option<&'static str> {
 /// tag (`<|im_end|>`, `</think>`, `<think`, `<reasoning>`) gets a space after its `<`, so it can
 /// neither open nor close a chat-template slot. Ordinary text, including math such as `a < b`, is
 /// unchanged.
+#[cfg(test)]
 fn escape_delimiters(text: &str) -> String {
   let mut out = String::with_capacity(text.len());
+  escape_delimiters_into(text, &mut out);
+  out
+}
+
+fn escape_delimiters_into(text: &str, out: &mut String) {
   for (i, c) in text.char_indices() {
     match c {
       '【' => out.push('['),
@@ -161,7 +176,6 @@ fn escape_delimiters(text: &str) -> String {
       _ => out.push(c),
     }
   }
-  out
 }
 
 /// Chat-template tag names that must not survive verbatim inside context text.
@@ -196,62 +210,102 @@ fn is_template_tag(rest: &str) -> bool {
     return false;
   }
   let end = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(rest.len());
-  let tag = rest[..end].to_ascii_lowercase();
-  TEMPLATE_TAGS.contains(&tag.as_str())
+  let tag = &rest[..end];
+  TEMPLATE_TAGS.iter().any(|t| tag.eq_ignore_ascii_case(t))
 }
 
-/// Finds glossary entries in `text`, longest source first and on word boundaries.
-///
-/// Matching is case-insensitive, a term must not sit inside a longer word (`cat` does not match
-/// `category`), and a longer term claims its span before a shorter overlapping one (`Сокол-2`
-/// before `Сокол`, `New York City` before `New York`). Each pair is returned at most once, in text
-/// order.
-fn match_glossary(text: &str, glossary: &[(String, String)]) -> Vec<(String, String)> {
-  if text.is_empty() || glossary.is_empty() {
-    return Vec::new();
+/// Marks non-overlapping, case-insensitive, word-boundary occurrences of `term` in `chars`.
+fn claim_term_spans(
+  chars: &[char],
+  term: &[char],
+  claimed: &mut [bool],
+  mut on_hit: impl FnMut(usize),
+) {
+  let width = term.len();
+  if width == 0 || width > chars.len() {
+    return;
   }
-  let chars: Vec<char> = text.chars().collect();
-  let mut order: Vec<usize> =
-    (0..glossary.len()).filter(|&i| !glossary[i].0.trim().is_empty()).collect();
-  order.sort_by(|&a, &b| {
-    glossary[b].0.chars().count().cmp(&glossary[a].0.chars().count()).then_with(|| a.cmp(&b))
-  });
-
-  let mut claimed = vec![false; chars.len()];
-  let mut hits: Vec<(usize, usize)> = Vec::new();
-  for gi in order {
-    let term: Vec<char> = glossary[gi].0.chars().collect();
-    let width = term.len();
-    if width > chars.len() {
-      continue;
+  let mut pos = 0;
+  while pos + width <= chars.len() {
+    let end = pos + width;
+    let free = !claimed[pos..end].iter().any(|&c| c);
+    let left = pos == 0 || !is_word(chars[pos - 1]);
+    let right = end == chars.len() || !is_word(chars[end]);
+    if free && left && right && chars[pos..end].iter().zip(term).all(|(&a, &b)| chars_equal(a, b)) {
+      claimed[pos..end].fill(true);
+      on_hit(pos);
+      pos = end;
+    } else {
+      pos += 1;
     }
-    let mut pos = 0;
-    while pos + width <= chars.len() {
-      let start = pos;
-      let end = start + width;
-      let free = !claimed[start..end].iter().any(|&c| c);
-      let same = chars[start..end].iter().zip(&term).all(|(&a, &b)| chars_equal(a, b));
-      let left = start == 0 || !is_word(chars[start - 1]);
-      let right = end == chars.len() || !is_word(chars[end]);
-      if free && same && left && right {
-        claimed[start..end].fill(true);
-        hits.push((start, gi));
-        pos = end;
-      } else {
-        pos += 1;
+  }
+}
+
+/// Pre-indexed glossary terms and reusable scratch buffers for per-cue matching.
+struct GlossaryIndex {
+  /// `(glossary_index, range in term_chars)` for non-empty source terms, sorted longest first
+  /// then by glossary index.
+  terms: Vec<(usize, Range<usize>)>,
+  term_chars: Vec<char>,
+  chars: Vec<char>,
+  claimed: Vec<bool>,
+  hits: Vec<(usize, usize)>,
+}
+
+impl GlossaryIndex {
+  fn new(glossary: &[(String, String)]) -> Self {
+    let mut terms = Vec::new();
+    let mut term_chars = Vec::new();
+    for (gi, (src, _)) in glossary.iter().enumerate() {
+      if src.trim().is_empty() {
+        continue;
+      }
+      let start = term_chars.len();
+      term_chars.extend(src.chars());
+      terms.push((gi, start..term_chars.len()));
+    }
+    terms.sort_by(|&(ai, ref ar), &(bi, ref br)| br.len().cmp(&ar.len()).then_with(|| ai.cmp(&bi)));
+    Self { terms, term_chars, chars: Vec::new(), claimed: Vec::new(), hits: Vec::new() }
+  }
+
+  /// Finds glossary entries in `text`, longest source first and on word boundaries.
+  ///
+  /// Matching is case-insensitive, a term must not sit inside a longer word (`cat` does not match
+  /// `category`), and a longer term claims its span before a shorter overlapping one (`Сокол-2`
+  /// before `Сокол`, `New York City` before `New York`). Each pair is returned at most once, in
+  /// text order.
+  fn match_text(&mut self, text: &str, glossary: &[(String, String)]) -> Vec<(String, String)> {
+    if text.is_empty() || self.terms.is_empty() {
+      return Vec::new();
+    }
+    self.chars.clear();
+    self.chars.extend(text.chars());
+    self.claimed.clear();
+    self.claimed.resize(self.chars.len(), false);
+    self.hits.clear();
+
+    for &(gi, ref range) in &self.terms {
+      let term = &self.term_chars[range.clone()];
+      claim_term_spans(&self.chars, term, &mut self.claimed, |start| {
+        self.hits.push((start, gi));
+      });
+    }
+    self.hits.sort_by_key(|&(start, gi)| (start, gi));
+
+    let mut out: Vec<(String, String)> = Vec::with_capacity(self.hits.len());
+    for &(_, gi) in &self.hits {
+      let pair = &glossary[gi];
+      if !out.contains(pair) {
+        out.push(pair.clone());
       }
     }
+    out
   }
-  hits.sort_by_key(|&(start, gi)| (start, gi));
+}
 
-  let mut out: Vec<(String, String)> = Vec::with_capacity(hits.len());
-  for (_, gi) in hits {
-    let pair = glossary[gi].clone();
-    if !out.contains(&pair) {
-      out.push(pair);
-    }
-  }
-  out
+#[cfg(test)]
+fn match_glossary(text: &str, glossary: &[(String, String)]) -> Vec<(String, String)> {
+  GlossaryIndex::new(glossary).match_text(text, glossary)
 }
 
 /// Compares two characters case-insensitively (`ß` and `SS` stay different).
@@ -270,17 +324,18 @@ fn push_history(history: &mut Vec<String>, speaker: Option<u32>, text: &str) {
   if text.is_empty() {
     return;
   }
-  let line = match speaker {
-    Some(s) => format!("[S{:02}] {text}", s + 1),
-    None => text.to_string(),
-  };
-  history.push(escape_delimiters(&line));
+  let mut out = String::with_capacity(text.len() + if speaker.is_some() { 6 } else { 0 });
+  if let Some(s) = speaker {
+    let _ = write!(out, "[S{:02}] ", s + 1);
+  }
+  escape_delimiters_into(text, &mut out);
+  history.push(out);
 }
 
 /// The last `MAX_HISTORY` lines, oldest dropped until the block fits `MAX_CONTEXT_CHARS`.
 fn context_block(history: &[String]) -> Option<String> {
   let max_history = MAX_HISTORY.clamp(2, 5);
-  let mut chosen: Vec<&str> = Vec::new();
+  let mut chosen: Vec<&str> = Vec::with_capacity(max_history.min(history.len()));
   let mut total = 0;
   for line in history.iter().rev().take(max_history).map(String::as_str) {
     let len = line.chars().count();
@@ -290,12 +345,17 @@ fn context_block(history: &[String]) -> Option<String> {
     total += len + 1;
     chosen.push(line);
   }
-  chosen.reverse();
-  let block = chosen.join("\n");
-  if block.chars().count() <= MAX_CONTEXT_CHARS {
-    return (!block.is_empty()).then_some(block);
+  if chosen.is_empty() {
+    return None;
   }
-  Some(block.chars().take(MAX_CONTEXT_CHARS).collect())
+  chosen.reverse();
+  let mut block = chosen.join("\n");
+  if total - 1 > MAX_CONTEXT_CHARS
+    && let Some((cut, _)) = block.char_indices().nth(MAX_CONTEXT_CHARS)
+  {
+    block.truncate(cut);
+  }
+  (!block.is_empty()).then_some(block)
 }
 
 /// Builds translation options with matched glossary entries, optional source language, and
@@ -303,14 +363,15 @@ fn context_block(history: &[String]) -> Option<String> {
 fn build_options(
   text: &str,
   target: &str,
-  source: Option<String>,
+  source: Option<&str>,
   glossary: &[(String, String)],
+  glossary_index: &mut GlossaryIndex,
   history: &[String],
 ) -> TranslateOptions {
-  let matched = match_glossary(text, glossary);
+  let matched = glossary_index.match_text(text, glossary);
   let mut opts = TranslateOptions::new(target).glossary(matched);
   if let Some(source) = source {
-    opts = opts.source(source.as_str());
+    opts = opts.source(source);
   }
   if let Some(context) = context_block(history) {
     opts = opts.context(context);
@@ -318,135 +379,144 @@ fn build_options(
   opts
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct DedupKey {
-  text: String,
-  source: Option<String>,
-  target: String,
-  context: Option<String>,
-  glossary: Vec<(String, String)>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct DedupKey<'a> {
+  text: &'a str,
+  source: Option<&'a str>,
+  target: &'a str,
+  context: Option<&'a str>,
+  glossary: &'a [(String, String)],
   max_tokens: usize,
 }
 
-fn dedup_key(text: &str, opts: &TranslateOptions) -> DedupKey {
+fn dedup_key<'a>(text: &'a str, opts: &'a TranslateOptions) -> DedupKey<'a> {
   DedupKey {
-    text: text.to_string(),
-    source: opts.source.clone(),
-    target: opts.target.clone(),
-    context: opts.context.clone(),
-    glossary: opts.glossary.clone(),
+    text,
+    source: opts.source.as_deref(),
+    target: opts.target.as_str(),
+    context: opts.context.as_deref(),
+    glossary: opts.glossary.as_slice(),
     max_tokens: opts.max_tokens,
   }
 }
 
-fn retry_options(opts: &TranslateOptions) -> TranslateOptions {
-  let mut retry = TranslateOptions::new(opts.target.clone()).glossary(opts.glossary.clone());
-  if let Some(source) = &opts.source {
-    retry = retry.source(source.clone());
-  }
-  retry.max_tokens = opts.max_tokens;
-  retry
+fn retry_options(opts: &mut TranslateOptions) {
+  opts.context = None;
 }
 
-/// Whether `c` belongs to a non-Latin writing system that should not leak into Latin-script target
-/// subtitles when it came from the source dialogue.
-fn non_latin_script(c: char) -> Option<&'static str> {
+/// Bitmask for a non-Latin writing system that should not leak into Latin-script target subtitles
+/// when it came from the source dialogue (`0` for Latin and other scripts).
+fn non_latin_script_bit(c: char) -> u8 {
   match c {
-    '\u{0400}'..='\u{04ff}' | '\u{0500}'..='\u{052f}' => Some("cyr"),
-    '\u{3040}'..='\u{309f}' | '\u{30a0}'..='\u{30ff}' => Some("kana"),
+    '\u{0400}'..='\u{04ff}' | '\u{0500}'..='\u{052f}' => 1 << 0, // cyr
+    '\u{3040}'..='\u{309f}' | '\u{30a0}'..='\u{30ff}' => 1 << 1, // kana
     '\u{3400}'..='\u{4dbf}'
     | '\u{4e00}'..='\u{9fff}'
     | '\u{f900}'..='\u{faff}'
-    | '\u{20000}'..='\u{2ffff}' => Some("han"),
-    '\u{ac00}'..='\u{d7af}' | '\u{1100}'..='\u{11ff}' | '\u{3130}'..='\u{318f}' => Some("hangul"),
-    '\u{0590}'..='\u{05ff}' => Some("he"),
-    '\u{0600}'..='\u{06ff}' | '\u{0750}'..='\u{077f}' => Some("ar"),
-    '\u{0e00}'..='\u{0e7f}' => Some("th"),
-    '\u{0900}'..='\u{097f}' => Some("hi"),
-    _ => None,
+    | '\u{20000}'..='\u{2ffff}' => 1 << 2, // han
+    '\u{ac00}'..='\u{d7af}' | '\u{1100}'..='\u{11ff}' | '\u{3130}'..='\u{318f}' => 1 << 3, // hangul
+    '\u{0590}'..='\u{05ff}' => 1 << 4,                           // he
+    '\u{0600}'..='\u{06ff}' | '\u{0750}'..='\u{077f}' => 1 << 5, // ar
+    '\u{0e00}'..='\u{0e7f}' => 1 << 6,                           // th
+    '\u{0900}'..='\u{097f}' => 1 << 7,                           // hi
+    _ => 0,
   }
+}
+
+/// Reusable scratch buffers for `leaked_script_chars_with`.
+#[derive(Default)]
+struct LeakScratch {
+  chars: Vec<char>,
+  exempted: Vec<bool>,
+  term_chars: Vec<char>,
+  term_ranges: Vec<Range<usize>>,
 }
 
 /// Counts stray non-Latin characters in `hypothesis` that match a non-Latin script present in
 /// `source`, excluding exact glossary target terms (longest first, case-insensitive, on word
 /// boundaries). Always `0` for non-Latin targets (where Latin brand names and acronyms legitimately
 /// stay untranslated).
+#[cfg(test)]
 fn leaked_script_chars(
   source: &str,
   hypothesis: &str,
   target_lang: &str,
   glossary: &[(String, String)],
 ) -> usize {
-  if target_script(&normalize_code(target_lang)) != "lat" {
+  let target_norm = normalize_code(target_lang);
+  leaked_script_chars_with(
+    source,
+    hypothesis,
+    target_norm.as_ref(),
+    glossary,
+    &mut LeakScratch::default(),
+  )
+}
+
+fn leaked_script_chars_with(
+  source: &str,
+  hypothesis: &str,
+  target_norm: &str,
+  glossary: &[(String, String)],
+  scratch: &mut LeakScratch,
+) -> usize {
+  if target_script(target_norm) != "lat" {
     return 0;
   }
-  let mut src_scripts: Vec<&'static str> = Vec::new();
-  for ch in source.chars() {
-    if let Some(s) = non_latin_script(ch)
-      && !src_scripts.contains(&s)
-    {
-      src_scripts.push(s);
-    }
-  }
-  if src_scripts.is_empty() {
+  let src_mask = source.chars().fold(0u8, |mask, ch| mask | non_latin_script_bit(ch));
+  if src_mask == 0 || !hypothesis.chars().any(|c| (non_latin_script_bit(c) & src_mask) != 0) {
     return 0;
   }
-  let chars: Vec<char> = hypothesis.chars().collect();
-  let mut exempted = vec![false; chars.len()];
-  let mut terms: Vec<Vec<char>> = glossary
-    .iter()
-    .map(|(_, dst)| dst.trim())
-    .filter(|dst| dst.chars().any(|c| non_latin_script(c).is_some()))
-    .map(|dst| dst.chars().collect())
-    .collect();
-  terms.sort_by_key(|t| std::cmp::Reverse(t.len()));
-  for term in &terms {
-    let width = term.len();
-    if width == 0 || width > chars.len() {
-      continue;
-    }
-    let mut i = 0;
-    while i + width <= chars.len() {
-      let end = i + width;
-      let left = i == 0 || !is_word(chars[i - 1]);
-      let right = end == chars.len() || !is_word(chars[end]);
-      let same = chars[i..end].iter().zip(term).all(|(&a, &b)| chars_equal(a, b));
-      if left && right && same && !exempted[i..end].iter().any(|&e| e) {
-        exempted[i..end].fill(true);
-        i = end;
-      } else {
-        i += 1;
-      }
+  scratch.chars.clear();
+  scratch.chars.extend(hypothesis.chars());
+  scratch.exempted.clear();
+  scratch.exempted.resize(scratch.chars.len(), false);
+  scratch.term_chars.clear();
+  scratch.term_ranges.clear();
+  for (_, dst) in glossary {
+    let dst = dst.trim();
+    if dst.chars().any(|c| non_latin_script_bit(c) != 0) {
+      let start = scratch.term_chars.len();
+      scratch.term_chars.extend(dst.chars());
+      scratch.term_ranges.push(start..scratch.term_chars.len());
     }
   }
-  chars
+  // `sort_by_key` is stable, preserving glossary index order for equal lengths.
+  scratch.term_ranges.sort_by_key(|r| std::cmp::Reverse(r.len()));
+  for range in &scratch.term_ranges {
+    let term = &scratch.term_chars[range.clone()];
+    claim_term_spans(&scratch.chars, term, &mut scratch.exempted, |_| {});
+  }
+  scratch
+    .chars
     .iter()
     .enumerate()
-    .filter(|&(i, &c)| {
-      !exempted[i] && non_latin_script(c).is_some_and(|s| src_scripts.contains(&s))
-    })
+    .filter(|&(i, &c)| !scratch.exempted[i] && (non_latin_script_bit(c) & src_mask) != 0)
     .count()
 }
 
-fn hard_failures(
+fn hard_failures_count(
   source: &str,
   hypothesis: &str,
   source_lang: Option<&str>,
-  target_lang: &str,
-) -> Vec<ErrorTag> {
-  let direction = format!("{}->{}", source_lang.unwrap_or("unk"), normalize_code(target_lang));
+  target_norm: &str,
+) -> usize {
+  let direction = format!("{}->{target_norm}", source_lang.unwrap_or("unk"));
   let row = tag_translation("cue", &direction, "ep", source, hypothesis);
+  let mut cached_mismatch: Option<bool> = None;
   row
     .tags
     .into_iter()
     .filter(|t| match t {
       ErrorTag::EmptyOutput | ErrorTag::PromptLeakage | ErrorTag::RepeatedSpan => true,
-      ErrorTag::UntranslatedCopy => script_mismatch(source, &normalize_code(target_lang)),
+      ErrorTag::UntranslatedCopy => *cached_mismatch
+        .get_or_insert_with(|| script_mismatch(&lid::strip_markup_and_events(source), target_norm)),
       ErrorTag::NegationMismatch | ErrorTag::DroppedNumber | ErrorTag::AddedNumber => false,
     })
-    .collect()
+    .count()
 }
 
+#[cfg(test)]
 fn needs_retry(
   source: &str,
   hypothesis: &str,
@@ -454,10 +524,18 @@ fn needs_retry(
   target_lang: &str,
   glossary: &[(String, String)],
 ) -> bool {
-  !hard_failures(source, hypothesis, source_lang, target_lang).is_empty()
-    || leaked_script_chars(source, hypothesis, target_lang, glossary) > 0
+  let target_norm = normalize_code(target_lang);
+  hard_failures_count(source, hypothesis, source_lang, target_norm.as_ref()) > 0
+    || leaked_script_chars_with(
+      source,
+      hypothesis,
+      target_norm.as_ref(),
+      glossary,
+      &mut LeakScratch::default(),
+    ) > 0
 }
 
+#[cfg(test)]
 fn should_adopt_retry(
   source: &str,
   original: &str,
@@ -466,13 +544,39 @@ fn should_adopt_retry(
   target_lang: &str,
   glossary: &[(String, String)],
 ) -> bool {
+  let target_norm = normalize_code(target_lang);
+  let mut scratch = LeakScratch::default();
+  let old_hard = hard_failures_count(source, original, source_lang, target_norm.as_ref());
+  let old_leak =
+    leaked_script_chars_with(source, original, target_norm.as_ref(), glossary, &mut scratch);
+  should_adopt_retry_with(
+    source,
+    retry,
+    old_hard,
+    old_leak,
+    source_lang,
+    target_norm.as_ref(),
+    glossary,
+    &mut scratch,
+  )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn should_adopt_retry_with(
+  source: &str,
+  retry: &str,
+  old_hard: usize,
+  old_leak: usize,
+  source_lang: Option<&str>,
+  target_norm: &str,
+  glossary: &[(String, String)],
+  leak_scratch: &mut LeakScratch,
+) -> bool {
   if retry.trim().is_empty() {
     return false;
   }
-  let old_hard = hard_failures(source, original, source_lang, target_lang).len();
-  let new_hard = hard_failures(source, retry, source_lang, target_lang).len();
-  let old_leak = leaked_script_chars(source, original, target_lang, glossary);
-  let new_leak = leaked_script_chars(source, retry, target_lang, glossary);
+  let new_hard = hard_failures_count(source, retry, source_lang, target_norm);
+  let new_leak = leaked_script_chars_with(source, retry, target_norm, glossary, leak_scratch);
   if new_hard == 0 && new_leak == 0 {
     return true;
   }
@@ -487,67 +591,90 @@ where
     return Ok(Vec::new());
   }
   let mut unique: Vec<(&str, &TranslateOptions)> = Vec::new();
-  let mut index_by_key: HashMap<DedupKey, usize> = HashMap::with_capacity(items.len());
+  let mut last_use: Vec<usize> = Vec::new();
+  let mut index_by_key: HashMap<DedupKey<'_>, usize> = HashMap::with_capacity(items.len());
   let mut map: Vec<usize> = Vec::with_capacity(items.len());
-  for &(text, opts) in items {
+  for (item_idx, &(text, opts)) in items.iter().enumerate() {
     let key = dedup_key(text, opts);
     if let Some(&pos) = index_by_key.get(&key) {
       map.push(pos);
+      last_use[pos] = item_idx;
     } else {
       let pos = unique.len();
       index_by_key.insert(key, pos);
       map.push(pos);
+      last_use.push(item_idx);
       unique.push((text, opts));
     }
   }
-  let unique_out = translate(&unique)?;
+  drop(index_by_key);
+  let mut unique_out = translate(&unique)?;
   ensure!(
     unique_out.len() == unique.len(),
     "translator returned {} items for {} inputs",
     unique_out.len(),
     unique.len()
   );
-  Ok(map.iter().map(|&i| unique_out[i].clone()).collect())
+  let mut out = Vec::with_capacity(map.len());
+  for (item_idx, idx) in map.into_iter().enumerate() {
+    if item_idx == last_use[idx] {
+      out.push(std::mem::take(&mut unique_out[idx]));
+    } else {
+      out.push(unique_out[idx].clone());
+    }
+  }
+  Ok(out)
 }
 
 fn translate_pending_with<F>(
-  items: &[(&str, &TranslateOptions)],
+  items: &mut [(&str, TranslateOptions)],
   translate: &mut F,
 ) -> Result<Vec<String>>
 where
   F: FnMut(&[(&str, &TranslateOptions)]) -> Result<Vec<String>>,
 {
-  let mut out = dedup_translate(items, translate)?;
+  let mut out = {
+    let batch: Vec<(&str, &TranslateOptions)> = items.iter().map(|(t, o)| (*t, o)).collect();
+    dedup_translate(&batch, translate)?
+  };
 
-  let flagged: Vec<usize> = items
-    .iter()
-    .zip(out.iter())
-    .enumerate()
-    .filter_map(|(i, ((text, opts), hyp))| {
-      needs_retry(text, hyp, opts.source.as_deref(), &opts.target, &opts.glossary).then_some(i)
-    })
-    .collect();
+  let mut leak_scratch = LeakScratch::default();
+  let mut flagged: Vec<(usize, usize, usize)> = Vec::new();
+  for (i, ((text, opts), hyp)) in items.iter().zip(out.iter()).enumerate() {
+    let target_norm = normalize_code(&opts.target);
+    let old_hard = hard_failures_count(text, hyp, opts.source.as_deref(), target_norm.as_ref());
+    let old_leak =
+      leaked_script_chars_with(text, hyp, target_norm.as_ref(), &opts.glossary, &mut leak_scratch);
+    if old_hard > 0 || old_leak > 0 {
+      flagged.push((i, old_hard, old_leak));
+    }
+  }
   if flagged.is_empty() {
     return Ok(out);
   }
 
-  let retry_opts: Vec<TranslateOptions> =
-    flagged.iter().map(|&i| retry_options(items[i].1)).collect();
-  let retry_items: Vec<(&str, &TranslateOptions)> =
-    flagged.iter().zip(retry_opts.iter()).map(|(&i, opts)| (items[i].0, opts)).collect();
-  let retried = dedup_translate(&retry_items, translate)?;
-  for (pos, &i) in flagged.iter().enumerate() {
-    let retry_hyp = &retried[pos];
-    let (src, opts) = items[i];
-    if should_adopt_retry(
+  for &(i, _, _) in &flagged {
+    retry_options(&mut items[i].1);
+  }
+  let retried = {
+    let retry_items: Vec<(&str, &TranslateOptions)> =
+      flagged.iter().map(|&(i, _, _)| (items[i].0, &items[i].1)).collect();
+    dedup_translate(&retry_items, translate)?
+  };
+  for ((i, old_hard, old_leak), retry_hyp) in flagged.into_iter().zip(retried) {
+    let (src, opts) = &items[i];
+    let target_norm = normalize_code(&opts.target);
+    if should_adopt_retry_with(
       src,
-      &out[i],
-      retry_hyp,
+      &retry_hyp,
+      old_hard,
+      old_leak,
       opts.source.as_deref(),
-      &opts.target,
+      target_norm.as_ref(),
       &opts.glossary,
+      &mut leak_scratch,
     ) {
-      out[i] = retry_hyp.clone();
+      out[i] = retry_hyp;
     }
   }
   Ok(out)
@@ -570,12 +697,15 @@ fn translate_lines<'a, F>(
 where
   F: FnMut(&[(&str, &TranslateOptions)]) -> Result<Vec<String>>,
 {
-  let lines: Vec<Line<'a>> = lines.into_iter().collect();
+  let target_norm = normalize_code(target);
+  let hint_norm = source_hint.map(normalize_code).filter(|s| s.as_ref() != target_norm.as_ref());
+  let mut glossary_index = GlossaryIndex::new(glossary);
   let mut prev_speaker_lang: HashMap<Option<u32>, &'static str> = HashMap::new();
-  let mut pending: Vec<(usize, TranslateOptions)> = Vec::new();
+  let mut pending_indices: Vec<usize> = Vec::new();
+  let mut pending_items: Vec<(&str, TranslateOptions)> = Vec::new();
   let mut history: Vec<String> = Vec::new();
   let mut prev_end_ms: Option<u32> = None;
-  for (i, line) in lines.iter().enumerate() {
+  for (i, line) in lines.into_iter().enumerate() {
     if let Some(prev_end) = prev_end_ms
       && line.start_ms.saturating_sub(prev_end) > SCENE_GAP_MS
     {
@@ -588,22 +718,67 @@ where
     if let Some(code) = confident_lang(&res) {
       prev_speaker_lang.insert(line.speaker, code);
     }
-    if let Some(source) = decide_from_lid(&res, line.text, target, source_hint) {
-      pending.push((i, build_options(line.text, target, source, glossary, &history)));
+    if let Some(source) =
+      decide_from_lid(&res, line.text, target_norm.as_ref(), hint_norm.as_deref())
+    {
+      let opts = build_options(line.text, target, source, glossary, &mut glossary_index, &history);
+      pending_indices.push(i);
+      pending_items.push((line.text, opts));
     }
     push_history(&mut history, line.speaker, line.text);
   }
-  if pending.is_empty() {
+  if pending_items.is_empty() {
     return Ok(Vec::new());
   }
-  let batch: Vec<(&str, &TranslateOptions)> =
-    pending.iter().map(|(i, opts)| (lines[*i].text, opts)).collect();
-  let translated = translate_pending_with(&batch, translate)?;
-  Ok(pending.into_iter().map(|(i, _)| i).zip(translated).collect())
+  let translated = translate_pending_with(&mut pending_items, translate)?;
+  Ok(pending_indices.into_iter().zip(translated).collect())
 }
 
 fn join_non_empty<'a>(items: impl Iterator<Item = &'a str>) -> String {
   items.map(str::trim).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ")
+}
+
+fn translate_cues_with<F>(
+  input_cues: &[Cue],
+  target: &str,
+  source_hint: Option<&str>,
+  glossary: &[(String, String)],
+  translate: &mut F,
+) -> Result<Translated>
+where
+  F: FnMut(&[(&str, &TranslateOptions)]) -> Result<Vec<String>>,
+{
+  let lines = input_cues.iter().map(|c| Line {
+    start_ms: c.start,
+    end_ms: c.end,
+    speaker: None,
+    text: &c.text,
+  });
+  let translated = translate_lines(lines, target, source_hint, glossary, translate)?;
+  let mut out_cues: Vec<Cue> = Vec::with_capacity(input_cues.len());
+  let mut t_iter = translated.into_iter().peekable();
+  for (i, c) in input_cues.iter().enumerate() {
+    if let Some((_, text)) = t_iter.next_if(|&(idx, _)| idx == i) {
+      // Never invent word timestamps for translated text.
+      out_cues.push(Cue {
+        start: c.start,
+        end: c.end,
+        text,
+        tokens: c.tokens.clone(),
+        words: Vec::new(),
+      });
+    } else {
+      out_cues.push(Cue {
+        start: c.start,
+        end: c.end,
+        text: c.text.clone(),
+        tokens: c.tokens.clone(),
+        words: c.words.clone(),
+      });
+    }
+  }
+  let text = join_non_empty(out_cues.iter().map(|c| c.text.as_str()));
+  Ok(Translated { text, utterances: Vec::new(), cues: out_cues })
 }
 
 /// Translates only non-target utterances or cues in `transcript`, preserving speaker IDs, start/end
@@ -636,29 +811,7 @@ pub fn transcript(
     return Ok(Translated { text, utterances: out_utts, cues });
   }
 
-  let mut out_cues: Vec<Cue> = input_cues
-    .iter()
-    .map(|c| Cue {
-      start: c.start,
-      end: c.end,
-      text: c.text.clone(),
-      tokens: c.tokens.clone(),
-      words: c.words.clone(),
-    })
-    .collect();
-  let lines = input_cues.iter().map(|c| Line {
-    start_ms: c.start,
-    end_ms: c.end,
-    speaker: None,
-    text: &c.text,
-  });
-  for (i, text) in translate_lines(lines, target, source_hint, glossary, &mut batch)? {
-    out_cues[i].text = text;
-    // Never invent word timestamps for translated text.
-    out_cues[i].words.clear();
-  }
-  let text = join_non_empty(out_cues.iter().map(|c| c.text.as_str()));
-  Ok(Translated { text, utterances: Vec::new(), cues: out_cues })
+  translate_cues_with(input_cues, target, source_hint, glossary, &mut batch)
 }
 
 /// Corpus chrF score over the RU↔EN smoke fixture (orders 1..=6, whitespace excluded, β = 2).
@@ -1079,66 +1232,101 @@ mod tests {
       Vec::new(),
       "Cyrillic boundaries are Unicode-aware"
     );
+
+    // Reusing one GlossaryIndex across long, short, and duplicate-hit cues produces identical
+    // longest-first results with no stale state.
+    let mut index = GlossaryIndex::new(&callsigns);
+    assert_eq!(
+      index.match_text("Сокол-2 на связи, Сокол ответь и Сокол-2", &callsigns),
+      vec![("Сокол-2".into(), "Falcon-2".into()), ("Сокол".into(), "Falcon".into())]
+    );
+    assert_eq!(index.match_text("сокол", &callsigns), vec![("Сокол".into(), "Falcon".into())]);
+    assert_eq!(index.match_text("тишина", &callsigns), Vec::new());
+    let mut empty = GlossaryIndex::new(&[]);
+    assert_eq!(empty.match_text("Сокол-2", &[]), Vec::new());
   }
 
   #[test]
   fn dedup_batches_identical_requests_once() {
     let opts_a = TranslateOptions::new("en").source("ru");
     let opts_b = TranslateOptions::new("en").source("ru").context("prev");
-    let items: Vec<(&str, &TranslateOptions)> =
-      vec![("Привет", &opts_a), ("Пока", &opts_b), ("Привет", &opts_a), ("Спасибо", &opts_a)];
-    type Call = (String, Option<String>, Option<String>);
+    let opts_g =
+      TranslateOptions::new("en").source("ru").glossary(vec![("Сокол".into(), "Falcon".into())]);
+    let opts_m = TranslateOptions::new("en").source("ru").max_tokens(64);
+    let mut items: Vec<(&str, TranslateOptions)> = vec![
+      ("Привет", opts_a.clone()),
+      ("Пока", opts_b),
+      ("Привет", opts_a.clone()),
+      ("Спасибо", opts_a.clone()),
+      ("Привет", opts_g),
+      ("Привет", opts_m),
+      ("Привет", opts_a),
+    ];
+    type Call = (String, Option<String>, Option<String>, usize, usize);
     let mut calls: Vec<Vec<Call>> = Vec::new();
     let mut translate = |batch: &[(&str, &TranslateOptions)]| -> Result<Vec<String>> {
       calls.push(
-        batch.iter().map(|(t, o)| (t.to_string(), o.source.clone(), o.context.clone())).collect(),
+        batch
+          .iter()
+          .map(|(t, o)| {
+            (t.to_string(), o.source.clone(), o.context.clone(), o.glossary.len(), o.max_tokens)
+          })
+          .collect(),
       );
       Ok(
         batch
           .iter()
-          .map(|(t, _)| match *t {
-            "Привет" => "Hi",
-            "Пока" => "Bye",
-            "Спасибо" => "Thanks",
-            other => other,
+          .map(|(t, o)| match (*t, o.glossary.len(), o.max_tokens) {
+            ("Привет", 1, _) => "Hi (glossary)",
+            ("Привет", _, 64) => "Hi (64)",
+            ("Привет", _, _) => "Hi",
+            ("Пока", _, _) => "Bye",
+            ("Спасибо", _, _) => "Thanks",
+            (other, _, _) => other,
           })
           .map(str::to_string)
           .collect(),
       )
     };
-    let out = translate_pending_with(&items, &mut translate).unwrap();
+    let out = translate_pending_with(&mut items, &mut translate).unwrap();
     assert_eq!(calls.len(), 1, "only one backend call");
-    assert_eq!(calls[0].len(), 3, "deduped to 3 unique items");
-    assert_eq!(out, vec!["Hi", "Bye", "Hi", "Thanks"]);
+    assert_eq!(calls[0].len(), 5, "deduped to 5 unique items");
+    assert_eq!(out, vec!["Hi", "Bye", "Hi", "Thanks", "Hi (glossary)", "Hi (64)", "Hi"]);
   }
 
   #[test]
   fn guard_retries_empty_leakage_and_repeat_without_context() {
-    let ctx = Some("scene history".to_string());
-    let mk = || TranslateOptions::new("en").source("ru").context(ctx.clone().unwrap());
-    let opts_clean = mk();
-    let opts_empty = mk();
-    let opts_leak = mk();
-    let opts_repeat = mk();
-    let opts_untr = mk();
-    let opts_worse = mk();
+    let glossary = vec![("мир".to_string(), "world".to_string())];
+    let mk = |with_glossary: bool| {
+      let opts = TranslateOptions::new("en").source("ru").context("scene history").max_tokens(128);
+      if with_glossary { opts.glossary(glossary.clone()) } else { opts }
+    };
 
-    let items: Vec<(&str, &TranslateOptions)> = vec![
-      ("clean", &opts_clean),
-      ("empty", &opts_empty),
-      ("leak", &opts_leak),
-      ("repeat", &opts_repeat),
-      ("Привет мир", &opts_untr),
-      ("worse", &opts_worse),
+    let mut items: Vec<(&str, TranslateOptions)> = vec![
+      ("clean", mk(false)),
+      ("empty", mk(false)),
+      ("leak", mk(false)),
+      ("repeat", mk(false)),
+      ("Привет мир", mk(true)),
+      ("worse", mk(false)),
     ];
 
-    type Call = (String, Option<String>, Option<String>, String);
+    type Call = (String, Option<String>, Option<String>, String, usize, usize);
     let mut calls: Vec<Vec<Call>> = Vec::new();
     let mut translate = |batch: &[(&str, &TranslateOptions)]| -> Result<Vec<String>> {
       calls.push(
         batch
           .iter()
-          .map(|(t, o)| (t.to_string(), o.source.clone(), o.context.clone(), o.target.clone()))
+          .map(|(t, o)| {
+            (
+              t.to_string(),
+              o.source.clone(),
+              o.context.clone(),
+              o.target.clone(),
+              o.glossary.len(),
+              o.max_tokens,
+            )
+          })
           .collect(),
       );
       Ok(
@@ -1170,18 +1358,21 @@ mod tests {
       )
     };
 
-    let out = translate_pending_with(&items, &mut translate).unwrap();
+    let out = translate_pending_with(&mut items, &mut translate).unwrap();
 
     assert_eq!(calls.len(), 2, "main batch + one retry batch");
     // first call has all 6 items with context
     assert_eq!(calls[0].len(), 6);
-    assert!(calls[0].iter().all(|(_, _, ctx, _)| ctx.as_deref() == Some("scene history")));
+    assert!(calls[0].iter().all(|(_, _, ctx, _, _, _)| ctx.as_deref() == Some("scene history")));
 
-    // retry call only flagged items, without context, preserving target/source/glossary
-    let retry_texts: Vec<&str> = calls[1].iter().map(|(t, _, _, _)| t.as_str()).collect();
+    // retry call only flagged items, without context, preserving target/source/glossary/max_tokens
+    let retry_texts: Vec<&str> = calls[1].iter().map(|(t, _, _, _, _, _)| t.as_str()).collect();
     assert_eq!(retry_texts, vec!["empty", "leak", "repeat", "Привет мир", "worse"]);
-    assert!(calls[1].iter().all(|(_, _, ctx, _)| ctx.is_none()), "retry must drop context");
-    assert!(calls[1].iter().all(|(_, src, _, tgt)| src.as_deref() == Some("ru") && tgt == "en"));
+    assert!(calls[1].iter().all(|(_, _, ctx, _, _, _)| ctx.is_none()), "retry must drop context");
+    assert!(calls[1].iter().all(|(_, src, _, tgt, _, max_tok)| src.as_deref() == Some("ru")
+      && tgt == "en"
+      && *max_tok == 128));
+    assert_eq!(calls[1][3].4, 1, "glossary preserved on retry");
 
     assert_eq!(out[0], "Fine", "clean cue never retried/replaced");
     assert_eq!(out[1], "Hello", "empty output retried and adopted");
@@ -1226,7 +1417,77 @@ mod tests {
     assert_eq!(leaked_script_chars(src, mixed_stray, "en", &glossary), 3);
     assert!(needs_retry(src, mixed_stray, Some("ru"), "en", &glossary));
 
+    // Reusing LeakScratch across differing glossaries and clean/leaking cues leaves no stale state.
+    let mut scratch = LeakScratch::default();
+    assert_eq!(leaked_script_chars_with(src, leaked, "en", &[], &mut scratch), 3);
+    assert_eq!(leaked_script_chars_with(src, clean, "en", &[], &mut scratch), 0);
+    assert_eq!(leaked_script_chars_with(src, leaked, "en", &glossary, &mut scratch), 0);
+    assert_eq!(leaked_script_chars_with(src, mixed_stray, "en", &glossary, &mut scratch), 3);
+    let other_glossary = vec![("лук".to_string(), "лук".to_string())];
+    assert_eq!(leaked_script_chars_with(src, mixed_stray, "en", &other_glossary, &mut scratch), 3);
+
     // Latin names in non-Latin targets stay untouched.
     assert!(!needs_retry("P3 Quattro", "Изучите P3 Quattro.", Some("en"), "ru", &[]));
+  }
+
+  #[test]
+  fn transcript_cues_preserve_untranslated_words_and_clear_translated_words() {
+    let cues = vec![
+      Cue {
+        start: 0,
+        end: 1500,
+        text: "The meeting starts at nine in the morning.".into(),
+        tokens: 0..8,
+        words: vec![(0, 400, "The".into()), (400, 900, "meeting".into())],
+      },
+      Cue {
+        start: 1600,
+        end: 3200,
+        text: "Поезд отправляется с платформы 12.".into(),
+        tokens: 8..13,
+        words: vec![(1600, 2100, "Поезд".into()), (2100, 2800, "отправляется".into())],
+      },
+      Cue {
+        start: 3300,
+        end: 4800,
+        text: "See you tomorrow evening.".into(),
+        tokens: 13..17,
+        words: vec![(3300, 3800, "See".into()), (3800, 4800, "tomorrow".into())],
+      },
+    ];
+    let mut calls = 0usize;
+    let out = translate_cues_with(&cues, "en", None, &[], &mut |batch| {
+      calls += 1;
+      assert_eq!(batch.len(), 1);
+      assert_eq!(batch[0].0, "Поезд отправляется с платформы 12.");
+      Ok(vec!["The train departs from platform 12.".into()])
+    })
+    .unwrap();
+    assert_eq!(calls, 1);
+    assert!(out.utterances.is_empty());
+    assert_eq!(out.cues.len(), 3);
+    assert_eq!(out.cues[0].text, cues[0].text);
+    assert_eq!(out.cues[0].tokens, 0..8);
+    assert_eq!(out.cues[0].words, cues[0].words);
+    assert_eq!(out.cues[1].start, 1600);
+    assert_eq!(out.cues[1].end, 3200);
+    assert_eq!(out.cues[1].tokens, 8..13);
+    assert_eq!(out.cues[1].text, "The train departs from platform 12.");
+    assert!(out.cues[1].words.is_empty());
+    assert_eq!(out.cues[2].text, cues[2].text);
+    assert_eq!(out.cues[2].tokens, 13..17);
+    assert_eq!(out.cues[2].words, cues[2].words);
+    assert_eq!(
+      out.text,
+      "The meeting starts at nine in the morning. The train departs from platform 12. See you tomorrow evening."
+    );
+
+    // When every cue is already in the target language, the translator is skipped and words stay.
+    let kept = translate_cues_with(&cues[..1], "en", None, &[], &mut |_| {
+      panic!("translator should not be called for target-language cues")
+    })
+    .unwrap();
+    assert_eq!(kept.cues.len(), 1);
+    assert_eq!(kept.cues[0].words, cues[0].words);
   }
 }
