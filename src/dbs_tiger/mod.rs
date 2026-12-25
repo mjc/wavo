@@ -5,13 +5,16 @@
 //! Internal module only — not yet exposed in the public API, CLI, or `hub::MODELS`.
 
 mod dechunker;
+mod gpu;
 mod router;
 mod separator;
 mod stft;
 
 use std::path::Path;
+use std::sync::Mutex;
 
 use dechunker::{Dechunker, FreqRefineBlock, NUM_SOURCES, RegionDechunker};
+use gpu::GpuSeparator;
 use router::{Conv2d, ENERGY_HIDDEN, LstmDir, RegionChunker, RegionSpec, Router};
 use separator::{
   AttConvActNorm, AttentionHead2d, ConcatBlock, DwConv1d, DwConvNorm, GlobLn, GlobalAttMlp,
@@ -49,34 +52,55 @@ pub struct Config {
   pub regions: Vec<RegionSpec>,
 }
 
-/// Pure-Rust CPU runtime for DBS-TIGER-DnR.
+/// Pure-Rust CPU runtime for DBS-TIGER-DnR, with optional GPU separator acceleration.
 pub struct DbsTiger {
   pub config: Config,
   stft: StftPlan,
   router: Router,
   separator: Separator,
+  gpu_separator: Option<Mutex<GpuSeparator>>,
   dechunker: Dechunker,
 }
 
 impl DbsTiger {
-  /// Loads and validates a `general.architecture = "dbs_tiger"` GGUF file.
+  /// Loads and validates a `general.architecture = "dbs_tiger"` GGUF file for CPU execution.
   pub fn load(path: impl AsRef<Path>) -> Result<Self> {
     let g = Gguf::open(path.as_ref())?;
     Self::from_gguf(&g)
   }
 
-  /// Loads and validates from an already-opened [`Gguf`].
+  /// Loads and validates from an already-opened [`Gguf`] for CPU execution.
   pub fn from_gguf(g: &Gguf) -> Result<Self> {
     let cfg = read_config(g)?;
     let stft = StftPlan::new(cfg.stft);
     let router = load_router(g, &cfg)?;
     let separator = load_separator(g, &cfg)?;
     let dechunker = load_dechunker(g, &cfg)?;
-    Ok(Self { config: cfg, stft, router, separator, dechunker })
+    Ok(Self { config: cfg, stft, router, separator, gpu_separator: None, dechunker })
+  }
+
+  /// Loads and validates a `general.architecture = "dbs_tiger"` GGUF file with the separator on
+  /// a GPU adapter (`index` from `crate::devices()`).
+  pub fn load_gpu(path: impl AsRef<Path>, fast: bool, index: Option<usize>) -> Result<Self> {
+    let g = Gguf::open(path.as_ref())?;
+    Self::from_gguf_gpu(&g, fast, index)
+  }
+
+  /// Loads and validates from an already-opened [`Gguf`] with the separator on a GPU adapter.
+  pub fn from_gguf_gpu(g: &Gguf, fast: bool, index: Option<usize>) -> Result<Self> {
+    let cfg = read_config(g)?;
+    let stft = StftPlan::new(cfg.stft);
+    let router = load_router(g, &cfg)?;
+    let separator = load_separator(g, &cfg)?;
+    let gpu_separator = (cfg.depth >= 3 && cfg.hidden_dim.is_multiple_of(64))
+      .then(|| GpuSeparator::load(g, &cfg, fast, index).map(Mutex::new))
+      .transpose()?;
+    let dechunker = load_dechunker(g, &cfg)?;
+    Ok(Self { config: cfg, stft, router, separator, gpu_separator, dechunker })
   }
 
   /// Separates a single chunk of mono PCM samples into `[music, sfx, speech]`, each matching
-  /// `pcm.len()`.
+  /// `pcm.len()`. Uses the GPU separator when loaded via [`load_gpu`](Self::load_gpu).
   pub fn separate_chunk(&self, pcm: &[f32]) -> [Vec<f32>; NUM_SOURCES] {
     let len = pcm.len();
     if len == 0 {
@@ -84,7 +108,14 @@ impl DbsTiger {
     }
     let spec = self.stft.stft(pcm);
     let routed = self.router.forward(&spec);
-    let separated = self.separator.forward(&routed.tokens, routed.total_chunks, spec.n_frames);
+    let separated = match &self.gpu_separator {
+      Some(gpu) => gpu
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .forward(&routed.tokens, routed.total_chunks, spec.n_frames)
+        .expect("GPU separator failed"),
+      None => self.separator.forward(&routed.tokens, routed.total_chunks, spec.n_frames),
+    };
     drop(routed.tokens);
     let stem_specs = self.dechunker.forward(&separated, &routed.partitions, &spec);
     drop(separated);
@@ -665,8 +696,12 @@ mod tests {
   }
 
   fn build_synthetic_gguf(chunk_samples: usize, hop_samples: usize) -> Vec<u8> {
+    build_synthetic_gguf_hidden(chunk_samples, hop_samples, 16)
+  }
+
+  fn build_synthetic_gguf_hidden(chunk_samples: usize, hop_samples: usize, h: usize) -> Vec<u8> {
     let mut rng = Lcg(0xDB57_16E8_0000_0001);
-    let (d, h, depth, n_iter) = (12usize, 16usize, 5usize, 2usize);
+    let (d, depth, n_iter) = (12usize, 5usize, 2usize);
     let (n_head, hid_chan, v_head, max_chunks) = (4usize, 2usize, 3usize, 4usize);
     let (c1, c2) = (4usize, 8usize);
     let lstm_in = d + ENERGY_HIDDEN;
@@ -902,6 +937,34 @@ mod tests {
         );
       }
     }
+  }
+
+  #[test]
+  fn synthetic_gpu_matches_cpu() {
+    let bytes = build_synthetic_gguf_hidden(1024, 512, 64);
+    let path =
+      std::env::temp_dir().join(format!("wavo-dbs-{}-gpu-parity.gguf", std::process::id()));
+    std::fs::write(&path, bytes).unwrap();
+    let cpu = DbsTiger::load(&path).unwrap();
+    let gpu = DbsTiger::load_gpu(&path, true, None).unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert!(gpu.gpu_separator.is_some());
+
+    let signal: Vec<f32> =
+      (0..777).map(|i| 0.35 * (i as f32 * 0.13).sin() + 0.2 * (i as f32 * 0.41).cos()).collect();
+    let want = cpu.separate_chunk(&signal);
+    let got = gpu.separate_chunk(&signal);
+    for s in 0..3 {
+      assert_eq!(got[s].len(), want[s].len());
+      let max_err = got[s].iter().zip(&want[s]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+      assert!(max_err < 1e-4, "GPU vs CPU mismatch on stem {s}: max_err={max_err}");
+    }
+    let mix_err = signal
+      .iter()
+      .enumerate()
+      .map(|(i, &x)| (got[0][i] + got[1][i] + got[2][i] - x).abs())
+      .fold(0.0f32, f32::max);
+    assert!(mix_err < 1e-4, "GPU mixture consistency error {mix_err}");
   }
 
   #[test]

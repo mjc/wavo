@@ -3,7 +3,7 @@
 use std::sync::OnceLock;
 
 pub(super) use super::formats::GemmWeight;
-use super::pass::{Cohere, Gemma3, Gemma4, Qwen3Batch, Qwen35, Zap};
+use super::pass::{Cohere, Gemma3, Gemma4, Qwen3Batch, Qwen35, Tiger, Zap};
 use super::pipelines::GemvCache;
 use super::shader::{self, FastStage, Reduction, WtStaging};
 use super::{Buffer, Linear, Pipeline, WEIGHT_TYPES, module, pipeline};
@@ -161,6 +161,8 @@ pub(super) struct Portable {
   pub(super) qwen3_batch: OnceLock<Qwen3Batch>,
   /// Compiled on first use: only Gemma 4 translation models need them.
   pub(super) gemma4: OnceLock<Gemma4>,
+  /// Compiled on first use: only DBS-TIGER-DnR separator needs them.
+  pub(super) tiger: OnceLock<Tiger>,
 }
 
 /// Workgroup storage bytes of the full `128×64` F32-staged `gemm_wide` tile
@@ -324,6 +326,7 @@ impl Portable {
       gemma3: OnceLock::new(),
       qwen3_batch: OnceLock::new(),
       gemma4: OnceLock::new(),
+      tiger: OnceLock::new(),
     }
   }
 

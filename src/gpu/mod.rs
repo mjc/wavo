@@ -1195,6 +1195,12 @@ impl Gpu {
     self.upload_linear(weights, bias, false)
   }
 
+  /// Like [`linear`](Self::linear), zero-padding `k` up to a multiple of 32 for models whose
+  /// inner dimension is not 32-aligned.
+  pub(crate) fn linear_padded(&self, weights: &[Tensor], bias: &[f32]) -> Result<Linear> {
+    self.upload_linear(weights, bias, true)
+  }
+
   /// Uploads biasless `[k, rows_i]` weights, grouping consecutive tensors of the same GGUF type
   /// so mixed-type `Q4_K_M` projections stay packed in their original types.
   pub(crate) fn linear_grouped(&self, weights: &[Tensor]) -> Result<StackedLinear> {
@@ -2010,8 +2016,8 @@ fn pipeline_with_layout(
 }
 
 mod pass;
-pub(crate) use pass::KvCacheRef;
 pub use pass::Pass;
+pub(crate) use pass::{KvCacheRef, tiger_linear_view};
 
 #[cfg(test)]
 mod arena_slot_tests {

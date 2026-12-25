@@ -16,6 +16,7 @@ mod gemma3;
 mod gemma4;
 mod qwen35;
 mod qwen3_batch;
+mod tiger;
 mod zap;
 
 pub(super) use cohere::Cohere;
@@ -24,6 +25,8 @@ pub(super) use gemma4::Gemma4;
 pub(crate) use qwen3_batch::KvCacheRef;
 pub(super) use qwen3_batch::Qwen3Batch;
 pub(super) use qwen35::Qwen35;
+pub(super) use tiger::Tiger;
+pub(crate) use tiger::tiger_linear_view;
 pub(super) use zap::Zap;
 
 /// Head normalization and rotary ordering mode shared by head-norm / QKV-pack kernels.
