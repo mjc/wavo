@@ -522,6 +522,29 @@ pub(super) fn parse_channel(value: Option<&str>) -> Res<audio::ChannelMode> {
   }
 }
 
+/// Parses an explicit non-empty `channel` multipart form field, returning `None` when omitted.
+pub(super) fn parse_form_channel(fields: &[(String, Vec<u8>)]) -> Res<Option<audio::ChannelMode>> {
+  match form_field(fields, "channel")?.as_deref().filter(|v| !v.is_empty()) {
+    None => Ok(None),
+    Some(v) => parse_channel(Some(v)).map(Some),
+  }
+}
+
+/// Resolves `channel` across optional query and form values, rejecting conflicts.
+pub(super) fn resolve_channel(
+  query: Option<audio::ChannelMode>,
+  form: Option<audio::ChannelMode>,
+) -> Res<audio::ChannelMode> {
+  match (query, form) {
+    (Some(q), Some(f)) if q != f => {
+      Err(fail(400, "channel query parameter conflicts with the channel form field"))
+    }
+    (Some(q), _) => Ok(q),
+    (None, Some(f)) => Ok(f),
+    (None, None) => Ok(audio::ChannelMode::Mix),
+  }
+}
+
 /// The extension of a form file's name, a hint at its format.
 pub(super) fn extension(filename: Option<&str>) -> Option<&str> {
   filename.map(Path::new).and_then(Path::extension).and_then(|e| e.to_str())

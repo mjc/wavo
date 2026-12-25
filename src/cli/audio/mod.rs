@@ -1197,6 +1197,69 @@ mod tests {
     .unwrap();
     assert_eq!(sel.selection.selected_source, SelectedSource::Mix);
     assert_eq!(sel.selection.fallback_reason, Some(FallbackReason::UnknownLayout));
+
+    // Ambisonic and empty/none layouts also fall back cleanly with UnknownLayout.
+    for bad_layout in [Channels::Ambisonic(1), Channels::None] {
+      let sel = select_auto_center(&vec![0.1; 160], &vec![0.2; 160], &bad_layout, sr).unwrap();
+      assert_eq!(sel.selection.selected_source, SelectedSource::Mix);
+      assert_eq!(sel.selection.fallback_reason, Some(FallbackReason::UnknownLayout));
+      assert!(sel.selection.whole_track_fallback);
+    }
+
+    // Empty buffers preserve length and do not panic.
+    let sel = select_auto_center(&[], &[], &layout, sr).unwrap();
+    assert_eq!(sel.selection.selected_source, SelectedSource::FrontCenter);
+    assert!(sel.pcm.is_empty());
+
+    // Two separated short replies produce 2 deduplicated spans.
+    let two_len = sr * 5;
+    let mut tracks = vec![vec![0.0f32; two_len]; 6];
+    let fc_tone = sine(two_len, sr, 1000.0, 0.5);
+    let fl_tone = sine(two_len, sr, 1150.0, 0.5);
+    tracks[2].copy_from_slice(&fc_tone);
+    // Zero center and put speech in FL for two well-separated 300 ms windows.
+    let (a0, a1) = (sr, sr + sr * 3 / 10);
+    let (b0, b1) = (sr * 3, sr * 3 + sr * 3 / 10);
+    tracks[2][a0..a1].fill(0.0);
+    tracks[0][a0..a1].copy_from_slice(&fl_tone[a0..a1]);
+    tracks[2][b0..b1].fill(0.0);
+    tracks[0][b0..b1].copy_from_slice(&fl_tone[b0..b1]);
+    let sel =
+      select_channels(&interleave_tracks(&tracks), &layout, sr, ChannelMode::AutoCenter).unwrap();
+    assert_eq!(sel.selection.selected_source, SelectedSource::HybridCenterMix);
+    assert_eq!(sel.selection.fallback_reason, Some(FallbackReason::ShortReplyMissing));
+    assert_eq!(sel.selection.fallback_spans, 2);
+    assert_eq!(sel.pcm.len(), two_len);
+
+    // One quiet 100 ms gap inside off-axis speech merges into 1 span via hangover.
+    let mut tracks = vec![vec![0.0f32; two_len]; 6];
+    tracks[2].copy_from_slice(&fc_tone);
+    let (g0, g1, g2, g3) = (sr, sr + sr * 2 / 10, sr + sr * 3 / 10, sr + sr * 5 / 10);
+    tracks[2][g0..g3].fill(0.0);
+    tracks[0][g0..g1].copy_from_slice(&fl_tone[g0..g1]);
+    tracks[0][g2..g3].copy_from_slice(&fl_tone[g2..g3]);
+    let sel =
+      select_channels(&interleave_tracks(&tracks), &layout, sr, ChannelMode::AutoCenter).unwrap();
+    assert_eq!(sel.selection.selected_source, SelectedSource::HybridCenterMix);
+    assert_eq!(sel.selection.fallback_spans, 1, "hangover must bridge a 100 ms pause");
+
+    // Majority off-axis dialogue (>= 60% of active windows) triggers whole-track Mix fallback.
+    let mut tracks = vec![vec![0.0f32; len]; 6];
+    tracks[2][..sr / 2].copy_from_slice(&sine(sr / 2, sr, 1000.0, 0.5));
+    tracks[0][sr / 2..].copy_from_slice(&sine(len - sr / 2, sr, 1200.0, 0.5));
+    let sel =
+      select_channels(&interleave_tracks(&tracks), &layout, sr, ChannelMode::AutoCenter).unwrap();
+    assert_eq!(sel.selection.selected_source, SelectedSource::Mix);
+    assert_eq!(sel.selection.fallback_reason, Some(FallbackReason::OffAxisDialogue));
+    assert!(sel.selection.whole_track_fallback);
+    assert_eq!(sel.pcm.len(), len);
+
+    // Direct select_auto_center sanitizes NaN, infinity and out-of-range samples.
+    let dirty_center = vec![f32::NAN, f32::INFINITY, 2.5, -2.5, 0.25];
+    let dirty_mix = vec![f32::NEG_INFINITY, f32::NAN, -2.0, 2.0, 0.1];
+    let sel = select_auto_center(&dirty_center, &dirty_mix, &layout, sr).unwrap();
+    assert!(sel.pcm.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)));
+    assert_eq!(sel.pcm.len(), dirty_center.len());
   }
 
   #[test]

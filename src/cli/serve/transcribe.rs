@@ -9,7 +9,7 @@ use wavo::hub::{self, Hub};
 use super::batch::{ClipJob, SHORT_MAX};
 use super::options::{
   ResponseFormat, SpeakerCluster, Speakers, TranscribeRequest, Window, extension, parse_channel,
-  query_value, stream_options, upload_needs_full_audio,
+  parse_form_channel, query_value, resolve_channel, stream_options, upload_needs_full_audio,
 };
 use super::reply::{finish_reply, reply_transcript_with_matches, reply_transcript_with_profiles};
 use super::route::Route;
@@ -231,6 +231,7 @@ struct FileOutcome {
   upload: FinishedUpload,
   pre: Option<TranscribeRequest>,
   pre_field_count: usize,
+  used_channel: audio::ChannelMode,
   embeddings_before_file: bool,
   context_before_file: bool,
 }
@@ -267,8 +268,10 @@ impl Server {
   ) -> Res<Reply> {
     let _upload = self.acquire_upload()?;
     let defaults = self.request_defaults();
-    let query_channel = http::query(&head.query, "channel").filter(|v| !v.is_empty());
-    let channel = parse_channel(query_channel)?;
+    let query_channel = http::query(&head.query, "channel")
+      .filter(|v| !v.is_empty())
+      .map(|v| parse_channel(Some(v)))
+      .transpose()?;
     let mut fields = Vec::new();
 
     let found = http::multipart_stream_with_limits(
@@ -283,16 +286,18 @@ impl Server {
         let embeddings_before_file = seen.iter().any(|(name, _)| name == "include_embeddings");
         let context_before_file = seen.iter().any(|(name, _)| name == SPEAKER_CONTEXT_FIELD);
         let ext = extension(filename);
-        let (upload, pre, pre_field_count) = if channel != audio::ChannelMode::Mix {
+        let pre_channel = parse_form_channel(seen)?;
+        let effective_channel = resolve_channel(query_channel, pre_channel)?;
+        let (upload, pre, pre_field_count) = if effective_channel != audio::ChannelMode::Mix {
           // Channel selection needs the whole interleaved track.
           let mut pcm = Vec::new();
-          stream_audio(reader, ext, false, channel, &mut pcm)?;
+          stream_audio(reader, ext, false, effective_channel, &mut pcm)?;
           (Upload::whole_file(pcm), None, 0)
         } else {
           let pre = TranscribeRequest::from_form_pre_file(seen, defaults)?;
           let cap = self.buffer_cap(&pre)?;
           let mut upload = Upload::buffering(cap);
-          stream_audio_into(reader, ext, false, channel, &mut |samples| {
+          stream_audio_into(reader, ext, false, effective_channel, &mut |samples| {
             upload.push(
               samples,
               || self.stream_start(&pre),
@@ -314,6 +319,7 @@ impl Server {
           upload,
           pre,
           pre_field_count,
+          used_channel: effective_channel,
           embeddings_before_file,
           context_before_file,
         })
@@ -335,8 +341,9 @@ impl Server {
         outcome.context_before_file,
       )?,
     };
-    if query_channel.is_none() && req.channel != audio::ChannelMode::Mix {
-      let e = "channel must be in the query when the audio is streamed";
+    let final_channel = resolve_channel(query_channel, parse_form_channel(&fields)?)?;
+    if final_channel != outcome.used_channel {
+      let e = "channel must be in the query or before file when the audio is streamed";
       return Err(fail(400, e));
     }
 
