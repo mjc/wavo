@@ -1341,20 +1341,24 @@ mod x86 {
     }
   }
 
+  pub struct F16Kv<'a> {
+    pub k: &'a [half::f16],
+    pub v: &'a [half::f16],
+    pub n: usize,
+  }
+
   /// Single-head attention over f16 K/V cache `[n][hd]` in one AVX2+FMA+F16C function (no
   /// per-position feature checks or function calls), bit-exact with `dot_f32_f16` + `axpy_f16`.
-  #[allow(clippy::too_many_arguments)]
   #[target_feature(enable = "avx2,fma,f16c")]
   pub fn attend_head_f16_avx2(
     q: &[f32],
-    k: &[half::f16],
-    v: &[half::f16],
-    n: usize,
+    kv: F16Kv<'_>,
     hd: usize,
     scale: f32,
     scores: &mut [f32],
     out: &mut [f32],
   ) {
+    let F16Kv { k, v, n } = kv;
     let mut qh = [0.0f32; 128];
     let qh = &mut qh[..hd];
     round_f16(&q[..hd], qh);
@@ -1641,7 +1645,7 @@ pub fn attend_head_f16(
   #[cfg(target_arch = "x86_64")]
   if x86::f16c() {
     // SAFETY: CPU has AVX2, FMA, and F16C.
-    return unsafe { x86::attend_head_f16_avx2(q, k, v, n, hd, scale, scores, out) };
+    return unsafe { x86::attend_head_f16_avx2(q, x86::F16Kv { k, v, n }, hd, scale, scores, out) };
   }
   let mut qh = [0.0f32; 128];
   let qh = &mut qh[..hd];

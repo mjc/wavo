@@ -970,8 +970,7 @@ impl<T> Out<T> {
   /// The returned slice must lie inside the underlying allocation and not alias any concurrent
   /// access.
   #[inline]
-  #[allow(clippy::mut_from_ref)]
-  pub(crate) unsafe fn slice_mut<'a>(&self, offset: usize, len: usize) -> &'a mut [T] {
+  pub(crate) unsafe fn slice_mut<'a>(self, offset: usize, len: usize) -> &'a mut [T] {
     // SAFETY: guaranteed by caller.
     unsafe { std::slice::from_raw_parts_mut(self.0.add(offset), len) }
   }

@@ -376,26 +376,34 @@ pub(super) fn glob_ln_prelu_inplace(x: &mut [f32], w: &[f32], b: &[f32], eps: f3
   dispatch_simd!(glob_ln_prelu_body, glob_ln_prelu_avx2, glob_ln_prelu_avx512, x, w, b, eps, prelu);
 }
 
+struct NormParams<'a> {
+  w: &'a [f32],
+  b: &'a [f32],
+  mean: f32,
+  rstd: f32,
+}
+
+struct GlobalCtx<'a> {
+  gate: &'a [f32],
+  val: &'a [f32],
+  len: usize,
+}
+
 /// Fused `local_normed = (local - mean) * rstd * w + b; local_normed * gate[src_i] + val[src_i]`.
 #[inline(always)]
-#[allow(clippy::too_many_arguments)]
 fn ims_norm_fuse_body(
   out: &mut [f32],
   local_len: usize,
   c: usize,
-  w: &[f32],
-  b: &[f32],
-  mean: f32,
-  rstd: f32,
-  g_gate: &[f32],
-  g_val: &[f32],
-  global_len: usize,
+  norm: NormParams<'_>,
+  global: GlobalCtx<'_>,
 ) {
+  let NormParams { w, b, mean, rstd } = norm;
   for i in 0..local_len {
-    let src_i = nearest_index(i, local_len, global_len);
+    let src_i = nearest_index(i, local_len, global.len);
     let l_row = &mut out[i * c..][..c];
-    let gg_row = &g_gate[src_i * c..][..c];
-    let gv_row = &g_val[src_i * c..][..c];
+    let gg_row = &global.gate[src_i * c..][..c];
+    let gv_row = &global.val[src_i * c..][..c];
     for (((lv, (&nw, &nb)), &gg), &gv) in
       l_row.iter_mut().zip(w.iter().zip(b)).zip(gg_row).zip(gv_row)
     {
@@ -601,73 +609,72 @@ fn dw_conv_norm_avx512(
   dw_conv_norm_body(dcn, x, len, out, sig)
 }
 
+#[derive(Clone, Copy)]
+pub struct SeqRef<'a> {
+  pub data: &'a [f32],
+  pub len: usize,
+}
+
+pub struct ImsScratch<'a> {
+  pub gate: &'a mut [f32],
+  pub val: &'a mut [f32],
+}
+
 #[inline(always)]
-#[allow(clippy::too_many_arguments)]
 fn ims_body(
   ims: &InjectionMultiSum,
-  local: &[f32],
-  local_len: usize,
-  global: &[f32],
-  global_len: usize,
+  local: SeqRef<'_>,
+  global: SeqRef<'_>,
   out: &mut [f32],
-  tmp_gate: &mut [f32],
-  tmp_val: &mut [f32],
+  scratch: ImsScratch<'_>,
 ) {
   let c = ims.local.conv.channels;
   // Gate (with fused sigmoid!) and val run on the small `global` tensor first.
-  dw_conv_norm_body(&ims.gate, global, global_len, tmp_gate, true);
-  dw_conv_norm_body(&ims.val, global, global_len, tmp_val, false);
+  dw_conv_norm_body(&ims.gate, global.data, global.len, scratch.gate, true);
+  dw_conv_norm_body(&ims.val, global.data, global.len, scratch.val, false);
   // Local dw_conv + single-pass moments, then fused normalize + gated sum.
-  let (_, sum, sum_sq) = dw_conv_moments_body(&ims.local.conv, local, local_len, out, false, true);
-  let n = (local_len * c) as f64;
+  let (_, sum, sum_sq) =
+    dw_conv_moments_body(&ims.local.conv, local.data, local.len, out, false, true);
+  let n = (local.len * c) as f64;
   let mean_d = sum / n;
   let var_d = (sum_sq / n - mean_d * mean_d).max(0.0);
   let mean = mean_d as f32;
   let rstd = 1.0 / (var_d as f32 + 1e-8).sqrt();
   ims_norm_fuse_body(
     out,
-    local_len,
+    local.len,
     c,
-    &ims.local.norm.weight,
-    &ims.local.norm.bias,
-    mean,
-    rstd,
-    &tmp_gate[..global_len * c],
-    &tmp_val[..global_len * c],
-    global_len,
+    NormParams { w: &ims.local.norm.weight, b: &ims.local.norm.bias, mean, rstd },
+    GlobalCtx {
+      gate: &scratch.gate[..global.len * c],
+      val: &scratch.val[..global.len * c],
+      len: global.len,
+    },
   );
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-#[allow(clippy::too_many_arguments)]
 fn ims_avx2(
   ims: &InjectionMultiSum,
-  local: &[f32],
-  local_len: usize,
-  global: &[f32],
-  global_len: usize,
+  local: SeqRef<'_>,
+  global: SeqRef<'_>,
   out: &mut [f32],
-  tmp_gate: &mut [f32],
-  tmp_val: &mut [f32],
+  scratch: ImsScratch<'_>,
 ) {
-  ims_body(ims, local, local_len, global, global_len, out, tmp_gate, tmp_val);
+  ims_body(ims, local, global, out, scratch);
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,fma")]
-#[allow(clippy::too_many_arguments)]
 fn ims_avx512(
   ims: &InjectionMultiSum,
-  local: &[f32],
-  local_len: usize,
-  global: &[f32],
-  global_len: usize,
+  local: SeqRef<'_>,
+  global: SeqRef<'_>,
   out: &mut [f32],
-  tmp_gate: &mut [f32],
-  tmp_val: &mut [f32],
+  scratch: ImsScratch<'_>,
 ) {
-  ims_body(ims, local, local_len, global, global_len, out, tmp_gate, tmp_val);
+  ims_body(ims, local, global, out, scratch);
 }
 
 #[inline(always)]
@@ -728,20 +735,29 @@ fn prelu_ln_row_body(row: &mut [f32], prelu: f32, weight: &[f32], bias: &[f32], 
   }
 }
 
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-fn qkv_postprocess_body(
-  head: &AttentionHead2d,
-  out_qkv: &mut [f32],
+#[derive(Clone, Copy)]
+struct QkvSlice {
   qkv_n: usize,
   hc: usize,
   vh: usize,
-  qc: &mut [f32],
-  kc: &mut [f32],
-  vc: &mut [f32],
   s_off: usize,
   m: usize,
+}
+
+struct QkvCache<'a> {
+  q: &'a mut [f32],
+  k: &'a mut [f32],
+  v: &'a mut [f32],
+}
+
+#[inline(always)]
+fn qkv_postprocess_body(
+  head: &AttentionHead2d,
+  out_qkv: &mut [f32],
+  dims: QkvSlice,
+  cache: QkvCache<'_>,
 ) {
+  let QkvSlice { qkv_n, hc, vh, s_off, m } = dims;
   for r in 0..m {
     let row = &mut out_qkv[r * qkv_n..][..qkv_n];
     let (qr, rest) = row.split_at_mut(hc);
@@ -750,46 +766,32 @@ fn qkv_postprocess_body(
     prelu_ln_row_body(kr, head.k_prelu, &head.k_norm_w, &head.k_norm_b, 1e-5);
     prelu_ln_row_body(vr, head.v_prelu, &head.v_norm_w, &head.v_norm_b, 1e-5);
     let idx = s_off + r;
-    qc[idx * hc..][..hc].copy_from_slice(qr);
-    kc[idx * hc..][..hc].copy_from_slice(kr);
-    vc[idx * vh..][..vh].copy_from_slice(vr);
+    cache.q[idx * hc..][..hc].copy_from_slice(qr);
+    cache.k[idx * hc..][..hc].copy_from_slice(kr);
+    cache.v[idx * vh..][..vh].copy_from_slice(vr);
   }
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-#[allow(clippy::too_many_arguments)]
 fn qkv_postprocess_avx2(
   head: &AttentionHead2d,
   out_qkv: &mut [f32],
-  qkv_n: usize,
-  hc: usize,
-  vh: usize,
-  qc: &mut [f32],
-  kc: &mut [f32],
-  vc: &mut [f32],
-  s_off: usize,
-  m: usize,
+  dims: QkvSlice,
+  cache: QkvCache<'_>,
 ) {
-  qkv_postprocess_body(head, out_qkv, qkv_n, hc, vh, qc, kc, vc, s_off, m);
+  qkv_postprocess_body(head, out_qkv, dims, cache);
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,fma")]
-#[allow(clippy::too_many_arguments)]
 fn qkv_postprocess_avx512(
   head: &AttentionHead2d,
   out_qkv: &mut [f32],
-  qkv_n: usize,
-  hc: usize,
-  vh: usize,
-  qc: &mut [f32],
-  kc: &mut [f32],
-  vc: &mut [f32],
-  s_off: usize,
-  m: usize,
+  dims: QkvSlice,
+  cache: QkvCache<'_>,
 ) {
-  qkv_postprocess_body(head, out_qkv, qkv_n, hc, vh, qc, kc, vc, s_off, m);
+  qkv_postprocess_body(head, out_qkv, dims, cache);
 }
 
 #[inline(always)]
@@ -1005,22 +1007,15 @@ pub struct InjectionMultiSum {
 }
 
 impl InjectionMultiSum {
-  #[allow(clippy::too_many_arguments)]
   #[inline]
   pub fn forward_into(
     &self,
-    local: &[f32],
-    local_len: usize,
-    global: &[f32],
-    global_len: usize,
+    local: SeqRef<'_>,
+    global: SeqRef<'_>,
     out: &mut [f32],
-    tmp_gate: &mut [f32],
-    tmp_val: &mut [f32],
+    scratch: ImsScratch<'_>,
   ) {
-    dispatch_simd!(
-      ims_body, ims_avx2, ims_avx512, self, local, local_len, global, global_len, out, tmp_gate,
-      tmp_val
-    );
+    dispatch_simd!(ims_body, ims_avx2, ims_avx512, self, local, global, out, scratch);
   }
 }
 
@@ -1139,13 +1134,10 @@ impl UConvBlock {
         scratch.fused_bufs[l].resize(loc_len * h, 0.0);
       }
       self.fuse[l].forward_into(
-        &scratch.spp_bufs[l][..loc_len * h],
-        loc_len,
-        global_ctx,
-        global_len,
+        SeqRef { data: &scratch.spp_bufs[l][..loc_len * h], len: loc_len },
+        SeqRef { data: global_ctx, len: global_len },
         &mut scratch.fused_bufs[l],
-        &mut scratch.global_f,
-        &mut scratch.proj,
+        ImsScratch { gate: &mut scratch.global_f, val: &mut scratch.proj },
       );
     }
 
@@ -1182,13 +1174,10 @@ impl UConvBlock {
           scratch.spp_bufs[0].resize(loc_len * h, 0.0);
         }
         self.last[i].forward_into(
-          loc,
-          loc_len,
-          quirk_src,
-          quirk_len,
+          SeqRef { data: loc, len: loc_len },
+          SeqRef { data: quirk_src, len: quirk_len },
           &mut scratch.spp_bufs[0],
-          &mut scratch.tmp_a,
-          &mut scratch.tmp_b,
+          ImsScratch { gate: &mut scratch.tmp_a, val: &mut scratch.tmp_b },
         );
         cur_slot = 0;
       } else {
@@ -1203,13 +1192,10 @@ impl UConvBlock {
           (&s1[0][..acc_len * h], &mut s0[0][..loc_len * h])
         };
         self.last[i].forward_into(
-          loc,
-          loc_len,
-          src,
-          acc_len,
+          SeqRef { data: loc, len: loc_len },
+          SeqRef { data: src, len: acc_len },
           dst,
-          &mut scratch.tmp_a,
-          &mut scratch.tmp_b,
+          ImsScratch { gate: &mut scratch.tmp_a, val: &mut scratch.tmp_b },
         );
         cur_slot = dst_slot;
       }
@@ -1353,14 +1339,8 @@ impl Mhsa2d {
               qkv_postprocess_avx512,
               head,
               out_qkv,
-              qkv_n,
-              hc,
-              vh,
-              qc,
-              kc,
-              vc,
-              s,
-              m
+              QkvSlice { qkv_n, hc, vh, s_off: s, m },
+              QkvCache { q: qc, k: kc, v: vc }
             );
             s += m;
           }

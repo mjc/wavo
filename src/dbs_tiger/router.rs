@@ -512,13 +512,13 @@ impl Router {
         run_lstm_batch(
           &self.lstm_fwd,
           &sc.gi_fwd,
-          m,
-          t2,
-          false,
+          LstmBatch { m, seq_len: t2, reverse: false },
           &zeros_gates,
-          &mut sc.h_state[..m * h_dim],
-          &mut sc.c_state[..m * h_dim],
-          &mut sc.gh[..m * gates],
+          LstmState {
+            h: &mut sc.h_state[..m * h_dim],
+            c: &mut sc.c_state[..m * h_dim],
+            gh: &mut sc.gh[..m * gates],
+          },
         );
         for lf in 0..m {
           out_tile[lf * d..][..h_dim].copy_from_slice(&sc.h_state[lf * h_dim..][..h_dim]);
@@ -528,13 +528,13 @@ impl Router {
         run_lstm_batch(
           &self.lstm_bwd,
           &sc.gi_bwd,
-          m,
-          t2,
-          true,
+          LstmBatch { m, seq_len: t2, reverse: true },
           &zeros_gates,
-          &mut sc.h_state[..m * h_dim],
-          &mut sc.c_state[..m * h_dim],
-          &mut sc.gh[..m * gates],
+          LstmState {
+            h: &mut sc.h_state[..m * h_dim],
+            c: &mut sc.c_state[..m * h_dim],
+            gh: &mut sc.gh[..m * gates],
+          },
         );
         for lf in 0..m {
           out_tile[lf * d + h_dim..][..h_dim].copy_from_slice(&sc.h_state[lf * h_dim..][..h_dim]);
@@ -592,19 +592,37 @@ impl Router {
   }
 }
 
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-fn lstm_gate_step_body(
-  gi_all: &[f32],
-  gh: &[f32],
+#[derive(Clone, Copy)]
+struct LstmStep {
   m: usize,
   seq_len: usize,
   t: usize,
   h_dim: usize,
   gates: usize,
+}
+
+#[derive(Clone, Copy)]
+struct LstmBatch {
+  m: usize,
+  seq_len: usize,
+  reverse: bool,
+}
+
+struct LstmState<'a> {
+  h: &'a mut [f32],
+  c: &'a mut [f32],
+  gh: &'a mut [f32],
+}
+
+#[inline(always)]
+fn lstm_gate_step_body(
+  gi_all: &[f32],
+  gh: &[f32],
+  step: LstmStep,
   h_state: &mut [f32],
   c_state: &mut [f32],
 ) {
+  let LstmStep { m, seq_len, t, h_dim, gates } = step;
   for lf in 0..m {
     let gi = &gi_all[(lf * seq_len + t) * gates..][..gates];
     let ghr = &gh[lf * gates..][..gates];
@@ -636,50 +654,37 @@ fn lstm_gate_step_body(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-#[allow(clippy::too_many_arguments)]
 fn lstm_gate_step_avx2(
   gi_all: &[f32],
   gh: &[f32],
-  m: usize,
-  seq_len: usize,
-  t: usize,
-  h_dim: usize,
-  gates: usize,
+  step: LstmStep,
   h_state: &mut [f32],
   c_state: &mut [f32],
 ) {
-  lstm_gate_step_body(gi_all, gh, m, seq_len, t, h_dim, gates, h_state, c_state);
+  lstm_gate_step_body(gi_all, gh, step, h_state, c_state);
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,fma")]
-#[allow(clippy::too_many_arguments)]
 fn lstm_gate_step_avx512(
   gi_all: &[f32],
   gh: &[f32],
-  m: usize,
-  seq_len: usize,
-  t: usize,
-  h_dim: usize,
-  gates: usize,
+  step: LstmStep,
   h_state: &mut [f32],
   c_state: &mut [f32],
 ) {
-  lstm_gate_step_body(gi_all, gh, m, seq_len, t, h_dim, gates, h_state, c_state);
+  lstm_gate_step_body(gi_all, gh, step, h_state, c_state);
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run_lstm_batch(
   lstm: &LstmDir,
   gi_all: &[f32],
-  m: usize,
-  seq_len: usize,
-  reverse: bool,
+  batch: LstmBatch,
   zeros_gates: &[f32],
-  h_state: &mut [f32],
-  c_state: &mut [f32],
-  gh: &mut [f32],
+  state: LstmState<'_>,
 ) {
+  let LstmBatch { m, seq_len, reverse } = batch;
+  let LstmState { h: h_state, c: c_state, gh } = state;
   let h_dim = lstm.hidden_size;
   let gates = 4 * h_dim;
   h_state.fill(0.0);
@@ -693,8 +698,9 @@ fn run_lstm_batch(
     0u8
   };
 
-  for step in 0..seq_len {
-    let t = if reverse { seq_len - 1 - step } else { step };
+  for step_idx in 0..seq_len {
+    let t = if reverse { seq_len - 1 - step_idx } else { step_idx };
+    let step = LstmStep { m, seq_len, t, h_dim, gates };
     crate::cpu::gemm::product_bias(
       h_state,
       h_dim,
@@ -711,16 +717,16 @@ fn run_lstm_batch(
     match isa {
       // SAFETY: feature detection checked above.
       2 => unsafe {
-        lstm_gate_step_avx512(gi_all, gh, m, seq_len, t, h_dim, gates, h_state, c_state);
+        lstm_gate_step_avx512(gi_all, gh, step, h_state, c_state);
       },
       // SAFETY: feature detection checked above.
       1 => unsafe {
-        lstm_gate_step_avx2(gi_all, gh, m, seq_len, t, h_dim, gates, h_state, c_state);
+        lstm_gate_step_avx2(gi_all, gh, step, h_state, c_state);
       },
-      _ => lstm_gate_step_body(gi_all, gh, m, seq_len, t, h_dim, gates, h_state, c_state),
+      _ => lstm_gate_step_body(gi_all, gh, step, h_state, c_state),
     }
     #[cfg(not(target_arch = "x86_64"))]
-    lstm_gate_step_body(gi_all, gh, m, seq_len, t, h_dim, gates, h_state, c_state);
+    lstm_gate_step_body(gi_all, gh, step, h_state, c_state);
   }
 }
 

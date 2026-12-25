@@ -417,7 +417,6 @@ impl CpuModel {
     CpuState { kv, cols }
   }
 
-  #[allow(clippy::too_many_arguments)]
   fn forward_rows(
     &self,
     state: &mut CpuState,

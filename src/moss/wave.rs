@@ -11,7 +11,7 @@ use super::arena::{
   Arena, Batched, EncArena, EncBuffers, WaveBuffers, alloc_enc_arena, ensure_prefill_x,
 };
 use super::config::{AHEAD, AHEAD_WIDE, Config, Ms, ahead_for};
-use super::encoder::{Adaptor, AudioEncoder, encode_chunks_and_adapt};
+use super::encoder::{ChunkEncoder, encode_chunks_and_adapt};
 use super::guard::DecodeGuard;
 use super::plan::{Plan, Prepared, WindowOutput};
 use super::probe::{ProbeJob, ProbeOutcome, WaveGuard};
@@ -192,18 +192,15 @@ impl PrefillBatch<'_, '_> {
 
   /// Encodes `slots`' chunks through the encoder in batched passes, runs the adaptor over each
   /// pass's audio rows, then stages and prefills its lanes in one `record_prefill` sweep. A slot
-  /// with more chunks than `batch` is skipped here and stays for `prefill_one`.
-  #[allow(clippy::too_many_arguments)]
+  /// with more chunks than `chunk_enc.batch_max` is skipped here and stays for `prefill_one`.
   fn prefill_with_adaptor(
     &self,
     pass: &mut Pass,
-    enc: &EncArena,
-    encoder: &AudioEncoder,
-    adaptor: &Adaptor,
-    batch: usize,
+    chunk_enc: &ChunkEncoder<'_>,
     slots: &[PrefillSlot],
     copies: &mut Vec<(usize, usize, usize)>,
   ) {
+    let ChunkEncoder { batch_max: batch, enc, encoder, adaptor, .. } = *chunk_enc;
     let (mels, mel_frames, d, src, merge, h) =
       (self.mels(), self.mel_frames(), self.d(), self.src(), self.merge(), self.h());
     let mut staged = Vec::with_capacity(batch.min(slots.len()));
@@ -662,14 +659,16 @@ impl Moss {
         let lane_items =
           init.iter().enumerate().filter(|&(lane, _)| small[lane]).map(|(lane, &wi)| (lane, wi));
         prefill_ctx.prefill_group(
-          &mut wave_groups,
-          &mut prefill_x,
+          GroupScratch {
+            groups: &mut wave_groups,
+            prefill_x: &mut prefill_x,
+            slots: &mut wave_bufs.prefill_slots,
+            copies: &mut wave_bufs.copies,
+          },
           &mut items,
           lane_items,
           cap,
           h,
-          &mut wave_bufs.prefill_slots,
-          &mut wave_bufs.copies,
         )?;
       }
       for (lane, &wi) in init.iter().enumerate() {
@@ -796,19 +795,33 @@ struct WavePrefill<'a, 'b> {
   batch_max: usize,
 }
 
+struct GroupScratch<'a> {
+  groups: &'a mut Groups,
+  prefill_x: &'a mut Vec<Buffer>,
+  slots: &'a mut Vec<PrefillSlot>,
+  copies: &'a mut Vec<(usize, usize, usize)>,
+}
+
 impl<'a> WavePrefill<'a, '_> {
-  #[allow(clippy::too_many_arguments)]
+  fn chunk_encoder(&self) -> ChunkEncoder<'_> {
+    ChunkEncoder {
+      cfg: &self.moss.cfg,
+      batch_max: self.batch_max,
+      enc: self.enc,
+      encoder: self.batched.encoder,
+      adaptor: self.batched.adaptor,
+    }
+  }
+
   fn prefill_group(
     &self,
-    groups: &mut Groups,
-    prefill_x: &mut Vec<Buffer>,
+    scratch: GroupScratch<'_>,
     items: &mut [WaveItem<'a>],
     lane_items: impl IntoIterator<Item = (usize, usize)>,
     cap: usize,
     h: usize,
-    slots: &mut Vec<PrefillSlot>,
-    copies: &mut Vec<(usize, usize, usize)>,
   ) -> Result<()> {
+    let GroupScratch { groups, prefill_x, slots, copies } = scratch;
     slots.clear();
     let mut mel = 0;
     for (lane, wi) in lane_items {
@@ -833,16 +846,9 @@ impl<'a> WavePrefill<'a, '_> {
       lm: self.lm,
       lm_x: &self.lm.x,
     };
+    let chunk_enc = self.chunk_encoder();
     gpu.run(groups, self.ids, self.read, 1, |pass| {
-      batch.prefill_with_adaptor(
-        pass,
-        self.enc,
-        self.batched.encoder,
-        self.batched.adaptor,
-        self.batch_max,
-        slots,
-        copies,
-      )
+      batch.prefill_with_adaptor(pass, &chunk_enc, slots, copies)
     })?;
     Ok(())
   }
@@ -858,17 +864,9 @@ impl<'a> WavePrefill<'a, '_> {
     let mel = self.moss.activate(w);
     self.batched.gpu.write(&self.enc.enc_mels, mel);
     let w: &WaveItem<'a> = w;
+    let chunk_enc = self.chunk_encoder();
     self.batched.gpu.run(groups, self.ids, self.read, 1, |pass| {
-      encode_chunks_and_adapt(
-        pass,
-        &self.moss.cfg,
-        self.batch_max,
-        self.enc,
-        self.batched.encoder,
-        self.batched.adaptor,
-        &w.chunk_toks,
-        self.adaptor_h,
-      );
+      encode_chunks_and_adapt(pass, &chunk_enc, &w.chunk_toks, self.adaptor_h);
       let batch = PrefillBatch {
         cfg: &self.moss.cfg,
         lm_model: self.batched.lm,
@@ -1183,14 +1181,16 @@ impl SpeculativeLoop for MossWaveLoop<'_, '_, '_> {
           }
         } else {
           self.prefill.prefill_group(
-            self.wave_groups,
-            self.prefill_x,
+            GroupScratch {
+              groups: self.wave_groups,
+              prefill_x: self.prefill_x,
+              slots: &mut self.prefill_slots,
+              copies: &mut self.copies,
+            },
             self.items,
             slice.iter().copied(),
             self.cap,
             self.h,
-            &mut self.prefill_slots,
-            &mut self.copies,
           )?;
         }
         idx = end;

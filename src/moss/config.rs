@@ -195,7 +195,6 @@ impl Ms {
 }
 
 /// Whisper audio encoder dimensions from `mtd.audio.*`.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct AudioConfig {
   pub mel_bins: usize,
@@ -208,7 +207,6 @@ pub(crate) struct AudioConfig {
 }
 
 /// VQAdaptor bridge parameters from `mtd.adaptor_*` and `mtd.audio_merge_size`.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct AdaptorConfig {
   pub input_dim: usize,
@@ -217,7 +215,6 @@ pub(crate) struct AdaptorConfig {
 }
 
 /// Qwen3 text LM dimensions from `mtd.text.*`.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct TextConfig {
   pub vocab_size: usize,
@@ -234,7 +231,6 @@ pub(crate) struct TextConfig {
 }
 
 /// Audio frontend parameters from `mtd.feat.*`.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct FrontendConfig {
   pub sample_rate: usize,
@@ -247,7 +243,6 @@ pub(crate) struct FrontendConfig {
 }
 
 /// Validated metadata for a `moss_transcribe_diarize` GGUF using `mtd.*` keys.
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Config {
   pub audio: AudioConfig,
@@ -265,7 +260,6 @@ pub(crate) struct Config {
   pub default_prompt: String,
 }
 
-#[allow(dead_code)]
 impl Config {
   /// Reads and validates `mtd.*` metadata from an open GGUF.
   pub fn load(g: &Gguf) -> Result<Self> {
