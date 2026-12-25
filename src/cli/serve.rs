@@ -1131,7 +1131,7 @@ impl Server {
   fn downloaded(&self) -> Vec<&'static ModelInfo> {
     let found = Hub::new().downloaded().into_iter().map(|(m, _)| m);
     let mut found: Vec<_> = found
-      .filter(|m| !m.diarization() && !m.vad() && !m.translation())
+      .filter(|m| is_speech_model(m))
       .map(|m| self.models.iter().find(|x| x.info.name == m.name).map_or(m, |x| x.info))
       .collect();
     let given = |m: &ModelInfo| self.models.iter().position(|x| x.info.name == m.name);
@@ -2160,16 +2160,22 @@ fn duration(s: &str) -> Option<Duration> {
   n.parse::<u64>().ok()?.checked_mul(secs).map(Duration::from_secs)
 }
 
+/// Whether `m` is a speech-to-text model selectable for transcription requests.
+fn is_speech_model(m: &ModelInfo) -> bool {
+  !m.diarization() && !m.vad() && !m.translation() && !m.speaker_embedding()
+}
+
 /// The wavo model a request's `model` names exactly, by its short or full name, or a custom
 /// model's in the cache; `None` for the default: an empty or unknown name, such as OpenAI's
-/// `whisper-1`, or the diarization model's or the voice activity detector's.
+/// `whisper-1`, or a diarization, voice activity detection, translation, or speaker embedding
+/// model.
 fn wanted(name: &str) -> Option<&'static ModelInfo> {
   let m = match hub::lookup(name) {
     Ok(m) => m,
     Err(_) if name.contains('/') => Hub::new().lookup(name).ok()?,
     Err(_) => return None,
   };
-  (!m.diarization() && !m.vad() && !m.translation()).then_some(m)
+  is_speech_model(m).then_some(m)
 }
 
 /// Whether a request's `model` name is no different from the model `used` a stream already
@@ -2979,11 +2985,7 @@ fn choose_by_language(
   prefer_given: bool,
 ) -> Option<&'static ModelInfo> {
   let ok = |m: &&&ModelInfo| {
-    !m.diarization()
-      && !m.vad()
-      && !m.translation()
-      && (!diarize || supports_diarize(m))
-      && m.langs.contains(&code)
+    is_speech_model(m) && (!diarize || supports_diarize(m)) && m.langs.contains(&code)
   };
   if prefer_given && let Some(&m) = given.iter().find(ok) {
     return Some(m);
@@ -3289,6 +3291,11 @@ mod tests {
     assert_eq!(wanted("whisper-tin"), None, "no typo suggestions");
     assert_eq!(wanted("gigaam-vad"), None, "not a speech-to-text model");
     assert_eq!(wanted("index-translate-2b"), None, "not a speech-to-text model");
+    assert_eq!(wanted("redimnet2-plus"), None, "not a speech-to-text model");
+    assert!(!is_speech_model(hub::lookup("redimnet2-plus").unwrap()));
+    assert!(!is_speech_model(hub::lookup("gigaam-vad").unwrap()));
+    assert!(!is_speech_model(hub::lookup("index-translate-2b").unwrap()));
+    assert!(is_speech_model(hub::lookup("moss-transcribe").unwrap()));
   }
 
   #[test]
