@@ -481,40 +481,35 @@ impl<'a> Pass<'a> {
     }
     let buffers = [a, &l.bias, c, weight, scales];
     if let Some((k, grid)) = gpu.fast_gemm(l, m) {
-      self.run(k, &buffers, &params, grid);
-    } else if !l.fits_f16 {
-      let (pipe, bind, grid) = gpu.kernels.dispatch_wide(&gpu.device, l, m, &buffers);
-      self.run(pipe, bind, &params, grid);
-    } else if let super::PortableGemm::F16 { module, rows64, exact: Some(ex), .. } =
-      &gpu.kernels.gemm
-      && let Some(guard) = &gpu.compact_ovf
-    {
-      let grid = [l.n.div_ceil(64), m.div_ceil(64), 1];
-      if super::tiers::OverflowGuard::can_track(grid)
-        && let Some(pipe) = rows64.get_or_init(&gpu.device, module, l.weight.kind())
-        && let Some(ex_pipe) = ex.get_or_init(&gpu.device, l.weight.kind())
-      {
-        self.run_guarded(OverflowDispatch {
-          main: pipe,
-          exact: ex_pipe,
-          buffers: &buffers,
-          guard,
-          params: &params[..6],
-          grid,
-        });
-      } else {
-        let (pipe, bind, grid) = gpu.kernels.dispatch_wide(&gpu.device, l, m, &buffers);
-        self.run(pipe, bind, &params, grid);
-      }
-    } else if let Some((pipe, bind, grid, params_len)) =
-      gpu.kernels.gemm.dispatch(&gpu.device, l, m, &buffers)
-    {
-      // `gemm_f16.wgsl` reads fewer immediates than `gemm.wgsl`; `dispatch` reports how many.
-      self.run(pipe, bind, &params[..params_len], grid);
-    } else {
-      let (pipe, bind, grid) = gpu.kernels.dispatch_wide(&gpu.device, l, m, &buffers);
-      self.run(pipe, bind, &params, grid);
+      return self.run(k, &buffers, &params, grid);
     }
+    if l.fits_f16 {
+      if let super::PortableGemm::F16 { module, rows64, exact: Some(ex), .. } = &gpu.kernels.gemm
+        && let Some(guard) = &gpu.compact_ovf
+      {
+        let grid = [l.n.div_ceil(64), m.div_ceil(64), 1];
+        if super::tiers::OverflowGuard::can_track(grid)
+          && let Some(pipe) = rows64.get_or_init(&gpu.device, module, l.weight.kind())
+          && let Some(ex_pipe) = ex.get_or_init(&gpu.device, l.weight.kind())
+        {
+          return self.run_guarded(OverflowDispatch {
+            main: pipe,
+            exact: ex_pipe,
+            buffers: &buffers,
+            guard,
+            params: &params[..6],
+            grid,
+          });
+        }
+      } else if let Some((pipe, bind, grid, params_len)) =
+        gpu.kernels.gemm.dispatch(&gpu.device, l, m, &buffers)
+      {
+        // `gemm_f16.wgsl` reads fewer immediates than `gemm.wgsl`; `dispatch` reports how many.
+        return self.run(pipe, bind, &params[..params_len], grid);
+      }
+    }
+    let (pipe, bind, grid) = gpu.kernels.dispatch_wide(&gpu.device, l, m, &buffers);
+    self.run(pipe, bind, &params, grid);
   }
 
   /// Dispatches a compact kernel followed by an indirect exact fallback and indirect-args reset.

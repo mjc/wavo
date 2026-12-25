@@ -10,26 +10,13 @@
 // dispatch so the exact loop never inflates register usage here.
 override ROWS: u32 = 64u;
 
-@group(0) @binding(3) var<storage, read> w2: array<vec2<u32>>;
 @group(0) @binding(3) var<storage, read> wf16_u2: array<vec2<u32>>;
-@group(0) @binding(3) var<storage, read> wf32: array<vec4<f32>>;
-@group(0) @binding(4) var<storage, read> scales_u32: array<u32>;
 @group(0) @binding(5) var<storage, read_write> ovf_ind: array<atomic<u32>>;
 @group(0) @binding(6) var<storage, read_write> ovf_bits: array<atomic<u32>>;
 
 var<workgroup> at: array<vec4<f16>, 128>;
 var<workgroup> wt: array<vec4<f16>, 128>;
 var<workgroup> a_ovf: atomic<u32>;
-
-fn store_row(m: u32, col0: u32, acc: vec4<f32>) {
-  if (m < p.m) {
-    let row_offset = m * (p.n + p.dual);
-    epilogue(row_offset, col0, acc.x);
-    epilogue(row_offset, col0 + 1u, acc.y);
-    epilogue(row_offset, col0 + 2u, acc.z);
-    epilogue(row_offset, col0 + 3u, acc.w);
-  }
-}
 
 struct Acc {
   c0: vec4<f32>,
@@ -84,14 +71,14 @@ fn mac_k8(tx: u32, ty: u32, init: Acc) -> Acc {
 
 fn store_tile(m0: u32, col0: u32, ty: u32, acc: Acc) {
   let r = m0 + ty;
-  store_row(r, col0, acc.c0);
-  store_row(r + 8u, col0, acc.c1);
-  store_row(r + 16u, col0, acc.c2);
-  store_row(r + 24u, col0, acc.c3);
-  store_row(r + 32u, col0, acc.c4);
-  store_row(r + 40u, col0, acc.c5);
-  store_row(r + 48u, col0, acc.c6);
-  store_row(r + 56u, col0, acc.c7);
+  store_row_strided(r, col0, 1u, acc.c0);
+  store_row_strided(r + 8u, col0, 1u, acc.c1);
+  store_row_strided(r + 16u, col0, 1u, acc.c2);
+  store_row_strided(r + 24u, col0, 1u, acc.c3);
+  store_row_strided(r + 32u, col0, 1u, acc.c4);
+  store_row_strided(r + 40u, col0, 1u, acc.c5);
+  store_row_strided(r + 48u, col0, 1u, acc.c6);
+  store_row_strided(r + 56u, col0, 1u, acc.c7);
 }
 
 fn max_abs_bits(v: vec4<f32>, cur: u32) -> u32 {
@@ -150,8 +137,7 @@ fn gemm_q8(
     if ((s_idx & 1u) == 0u || blk == 0u) {
       sp_raw = scales_u32[s_idx >> 1u];
     }
-    let sp = unpack2x16float(sp_raw);
-    let sv = select(sp.x, sp.y, (s_idx & 1u) != 0u);
+    let sv = scale_from_pair(sp_raw, s_idx);
     for (var sub = 0u; sub < 4u; sub++) {
       let nk = blk * 8u + sub * 2u;
       var av = vec4<f32>(0.0);
@@ -162,102 +148,11 @@ fn gemm_q8(
       at[ar * 2u + ak] = vec4<f16>(av);
       let wb = w2[w_off + blk * 4u + sub];
       let word = select(wb.x, wb.y, ak != 0u);
-      wt[ak * 64u + ar] = vec4<f16>(vec4<f32>(unpack4xI8(word)) * sv);
+      wt[ak * 64u + ar] = vec4<f16>(dequant_i8x4(word, sv));
       workgroupBarrier();
       acc = mac_k8(tx, ty, acc);
       workgroupBarrier();
     }
-  }
-  if (mark_ovf(wg, nwg, lid, max_bits)) {
-    return;
-  }
-  store_tile(m0, n0 + tx * 4u, ty, acc);
-}
-
-@compute @workgroup_size(128)
-fn gemm_w_f16(
-  @builtin(workgroup_id) wg: vec3<u32>,
-  @builtin(num_workgroups) nwg: vec3<u32>,
-  @builtin(local_invocation_index) lid: u32,
-) {
-  let steps = p.k >> 3u;
-  if (steps == 0u) {
-    let _unused = scales_u32[0];
-    return;
-  }
-  if (lid == 0u) {
-    atomicStore(&a_ovf, 0u);
-  }
-  let tx = lid & 15u;
-  let ty = lid >> 4u;
-  let m0 = wg.y * 64u;
-  let n0 = wg.x * 64u;
-  let k4 = p.k >> 2u;
-  let ar = lid >> 1u;
-  let ak = lid & 1u;
-  let r = m0 + ar;
-  let a_off = r * k4 + ak;
-  let w_off = (n0 + ar) * k4 + ak;
-  var acc: Acc;
-  var max_bits = 0u;
-  for (var st = 0u; st < steps; st++) {
-    let nk = st * 2u;
-    var av = vec4<f32>(0.0);
-    if (r < p.m) {
-      av = a4[a_off + nk];
-    }
-    max_bits = max_abs_bits(av, max_bits);
-    at[ar * 2u + ak] = vec4<f16>(av);
-    let w = wf16_u2[w_off + nk];
-    wt[ak * 64u + ar] = vec4<f16>(vec4<f32>(unpack2x16float(w.x), unpack2x16float(w.y)));
-    workgroupBarrier();
-    acc = mac_k8(tx, ty, acc);
-    workgroupBarrier();
-  }
-  if (mark_ovf(wg, nwg, lid, max_bits)) {
-    return;
-  }
-  store_tile(m0, n0 + tx * 4u, ty, acc);
-}
-
-@compute @workgroup_size(128)
-fn gemm_w_f32(
-  @builtin(workgroup_id) wg: vec3<u32>,
-  @builtin(num_workgroups) nwg: vec3<u32>,
-  @builtin(local_invocation_index) lid: u32,
-) {
-  let steps = p.k >> 3u;
-  if (steps == 0u) {
-    let _unused = scales_u32[0];
-    return;
-  }
-  if (lid == 0u) {
-    atomicStore(&a_ovf, 0u);
-  }
-  let tx = lid & 15u;
-  let ty = lid >> 4u;
-  let m0 = wg.y * 64u;
-  let n0 = wg.x * 64u;
-  let k4 = p.k >> 2u;
-  let ar = lid >> 1u;
-  let ak = lid & 1u;
-  let r = m0 + ar;
-  let a_off = r * k4 + ak;
-  let w_off = (n0 + ar) * k4 + ak;
-  var acc: Acc;
-  var max_bits = 0u;
-  for (var st = 0u; st < steps; st++) {
-    let nk = st * 2u;
-    var av = vec4<f32>(0.0);
-    if (r < p.m) {
-      av = a4[a_off + nk];
-    }
-    max_bits = max_abs_bits(av, max_bits);
-    at[ar * 2u + ak] = vec4<f16>(av);
-    wt[ak * 64u + ar] = vec4<f16>(wf32[w_off + nk]);
-    workgroupBarrier();
-    acc = mac_k8(tx, ty, acc);
-    workgroupBarrier();
   }
   if (mark_ovf(wg, nwg, lid, max_bits)) {
     return;

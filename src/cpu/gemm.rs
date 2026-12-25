@@ -658,6 +658,19 @@ impl TileGrid {
   }
 }
 
+/// Slices `M` consecutive rows starting at `row` (clamping past `r1 - 1`) with stride `stride`
+/// and active width `k`.
+#[inline(always)]
+fn clamped_rows<T, const M: usize>(
+  src: &[T],
+  stride: usize,
+  k: usize,
+  row: usize,
+  r1: usize,
+) -> [&[T]; M] {
+  std::array::from_fn(|r| &src[(row + r).min(r1 - 1) * stride..][..k])
+}
+
 /// Writes one `MR × NR` accumulator tile into disjoint rows/columns of `c`.
 ///
 /// # Safety
@@ -717,9 +730,8 @@ fn jobs_vnni(l: &Linear, q8: &Q8, c: &mut [f32], args: VnniArgs<'_>) {
 
       let (r0, r1) = (rows.start, rows.end);
       for row in (r0..r1).step_by(MR) {
-        let at = |r: usize| (row + r).min(r1 - 1);
-        let a = std::array::from_fn(|r| &aq[at(r) * k_stride..][..k]);
-        let ad_r = std::array::from_fn(|r| &ad[at(r) * d_stride..][..d_stride]);
+        let a = clamped_rows(aq, k_stride, k, row, r1);
+        let ad_r = clamped_rows(ad, d_stride, d_stride, row, r1);
         let tile_rows = row..(row + MR).min(r1);
         let mut i = 0;
         if use_avx512 {
@@ -808,10 +820,9 @@ fn jobs_dotprod(l: &Linear, q8: &Q8, c: &mut [f32], act: DotAct<'_>) {
       }
       let (r0, r1) = (rows.start, rows.end);
       for row in (r0..r1).step_by(DOT_MR) {
-        let at = |r: usize| (row + r).min(r1 - 1);
-        let ah_r = std::array::from_fn(|r| &act.ah[at(r) * act.k_stride..][..k]);
-        let al_r = std::array::from_fn(|r| &act.al[at(r) * act.k_stride..][..k]);
-        let ad_r = std::array::from_fn(|r| &act.ad[at(r) * d_stride..][..d_stride]);
+        let ah_r = clamped_rows(act.ah, act.k_stride, k, row, r1);
+        let al_r = clamped_rows(act.al, act.k_stride, k, row, r1);
+        let ad_r = clamped_rows(act.ad, d_stride, d_stride, row, r1);
         let tile_rows = row..(row + DOT_MR).min(r1);
         for (i, p) in ps.clone().enumerate() {
           // SAFETY: CPU has `dotprod`, checked by caller.
@@ -853,8 +864,7 @@ fn jobs_f16_neon(
       }
       let (r0, r1) = (rows.start, rows.end);
       for row in (r0..r1).step_by(F16_MR) {
-        let at = |r: usize| (row + r).min(r1 - 1);
-        let a_r = std::array::from_fn(|r| &a[at(r) * k_stride..][..k]);
+        let a_r = clamped_rows(a, k_stride, k, row, r1);
         let tile_rows = row..(row + F16_MR).min(r1);
         for (i, p) in ps.clone().enumerate() {
           // SAFETY: CPU has `fp16`, checked by caller.
@@ -894,8 +904,7 @@ fn jobs_f32(
 
       let (r0, r1) = (rows.start, rows.end);
       for row in (r0..r1).step_by(MR) {
-        let at = |r: usize| (row + r).min(r1 - 1);
-        let a_rows = std::array::from_fn(|r| &a[at(r) * k_stride..][..k]);
+        let a_rows = clamped_rows(a, k_stride, k, row, r1);
         let tile_rows = row..(row + MR).min(r1);
         for (i, p) in ps.clone().enumerate() {
           let acc = tile(a_rows, &b[i * kb..][..kb], k);
@@ -1017,7 +1026,7 @@ pub fn product_strided(a: &[f32], b: &[f32], c: &mut [f32], args: ProductStrided
   #[cfg(target_arch = "x86_64")]
   let use_avx512 = super::x86::avx512f();
   for i in (0..m).step_by(MR) {
-    let a = std::array::from_fn(|r| &a[(i + r).min(m - 1) * lda..][..k]);
+    let a = clamped_rows(a, lda, k, i, m);
     let mut p = 0;
     #[cfg(target_arch = "x86_64")]
     if use_avx512 {
@@ -1106,7 +1115,7 @@ pub fn product_bias(a: &[f32], b: &[f32], bias: &[f32], c: &mut [f32], args: Pro
   let use_avx512 = super::x86::avx512f();
   for i in (0..m).step_by(MR) {
     let rows = i..(i + MR).min(m);
-    let a = std::array::from_fn(|r| &a[(i + r).min(m - 1) * lda..][..k]);
+    let a = clamped_rows(a, lda, k, i, m);
     let mut p = 0;
     #[cfg(target_arch = "x86_64")]
     if use_avx512 {

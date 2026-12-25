@@ -975,6 +975,7 @@ impl Gpu {
       };
       let bias = self.buffer(64);
       let c = self.buffer(64);
+      let probe_params = [1, 64, 32, 0, 0, 0];
       if let (Some(ex), Some(guard)) = (f16_exact, &self.compact_ovf)
         && let Some(ex_pipe) = ex.probe_pipe()
       {
@@ -983,11 +984,11 @@ impl Gpu {
           exact: ex_pipe,
           buffers: &[&a, &bias, &c, &w, &bias],
           guard,
-          params: &[1, 64, 32, 0, 0, 0],
+          params: &probe_params,
           grid: [1, 1, 1],
         });
       } else {
-        p.run(pipe, &[&a, &bias, &c, &w], &[1, 64, 32, 0, 0, 0], [1, 1, 1]);
+        p.run(pipe, &[&a, &bias, &c, &w], &probe_params, [1, 1, 1]);
       }
       Some(c)
     } else {

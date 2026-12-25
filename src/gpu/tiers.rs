@@ -326,16 +326,35 @@ impl Portable {
       let rows64 = F16GemmTile::new(64);
       let rows32 = F16GemmTile::new(32);
       // Compile only the pipeline `probe_non_coop` dispatches; the others compile on first use.
-      if compact {
+      let exact = if compact {
         rows64.get_or_init(device, &m, GemmWeight::F16);
         let ex = CompactExact::new(device);
         ex.get_or_init(device, GemmWeight::F16);
-        PortableGemm::F16 { module: m, rows64, rows32, exact: Some(ex) }
+        Some(ex)
       } else {
         rows32.get_or_init(device, &m, GemmWeight::F16);
-        PortableGemm::F16 { module: m, rows64, rows32, exact: None }
-      }
+        None
+      };
+      PortableGemm::F16 { module: m, rows64, rows32, exact }
     })
+  }
+
+  fn compile_gemm_tile_pipe(
+    device: &wgpu::Device,
+    module: &wgpu::ShaderModule,
+    cols: u16,
+    rows: u16,
+    w: GemmWeight,
+  ) -> Pipeline {
+    // One f16 quad per k-step is `cols * 8` entries; activation stride is 9 quads per row.
+    let constants = [
+      ("WTYPE", w.wtype()),
+      ("ROWS", f64::from(rows)),
+      ("COLS", f64::from(cols)),
+      ("AT", f64::from(rows * 9)),
+      ("WT", f64::from(cols * 8)),
+    ];
+    pipeline(device, module, "gemm", &constants)
   }
 
   pub(super) fn compile_f32_pipe(
@@ -348,15 +367,7 @@ impl Portable {
       PortableTile::Cpu => pipeline(device, module, "gemm64", &[("WTYPE", w.wtype())]),
       PortableTile::Rows64 | PortableTile::Rows32 => {
         let (cols, rows) = tile.dims_for(w);
-        // One f16 quad per k-step is `cols * 8` entries; activation stride is 9 quads per row.
-        let constants = [
-          ("WTYPE", w.wtype()),
-          ("ROWS", f64::from(rows)),
-          ("COLS", f64::from(cols)),
-          ("AT", f64::from(rows * 9)),
-          ("WT", f64::from(cols * 8)),
-        ];
-        pipeline(device, module, "gemm", &constants)
+        Self::compile_gemm_tile_pipe(device, module, cols, rows, w)
       }
     }
   }
@@ -365,14 +376,9 @@ impl Portable {
     device: &wgpu::Device,
     tile: PortableTile,
   ) -> (wgpu::ShaderModule, PortableGemm) {
-    let gemm_module = match tile {
-      PortableTile::Cpu => {
-        module(device, &shader::gemm_source(WtStaging::F16, Reduction::Portable, true))
-      }
-      PortableTile::Rows64 | PortableTile::Rows32 => {
-        module(device, &shader::gemm_source(WtStaging::F16, Reduction::Portable, false))
-      }
-    };
+    let cpu_tile = matches!(tile, PortableTile::Cpu);
+    let gemm_module =
+      module(device, &shader::gemm_source(WtStaging::F16, Reduction::Portable, cpu_tile));
     let gemm = PortableGemm::F32 { module: gemm_module.clone(), pipes: LazyByWeight::new(), tile };
     (gemm_module, gemm)
   }
@@ -404,16 +410,7 @@ impl Portable {
     let (cols, rows) = wide_tile(tile, device.limits().max_compute_workgroup_storage_size);
     let pipes = self.gemm_wide.get_or_init(|| {
       let m = module(device, &shader::gemm_source(WtStaging::F32, Reduction::Portable, false));
-      ByWeight::new(|w| {
-        let constants = [
-          ("WTYPE", w.wtype()),
-          ("ROWS", f64::from(rows)),
-          ("COLS", f64::from(cols)),
-          ("AT", f64::from(rows * 9)),
-          ("WT", f64::from(cols * 8)),
-        ];
-        pipeline(device, &m, "gemm", &constants)
-      })
+      ByWeight::new(|w| Self::compile_gemm_tile_pipe(device, &m, cols, rows, w))
     });
     (
       pipes.get(ty),

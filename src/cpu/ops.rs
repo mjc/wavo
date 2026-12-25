@@ -890,6 +890,27 @@ pub fn conv_glu(
 /// fits cleanly inside a 1 MiB L2 cache while staying a multiple of `MR = 6`.
 const QUERIES: usize = 24;
 
+/// Shared geometry and per-head panel layout for `attention` and `relative_attention`.
+struct AttnLayout {
+  t: usize,
+  ch: usize,
+  hd: usize,
+  tp: usize,
+  hp: usize,
+  k_per: usize,
+  v_per: usize,
+  scale: f32,
+}
+
+impl AttnLayout {
+  fn new(t: usize, heads: usize, ch: usize) -> Self {
+    let hd = ch / heads;
+    let tp = t.next_multiple_of(NR);
+    let hp = hd.next_multiple_of(NR);
+    Self { t, ch, hd, tp, hp, k_per: tp * hd, v_per: hp * tp, scale: 1.0 / (hd as f32).sqrt() }
+  }
+}
+
 /// Output slice destination for one `(head, query_block)` attention tile.
 struct HeadBlock {
   i: usize,
@@ -921,16 +942,28 @@ fn par_attention_blocks(
   );
 }
 
-/// Copies `block.m` rows of `block.hd` floats (stride `src_stride`) from `src` into `o`.
+/// Runs softmax, multiplies by packed value panels, and copies `[m][hd]` output rows into `o`.
 ///
 /// # Safety
-/// The target `[i..i + m][col..col + hd]` rectangle must lie inside `o` (stride `ch`) and not
-/// alias concurrent writes.
-unsafe fn store_head_block(o_ptr: Out<f32>, block: HeadBlock, src: &[f32], src_stride: usize) {
+/// The target `[i..i + m][h * hd .. (h + 1) * hd]` rectangle must lie inside `o` (stride `ch`)
+/// and not alias concurrent writes.
+unsafe fn finish_attn_block(
+  lay: &AttnLayout,
+  scores: &mut [f32],
+  vals: &[f32],
+  out_blk: &mut [f32],
+  out_stride: usize,
+  o_ptr: Out<f32>,
+  (h, i, m): (usize, usize, usize),
+) {
+  let sm = &mut scores[..m * lay.tp];
+  softmax(sm, m, lay.t, lay.scale);
+  product(sm, lay.tp, m, vals, lay.tp, &mut out_blk[..m * out_stride], out_stride);
+  let block = HeadBlock { i, m, col: h * lay.hd, hd: lay.hd, ch: lay.ch };
   for a in 0..block.m {
     // SAFETY: caller guarantees disjoint slices of `o`.
     let dst = unsafe { o_ptr.slice_mut((block.i + a) * block.ch + block.col, block.hd) };
-    dst.copy_from_slice(&src[a * src_stride..][..block.hd]);
+    dst.copy_from_slice(&out_blk[a * out_stride..][..block.hd]);
   }
 }
 
@@ -947,18 +980,13 @@ pub fn attention(
   t: usize,
   heads: usize,
 ) {
-  let ch = o.len() / t;
-  let (hd, tp) = (ch / heads, t.next_multiple_of(NR));
-  let hp = hd.next_multiple_of(NR);
-  let scale = 1.0 / (hd as f32).sqrt();
-  let k_per = tp * hd;
-  let v_per = hp * tp;
+  let lay = AttnLayout::new(t, heads, o.len() / t);
 
   ATT_KV_SCRATCH.with(|cell| {
     let mut kv = cell.borrow_mut();
     let (keys_all, vals_all) = &mut *kv;
-    super::ensure_len(keys_all, heads * k_per, 0.0);
-    super::ensure_len(vals_all, heads * v_per, 0.0);
+    super::ensure_len(keys_all, heads * lay.k_per, 0.0);
+    super::ensure_len(vals_all, heads * lay.v_per, 0.0);
     let k_ptr = Out(keys_all.as_mut_ptr());
     let v_ptr = Out(vals_all.as_mut_ptr());
     par_range(
@@ -967,19 +995,19 @@ pub fn attention(
       |_, h| {
         // SAFETY: each `h` owns disjoint slices of `keys_all` and `vals_all`.
         unsafe {
-          let kd = k_ptr.slice_mut(h * k_per, k_per);
-          let vd = v_ptr.slice_mut(h * v_per, v_per);
-          panels_into(&qk[ch + h * hd..], ld, t, hd, hd, false, kd);
-          panels_into(&v[h * hd..], ldv, hd, tp, t, true, vd);
+          let kd = k_ptr.slice_mut(h * lay.k_per, lay.k_per);
+          let vd = v_ptr.slice_mut(h * lay.v_per, lay.v_per);
+          panels_into(&qk[lay.ch + h * lay.hd..], ld, t, lay.hd, lay.hd, false, kd);
+          panels_into(&v[h * lay.hd..], ldv, lay.hd, lay.tp, t, true, vd);
         }
       },
     );
 
-    let keys_ref = &keys_all[..heads * k_per];
-    let vals_ref = &vals_all[..heads * v_per];
-    let q_need = QUERIES * hd;
-    let s_need = QUERIES * tp;
-    let ob_need = QUERIES * hp;
+    let keys_ref = &keys_all[..heads * lay.k_per];
+    let vals_ref = &vals_all[..heads * lay.v_per];
+    let q_need = QUERIES * lay.hd;
+    let s_need = QUERIES * lay.tp;
+    let ob_need = QUERIES * lay.hp;
     par_attention_blocks(o, t, heads, |h, i, m, o_ptr| {
       ATT_WORK_SCRATCH.with(|wcell| {
         let mut w = wcell.borrow_mut();
@@ -989,22 +1017,28 @@ pub fn attention(
         super::ensure_len(out_blk, ob_need, 0.0);
         // Copy query block contiguously so power-of-2 `ld` never aliases L1d cache sets.
         for a in 0..m {
-          q_blk[a * hd..][..hd].copy_from_slice(&qk[(i + a) * ld + h * hd..][..hd]);
+          q_blk[a * lay.hd..][..lay.hd].copy_from_slice(&qk[(i + a) * ld + h * lay.hd..][..lay.hd]);
         }
-        product(&q_blk[..m * hd], hd, m, &keys_ref[h * k_per..][..k_per], hd, &mut s[..m * tp], tp);
-        softmax(&mut s[..m * tp], m, t, scale);
         product(
-          &s[..m * tp],
-          tp,
+          &q_blk[..m * lay.hd],
+          lay.hd,
           m,
-          &vals_ref[h * v_per..][..v_per],
-          tp,
-          &mut out_blk[..m * hp],
-          hp,
+          &keys_ref[h * lay.k_per..][..lay.k_per],
+          lay.hd,
+          &mut s[..m * lay.tp],
+          lay.tp,
         );
         // SAFETY: `(h, i..i + m)` jobs write disjoint slices of `o`.
         unsafe {
-          store_head_block(o_ptr, HeadBlock { i, m, col: h * hd, hd, ch }, out_blk, hp);
+          finish_attn_block(
+            &lay,
+            s,
+            &vals_ref[h * lay.v_per..][..lay.v_per],
+            out_blk,
+            lay.hp,
+            o_ptr,
+            (h, i, m),
+          );
         }
       });
     });
@@ -1026,23 +1060,19 @@ pub fn relative_attention(
   t: usize,
   heads: usize,
 ) {
-  let ch = o.len() / t;
-  let (hd, tp) = (ch / heads, t.next_multiple_of(NR));
+  let lay = AttnLayout::new(t, heads, o.len() / t);
   let pos_len = pos_rows(t);
   let pos_panels = pos_len.div_ceil(NR);
   // A step's queries i..i + m read the position rows t + 16 − i − m..2t + 15 − i.
   let pw = (t + QUERIES + 2 * NR).next_multiple_of(NR);
-  let scale = 1.0 / (hd as f32).sqrt();
-  let k_per = tp * hd;
-  let v_per = hd.div_ceil(NR) * NR * tp;
-  let p_per = pos_panels * NR * hd;
-  let q_per = t * hd;
+  let p_per = pos_panels * NR * lay.hd;
+  let q_per = t * lay.hd;
 
   REL_KV_SCRATCH.with(|cell| {
     let mut kv = cell.borrow_mut();
     let (keys_all, vals_all, pos_all, qu_all, qv_all) = &mut *kv;
-    super::ensure_len(keys_all, heads * k_per, 0.0);
-    super::ensure_len(vals_all, heads * v_per, 0.0);
+    super::ensure_len(keys_all, heads * lay.k_per, 0.0);
+    super::ensure_len(vals_all, heads * lay.v_per, 0.0);
     super::ensure_len(pos_all, heads * p_per, 0.0);
     super::ensure_len(qu_all, heads * q_per, 0.0);
     super::ensure_len(qv_all, heads * q_per, 0.0);
@@ -1057,21 +1087,21 @@ pub fn relative_attention(
       |_, h| {
         // SAFETY: each `h` owns disjoint slices of the per-head scratch buffers.
         unsafe {
-          let kd = k_ptr.slice_mut(h * k_per, k_per);
-          let vd = v_ptr.slice_mut(h * v_per, v_per);
+          let kd = k_ptr.slice_mut(h * lay.k_per, lay.k_per);
+          let vd = v_ptr.slice_mut(h * lay.v_per, lay.v_per);
           let pd = p_ptr.slice_mut(h * p_per, p_per);
-          panels_into(&qkv[ch + h * hd..], 3 * ch, t, hd, hd, false, kd);
-          panels_into(&qkv[2 * ch + h * hd..], 3 * ch, hd, tp, t, true, vd);
-          panels_into(&pos[h * hd..], ch, pos_len, hd, hd, false, pd);
-          let bu = &uv.0[h * hd..][..hd];
-          let bv = &uv.1[h * hd..][..hd];
+          panels_into(&qkv[lay.ch + h * lay.hd..], 3 * lay.ch, t, lay.hd, lay.hd, false, kd);
+          panels_into(&qkv[2 * lay.ch + h * lay.hd..], 3 * lay.ch, lay.hd, lay.tp, t, true, vd);
+          panels_into(&pos[h * lay.hd..], lay.ch, pos_len, lay.hd, lay.hd, false, pd);
+          let bu = &uv.0[h * lay.hd..][..lay.hd];
+          let bv = &uv.1[h * lay.hd..][..lay.hd];
           let qu = qu_ptr.slice_mut(h * q_per, q_per);
           let qv = qv_ptr.slice_mut(h * q_per, q_per);
-          for (ti, row) in qkv.chunks_exact(3 * ch).enumerate() {
-            let q = &row[h * hd..][..hd];
-            let qu_r = &mut qu[ti * hd..][..hd];
-            let qv_r = &mut qv[ti * hd..][..hd];
-            for c in 0..hd {
+          for (ti, row) in qkv.chunks_exact(3 * lay.ch).enumerate() {
+            let q = &row[h * lay.hd..][..lay.hd];
+            let qu_r = &mut qu[ti * lay.hd..][..lay.hd];
+            let qv_r = &mut qv[ti * lay.hd..][..lay.hd];
+            for c in 0..lay.hd {
               qu_r[c] = q[c] + bu[c];
               qv_r[c] = q[c] + bv[c];
             }
@@ -1080,14 +1110,14 @@ pub fn relative_attention(
       },
     );
 
-    let keys_ref = &keys_all[..heads * k_per];
-    let vals_ref = &vals_all[..heads * v_per];
+    let keys_ref = &keys_all[..heads * lay.k_per];
+    let vals_ref = &vals_all[..heads * lay.v_per];
     let pos_ref = &pos_all[..heads * p_per];
     let qu_ref = &qu_all[..heads * q_per];
     let qv_ref = &qv_all[..heads * q_per];
-    let s_need = QUERIES * tp;
+    let s_need = QUERIES * lay.tp;
     let sp_need = QUERIES * pw;
-    let ob_need = QUERIES * hd;
+    let ob_need = QUERIES * lay.hd;
     par_attention_blocks(o, t, heads, |h, i, m, o_ptr| {
       REL_WORK_SCRATCH.with(|wcell| {
         let mut w = wcell.borrow_mut();
@@ -1097,44 +1127,42 @@ pub fn relative_attention(
         super::ensure_len(out_blk, ob_need, 0.0);
         let positions = &pos_ref[h * p_per..][..p_per];
         product(
-          &qu_ref[h * q_per + i * hd..],
-          hd,
+          &qu_ref[h * q_per + i * lay.hd..],
+          lay.hd,
           m,
-          &keys_ref[h * k_per..][..k_per],
-          hd,
-          &mut s[..m * tp],
-          tp,
+          &keys_ref[h * lay.k_per..][..lay.k_per],
+          lay.hd,
+          &mut s[..m * lay.tp],
+          lay.tp,
         );
         let (p0, p1) = ((t + 16 - i - m) / NR, (2 * t + 15 - i).div_ceil(NR));
         product(
-          &qv_ref[h * q_per + i * hd..],
-          hd,
+          &qv_ref[h * q_per + i * lay.hd..],
+          lay.hd,
           m,
-          &positions[p0 * NR * hd..p1 * NR * hd],
-          hd,
+          &positions[p0 * NR * lay.hd..p1 * NR * lay.hd],
+          lay.hd,
           &mut sp[..m * pw],
           pw,
         );
         for (a, (s_row, sp_row)) in
-          s.chunks_exact_mut(tp).zip(sp.chunks_exact(pw)).take(m).enumerate()
+          s.chunks_exact_mut(lay.tp).zip(sp.chunks_exact(pw)).take(m).enumerate()
         {
           // Query i + a, key j: position row j − i − a + t + 15, from p0·NR on.
           let sp_row = &sp_row[t + 15 - i - a - p0 * NR..][..t];
           s_row.iter_mut().zip(sp_row).for_each(|(s, p)| *s += p);
         }
-        softmax(&mut s[..m * tp], m, t, scale);
-        product(
-          &s[..m * tp],
-          tp,
-          m,
-          &vals_ref[h * v_per..][..v_per],
-          tp,
-          &mut out_blk[..m * hd],
-          hd,
-        );
         // SAFETY: `(h, i..i + m)` jobs write disjoint slices of `o`.
         unsafe {
-          store_head_block(o_ptr, HeadBlock { i, m, col: h * hd, hd, ch }, out_blk, hd);
+          finish_attn_block(
+            &lay,
+            s,
+            &vals_ref[h * lay.v_per..][..lay.v_per],
+            out_blk,
+            lay.hd,
+            o_ptr,
+            (h, i, m),
+          );
         }
       });
     });
