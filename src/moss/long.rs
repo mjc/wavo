@@ -254,6 +254,64 @@ impl MelProfile {
   }
 }
 
+/// Builds disjoint sorted non-empty frame runs `(start, end, sole_speaker)` where `sole_speaker`
+/// is `Some(spk)` when exactly `spk` covers every frame in `start..end`, and `None` when two or
+/// more distinct speakers cover it. Frames outside all runs are uncovered by any segment.
+///
+/// Matches the frame-level overlap predicate `other.start_ms <= f * 10 && f * 10 < other.end_ms`,
+/// which holds for `f` in `other.start_ms.div_ceil(10)..other.end_ms.div_ceil(10)`.
+fn speaker_frame_runs(
+  segments: &[Segment],
+  total_frames: usize,
+) -> Vec<(usize, usize, Option<SpeakerId>)> {
+  let mut events: Vec<(usize, bool, SpeakerId)> = Vec::with_capacity(segments.len() * 2);
+  for seg in segments {
+    if seg.end_ms <= seg.start_ms {
+      continue;
+    }
+    let o0 = (seg.start_ms.div_ceil(10) as usize).min(total_frames);
+    let o1 = (seg.end_ms.div_ceil(10) as usize).min(total_frames);
+    if o0 < o1 {
+      events.push((o0, true, seg.speaker));
+      events.push((o1, false, seg.speaker));
+    }
+  }
+  events.sort_unstable_by_key(|&(f, is_start, _)| (f, is_start));
+
+  let mut runs: Vec<(usize, usize, Option<SpeakerId>)> = Vec::new();
+  let mut active: HashMap<SpeakerId, usize> = HashMap::new();
+  let mut i = 0;
+  let mut prev_f = 0;
+  while i < events.len() {
+    let f = events[i].0;
+    if f > prev_f && !active.is_empty() {
+      let owner = (active.len() == 1).then(|| *active.keys().next().unwrap());
+      if let Some(last) = runs.last_mut()
+        && last.1 == prev_f
+        && last.2 == owner
+      {
+        last.1 = f;
+      } else {
+        runs.push((prev_f, f, owner));
+      }
+    }
+    while i < events.len() && events[i].0 == f {
+      let (_, is_start, spk) = events[i];
+      if is_start {
+        *active.entry(spk).or_insert(0) += 1;
+      } else if let Some(c) = active.get_mut(&spk) {
+        *c -= 1;
+        if *c == 0 {
+          active.remove(&spk);
+        }
+      }
+      i += 1;
+    }
+    prev_f = f;
+  }
+  runs
+}
+
 /// Builds per-local-speaker mel profiles over non-overlapping frames of one window, plus the
 /// overall speech mean mel vector of the window.
 fn window_mel_profiles(
@@ -268,30 +326,51 @@ fn window_mel_profiles(
     return (profiles, speech_mean);
   }
   let total_frames = mel_all.len() / mels;
+  let runs = speaker_frame_runs(segments, total_frames);
+  let mut add_range = |prof: &mut MelProfile, lo: usize, hi: usize| {
+    if lo >= hi {
+      return;
+    }
+    // `mel_all` stores consecutive chunks of `mel_frames_per_chunk` frames each, so frame `f`
+    // starts at `f * mels`.
+    assert!(mel_frames_per_chunk > 0);
+    for f in lo..hi {
+      let off = f * mels;
+      let frame = &mel_all[off..off + mels];
+      prof.add_frame(frame);
+      speech_mean.add_frame(frame);
+    }
+  };
 
-  for (idx, seg) in segments.iter().enumerate() {
+  for seg in segments {
     if seg.end_ms <= seg.start_ms {
       continue;
     }
-    let f0 = (seg.start_ms as usize / 10).min(total_frames);
+    let mut f = (seg.start_ms as usize / 10).min(total_frames);
     let f1 = (seg.end_ms as usize / 10).min(total_frames);
     let prof = profiles.entry(seg.speaker).or_insert_with(|| MelProfile::new(mels));
-    for f in f0..f1 {
-      let ms = (f * 10) as u32;
-      let overlaps_other = segments.iter().enumerate().any(|(j, other)| {
-        j != idx && other.speaker != seg.speaker && other.start_ms <= ms && ms < other.end_ms
-      });
-      if overlaps_other {
-        continue;
+    let mut r = runs.partition_point(|run| run.1 <= f);
+    while f < f1 {
+      if r >= runs.len() {
+        add_range(prof, f, f1);
+        break;
       }
-      // `mel_all` stores consecutive chunks of `mel_frames_per_chunk` frames each.
-      let chunk = f / mel_frames_per_chunk;
-      let local_f = f % mel_frames_per_chunk;
-      let off = (chunk * mel_frames_per_chunk + local_f) * mels;
-      if off + mels <= mel_all.len() {
-        let frame = &mel_all[off..off + mels];
-        prof.add_frame(frame);
-        speech_mean.add_frame(frame);
+      let (r_start, r_end, owner) = runs[r];
+      if r_start >= f1 {
+        add_range(prof, f, f1);
+        break;
+      }
+      if f < r_start {
+        add_range(prof, f, r_start);
+        f = r_start;
+      }
+      let hi = r_end.min(f1);
+      if owner == Some(seg.speaker) {
+        add_range(prof, f, hi);
+      }
+      f = hi;
+      if r_end <= f {
+        r += 1;
       }
     }
   }
@@ -370,52 +449,156 @@ fn centered_norm_sq(a: &[f64], bg: &[f64]) -> f64 {
   a.iter().zip(bg).map(|(&av, &gv)| (av - gv) * (av - gv)).sum()
 }
 
-/// Normalized word/character overlap similarity in `[0.0, 1.0]` for boundary matching & dedup.
-fn text_similarity(a: &str, b: &str) -> f64 {
-  let norm = |s: &str| -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    for ch in s.chars() {
-      if ch.is_alphanumeric() {
-        if ch as u32 >= 0x3000 {
-          if !cur.is_empty() {
-            out.push(std::mem::take(&mut cur));
-          }
-          out.push(ch.to_string());
-        } else {
-          for lc in ch.to_lowercase() {
-            cur.push(lc);
-          }
-        }
-      } else if !cur.is_empty() {
-        out.push(std::mem::take(&mut cur));
+/// Reusable token buffers for [`text_similarity_with`].
+#[derive(Default)]
+struct TextSimScratch {
+  buf: String,
+  spans: Vec<(usize, usize)>,
+  tok: String,
+}
+
+fn for_each_ascii_token<'a>(s: &'a str, mut emit: impl FnMut(&'a str)) {
+  let bytes = s.as_bytes();
+  let mut i = 0;
+  while i < bytes.len() {
+    while i < bytes.len() && !bytes[i].is_ascii_alphanumeric() {
+      i += 1;
+    }
+    if i >= bytes.len() {
+      break;
+    }
+    let start = i;
+    while i < bytes.len() && bytes[i].is_ascii_alphanumeric() {
+      i += 1;
+    }
+    emit(&s[start..i]);
+  }
+}
+
+/// Yields normalized alphanumeric word tokens and CJK (`>= U+3000`) character tokens from `s`,
+/// using a zero-copy ASCII fast path and reusing `tok` when case folding or Unicode handling is
+/// needed.
+fn for_each_token(s: &str, tok: &mut String, mut emit: impl FnMut(&str)) {
+  if s.is_ascii() {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+      while i < bytes.len() && !bytes[i].is_ascii_alphanumeric() {
+        i += 1;
+      }
+      if i >= bytes.len() {
+        break;
+      }
+      let start = i;
+      let mut has_upper = false;
+      while i < bytes.len() && bytes[i].is_ascii_alphanumeric() {
+        has_upper |= bytes[i].is_ascii_uppercase();
+        i += 1;
+      }
+      if has_upper {
+        tok.clear();
+        tok.extend(bytes[start..i].iter().map(|b| b.to_ascii_lowercase() as char));
+        emit(tok.as_str());
+      } else {
+        emit(&s[start..i]);
       }
     }
-    if !cur.is_empty() {
-      out.push(cur);
+    return;
+  }
+  tok.clear();
+  let mut cjk = [0u8; 4];
+  for ch in s.chars() {
+    if ch.is_alphanumeric() {
+      if ch as u32 >= 0x3000 {
+        if !tok.is_empty() {
+          emit(tok.as_str());
+          tok.clear();
+        }
+        emit(ch.encode_utf8(&mut cjk));
+      } else if ch.is_ascii() {
+        tok.push(ch.to_ascii_lowercase());
+      } else {
+        for lc in ch.to_lowercase() {
+          tok.push(lc);
+        }
+      }
+    } else if !tok.is_empty() {
+      emit(tok.as_str());
+      tok.clear();
     }
-    out
-  };
-  let ta = norm(a);
-  let tb = norm(b);
-  if ta.is_empty() || tb.is_empty() {
+  }
+  if !tok.is_empty() {
+    emit(tok.as_str());
+    tok.clear();
+  }
+}
+
+/// Normalized word/character overlap similarity in `[0.0, 1.0]` for boundary matching & dedup.
+fn text_similarity(a: &str, b: &str) -> f64 {
+  text_similarity_with(a, b, &mut TextSimScratch::default())
+}
+
+fn text_similarity_with(a: &str, b: &str, scratch: &mut TextSimScratch) -> f64 {
+  if a.is_empty() || b.is_empty() {
     return 0.0;
   }
-  let mut counts: HashMap<&str, usize> = HashMap::new();
-  for t in &ta {
-    *counts.entry(t.as_str()).or_insert(0) += 1;
-  }
-  let mut common = 0usize;
-  for t in &tb {
-    if let Some(c) = counts.get_mut(t.as_str())
-      && *c > 0
-    {
-      *c -= 1;
-      common += 1;
+  let (a, b) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+
+  let (na, nb, common) = if !a.bytes().any(|byte| !byte.is_ascii() || byte.is_ascii_uppercase()) {
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    let mut na = 0usize;
+    for_each_ascii_token(a, |t| {
+      na += 1;
+      *counts.entry(t).or_insert(0) += 1;
+    });
+    if na == 0 {
+      return 0.0;
     }
+    let mut nb = 0usize;
+    let mut common = 0usize;
+    for_each_token(b, &mut scratch.tok, |t| {
+      nb += 1;
+      if let Some(c) = counts.get_mut(t)
+        && *c > 0
+      {
+        *c -= 1;
+        common += 1;
+      }
+    });
+    (na, nb, common)
+  } else {
+    scratch.buf.clear();
+    scratch.spans.clear();
+    for_each_token(a, &mut scratch.tok, |t| {
+      let st = scratch.buf.len();
+      scratch.buf.push_str(t);
+      scratch.spans.push((st, scratch.buf.len()));
+    });
+    let na = scratch.spans.len();
+    if na == 0 {
+      return 0.0;
+    }
+    let mut counts: HashMap<&str, usize> = HashMap::with_capacity(na);
+    for &(st, en) in &scratch.spans {
+      *counts.entry(&scratch.buf[st..en]).or_insert(0) += 1;
+    }
+    let mut nb = 0usize;
+    let mut common = 0usize;
+    for_each_token(b, &mut scratch.tok, |t| {
+      nb += 1;
+      if let Some(c) = counts.get_mut(t)
+        && *c > 0
+      {
+        *c -= 1;
+        common += 1;
+      }
+    });
+    (na, nb, common)
+  };
+  if nb == 0 {
+    return 0.0;
   }
-  let denom = (ta.len() + tb.len()) as f64;
-  (2 * common) as f64 / denom
+  (2 * common) as f64 / (na + nb) as f64
 }
 
 /// Tracks global 1-based speaker IDs across windows using overlap alignment and mel centroids.
@@ -454,6 +637,7 @@ impl SpeakerTracker {
     // Pass 1: overlap temporal + text similarity alignment.
     if let Some((ov_start, ov_end)) = overlap_range {
       let mut pair_scores: HashMap<(SpeakerId, SpeakerId), f64> = HashMap::new();
+      let mut sim_scratch = TextSimScratch::default();
       for a in prev_global {
         if a.end_ms <= ov_start || a.start_ms >= ov_end {
           continue;
@@ -466,7 +650,7 @@ impl SpeakerTracker {
           if ov == 0 {
             continue;
           }
-          let sim = text_similarity(&a.text, &b.text);
+          let sim = text_similarity_with(&a.text, &b.text, &mut sim_scratch);
           let weight = ov as f64 * (0.25 + 0.75 * sim);
           *pair_scores.entry((a.speaker, b.speaker)).or_insert(0.0) += weight;
         }
@@ -1875,5 +2059,215 @@ mod tests {
       out.utterances.iter().map(|u| u.tokens.clone()).collect::<Vec<_>>(),
       [0..1, 1..2, 2..3]
     );
+  }
+
+  fn naive_window_mel_profiles(
+    segments: &[Segment],
+    mel_all: &[f32],
+    mel_frames_per_chunk: usize,
+    mels: usize,
+  ) -> (HashMap<SpeakerId, MelProfile>, MelProfile) {
+    let mut profiles: HashMap<SpeakerId, MelProfile> = HashMap::new();
+    let mut speech_mean = MelProfile::new(mels);
+    if mels == 0 || mel_all.is_empty() || segments.is_empty() {
+      return (profiles, speech_mean);
+    }
+    let total_frames = mel_all.len() / mels;
+    for (idx, seg) in segments.iter().enumerate() {
+      if seg.end_ms <= seg.start_ms {
+        continue;
+      }
+      let f0 = (seg.start_ms as usize / 10).min(total_frames);
+      let f1 = (seg.end_ms as usize / 10).min(total_frames);
+      let prof = profiles.entry(seg.speaker).or_insert_with(|| MelProfile::new(mels));
+      for f in f0..f1 {
+        let ms = (f * 10) as u32;
+        let overlaps_other = segments.iter().enumerate().any(|(j, other)| {
+          j != idx && other.speaker != seg.speaker && other.start_ms <= ms && ms < other.end_ms
+        });
+        if overlaps_other {
+          continue;
+        }
+        let chunk = f / mel_frames_per_chunk;
+        let local_f = f % mel_frames_per_chunk;
+        let off = (chunk * mel_frames_per_chunk + local_f) * mels;
+        if off + mels <= mel_all.len() {
+          let frame = &mel_all[off..off + mels];
+          prof.add_frame(frame);
+          speech_mean.add_frame(frame);
+        }
+      }
+    }
+    (profiles, speech_mean)
+  }
+
+  fn assert_profiles_eq(
+    got: &(HashMap<SpeakerId, MelProfile>, MelProfile),
+    want: &(HashMap<SpeakerId, MelProfile>, MelProfile),
+  ) {
+    assert_eq!(got.0.len(), want.0.len());
+    for (spk, wp) in &want.0 {
+      let gp = &got.0[spk];
+      assert_eq!(gp.frames, wp.frames, "frame count mismatch for speaker {}", spk.0);
+      assert_eq!(gp.sum, wp.sum, "sum mismatch for speaker {}", spk.0);
+    }
+    assert_eq!(got.1.frames, want.1.frames, "speech mean frame count mismatch");
+    assert_eq!(got.1.sum, want.1.sum, "speech mean sum mismatch");
+  }
+
+  #[test]
+  fn window_mel_profiles_matches_naive_across_overlap_cases() {
+    let mels = 4;
+    let total_frames = 40;
+    let mel_frames_per_chunk = 16;
+    let mel_all: Vec<f32> =
+      (0..total_frames * mels).map(|i| (i as f32) * 0.25 + (i % mels) as f32).collect();
+
+    let cases: &[(&str, Vec<Segment>)] = &[
+      ("empty", vec![]),
+      ("zero_and_inverted", vec![seg(100, 100, 1, "zero"), seg(200, 150, 2, "inv")]),
+      (
+        "touching_boundaries",
+        vec![
+          seg(0, 100, 1, "a"),
+          seg(100, 200, 2, "b"),
+          seg(200, 300, 1, "c"),
+          seg(300, 400, 3, "d"),
+        ],
+      ),
+      (
+        "nested_cross_speaker",
+        vec![
+          seg(0, 300, 1, "outer"),
+          seg(50, 120, 2, "inner1"),
+          seg(120, 180, 3, "inner2"),
+          seg(80, 150, 2, "three_way"),
+        ],
+      ),
+      (
+        "same_speaker_overlapping",
+        vec![
+          seg(20, 120, 1, "a1"),
+          seg(60, 160, 1, "a2"),
+          seg(100, 140, 2, "b"),
+          seg(140, 200, 1, "a3"),
+        ],
+      ),
+      (
+        "non_10ms_aligned_boundaries",
+        vec![
+          seg(0, 1, 2, "tiny_at_0"),
+          seg(0, 120, 1, "a"),
+          seg(101, 109, 3, "between_frames"),
+          seg(101, 110, 4, "ends_at_110"),
+          seg(101, 111, 5, "covers_110"),
+          seg(99, 101, 6, "covers_100"),
+          seg(150, 450, 1, "past_end"),
+          seg(250, 350, 2, "fully_covered_check"),
+          seg(250, 350, 3, "fully_covered_peer"),
+        ],
+      ),
+      ("single_speaker_all_overlapped_keeps_key", vec![seg(50, 100, 1, "a"), seg(50, 100, 2, "b")]),
+    ];
+
+    for (name, segs) in cases {
+      let got = window_mel_profiles(segs, &mel_all, mel_frames_per_chunk, mels);
+      let want = naive_window_mel_profiles(segs, &mel_all, mel_frames_per_chunk, mels);
+      assert_profiles_eq(&got, &want);
+      assert!(!name.is_empty());
+    }
+
+    assert_profiles_eq(
+      &window_mel_profiles(&cases[2].1, &mel_all, mel_frames_per_chunk, 0),
+      &naive_window_mel_profiles(&cases[2].1, &mel_all, mel_frames_per_chunk, 0),
+    );
+    assert_profiles_eq(
+      &window_mel_profiles(&cases[2].1, &[], mel_frames_per_chunk, mels),
+      &naive_window_mel_profiles(&cases[2].1, &[], mel_frames_per_chunk, mels),
+    );
+  }
+
+  fn naive_text_similarity(a: &str, b: &str) -> f64 {
+    let norm = |s: &str| -> Vec<String> {
+      let mut out = Vec::new();
+      let mut cur = String::new();
+      for ch in s.chars() {
+        if ch.is_alphanumeric() {
+          if ch as u32 >= 0x3000 {
+            if !cur.is_empty() {
+              out.push(std::mem::take(&mut cur));
+            }
+            out.push(ch.to_string());
+          } else {
+            for lc in ch.to_lowercase() {
+              cur.push(lc);
+            }
+          }
+        } else if !cur.is_empty() {
+          out.push(std::mem::take(&mut cur));
+        }
+      }
+      if !cur.is_empty() {
+        out.push(cur);
+      }
+      out
+    };
+    let ta = norm(a);
+    let tb = norm(b);
+    if ta.is_empty() || tb.is_empty() {
+      return 0.0;
+    }
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for t in &ta {
+      *counts.entry(t.as_str()).or_insert(0) += 1;
+    }
+    let mut common = 0usize;
+    for t in &tb {
+      if let Some(c) = counts.get_mut(t.as_str())
+        && *c > 0
+      {
+        *c -= 1;
+        common += 1;
+      }
+    }
+    let denom = (ta.len() + tb.len()) as f64;
+    (2 * common) as f64 / denom
+  }
+
+  #[test]
+  fn text_similarity_handles_scripts_case_punct_and_duplicates() {
+    let cases: &[(&str, &str, f64)] = &[
+      ("", "hello", 0.0),
+      ("!!! ... ---", "hello", 0.0),
+      ("hello, world!", "HELLO World.", 1.0),
+      ("Hello world", "hello there friend", 2.0 / 5.0),
+      ("go go stop", "go stop stop", 4.0 / 6.0),
+      ("a a", "a", 2.0 / 3.0),
+      ("Привет, мир!", "ПРИВЕТ МИР", 1.0),
+      ("Добрый день, коллеги.", "Добрый вечер, коллеги!", 4.0 / 6.0),
+      ("你好世界。", "你好！世界", 1.0),
+      ("hello你好world", "HELLO 你 好", 6.0 / 7.0),
+      ("Café résumé", "CAFÉ RÉSUMÉ", 1.0),
+      ("İstanbul", "İstanbul", 1.0),
+      ("İstanbul", "i\u{0307}stanbul", 0.0),
+      ("Straße", "STRASSE", 0.0),
+      ("ẞ", "ß", 1.0),
+      ("alpha, beta; gamma", "delta epsilon", 0.0),
+    ];
+
+    let mut scratch = TextSimScratch::default();
+    for &(a, b, expected) in cases {
+      let ab = text_similarity(a, b);
+      let ba = text_similarity(b, a);
+      let reused = text_similarity_with(a, b, &mut scratch);
+      let naive = naive_text_similarity(a, b);
+      assert!((ab - expected).abs() < 1e-12, "{a:?} vs {b:?}: got {ab}, expected {expected}");
+      assert!((ba - expected).abs() < 1e-12, "{b:?} vs {a:?}: got {ba}, expected {expected}");
+      assert!((ab - naive).abs() < 1e-12, "{a:?} vs {b:?}: got {ab}, naive {naive}");
+      assert!(
+        (reused - expected).abs() < 1e-12,
+        "reused scratch {a:?} vs {b:?}: got {reused}, expected {expected}"
+      );
+    }
   }
 }
