@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 use half::f16;
 
-use super::lanes::common_prefix_len;
+use super::lanes::{accept_token_guarded, common_prefix_len};
 use super::{DecodePiece, decode_pieces, gelu_tanh};
 use crate::cpu::gemm::{Linear as CpuLinear, Out, gemm as cpu_gemm, gemv as cpu_gemv, gemv_argmax};
 use crate::cpu::ops::{head_norm_order, rms_norm as cpu_rms_norm, softmax_row};
@@ -15,7 +15,7 @@ use crate::cpu::{f16_to_f32, f32_to_f16, par_range};
 use crate::error::{Result, bail};
 use crate::gguf::Gguf;
 use crate::gpu::{Buffer, Channels, Epilogue, Gpu, Groups, Linear as GpuLinear, Pass, attend_len};
-use crate::lanes::{ActiveLane, LaneScheduler, accept_token, sort_lpt_by};
+use crate::lanes::{ActiveLane, LaneScheduler, sort_lpt_by};
 use crate::transformer::{parallel, rope_table};
 
 /// Layers per sliding-window pattern: `layer % 6 == 5` is global, the rest local.
@@ -1040,12 +1040,10 @@ impl GpuModel {
         let mut retire = false;
         for i in 0..steps {
           let t = data[(i + 1) * na + r].to_bits();
-          if !accept_token(&mut out[s.item], t, s.limit, &is_stop) {
+          if !accept_step(&mut out[s.item], &mut s, t, &is_stop) {
             retire = true;
             break;
           }
-          s.pos += 1;
-          s.cur_tok = t;
           sched.set(slot, s);
         }
         if retire {
@@ -1056,6 +1054,22 @@ impl GpuModel {
     }
     Ok(out)
   }
+}
+
+/// Appends `token` to `out` with the shared repeat-loop guard (`4..=12` tokens repeated 4 times)
+/// and advances `lane`. Returns `false` when the lane should retire.
+fn accept_step(
+  out: &mut Vec<u32>,
+  lane: &mut ActiveLane,
+  token: u32,
+  is_stop: &impl Fn(u32) -> bool,
+) -> bool {
+  if !accept_token_guarded(out, token, lane.limit, is_stop, 4, 12, 4) {
+    return false;
+  }
+  lane.pos += 1;
+  lane.cur_tok = token;
+  true
 }
 
 /// The GPU work and the prefix bookkeeping of one refill wave.
@@ -1327,6 +1341,68 @@ mod tests {
       assert!((gelu_tanh(x) - want).abs() < 1e-5, "x={x}");
     }
     assert!((geglu(2.0, 1.0) - 2.0 * gelu_tanh(1.0)).abs() < 1e-6);
+  }
+
+  #[test]
+  fn accept_step_trims_and_stops_on_repeat_loop() {
+    let mut lane = ActiveLane { item: 0, cur_tok: 5, pos: 3, limit: 32 };
+    let mut out = Vec::new();
+    let pattern = [10u32, 11, 12, 13];
+    let seq: Vec<u32> = pattern.into_iter().cycle().take(16).collect();
+    for &t in &seq[..15] {
+      assert!(accept_step(&mut out, &mut lane, t, &|id| id == 99));
+    }
+    assert_eq!(lane.pos, 18);
+    assert_eq!(lane.cur_tok, 12);
+    assert!(!accept_step(&mut out, &mut lane, seq[15], &|id| id == 99));
+    assert_eq!(out, pattern);
+    assert_eq!(lane.pos, 18);
+    assert_eq!(lane.cur_tok, 12);
+
+    // Leading text stays while the repeated tail is trimmed, even at the exact cap.
+    let mut lane = ActiveLane { item: 0, cur_tok: 5, pos: 0, limit: 18 };
+    let mut out = vec![1, 2];
+    for &t in &seq[..15] {
+      assert!(accept_step(&mut out, &mut lane, t, &|id| id == 99));
+    }
+    assert!(!accept_step(&mut out, &mut lane, seq[15], &|id| id == 99));
+    assert_eq!(out, vec![1, 2, 10, 11, 12, 13]);
+
+    // A stop token retires without appending or trimming.
+    let mut lane = ActiveLane { item: 0, cur_tok: 5, pos: 0, limit: 32 };
+    let mut out = seq[..15].to_vec();
+    assert!(!accept_step(&mut out, &mut lane, 99, &|id| id == 99));
+    assert_eq!(out, seq[..15]);
+  }
+
+  #[test]
+  fn accept_step_preserves_normal_text_and_short_repeats() {
+    let mut lane = ActiveLane { item: 0, cur_tok: 5, pos: 0, limit: 64 };
+    let mut out = Vec::new();
+    for t in 10u32..50 {
+      assert!(accept_step(&mut out, &mut lane, t, &|id| id == 99));
+    }
+    assert_eq!(out, (10u32..50).collect::<Vec<_>>());
+    assert_eq!(lane.pos, 40);
+    assert_eq!(lane.cur_tok, 49);
+
+    // Three repeats of a 4-token span do not trigger the 4-repeat guard.
+    let mut lane = ActiveLane { item: 0, cur_tok: 5, pos: 0, limit: 32 };
+    let mut out = Vec::new();
+    let three: Vec<u32> = [10u32, 11, 12, 13].into_iter().cycle().take(12).collect();
+    for &t in &three {
+      assert!(accept_step(&mut out, &mut lane, t, &|id| id == 99));
+    }
+    assert_eq!(out, three);
+
+    // A 3-token repeat stays below the minimum period of 4.
+    let mut lane = ActiveLane { item: 0, cur_tok: 5, pos: 0, limit: 32 };
+    let mut out = Vec::new();
+    let short: Vec<u32> = [10u32, 11, 12].into_iter().cycle().take(12).collect();
+    for &t in &short {
+      assert!(accept_step(&mut out, &mut lane, t, &|id| id == 99));
+    }
+    assert_eq!(out, short);
   }
 
   /// Lanes of one call each reproduce what the same prompt gets alone in one lane (set
