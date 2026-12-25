@@ -485,6 +485,7 @@ impl Server {
             diarize,
             profiles: profiles.as_deref(),
             matches: matches.as_deref(),
+            speaker_context: speaker_context.as_deref(),
             ..Report::new(
               &rolled.model,
               rolled.transcript,
