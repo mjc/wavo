@@ -1,8 +1,6 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
 //! Extended MT scores and subtitle readability for TSV pairs and SRT/VTT cues.
 
-#![allow(dead_code)] // The CLI wires these helpers in as commands are added.
-
 use crate::metrics::{self, ChrfConfig, CueTiming, ReadabilityReport};
 
 /// Corpus MT scores plus the readability of the hypothesis side.

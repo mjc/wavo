@@ -3,8 +3,6 @@
 //! feed-forward, Q/K head RMS norm, NeoX RoPE over the full head, and alternating local
 //! (sliding-window) and global attention layers, every sixth layer global.
 
-#![allow(dead_code)]
-
 use std::collections::{HashMap, VecDeque};
 
 use half::f16;
@@ -259,11 +257,6 @@ impl Tokenizer {
     }
     let min = scores.iter().copied().fold(f32::INFINITY, f32::min);
     Ok(Self { decode_pieces, scores, ids, bytes, longest, unk_score: min - 10.0 })
-  }
-
-  /// The id of the piece spelled `s`, if the vocabulary has it.
-  pub fn id_of(&self, s: &str) -> Option<u32> {
-    self.ids.get(s).copied()
   }
 
   /// Encodes `text`: spaces escaped as `▁` (Gemma's `add_space_prefix` is false, so no dummy

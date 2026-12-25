@@ -5,8 +5,6 @@
 //! plus the common Cyrillic and Latin combining pairs it documents. It is not a full Unicode
 //! normalization implementation.
 
-#![allow(dead_code)] // The CLI wires these helpers in as commands are added.
-
 use std::collections::HashMap;
 use std::hash::Hash;
 
@@ -157,6 +155,7 @@ pub enum SpacePolicy {
   /// Drop Unicode whitespace.
   Exclude,
   /// Keep Unicode whitespace as characters.
+  #[cfg(test)]
   Include,
 }
 
@@ -164,6 +163,7 @@ impl SpacePolicy {
   fn keeps(self, c: char) -> bool {
     match self {
       Self::Exclude => !c.is_whitespace(),
+      #[cfg(test)]
       Self::Include => true,
     }
   }

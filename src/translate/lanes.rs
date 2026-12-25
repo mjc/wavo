@@ -75,6 +75,7 @@ impl LaneMap {
     &self.lanes[..self.len as usize]
   }
 
+  #[cfg(test)]
   pub(crate) fn pack_nibbles(self) -> u32 {
     let mut map = 0u32;
     for (ci, &lane) in self.as_slice().iter().enumerate() {
@@ -94,12 +95,14 @@ impl LaneMap {
 
 /// Dispatch layout for a batched decode pass: direct lane indexing (`lanes > 8`) or compacted
 /// active rows mapped back to physical lanes (`lanes <= 8`).
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LaneDispatch {
   Direct { lanes: usize, active_mask: u32 },
   Compact(LaneMap),
 }
 
+#[cfg(test)]
 impl LaneDispatch {
   pub(crate) fn from_slots(slots: &[Option<ActiveLane>], compact: bool) -> Self {
     if compact {

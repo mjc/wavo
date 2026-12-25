@@ -3,8 +3,6 @@
 //! layers and gated full-attention layers with partial NeoX RoPE (`head_dim = 256`,
 //! `rope_dim = 64`), skipping trailing MTP (`nextn_predict_layers`) blocks.
 
-#![allow(dead_code)]
-
 use std::sync::{Mutex, PoisonError};
 
 use half::f16;
@@ -1013,6 +1011,7 @@ impl LaneMask {
   }
 
   /// The mask of `len` consecutive lanes, which a direct dispatch uses.
+  #[cfg(test)]
   fn identity(len: usize) -> Self {
     assert!(len <= MAX_LANES, "qwen35 lane map supports at most {MAX_LANES} lanes");
     Self(((1u64 << len) - 1) as u32)
@@ -1430,18 +1429,6 @@ impl GpuModel {
     p.gemv(&b.y, head, &b.logits, Epilogue::Bias, 0);
   }
 
-  /// Allocates flat per-lane state buffers for batched single-step decode across `batch` lanes.
-  #[cfg(test)]
-  pub fn batch_buffers(
-    &self,
-    gpu: &Gpu,
-    batch: usize,
-    cols: usize,
-    table: &[f32],
-  ) -> GpuBatchBuffers {
-    self.batch_buffers_for(gpu, batch, batch, cols, table)
-  }
-
   /// Allocates flat per-lane state buffers sized for both packed prefill (`rows` flattened rows)
   /// and batched single-step decode across `batch` lanes.
   pub fn batch_buffers_for(
@@ -1495,34 +1482,6 @@ impl GpuModel {
       recr,
       kv,
     }
-  }
-
-  /// Copies a single-lane prefill's recurrent and KV state into `lane` of `dst`.
-  #[cfg(test)]
-  pub fn record_copy_lane_state<'b>(
-    &self,
-    p: &mut Pass,
-    src: &GpuBuffers,
-    dst: &'b GpuBatchBuffers,
-    lane: usize,
-  ) -> &'b Buffer {
-    assert_eq!(src.cols, dst.cols, "single and batch KV cols must match");
-    assert!(lane < dst.batch);
-    let c = &self.cfg;
-    let conv_len = c.conv_dim() * (c.conv_k - 1);
-    let ssm_len = c.num_v_heads * c.head_k_dim * c.head_k_dim;
-    let kv_len = c.kv_heads * c.hd * src.cols;
-    let mut last: &Buffer = &dst.x;
-    for ((sc, ss), (dc, ds)) in src.recr.iter().zip(&dst.recr) {
-      p.q35_copy_u32(sc, 0, dc, lane * conv_len, conv_len);
-      p.q35_copy_u32(ss, 0, ds, lane * ssm_len, ssm_len);
-      last = ds;
-    }
-    for (sk, dk) in src.kv.iter().zip(&dst.kv) {
-      p.q35_copy_u32(sk, 0, dk, lane * kv_len, kv_len);
-      last = dk;
-    }
-    last
   }
 
   /// Records one batched decode step for `rows` active rows, mapping compact row `i` to the
@@ -1656,36 +1615,6 @@ impl GpuModel {
       head.width(),
       out_off,
       active_mask,
-    );
-  }
-
-  /// Uncompacted wrapper used by unit tests.
-  #[cfg(test)]
-  #[allow(clippy::too_many_arguments)]
-  pub fn record_step_batched(
-    &self,
-    p: &mut Pass,
-    b: &GpuBatchBuffers,
-    token_ids: &Buffer,
-    token_off: usize,
-    pos_buf: &Buffer,
-    max_n: usize,
-    active_mask: u32,
-    out_ids: &Buffer,
-    out_off: usize,
-  ) {
-    self.record_step_batched_mapped(
-      p,
-      b,
-      b.batch,
-      token_ids,
-      token_off,
-      pos_buf,
-      max_n,
-      active_mask,
-      LaneMask::identity(b.batch).physical_mask(),
-      out_ids,
-      out_off,
     );
   }
 
@@ -1832,10 +1761,10 @@ impl GpuModel {
   }
 
   /// Generates up to `max_new` tokens for up to 32 independent prompts in parallel on GPU.
-  ///
   /// All prompts are prefilled together in one packed, lane-isolated pass directly into the flat
   /// batch state/KV buffers (reading quantized weights once instead of once per prompt), then
   /// decoded step-by-step in lockstep with independent per-lane EOS stopping.
+  #[cfg(test)]
   pub fn generate_batch(
     &self,
     gpu: &Gpu,

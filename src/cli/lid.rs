@@ -2,8 +2,6 @@
 //! The language of a model's text, for models that don't say which of their languages they heard
 //! (Parakeet v3 and ultra): whatlang's trigrams among the model's languages.
 
-#![allow(dead_code)] // `classify_utterance` and friends are exercised in tests pending wiring.
-
 /// ISO 639-1 codes, as the models name languages, and whatlang's ISO 639-3 ones: Parakeet's 25
 /// but Maltese, which whatlang lacks, and the other Whisper / MOSS codes whatlang supports
 /// (absent from whatlang 0.18: `mt`, `fil`, `ms`, `yue`).
