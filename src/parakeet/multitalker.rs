@@ -54,6 +54,8 @@ pub(crate) const SUBSAMPLING: usize = 8;
 pub(crate) const ACTIVITY_THRESHOLD: f32 = 0.5;
 /// Default cache-gating buffer size in chunks (NeMo's `cache_gating_buffer_size = 2`).
 pub(crate) const CACHE_GATING_CHUNKS: usize = 2;
+/// Maximum active speakers batched together into one shared chunk pass (`4 * 14 = 56 <= 64`).
+const MAX_BATCH: usize = 4;
 /// 8 GiB reference VRAM budget used for sequential vs concurrent projections.
 pub(crate) const VRAM_BUDGET_8GIB: usize = 8 * 1024 * 1024 * 1024;
 
@@ -759,11 +761,50 @@ struct BlockIo<'a> {
   s: &'a ChunkScratch,
   x: &'a Buffer,
   y: &'a Buffer,
-  k_cache: &'a Buffer,
-  v_cache: &'a Buffer,
-  time_cache: &'a Buffer,
+  pos_proj: Option<&'a Buffer>,
+  pos_len: usize,
+  k_cur: &'a Buffer,
+  v_cur: &'a Buffer,
+  k_nxt: &'a Buffer,
+  v_nxt: &'a Buffer,
+  t_cur: &'a Buffer,
+  t_nxt: &'a Buffer,
   t_q: usize,
   valid_cache: usize,
+}
+
+struct BatchBlockIo<'a> {
+  s: &'a ChunkScratch,
+  x: &'a Buffer,
+  y: &'a Buffer,
+  pos_proj: Option<&'a Buffer>,
+  pos_len: usize,
+  states: &'a [SpeakerView<'a>],
+  t_q: usize,
+}
+
+struct SpeakerView<'a> {
+  k_cur: &'a Buffer,
+  v_cur: &'a Buffer,
+  k_nxt: &'a Buffer,
+  v_nxt: &'a Buffer,
+  t_cur: &'a Buffer,
+  t_nxt: &'a Buffer,
+  valid_cache: usize,
+}
+
+struct ChunkMeta {
+  speakers: [usize; MAX_BATCH],
+  len: usize,
+  t_enc0: usize,
+  t_q: usize,
+}
+
+struct ChunkBatch<'a> {
+  mel_slice: &'a [f32],
+  drop_extra: usize,
+  t_q: usize,
+  speakers: &'a [usize],
 }
 
 struct StreamBlock {
@@ -815,10 +856,22 @@ impl StreamBlock {
   }
 
   fn record(&self, p: &mut Pass, c: &MultiTalkerConfig, io: BlockIo<'_>) {
-    let BlockIo { s, x, y, k_cache, v_cache, time_cache, t_q, valid_cache } = io;
+    let BlockIo {
+      s,
+      x,
+      y,
+      pos_proj,
+      pos_len,
+      k_cur,
+      v_cur,
+      k_nxt,
+      v_nxt,
+      t_cur,
+      t_nxt,
+      t_q,
+      valid_cache,
+    } = io;
     let (d, hd) = (c.d, c.head_dim());
-    let t_virt = c.att_left + t_q;
-    let pos_len = t_virt + t_q - 1;
 
     p.layer_norm(x, &self.norm_ff1, y, t_q, d, None);
     p.gemm(y, &self.ff1[0], &s.h, t_q, Epilogue::Silu);
@@ -826,31 +879,20 @@ impl StreamBlock {
 
     p.layer_norm(x, &self.norm_attn, y, t_q, d, None);
     p.gemm(y, &self.qkv, &s.qk, t_q, Epilogue::Bias);
-    p.gemm(&s.pos, &self.pos, &s.yr, pos_len, Epilogue::Bias);
-    p.rel_attn_stream(
-      &s.qk,
-      k_cache,
-      v_cache,
-      &s.yr,
-      y,
-      [t_q, c.att_left, valid_cache, c.heads, hd],
-    );
-    p.shift_kv_cache(&s.qk, k_cache, v_cache, &s.k_tmp, &s.v_tmp, [t_q, c.att_left, d]);
-    p.copy_rows(&s.k_tmp, k_cache, &[(0, 0, c.att_left)], d);
-    p.copy_rows(&s.v_tmp, v_cache, &[(0, 0, c.att_left)], d);
+    let pos_buf = match pos_proj {
+      Some(cached) => cached,
+      None => {
+        p.gemm(&s.pos, &self.pos, &s.yr, pos_len, Epilogue::Bias);
+        &s.yr
+      }
+    };
+    p.rel_attn_stream(&s.qk, k_cur, v_cur, pos_buf, y, [t_q, c.att_left, valid_cache, c.heads, hd]);
+    p.shift_kv_cache(&s.qk, k_cur, v_cur, k_nxt, v_nxt, [t_q, c.att_left, d]);
     p.gemm(y, &self.out, x, t_q, Epilogue::Residual(1.0));
 
     p.layer_norm(x, &self.norm_conv, y, t_q, d, None);
     p.gemm(y, &self.pw1, &s.qk, t_q, Epilogue::Bias);
-    p.causal_conv_glu(
-      &s.qk,
-      [time_cache, &s.time_tmp],
-      &self.dw,
-      &self.conv_norm,
-      y,
-      [t_q, d, c.kernel],
-    );
-    p.copy_rows(&s.time_tmp, time_cache, &[(0, 0, c.kernel - 1)], d);
+    p.causal_conv_glu(&s.qk, [t_cur, t_nxt], &self.dw, &self.conv_norm, y, [t_q, d, c.kernel]);
     p.gemm(y, &self.pw2, x, t_q, Epilogue::Residual(1.0));
 
     p.layer_norm(x, &self.norm_ff2, y, t_q, d, None);
@@ -858,6 +900,74 @@ impl StreamBlock {
     p.gemm(&s.h, &self.ff2[1], x, t_q, Epilogue::Residual(0.5));
 
     p.layer_norm(x, &self.norm_out, y, t_q, d, None);
+  }
+
+  fn record_batch(&self, p: &mut Pass, c: &MultiTalkerConfig, io: BatchBlockIo<'_>) {
+    let BatchBlockIo { s, x, y, pos_proj, pos_len, states, t_q } = io;
+    let b_len = states.len();
+    debug_assert!(b_len > 1);
+    let m = b_len * t_q;
+    let (d, hd) = (c.d, c.head_dim());
+
+    p.layer_norm(x, &self.norm_ff1, y, m, d, None);
+    p.gemm(y, &self.ff1[0], &s.h, m, Epilogue::Silu);
+    p.gemm(&s.h, &self.ff1[1], x, m, Epilogue::Residual(0.5));
+
+    p.layer_norm(x, &self.norm_attn, y, m, d, None);
+    p.gemm(y, &self.qkv, &s.qk, m, Epilogue::Bias);
+    let pos_buf = match pos_proj {
+      Some(cached) => cached,
+      None => {
+        p.gemm(&s.pos, &self.pos, &s.yr, pos_len, Epilogue::Bias);
+        &s.yr
+      }
+    };
+    for (b, qk_s) in s.qk_s.iter().enumerate().take(b_len) {
+      p.copy_rows(&s.qk, qk_s, &[(b * t_q, 0, t_q)], 4 * d);
+    }
+    for (b, st) in states.iter().enumerate() {
+      p.rel_attn_stream(
+        &s.qk_s[b],
+        st.k_cur,
+        st.v_cur,
+        pos_buf,
+        &s.y_s[b],
+        [t_q, c.att_left, st.valid_cache, c.heads, hd],
+      );
+    }
+    for (b, st) in states.iter().enumerate() {
+      p.shift_kv_cache(&s.qk_s[b], st.k_cur, st.v_cur, st.k_nxt, st.v_nxt, [t_q, c.att_left, d]);
+    }
+    for (b, y_s) in s.y_s.iter().enumerate().take(b_len) {
+      p.copy_rows(y_s, y, &[(0, b * t_q, t_q)], d);
+    }
+    p.gemm(y, &self.out, x, m, Epilogue::Residual(1.0));
+
+    p.layer_norm(x, &self.norm_conv, y, m, d, None);
+    p.gemm(y, &self.pw1, &s.qk, m, Epilogue::Bias);
+    for (b, qk_s) in s.qk_s.iter().enumerate().take(b_len) {
+      p.copy_rows(&s.qk, qk_s, &[(b * t_q, 0, t_q)], 2 * d);
+    }
+    for (b, st) in states.iter().enumerate() {
+      p.causal_conv_glu(
+        &s.qk_s[b],
+        [st.t_cur, st.t_nxt],
+        &self.dw,
+        &self.conv_norm,
+        &s.y_s[b],
+        [t_q, d, c.kernel],
+      );
+    }
+    for (b, y_s) in s.y_s.iter().enumerate().take(b_len) {
+      p.copy_rows(y_s, y, &[(0, b * t_q, t_q)], d);
+    }
+    p.gemm(y, &self.pw2, x, m, Epilogue::Residual(1.0));
+
+    p.layer_norm(x, &self.norm_ff2, y, m, d, None);
+    p.gemm(y, &self.ff2[0], &s.h, m, Epilogue::Silu);
+    p.gemm(&s.h, &self.ff2[1], x, m, Epilogue::Residual(0.5));
+
+    p.layer_norm(x, &self.norm_out, y, m, d, None);
   }
 }
 
@@ -886,23 +996,29 @@ pub(crate) struct ChunkScratch {
   y: Buffer,
   h: Buffer,
   qk: Buffer,
+  qk_s: [Buffer; MAX_BATCH],
+  y_s: [Buffer; MAX_BATCH],
   yr: Buffer,
   pos: Buffer,
+  pos_data_full: Vec<f32>,
+  pos_proj: std::sync::OnceLock<Vec<Buffer>>,
   spk_mask: Buffer,
   bg_mask: Buffer,
-  k_tmp: Buffer,
-  v_tmp: Buffer,
-  time_tmp: Buffer,
+  tm_zeros: Vec<f32>,
+  batch_groups: std::sync::Mutex<Groups>,
   out: Buffer,
   read: Buffer,
   bytes: usize,
 }
 
-/// Mutable per-speaker streaming state (encoder caches + RNN-T LSTM state + bind groups).
+/// Mutable per-speaker streaming state (double-buffered encoder caches + RNN-T LSTM state + bind
+/// groups).
 pub(crate) struct SpeakerGpuState {
-  k_cache: Vec<Buffer>,
-  v_cache: Vec<Buffer>,
-  time_cache: Vec<Buffer>,
+  k_cache: Vec<[Buffer; 2]>,
+  v_cache: Vec<[Buffer; 2]>,
+  time_cache: Vec<[Buffer; 2]>,
+  parity: usize,
+  time_dirty: bool,
   filled: usize,
   groups: Groups,
   pub dec: RnntState,
@@ -912,13 +1028,17 @@ pub(crate) struct SpeakerGpuState {
 impl SpeakerGpuState {
   pub(crate) fn new(gpu: &Gpu, model: &MultiTalkerModel) -> Self {
     let c = &model.cfg;
-    let k_cache = (0..c.layers).map(|_| gpu.buffer(c.att_left * c.d)).collect();
-    let v_cache = (0..c.layers).map(|_| gpu.buffer(c.att_left * c.d)).collect();
-    let time_cache = (0..c.layers).map(|_| gpu.buffer((c.kernel - 1) * c.d)).collect();
+    let kv = c.att_left * c.d;
+    let tm = (c.kernel - 1) * c.d;
+    let k_cache = (0..c.layers).map(|_| [gpu.buffer(kv), gpu.buffer(kv)]).collect();
+    let v_cache = (0..c.layers).map(|_| [gpu.buffer(kv), gpu.buffer(kv)]).collect();
+    let time_cache = (0..c.layers).map(|_| [gpu.buffer(tm), gpu.buffer(tm)]).collect();
     Self {
       k_cache,
       v_cache,
       time_cache,
+      parity: 0,
+      time_dirty: false,
       filled: 0,
       groups: Groups::new(),
       dec: RnntState::new(&model.decoder),
@@ -926,15 +1046,16 @@ impl SpeakerGpuState {
     }
   }
 
-  pub(crate) fn reset(&mut self, gpu: &Gpu, model: &MultiTalkerModel) {
-    let c = &model.cfg;
-    let kv_zeros = vec![0.0f32; c.att_left * c.d];
-    let tm_zeros = vec![0.0f32; (c.kernel - 1) * c.d];
-    for i in 0..c.layers {
-      gpu.write(&self.k_cache[i], &kv_zeros);
-      gpu.write(&self.v_cache[i], &kv_zeros);
-      gpu.write(&self.time_cache[i], &tm_zeros);
+  pub(crate) fn reset(&mut self, gpu: &Gpu, model: &MultiTalkerModel, scratch: &ChunkScratch) {
+    // Only `time_cache[parity]` is read before being overwritten on chunk 0: `rel_attn_stream`
+    // masks out invalid KV rows via `filled == 0`, and `shift_kv_cache` shifts them out.
+    if self.time_dirty {
+      for pair in &self.time_cache {
+        gpu.write(&pair[0], &scratch.tm_zeros);
+      }
+      self.time_dirty = false;
     }
+    self.parity = 0;
     self.filled = 0;
     self.dec.reset(&model.decoder);
     self.fed_frames.clear();
@@ -952,14 +1073,19 @@ impl MultiTalkerModel {
       .collect();
     let scores = g.optional_array::<f32>("tokenizer.ggml.scores")?;
     let tok = Tokenizer::new(&vocab).spelling(&types, scores);
-    let decoder = RnntDecoder::load(g, &cfg)?;
-    let subsampling = CausalSubsampling::load(gpu, g, &cfg)?;
-    let spk_kernel = SpkKernel::load(gpu, g, "enc.spk_kernel.0", cfg.d)?;
-    let bg_spk_kernel = SpkKernel::load(gpu, g, "enc.bg_spk_kernel.0", cfg.d)?;
-    let blocks =
-      (0..cfg.layers).map(|i| StreamBlock::load(gpu, g, &cfg, i)).collect::<Result<Vec<_>>>()?;
-    let joint_enc =
-      conformer::linear(gpu, g, &["joint.enc".into()], &[cfg.d, cfg.joint_hidden], true)?;
+    let (decoder, subsampling, spk_kernel, bg_spk_kernel, blocks, joint_enc) =
+      std::thread::scope(|s| {
+        let decoder = s.spawn(|| RnntDecoder::load(g, &cfg));
+        let subsampling = CausalSubsampling::load(gpu, g, &cfg)?;
+        let spk_kernel = SpkKernel::load(gpu, g, "enc.spk_kernel.0", cfg.d)?;
+        let bg_spk_kernel = SpkKernel::load(gpu, g, "enc.bg_spk_kernel.0", cfg.d)?;
+        let blocks =
+          crate::transformer::parallel(cfg.layers, |i| StreamBlock::load(gpu, g, &cfg, i))?;
+        let joint_enc =
+          conformer::linear(gpu, g, &["joint.enc".into()], &[cfg.d, cfg.joint_hidden], true)?;
+        let decoder = decoder.join().unwrap()?;
+        Ok::<_, Error>((decoder, subsampling, spk_kernel, bg_spk_kernel, blocks, joint_enc))
+      })?;
     Ok(Self {
       cfg,
       frontend: Frontend::new(),
@@ -985,7 +1111,10 @@ impl MultiTalkerModel {
     let t3 = causal_conv_len(t2);
     let f3 = causal_conv_len(f2);
     let max_q = c.chunk_enc().max(t3);
+    let max_batch = MAX_BATCH;
+    let max_m = max_batch * max_q;
     let max_pos = c.att_left + 2 * max_q - 1;
+    let pos_len_full = c.att_left + 2 * c.chunk_enc() - 1;
     let width = self.joint_enc.width();
     let mut bytes = 0usize;
     let mut alloc = |n: usize| {
@@ -996,20 +1125,22 @@ impl MultiTalkerModel {
     let sub_a = alloc(t1 * f1 * c.sub_ch);
     let sub_b = alloc((t2 * f2 * c.sub_ch).max(t3 * f3 * c.sub_ch));
     let pre_out = alloc(t3 * c.d);
-    let x = alloc(max_q * c.d);
-    let y = alloc(max_q * c.d);
-    let h = alloc(max_q * c.d_ff);
-    let qk = alloc(max_q * 4 * c.d);
+    let x = alloc(max_m * c.d);
+    let y = alloc(max_m * c.d);
+    let h = alloc(max_m * c.d_ff);
+    let qk = alloc(max_m * 4 * c.d);
+    let qk_s = std::array::from_fn(|_| alloc(max_q * 4 * c.d));
+    let y_s = std::array::from_fn(|_| alloc(max_q * c.d));
     let yr = alloc(max_pos * c.d);
     let pos = alloc(max_pos * c.d);
-    let spk_mask = alloc(max_q);
-    let bg_mask = alloc(max_q);
-    let k_tmp = alloc(c.att_left * c.d);
-    let v_tmp = alloc(c.att_left * c.d);
-    let time_tmp = alloc((c.kernel - 1) * c.d);
-    let out = alloc(max_q * width);
-    let read = gpu.readback(max_q * width);
-    bytes += max_q * width * size_of::<f32>();
+    let spk_mask = alloc(max_m);
+    let bg_mask = alloc(max_m);
+    let out = alloc(max_m * width);
+    let read = gpu.readback(max_m * width);
+    bytes += max_m * width * size_of::<f32>();
+    bytes += c.layers * pos_len_full * c.d * size_of::<f32>();
+    let pos_data_full = rel_positions(c.d, (c.att_left + c.chunk_enc() - 1) as i64, pos_len_full);
+    let tm_zeros = vec![0.0f32; (c.kernel - 1) * c.d];
     ChunkScratch {
       mel,
       sub_a,
@@ -1019,24 +1150,45 @@ impl MultiTalkerModel {
       y,
       h,
       qk,
+      qk_s,
+      y_s,
       yr,
       pos,
+      pos_data_full,
+      pos_proj: std::sync::OnceLock::new(),
       spk_mask,
       bg_mask,
-      k_tmp,
-      v_tmp,
-      time_tmp,
+      tm_zeros,
+      batch_groups: std::sync::Mutex::new(Groups::new()),
       out,
       read,
       bytes,
     }
   }
 
+  fn ensure_pos_proj<'a>(&self, gpu: &Gpu, scratch: &'a ChunkScratch) -> Result<&'a [Buffer]> {
+    if let Some(bufs) = scratch.pos_proj.get() {
+      return Ok(bufs);
+    }
+    let c = &self.cfg;
+    let pos_len = c.att_left + 2 * c.chunk_enc() - 1;
+    let bufs: Vec<Buffer> = (0..c.layers).map(|_| gpu.buffer(pos_len * c.d)).collect();
+    gpu.write(&scratch.pos, &scratch.pos_data_full);
+    let mut groups = Groups::new();
+    let _ = gpu.run(&mut groups, &bufs[c.layers - 1], &scratch.read, 1, |p| {
+      for (i, blk) in self.blocks.iter().enumerate() {
+        p.gemm(&scratch.pos, &blk.pos, &bufs[i], pos_len, Epilogue::Bias);
+      }
+    })?;
+    let _ = scratch.pos_proj.set(bufs);
+    Ok(scratch.pos_proj.get().expect("just initialized"))
+  }
+
   pub(crate) fn footprint(&self, scratch: &ChunkScratch) -> StateFootprint {
     let c = &self.cfg;
     let f32b = size_of::<f32>();
-    let kv = 2 * c.layers * c.att_left * c.d * f32b;
-    let time = c.layers * (c.kernel - 1) * c.d * f32b;
+    let kv = 2 * 2 * c.layers * c.att_left * c.d * f32b;
+    let time = 2 * c.layers * (c.kernel - 1) * c.d * f32b;
     let ch_equiv = c.layers * (c.att_left + c.kernel - 1) * c.d * f32b;
     let dec = (2 * c.pred_layers * c.pred_hidden + c.joint_hidden) * f32b;
     StateFootprint {
@@ -1049,37 +1201,34 @@ impl MultiTalkerModel {
     }
   }
 
-  /// Runs one streaming chunk through the immutable weights, updating `state`'s GPU caches and
-  /// returning `(joint_enc_rows, width)`.
-  pub(crate) fn run_chunk_gpu(
+  fn record_chunk_single(
     &self,
     gpu: &Gpu,
     scratch: &ChunkScratch,
     state: &mut SpeakerGpuState,
     mel_slice: &[f32],
-    drop_extra: usize,
+    [drop_extra, t_q]: [usize; 2],
     [spk_mask, bg_mask]: [&[f32]; 2],
-  ) -> Result<(Vec<f32>, usize)> {
+  ) -> Result<(crate::gpu::Recorded, usize)> {
     let c = &self.cfg;
     let mel_frames = mel_slice.len() / MELS;
-    let pre_frames = causal_pre_encode_frames(mel_frames);
-    if pre_frames <= drop_extra {
-      return Ok((Vec::new(), self.joint_enc.width()));
-    }
-    let t_q = pre_frames - drop_extra;
-    if spk_mask.len() != t_q || bg_mask.len() != t_q {
-      bail!("mask len mismatch: spk={}, bg={}, t_q={t_q}", spk_mask.len(), bg_mask.len());
-    }
     let pos_len = c.att_left + 2 * t_q - 1;
-    let pos_data = rel_positions(c.d, (c.att_left + t_q - 1) as i64, pos_len);
+    let cached_pos = if t_q == c.chunk_enc() {
+      Some(self.ensure_pos_proj(gpu, scratch)?)
+    } else {
+      let off = (c.chunk_enc() - t_q) * c.d;
+      gpu.write(&scratch.pos, &scratch.pos_data_full[off..off + pos_len * c.d]);
+      None
+    };
     gpu.write(&scratch.mel, mel_slice);
-    gpu.write(&scratch.pos, &pos_data);
     gpu.write(&scratch.spk_mask, spk_mask);
     gpu.write(&scratch.bg_mask, bg_mask);
 
+    let cur = state.parity;
+    let nxt = cur ^ 1;
     let valid_cache = state.filled;
     let width = self.joint_enc.width();
-    let out = gpu.run(&mut state.groups, &scratch.out, &scratch.read, t_q * width, |p| {
+    let rec = gpu.record(&mut state.groups, &scratch.out, &scratch.read, t_q * width, |p| {
       self.subsampling.record(p, scratch, mel_frames);
       p.copy_rows(&scratch.pre_out, &scratch.x, &[(drop_extra, 0, t_q)], c.d);
       self.spk_kernel.record(p, &scratch.x, &scratch.spk_mask, scratch, t_q, c.d);
@@ -1094,9 +1243,14 @@ impl MultiTalkerModel {
             s: scratch,
             x,
             y,
-            k_cache: &state.k_cache[i],
-            v_cache: &state.v_cache[i],
-            time_cache: &state.time_cache[i],
+            pos_proj: cached_pos.map(|bufs| &bufs[i]),
+            pos_len,
+            k_cur: &state.k_cache[i][cur],
+            v_cur: &state.v_cache[i][cur],
+            k_nxt: &state.k_cache[i][nxt],
+            v_nxt: &state.v_cache[i][nxt],
+            t_cur: &state.time_cache[i][cur],
+            t_nxt: &state.time_cache[i][nxt],
             t_q,
             valid_cache,
           },
@@ -1104,8 +1258,132 @@ impl MultiTalkerModel {
         std::mem::swap(&mut x, &mut y);
       }
       p.gemm(x, &self.joint_enc, &scratch.out, t_q, Epilogue::Bias);
-    })?;
+    });
+    state.parity = nxt;
+    state.time_dirty = true;
     state.filled = (state.filled + t_q).min(c.att_left);
+    Ok((rec, width))
+  }
+
+  fn record_chunk_batch(
+    &self,
+    gpu: &Gpu,
+    scratch: &ChunkScratch,
+    states: &mut [SpeakerGpuState],
+    batch: ChunkBatch<'_>,
+    spk_masks: &[f32],
+    bg_masks: &[f32],
+  ) -> Result<(crate::gpu::Recorded, usize)> {
+    let ChunkBatch { mel_slice, drop_extra, t_q, speakers } = batch;
+    let b_len = speakers.len();
+    debug_assert!((1..=MAX_BATCH).contains(&b_len));
+    if b_len == 1 {
+      return self.record_chunk_single(
+        gpu,
+        scratch,
+        &mut states[speakers[0]],
+        mel_slice,
+        [drop_extra, t_q],
+        [spk_masks, bg_masks],
+      );
+    }
+    let c = &self.cfg;
+    let mel_frames = mel_slice.len() / MELS;
+    let pos_len = c.att_left + 2 * t_q - 1;
+    let cached_pos = if t_q == c.chunk_enc() {
+      Some(self.ensure_pos_proj(gpu, scratch)?)
+    } else {
+      let off = (c.chunk_enc() - t_q) * c.d;
+      gpu.write(&scratch.pos, &scratch.pos_data_full[off..off + pos_len * c.d]);
+      None
+    };
+    let m = b_len * t_q;
+    gpu.write(&scratch.mel, mel_slice);
+    gpu.write(&scratch.spk_mask, spk_masks);
+    gpu.write(&scratch.bg_mask, bg_masks);
+
+    let mut copies = [(0usize, 0usize, 0usize); MAX_BATCH];
+    for (b, dst) in copies[..b_len].iter_mut().enumerate() {
+      *dst = (drop_extra, b * t_q, t_q);
+    }
+    let width = self.joint_enc.width();
+    let rec = {
+      let mut groups =
+        scratch.batch_groups.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+      gpu.record(&mut groups, &scratch.out, &scratch.read, m * width, |p| {
+        self.subsampling.record(p, scratch, mel_frames);
+        p.copy_rows(&scratch.pre_out, &scratch.x, &copies[..b_len], c.d);
+        self.spk_kernel.record(p, &scratch.x, &scratch.spk_mask, scratch, m, c.d);
+        self.bg_spk_kernel.record(p, &scratch.x, &scratch.bg_mask, scratch, m, c.d);
+
+        let (mut x, mut y) = (&scratch.x, &scratch.y);
+        let mut views = Vec::with_capacity(b_len);
+        for (i, blk) in self.blocks.iter().enumerate() {
+          views.clear();
+          for &si in speakers {
+            let st = &states[si];
+            let cur = st.parity;
+            let nxt = cur ^ 1;
+            views.push(SpeakerView {
+              k_cur: &st.k_cache[i][cur],
+              v_cur: &st.v_cache[i][cur],
+              k_nxt: &st.k_cache[i][nxt],
+              v_nxt: &st.v_cache[i][nxt],
+              t_cur: &st.time_cache[i][cur],
+              t_nxt: &st.time_cache[i][nxt],
+              valid_cache: st.filled,
+            });
+          }
+          blk.record_batch(
+            p,
+            c,
+            BatchBlockIo {
+              s: scratch,
+              x,
+              y,
+              pos_proj: cached_pos.map(|bufs| &bufs[i]),
+              pos_len,
+              states: &views,
+              t_q,
+            },
+          );
+          std::mem::swap(&mut x, &mut y);
+        }
+        p.gemm(x, &self.joint_enc, &scratch.out, m, Epilogue::Bias);
+      })
+    };
+    for &si in speakers {
+      let st = &mut states[si];
+      st.parity ^= 1;
+      st.time_dirty = true;
+      st.filled = (st.filled + t_q).min(c.att_left);
+    }
+    Ok((rec, width))
+  }
+
+  /// Runs one streaming chunk through the immutable weights, updating `state`'s GPU caches and
+  /// returning `(joint_enc_rows, width)`.
+  pub(crate) fn run_chunk_gpu(
+    &self,
+    gpu: &Gpu,
+    scratch: &ChunkScratch,
+    state: &mut SpeakerGpuState,
+    mel_slice: &[f32],
+    drop_extra: usize,
+    masks: [&[f32]; 2],
+  ) -> Result<(Vec<f32>, usize)> {
+    let mel_frames = mel_slice.len() / MELS;
+    let pre_frames = causal_pre_encode_frames(mel_frames);
+    if pre_frames <= drop_extra {
+      return Ok((Vec::new(), self.joint_enc.width()));
+    }
+    let t_q = pre_frames - drop_extra;
+    if masks[0].len() != t_q || masks[1].len() != t_q {
+      bail!("mask len mismatch: spk={}, bg={}, t_q={t_q}", masks[0].len(), masks[1].len());
+    }
+    let (rec, width) =
+      self.record_chunk_single(gpu, scratch, state, mel_slice, [drop_extra, t_q], masks)?;
+    let out = gpu.finish(rec, || ())?;
     Ok((out, width))
   }
 
@@ -1128,7 +1406,8 @@ impl MultiTalkerModel {
     Transcript { text, tokens, language: None, ..Default::default() }
   }
 
-  /// Runs single-speaker mode (`m_spk = 1`, `m_bg = 0`) over `pcm` using 1 reusable slot.
+  /// Runs single-speaker mode (`m_spk = 1`, `m_bg = 0`) over `pcm` using 1 reusable slot,
+  /// overlapping CPU RNN-T decoding of chunk `k-1` with GPU execution of chunk `k`.
   pub(crate) fn transcribe_single(
     &self,
     gpu: &Gpu,
@@ -1142,22 +1421,45 @@ impl MultiTalkerModel {
       return Ok(Transcript::default());
     }
     let grid = chunk_grid(&self.cfg, n_frames);
-    slot.reset(gpu, self);
+    slot.reset(gpu, self, scratch);
+    let max_q = self.cfg.chunk_enc();
+    let mut spk = vec![1.0f32; max_q];
+    let mut bg = vec![0.0f32; max_q];
+    let mut abs_frames = Vec::with_capacity(max_q);
+    let mut pending: Option<(Vec<f32>, usize, usize, usize)> = None;
     for w in grid {
       let chunk_mel = &mel[w.c0_feed * MELS..w.c1 * MELS];
-      let spk = vec![1.0f32; w.n_new_enc];
-      let bg = vec![0.0f32; w.n_new_enc];
-      let (enc, width) =
-        self.run_chunk_gpu(gpu, scratch, slot, chunk_mel, w.drop_extra, [&spk, &bg])?;
-      let abs_frames: Vec<u32> = (0..w.n_new_enc).map(|f| (w.t_enc0 + f) as u32).collect();
-      self.decoder.step_chunk(&mut slot.dec, &enc, width, &abs_frames);
+      spk.resize(w.n_new_enc, 1.0);
+      bg.resize(w.n_new_enc, 0.0);
+      let (rec, width) = self.record_chunk_single(
+        gpu,
+        scratch,
+        slot,
+        chunk_mel,
+        [w.drop_extra, w.n_new_enc],
+        [&spk, &bg],
+      )?;
+      let prev = pending.take();
+      let enc = gpu.finish(rec, || {
+        if let Some((enc, pw, t_enc0, t_q)) = prev {
+          fill_abs_frames(&mut abs_frames, t_enc0, t_q);
+          self.decoder.step_chunk(&mut slot.dec, &enc, pw, &abs_frames);
+          slot.fed_frames.extend_from_slice(&abs_frames);
+        }
+      })?;
+      pending = Some((enc, width, w.t_enc0, w.n_new_enc));
+    }
+    if let Some((enc, pw, t_enc0, t_q)) = pending.take() {
+      fill_abs_frames(&mut abs_frames, t_enc0, t_q);
+      self.decoder.step_chunk(&mut slot.dec, &enc, pw, &abs_frames);
       slot.fed_frames.extend_from_slice(&abs_frames);
     }
     Ok(self.tokens_to_transcript(&slot.dec.tokens))
   }
 
   /// Runs multitalker kernel mode over `pcm` and 80 ms diarization probabilities `[t_diar][n_spk]`,
-  /// sequentially reusing a single `SpeakerGpuState` slot across all active speakers.
+  /// sequentially reusing a single `SpeakerGpuState` slot across all active speakers, overlapping
+  /// CPU RNN-T decoding with GPU execution.
   pub(crate) fn transcribe_multitalker_sequential(
     &self,
     gpu: &Gpu,
@@ -1176,10 +1478,14 @@ impl MultiTalkerModel {
     let grid = chunk_grid(&self.cfg, n_frames);
     let mut slot = SpeakerGpuState::new(gpu, self);
     let mut results = Vec::with_capacity(active.len());
+    let mut spk_buf = Vec::with_capacity(self.cfg.chunk_enc());
+    let mut bg_buf = Vec::with_capacity(self.cfg.chunk_enc());
+    let mut abs_frames = Vec::with_capacity(self.cfg.chunk_enc());
     for &s in &active {
       let (spk_all, bg_all) =
         build_speaker_supervision(probs_80ms, t_diar, n_spk, &active, s, ACTIVITY_THRESHOLD)?;
-      slot.reset(gpu, self);
+      slot.reset(gpu, self, scratch);
+      let mut pending: Option<(Vec<f32>, usize, usize, usize)> = None;
       for w in &grid {
         if !chunk_is_active(
           &spk_all,
@@ -1191,11 +1497,30 @@ impl MultiTalkerModel {
           continue;
         }
         let chunk_mel = &mel[w.c0_feed * MELS..w.c1 * MELS];
-        let (spk, bg) = slice_chunk_masks(&spk_all, &bg_all, w.t_enc0, w.n_new_enc);
-        let (enc, width) =
-          self.run_chunk_gpu(gpu, scratch, &mut slot, chunk_mel, w.drop_extra, [&spk, &bg])?;
-        let abs_frames: Vec<u32> = (0..w.n_new_enc).map(|f| (w.t_enc0 + f) as u32).collect();
-        self.decoder.step_chunk(&mut slot.dec, &enc, width, &abs_frames);
+        spk_buf.clear();
+        bg_buf.clear();
+        push_chunk_masks(&mut spk_buf, &mut bg_buf, &spk_all, &bg_all, w.t_enc0, w.n_new_enc);
+        let (rec, width) = self.record_chunk_single(
+          gpu,
+          scratch,
+          &mut slot,
+          chunk_mel,
+          [w.drop_extra, w.n_new_enc],
+          [&spk_buf, &bg_buf],
+        )?;
+        let prev = pending.take();
+        let enc = gpu.finish(rec, || {
+          if let Some((enc, pw, t_enc0, t_q)) = prev {
+            fill_abs_frames(&mut abs_frames, t_enc0, t_q);
+            self.decoder.step_chunk(&mut slot.dec, &enc, pw, &abs_frames);
+            slot.fed_frames.extend_from_slice(&abs_frames);
+          }
+        })?;
+        pending = Some((enc, width, w.t_enc0, w.n_new_enc));
+      }
+      if let Some((enc, pw, t_enc0, t_q)) = pending.take() {
+        fill_abs_frames(&mut abs_frames, t_enc0, t_q);
+        self.decoder.step_chunk(&mut slot.dec, &enc, pw, &abs_frames);
         slot.fed_frames.extend_from_slice(&abs_frames);
       }
       results.push((s, self.tokens_to_transcript(&slot.dec.tokens)));
@@ -1204,7 +1529,8 @@ impl MultiTalkerModel {
   }
 
   /// Runs multitalker kernel mode concurrently with one live `SpeakerGpuState` slot per active
-  /// speaker, sharing immutable weights and a single chunk scratch arena in chunk lockstep.
+  /// speaker, sharing immutable weights, one chunk scratch arena, one subsampling pass per chunk,
+  /// and batched encoder GEMMs across up to `MAX_BATCH` active speakers per chunk in lockstep.
   pub(crate) fn transcribe_multitalker_concurrent(
     &self,
     gpu: &Gpu,
@@ -1229,26 +1555,61 @@ impl MultiTalkerModel {
         build_speaker_supervision(probs_80ms, t_diar, n_spk, &active, s, ACTIVITY_THRESHOLD)
       })
       .collect::<Result<_>>()?;
+    let chunk_enc = self.cfg.chunk_enc();
+    let mut spk_buf = Vec::with_capacity(MAX_BATCH * chunk_enc);
+    let mut bg_buf = Vec::with_capacity(MAX_BATCH * chunk_enc);
+    let mut abs_frames = Vec::with_capacity(chunk_enc);
+    let mut active_in_chunk = Vec::with_capacity(active.len());
+    let mut pending: Option<(Vec<f32>, usize, ChunkMeta)> = None;
     for w in &grid {
-      let chunk_mel = &mel[w.c0_feed * MELS..w.c1 * MELS];
-      for (i, state) in states.iter_mut().enumerate() {
-        let (spk_all, bg_all) = &sups[i];
-        if !chunk_is_active(
-          spk_all,
-          w.chunk_idx,
-          self.cfg.chunk_enc(),
-          CACHE_GATING_CHUNKS,
-          ACTIVITY_THRESHOLD,
-        ) {
-          continue;
+      active_in_chunk.clear();
+      for (i, (spk_all, _)) in sups.iter().enumerate() {
+        if chunk_is_active(spk_all, w.chunk_idx, chunk_enc, CACHE_GATING_CHUNKS, ACTIVITY_THRESHOLD)
+        {
+          active_in_chunk.push(i);
         }
-        let (spk, bg) = slice_chunk_masks(spk_all, bg_all, w.t_enc0, w.n_new_enc);
-        let (enc, width) =
-          self.run_chunk_gpu(gpu, scratch, state, chunk_mel, w.drop_extra, [&spk, &bg])?;
-        let abs_frames: Vec<u32> = (0..w.n_new_enc).map(|f| (w.t_enc0 + f) as u32).collect();
-        self.decoder.step_chunk(&mut state.dec, &enc, width, &abs_frames);
-        state.fed_frames.extend_from_slice(&abs_frames);
       }
+      if active_in_chunk.is_empty() {
+        continue;
+      }
+      let chunk_mel = &mel[w.c0_feed * MELS..w.c1 * MELS];
+      for grp in active_in_chunk.chunks(MAX_BATCH) {
+        spk_buf.clear();
+        bg_buf.clear();
+        let mut speakers = [0usize; MAX_BATCH];
+        for (b, &si) in grp.iter().enumerate() {
+          speakers[b] = si;
+          let (spk_all, bg_all) = &sups[si];
+          push_chunk_masks(&mut spk_buf, &mut bg_buf, spk_all, bg_all, w.t_enc0, w.n_new_enc);
+        }
+        let (rec, width) = self.record_chunk_batch(
+          gpu,
+          scratch,
+          &mut states,
+          ChunkBatch {
+            mel_slice: chunk_mel,
+            drop_extra: w.drop_extra,
+            t_q: w.n_new_enc,
+            speakers: grp,
+          },
+          &spk_buf,
+          &bg_buf,
+        )?;
+        let prev = pending.take();
+        let enc = gpu.finish(rec, || {
+          if let Some((enc, pw, meta)) = prev {
+            self.decode_batch(&mut states, &enc, pw, meta, &mut abs_frames);
+          }
+        })?;
+        pending = Some((
+          enc,
+          width,
+          ChunkMeta { speakers, len: grp.len(), t_enc0: w.t_enc0, t_q: w.n_new_enc },
+        ));
+      }
+    }
+    if let Some((enc, pw, meta)) = pending.take() {
+      self.decode_batch(&mut states, &enc, pw, meta, &mut abs_frames);
     }
     Ok(
       active
@@ -1258,27 +1619,51 @@ impl MultiTalkerModel {
         .collect(),
     )
   }
+
+  fn decode_batch(
+    &self,
+    states: &mut [SpeakerGpuState],
+    enc: &[f32],
+    width: usize,
+    meta: ChunkMeta,
+    abs_frames: &mut Vec<u32>,
+  ) {
+    fill_abs_frames(abs_frames, meta.t_enc0, meta.t_q);
+    for (b, &si) in meta.speakers[..meta.len].iter().enumerate() {
+      let slice = &enc[b * meta.t_q * width..(b + 1) * meta.t_q * width];
+      let st = &mut states[si];
+      self.decoder.step_chunk(&mut st.dec, slice, width, abs_frames);
+      st.fed_frames.extend_from_slice(abs_frames);
+    }
+  }
 }
 
 fn active_speakers(probs_80ms: &[f32], t_diar: usize, n_spk: usize, threshold: f32) -> Vec<usize> {
   (0..n_spk).filter(|&s| (0..t_diar).any(|t| probs_80ms[t * n_spk + s] > threshold)).collect()
 }
 
-fn slice_chunk_masks(
+fn push_chunk_masks(
+  spk_out: &mut Vec<f32>,
+  bg_out: &mut Vec<f32>,
   spk_all: &[f32],
   bg_all: &[f32],
   t_enc0: usize,
   n_new_enc: usize,
-) -> (Vec<f32>, Vec<f32>) {
-  let mut spk = vec![1.0f32; n_new_enc];
-  let mut bg = vec![0.0f32; n_new_enc];
+) {
   for f in 0..n_new_enc {
     if t_enc0 + f < spk_all.len() {
-      spk[f] = spk_all[t_enc0 + f];
-      bg[f] = bg_all[t_enc0 + f];
+      spk_out.push(spk_all[t_enc0 + f]);
+      bg_out.push(bg_all[t_enc0 + f]);
+    } else {
+      spk_out.push(1.0);
+      bg_out.push(0.0);
     }
   }
-  (spk, bg)
+}
+
+fn fill_abs_frames(out: &mut Vec<u32>, t_enc0: usize, n_new_enc: usize) {
+  out.clear();
+  out.extend((0..n_new_enc).map(|f| (t_enc0 + f) as u32));
 }
 
 #[cfg(test)]
@@ -1629,7 +2014,7 @@ mod tests {
       let pcm = read_wav_f32(Path::new("3rd/transcribe.cpp/samples/jfk.wav"));
       let n_frames = pcm.len() / HOP + 1;
       let mel = model.frontend.log_mel(&pcm, 0..n_frames);
-      slot.reset(&gpu, &model);
+      slot.reset(&gpu, &model, &scratch);
       let (got, width) = model
         .run_chunk_gpu(&gpu, &scratch, &mut slot, &mel[..105 * MELS], 0, [&[1.0; 14], &[0.0; 14]])
         .expect("chunk0");
