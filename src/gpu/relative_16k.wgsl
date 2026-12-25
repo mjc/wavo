@@ -6,20 +6,6 @@
 // accumulating scores, online softmax, and outputs in `f32`. Supports `head_dim <= 128` divisible
 // by 4.
 
-enable f16;
-
-struct Params {
-  t: u32,
-  ch: u32,
-  head_dim: u32,
-  scale: f32,
-  stride: u32,
-  v_stride: u32,
-  v_offset: u32,
-}
-
-var<immediate> p: Params;
-
 @group(0) @binding(0) var<storage, read> rl_qk: array<vec4<f32>>;
 @group(0) @binding(1) var<storage, read> rl_pos: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read_write> rl_o: array<vec4<f32>>;
@@ -27,6 +13,17 @@ var<immediate> p: Params;
 var<workgroup> rr: array<vec4<f16>, 128>;
 var<workgroup> fx: array<f32, 128>;
 var<workgroup> fp: array<f16, 256>;
+
+fn fx_reduce(row: u32, col: u32, v: f32, init: f32, is_max: bool) -> f32 {
+  fx[row * 8u + col] = v;
+  workgroupBarrier();
+  var acc = init;
+  for (var i = 0u; i < 8u; i++) {
+    let cur = fx[row * 8u + i];
+    acc = select(acc + cur, max(acc, cur), is_max);
+  }
+  return acc;
+}
 
 @compute @workgroup_size(8, 16)
 fn relative(
@@ -117,12 +114,7 @@ fn relative(
     }
     let x0 = select(-3.0e38, (a0 + b0) * p.scale, qi < p.t && j0 + 2u * l.x < p.t);
     let x1 = select(-3.0e38, (a1 + b1) * p.scale, qi < p.t && j0 + 2u * l.x + 1u < p.t);
-    fx[l.y * 8u + l.x] = max(x0, x1);
-    workgroupBarrier();
-    var top = m;
-    for (var i = 0u; i < 8u; i++) {
-      top = max(top, fx[l.y * 8u + i]);
-    }
+    let top = fx_reduce(l.y, l.x, max(x0, x1), m, true);
     let alpha = exp(m - top);
     m = top;
     let e0 = exp(x0 - top);
@@ -159,12 +151,7 @@ fn relative(
       workgroupBarrier();
     }
   }
-  fx[l.y * 8u + l.x] = sum;
-  workgroupBarrier();
-  var tot = 0.0;
-  for (var i = 0u; i < 8u; i++) {
-    tot += fx[l.y * 8u + i];
-  }
+  let tot = fx_reduce(l.y, l.x, sum, 0.0, false);
   if (qi < p.t) {
     let base_o = qi * ch4 + head4;
     if (l.x < h4) {

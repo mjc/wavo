@@ -100,7 +100,7 @@ fn first_depthwise(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocati
           v += a6 * x7[o + 14u];
           v += a7 * x7[o + 15u];
           v += a8 * x7[o + 16u];
-          acc += w[(i * 3u + j) * p.ch + c] * select(max(v, 0.0), v / (1.0 + exp(-v)), p.silu == 1u);
+          acc += w[(i * 3u + j) * p.ch + c] * select(max(v, 0.0), silu(v), p.silu == 1u);
         }
       }
     }

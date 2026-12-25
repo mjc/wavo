@@ -23,26 +23,6 @@ override AT: u32 = 576u;
 // 32 k-steps by COLS/4 column quads.
 override WT: u32 = 1024u;
 
-struct Params {
-  m: u32,
-  // Output columns per row of c (before the dual ones); embed: c's first output.
-  n: u32,
-  k: u32,
-  // With v = a·Wᵀ + bias, c = v, 1: SiLU(v), 2: ReLU(v), 3: c + alpha·v, 4: GELU(v), 5: c + GELU(v),
-  // 6: tanh(v), 7: SwishR(v), 8: SwishL(v) (GigaAM Zapformer).
-  mode: u32,
-  alpha: f32,
-  // Rows of c are n + dual wide: outputs j < dual are written again at n + j with bias[n + j].
-  dual: u32,
-  // gemv: c's first output; embed: the first float of the position's row in `a`.
-  offset: u32,
-  // Q4 and Q5 conv rows shorter than `k`: the file's blocks use this stride, and columns from
-  // here to `k` are zero. 0 means the stored row is already `k` wide.
-  src_k: u32,
-}
-
-var<immediate> p: Params;
-
 @group(0) @binding(0) var<storage, read> a: array<f32>;
 @group(0) @binding(1) var<storage, read> bias: array<f32>;
 @group(0) @binding(2) var<storage, read_write> c: array<f32>;
@@ -67,21 +47,6 @@ var<immediate> p: Params;
 // [32][COLS] tile of W ([k][column quad]) live in the staging fragment (`staging_f16.wgsl` packs
 // both as f16 pairs for 12.5 KiB total; `staging_f32.wgsl` keeps full f32).
 
-fn store_one(i: u32, v: f32) {
-  switch p.mode {
-    case 1u: { c[i] = v / (1.0 + exp(-v)); }
-    case 2u: { c[i] = max(v, 0.0); }
-    case 3u: { c[i] += p.alpha * v; }
-    case 4u: { c[i] = gelu(v); }
-    case 5u: { c[i] += gelu(v); }
-    // tanh(±10) is ±1 in f32; some drivers' tanh overflows to NaN on large inputs.
-    case 6u: { c[i] = tanh(clamp(v, -10.0, 10.0)); }
-    case 7u: { c[i] = swish_r(v); }
-    case 8u: { c[i] = swish_l(v); }
-    default: { c[i] = v; }
-  }
-}
-
 // Recomputes one output element directly in F32 with exponent-preserving `half4`/`w_floats`
 // rounding when `staging_f16.wgsl` flags an activation past binary16 range.
 fn exact_dot(m: u32, n: u32) -> f32 {
@@ -92,23 +57,12 @@ fn exact_dot(m: u32, n: u32) -> f32 {
   return acc;
 }
 
-fn epilogue(m: u32, n: u32, acc: f32) {
-  if (n >= p.n) {
-    return;
-  }
-  let i = m * (p.n + p.dual) + n;
-  store_one(i, acc + bias[n]);
-  if (n < p.dual) {
-    c[i + p.n] = acc + bias[p.n + n];
-  }
-}
-
 fn epilogue_checked(m: u32, n: u32, acc: f32, use_exact: bool) {
   var v = acc;
   if (n < p.n && use_exact) {
     v = exact_dot(m, n);
   }
-  epilogue(m, n, v);
+  epilogue(m * (p.n + p.dual), n, v);
 }
 
 fn store(m: u32, n0: u32, acc: vec4<f32>, use_exact: bool) {
@@ -144,7 +98,7 @@ fn w_floats(v: vec4<u32>) -> vec4<f32> {
     let s = unpack2x16float(v.y);
     x = vec4<f32>(unpack4xI8(v.x)) * select(s.x, s.y, v.z == 1u);
   }
-  return vec4(to_half(x.x), to_half(x.y), to_half(x.z), to_half(x.w));
+  return half4(x);
 }
 
 // What a thread stages per K step: a quads of rows r and r + 32, and W words of 4 rows.
@@ -318,10 +272,6 @@ fn dot8(row: u32, j: u32, a0: vec4<f32>, a1: vec4<f32>) -> f32 {
 }
 
 var<workgroup> red: array<f32, 256>;
-
-// The sum of s over each group of 32 threads (lid / 32), for its lane 0.
-
-// The sum of s over a 64-thread workgroup, for lane 0.
 
 // c[offset + n] = epilogue(a·W[n] + bias[n]) for one row of a: 8 groups of 32 threads, 1 row of W
 // per group, each thread over 8 weights at a time (8 contiguous words per 4 threads and row).

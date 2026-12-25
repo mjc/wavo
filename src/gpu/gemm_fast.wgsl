@@ -27,21 +27,6 @@ const TF: u32 = select(F, F + 4u, WIDE);
 // Halves of the a tile, where the Wᵀ tile starts.
 override AT: u32 = (KS / F) * ROWS * TF;
 
-struct Params {
-  m: u32,
-  n: u32,
-  k: u32,
-  mode: u32,
-  alpha: f32,
-  dual: u32,
-  offset: u32,
-  // Q4 and Q5 conv rows shorter than `k`: the file's blocks use this stride, and columns from
-  // here to `k` are zero. 0 means the stored row is already `k` wide.
-  src_k: u32,
-}
-
-var<immediate> p: Params;
-
 @group(0) @binding(0) var<storage, read> a: array<vec4<f32>>;
 @group(0) @binding(1) var<storage, read> bias: array<f32>;
 @group(0) @binding(2) var<storage, read_write> c: array<f32>;
@@ -245,22 +230,7 @@ fn flush2(m0: u32, n0: u32, q: u32, half: u32, lane: u32) {
     let lc = i % (4u * F);
     let n = n0 + (lc / (2u * F)) * 4u * F + half * F + lc % (2u * F);
     if (m < p.m && n < p.n) {
-      let v = ct[i] + bias[n];
-      let o = m * (p.n + p.dual) + n;
-      switch p.mode {
-        case 1u: { c[o] = v / (1.0 + exp(-v)); }
-        case 2u: { c[o] = max(v, 0.0); }
-        case 3u: { c[o] += p.alpha * v; }
-        case 4u: { c[o] = gelu(v); }
-        case 5u: { c[o] += gelu(v); }
-        case 6u: { c[o] = tanh(clamp(v, -10.0, 10.0)); }
-        case 7u: { c[o] = swish_r(v); }
-        case 8u: { c[o] = swish_l(v); }
-        default: { c[o] = v; }
-      }
-      if (n < p.dual) {
-        c[o + p.n] = ct[i] + bias[p.n + n];
-      }
+      epilogue(m * (p.n + p.dual), n, ct[i]);
     }
   }
   workgroupBarrier();

@@ -10,28 +10,9 @@
 // used ones, are read (and masked), so must be finite: the arenas keep them so. A dispatch with
 // t == 0 is a probe: it writes the subgroup size and count to the first two floats of o.
 
-enable wgpu_cooperative_matrix;
-
-struct Params {
-  t: u32,
-  ch: u32,
-  head_dim: u32,
-  scale: f32,
-  stride: u32,
-  v_stride: u32,
-  v_offset: u32,
-  relative: u32,
-}
-
-var<immediate> p: Params;
-
 // The scores' row stride and lead.
 const STRIDE: u32 = 80u;
 const LEAD: u32 = 16u;
-
-alias AM = coop_mat8x8<f32, A>;
-alias BM = coop_mat8x8<f32, B>;
-alias CM = coop_mat8x8<f32, C>;
 
 @group(0) @binding(0) var<storage, read> att_qk: array<f32>;
 @group(0) @binding(1) var<storage, read> att_v: array<f32>;

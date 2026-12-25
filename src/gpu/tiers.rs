@@ -422,8 +422,8 @@ impl Portable {
   pub(super) fn new(device: &wgpu::Device, gemm_mode: PortableGemmMode) -> Self {
     let max_lds = device.limits().max_compute_workgroup_storage_size;
     let ops = module(device, &shader::ops_source(Reduction::Portable));
-    let attention = module(device, include_str!("attention.wgsl"));
-    let spatial = module(device, include_str!("spatial.wgsl"));
+    let attention = module(device, &shader::attention_source());
+    let spatial = module(device, &shader::spatial_source());
     let (gemm_module, gemm) = match gemm_mode {
       PortableGemmMode::F16 => {
         if let Some(gemm) = Self::compile_f16_gemm(device) {
@@ -443,7 +443,7 @@ impl Portable {
     } else if max_lds >= RELATIVE_16K_LDS
       && matches!(gemm, PortableGemm::F16 { exact: Some(_), .. })
     {
-      match compile_pipeline(device, include_str!("relative_16k.wgsl"), "relative") {
+      match compile_pipeline(device, &shader::relative_16k_source(), "relative") {
         Some(p) => (Some(p), 16),
         None => (None, 32),
       }
@@ -686,9 +686,9 @@ pub(super) fn compile_fast(device: &wgpu::Device, tier: FastTier) -> Option<Fast
     let gemm = FastGemm { size, short: compile_row(4 * f), tall: compile_row(8 * f) };
     let (layer_norm, conv_glu, attention, relative) = match tier {
       FastTier::Matrix8 => {
-        let ops = module(device, include_str!("ops_fast.wgsl"));
-        let relative = module(device, include_str!("attention_fast.wgsl"));
-        let flash = module(device, include_str!("flash.wgsl"));
+        let ops = module(device, &shader::ops_fast_source());
+        let relative = module(device, &shader::attention_fast_source());
+        let flash = module(device, &shader::flash_coop8_source());
         (
           Some(pipeline(device, &ops, "layer_norm", &[])),
           Some(pipeline(device, &ops, "conv_glu", &[])),
@@ -697,7 +697,7 @@ pub(super) fn compile_fast(device: &wgpu::Device, tier: FastTier) -> Option<Fast
         )
       }
       FastTier::Matrix16(m16) => {
-        let source = format!("{}{}", m16.flash_f16_prelude(), include_str!("flash_f16.wgsl"));
+        let source = shader::flash_f16_source(m16.flash_f16_prelude());
         let flash = module(device, &source);
         (None, None, Some(pipeline(device, &flash, "flash", &[])), None)
       }
@@ -706,7 +706,7 @@ pub(super) fn compile_fast(device: &wgpu::Device, tier: FastTier) -> Option<Fast
   })?;
   if matches!(tier, FastTier::Matrix16(_)) {
     // Isolated error scope so a `relative_f16` failure never disables `gemm_fast` / `flash_f16`.
-    fast.relative = compile_pipeline(device, include_str!("relative_f16.wgsl"), "relative");
+    fast.relative = compile_pipeline(device, &shader::relative_f16_source(), "relative");
   }
   Some(fast)
 }
@@ -873,9 +873,23 @@ mod probe_tests {
 
   #[test]
   fn probe_param_counts_match_shader_structs() {
-    assert_eq!(ProbeSpec::GEMM_PARAMS, params_fields(include_str!("gemm_fast.wgsl")));
-    assert_eq!(ProbeSpec::CONV_GLU_PARAMS, params_fields(include_str!("ops_fast.wgsl")));
-    assert_eq!(ProbeSpec::FLASH_PARAMS, params_fields(include_str!("flash.wgsl")));
-    assert_eq!(ProbeSpec::RELATIVE_PARAMS, params_fields(include_str!("attention_fast.wgsl")));
+    use super::super::shader::{self, FastStage};
+    use super::{FastTier, Matrix16};
+
+    assert_eq!(
+      ProbeSpec::GEMM_PARAMS,
+      params_fields(&shader::gemm_fast_source(FastTier::Matrix8.gemm_prelude(), FastStage::Packed))
+    );
+    assert_eq!(ProbeSpec::CONV_GLU_PARAMS, params_fields(&shader::ops_fast_source()));
+    assert_eq!(ProbeSpec::FLASH_PARAMS, params_fields(&shader::flash_coop8_source()));
+    assert_eq!(
+      ProbeSpec::FLASH_PARAMS,
+      params_fields(&shader::flash_f16_source(Matrix16::Wave32.flash_f16_prelude()))
+    );
+    assert_eq!(ProbeSpec::FLASH_PARAMS, params_fields(&shader::flash_sg_source()));
+    assert_eq!(ProbeSpec::FLASH_PARAMS, params_fields(&shader::relative_16k_source()));
+    assert_eq!(ProbeSpec::RELATIVE_PARAMS, params_fields(&shader::attention_fast_source()));
+    assert_eq!(ProbeSpec::RELATIVE_PARAMS, params_fields(&shader::relative_f16_source()));
+    assert_eq!(ProbeSpec::RELATIVE_PARAMS, params_fields(&shader::attention_source()));
   }
 }

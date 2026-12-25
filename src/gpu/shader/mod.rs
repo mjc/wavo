@@ -31,38 +31,222 @@ pub(super) enum FastStage {
   F16,
 }
 
-const WEIGHTS: &str = include_str!("wgsl/weights.wgsl");
-const ACTIVATIONS: &str = include_str!("wgsl/activations.wgsl");
-const HALF: &str = include_str!("wgsl/half.wgsl");
-const PARAMS: &str = include_str!("wgsl/params.wgsl");
-const ROPE: &str = include_str!("wgsl/rope.wgsl");
-const F16_GEMM_COMMON: &str = include_str!("wgsl/f16_gemm_common.wgsl");
-const STAGING_F16: &str = include_str!("wgsl/staging_f16.wgsl");
-const STAGING_F32: &str = include_str!("wgsl/staging_f32.wgsl");
-const FAST_STAGE_PACKED: &str = include_str!("wgsl/fast_stage_packed.wgsl");
-const FAST_STAGE_F16: &str = include_str!("wgsl/fast_stage_f16.wgsl");
+const WEIGHTS: &str = include_str!("../wgsl/weights.wgsl");
+const ACTIVATIONS: &str = include_str!("../wgsl/activations.wgsl");
+const HALF: &str = include_str!("../wgsl/half.wgsl");
+const HALF_PACK4: &str = include_str!("../wgsl/half_pack4.wgsl");
+const PARAMS: &str = include_str!("../wgsl/params.wgsl");
+const ROPE: &str = include_str!("../wgsl/rope.wgsl");
+const LANE_REDUCE8: &str = include_str!("../wgsl/lane_reduce8.wgsl");
+const FLASH_SG_TILE: &str = include_str!("../wgsl/flash_sg_tile.wgsl");
+const F16_GEMM_COMMON: &str = include_str!("../wgsl/f16_gemm_common.wgsl");
+const GEMM_EPILOGUE: &str = include_str!("../wgsl/gemm_epilogue.wgsl");
+const OPS_NORM_CONV: &str = include_str!("../wgsl/ops_norm_conv.wgsl");
+const STAGING_F16: &str = include_str!("../wgsl/staging_f16.wgsl");
+const STAGING_F32: &str = include_str!("../wgsl/staging_f32.wgsl");
+const FAST_STAGE_PACKED: &str = include_str!("../wgsl/fast_stage_packed.wgsl");
+const FAST_STAGE_F16: &str = include_str!("../wgsl/fast_stage_f16.wgsl");
+const METAL_COMMON: &str = include_str!("../gemm_common.metal");
 
-const GEMM_BODY: &str = include_str!("gemm.wgsl");
-const GEMM_CPU: &str = include_str!("gemm_cpu.wgsl");
-const GEMM_FAST_BODY: &str = include_str!("gemm_fast.wgsl");
-const GEMM_F16_BODY: &str = include_str!("gemm_f16.wgsl");
-const GEMM_F16_16K_BODY: &str = include_str!("gemm_f16_16k.wgsl");
-const GEMM_F16_16K_EXACT_BODY: &str = include_str!("gemm_f16_16k_exact.wgsl");
+const ATTENTION_BODY: &str = include_str!("../attention.wgsl");
+const ATTENTION_FAST_BODY: &str = include_str!("../attention_fast.wgsl");
+const FLASH_COOP8_BODY: &str = include_str!("../flash.wgsl");
+const FLASH_F16_BODY: &str = include_str!("../flash_f16.wgsl");
+const FLASH_SG_BODY: &str = include_str!("../flash_sg.wgsl");
+const FLASH_CAUSAL_BODY: &str = include_str!("../flash_causal.wgsl");
+const RELATIVE_F16_BODY: &str = include_str!("../relative_f16.wgsl");
+const RELATIVE_16K_BODY: &str = include_str!("../relative_16k.wgsl");
+const SPATIAL_BODY: &str = include_str!("../spatial.wgsl");
+const GEMM_BODY: &str = include_str!("../gemm.wgsl");
+const GEMM_CPU: &str = include_str!("../gemm_cpu.wgsl");
+const GEMM_FAST_BODY: &str = include_str!("../gemm_fast.wgsl");
+const GEMM_F16_BODY: &str = include_str!("../gemm_f16.wgsl");
+const GEMM_F16_16K_BODY: &str = include_str!("../gemm_f16_16k.wgsl");
+const GEMM_F16_16K_EXACT_BODY: &str = include_str!("../gemm_f16_16k_exact.wgsl");
 const COMPACT_RESET: &str = "\
 @group(0) @binding(0) var<storage, read_write> ind: array<u32>;
 @compute @workgroup_size(1) fn reset_ovf() {
   if (ind[2] != 0u) { ind[0] = 0u; ind[1] = 0u; ind[2] = 0u; }
 }
 ";
-const DECODE_BODY: &str = include_str!("decode.wgsl");
-const OPS_BODY: &str = include_str!("ops.wgsl");
-const ZAP_BODY: &str = include_str!("zap.wgsl");
-const COHERE_BODY: &str = include_str!("cohere.wgsl");
-const GEMMA3_BODY: &str = include_str!("gemma3.wgsl");
-const GEMMA4_BODY: &str = include_str!("gemma4.wgsl");
-const TIGER_BODY: &str = include_str!("tiger.wgsl");
-const QWEN35_BODY: &str = include_str!("qwen35.wgsl");
-const QWEN3_BATCH_BODY: &str = include_str!("qwen3_batch.wgsl");
+const DECODE_BODY: &str = include_str!("../decode.wgsl");
+const OPS_BODY: &str = include_str!("../ops.wgsl");
+const OPS_FAST_BODY: &str = include_str!("../ops_fast.wgsl");
+const ZAP_BODY: &str = include_str!("../zap.wgsl");
+const COHERE_BODY: &str = include_str!("../cohere.wgsl");
+const GEMMA3_BODY: &str = include_str!("../gemma3.wgsl");
+const GEMMA4_BODY: &str = include_str!("../gemma4.wgsl");
+const TIGER_BODY: &str = include_str!("../tiger.wgsl");
+const QWEN35_BODY: &str = include_str!("../qwen35.wgsl");
+const QWEN3_BATCH_BODY: &str = include_str!("../qwen3_batch.wgsl");
+const GEMM_TENSOR_BODY: &str = include_str!("../gemm_tensor.metal");
+const GEMM_SIMD_BODY: &str = include_str!("../gemm_simd.metal");
+
+const COOP8_F32_PRELUDE: &str = concat!(
+  "enable wgpu_cooperative_matrix;\n",
+  "alias AM = coop_mat8x8<f32, A>;\n",
+  "alias BM = coop_mat8x8<f32, B>;\n",
+  "alias CM = coop_mat8x8<f32, C>;\n",
+);
+
+const METAL_TENSOR_PRELUDE: &str = concat!(
+  "#include <metal_stdlib>\n",
+  "#include <metal_tensor>\n",
+  "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n",
+  "using namespace metal;\n",
+  "using namespace mpp::tensor_ops;\n",
+);
+
+const METAL_SIMD_PRELUDE: &str = concat!("#include <metal_stdlib>\n", "using namespace metal;\n");
+
+const STORE_FP: &str = "\
+fn store_fp(lx: u32, ly: u32, e0: vec4<f32>, e1: vec4<f32>) {
+  fp[4u * lx * 16u + ly] = vec2(e0.x, e1.x);
+  fp[(4u * lx + 1u) * 16u + ly] = vec2(e0.y, e1.y);
+  fp[(4u * lx + 2u) * 16u + ly] = vec2(e0.z, e1.z);
+  fp[(4u * lx + 3u) * 16u + ly] = vec2(e0.w, e1.w);
+}";
+
+const PV_OUT_STRUCT: &str = "\
+struct PvOut {
+  a0: vec4<f32>,
+  b0: vec4<f32>,
+  a1: vec4<f32>,
+  b1: vec4<f32>,
+}";
+
+const fn emit_gemm_params(full: bool) -> &'static str {
+  if full {
+    "\
+struct Params {
+  m: u32,
+  // Output columns per row of c (before the dual ones); embed: c's first output.
+  n: u32,
+  k: u32,
+  // With v = a·Wᵀ + bias, c = v, 1: SiLU(v), 2: ReLU(v), 3: c + alpha·v, 4: GELU(v), 5: c + GELU(v),
+  // 6: tanh(v), 7: SwishR(v), 8: SwishL(v) (GigaAM Zapformer).
+  mode: u32,
+  alpha: f32,
+  // Rows of c are n + dual wide: outputs j < dual are written again at n + j with bias[n + j].
+  dual: u32,
+  // gemv: c's first output; embed: the first float of the position's row in `a`.
+  offset: u32,
+  // Q4 and Q5 conv rows shorter than `k`: the file's blocks use this stride, and columns from
+  // here to `k` are zero. 0 means the stored row is already `k` wide.
+  src_k: u32,
+}
+
+var<immediate> p: Params;"
+  } else {
+    "\
+struct Params {
+  m: u32,
+  n: u32,
+  k: u32,
+  mode: u32,
+  alpha: f32,
+  dual: u32,
+}
+
+var<immediate> p: Params;"
+  }
+}
+
+const fn emit_attn_params(with_relative: bool) -> &'static str {
+  if with_relative {
+    "\
+struct Params {
+  t: u32,
+  ch: u32,
+  head_dim: u32,
+  scale: f32,
+  stride: u32,
+  // v [t][..] rows: their stride and the offset of v in them.
+  v_stride: u32,
+  v_offset: u32,
+  relative: u32,
+}
+
+var<immediate> p: Params;"
+  } else {
+    "\
+struct Params {
+  t: u32,
+  ch: u32,
+  head_dim: u32,
+  scale: f32,
+  stride: u32,
+  v_stride: u32,
+  v_offset: u32,
+}
+
+var<immediate> p: Params;"
+  }
+}
+
+const fn emit_ops_params(full: bool) -> &'static str {
+  if full {
+    "\
+// One immediate struct for all kernels: naga sizes a module's immediates from its first one.
+struct Params {
+  t: u32,
+  ch: u32,
+  head_dim: u32,
+  scale: f32,
+  // conv_glu: the depthwise kernel size, and 1 for LayerNorm or 0 for the affine x·g + b.
+  kernel: u32,
+  layer_norm: u32,
+  // im2col: the conv's stride and padding (and `kernel`).
+  stride: u32,
+  pad: u32,
+}
+
+var<immediate> p: Params;"
+  } else {
+    "\
+struct Params {
+  t: u32,
+  ch: u32,
+  head_dim: u32,
+  scale: f32,
+  // conv_glu: the depthwise kernel size, and 1 for LayerNorm or 0 for the affine x·g + b.
+  kernel: u32,
+  layer_norm: u32,
+}
+
+var<immediate> p: Params;"
+  }
+}
+
+fn emit_pv_acc(name: &str, v_buf: &str, f16_packed: bool, fixed_keys: Option<u32>) -> String {
+  let (sig, limit) = match fixed_keys {
+    Some(n) => (format!("fn {name}(lx: u32, ly: u32) -> PvOut"), format!("{n}u")),
+    None => (format!("fn {name}(n_keys: u32, lx: u32, ly: u32) -> PvOut"), "n_keys".to_string()),
+  };
+  let load = |idx: &str| {
+    if f16_packed { format!("unpack4({v_buf}[{idx}])") } else { format!("{v_buf}[{idx}]") }
+  };
+  format!(
+    "{sig} {{\n\
+  var a0 = vec4(0.0);\n\
+  var b0 = vec4(0.0);\n\
+  var a1 = vec4(0.0);\n\
+  var b1 = vec4(0.0);\n\
+  for (var j = 0u; j < {limit}; j++) {{\n\
+    let pj = fp[j * 16u + ly];\n\
+    let va = {};\n\
+    let vb = {};\n\
+    a0 += pj.x * va;\n\
+    b0 += pj.x * vb;\n\
+    a1 += pj.y * va;\n\
+    b1 += pj.y * vb;\n\
+  }}\n\
+  return PvOut(a0, b0, a1, b1);\n\
+}}\n",
+    load("j * 16u + lx"),
+    load("j * 16u + 8u + lx"),
+  )
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ReduceOp {
@@ -346,6 +530,10 @@ pub(super) fn gemm_source(staging: WtStaging, reduction: Reduction, cpu_tile: bo
     WtStaging::F16 => STAGING_F16,
     WtStaging::F32 => STAGING_F32,
   };
+  let pack4 = match staging {
+    WtStaging::F16 => HALF_PACK4,
+    WtStaging::F32 => "",
+  };
   let red = format!(
     "{}\n{}",
     emit_group_sum(PortableGroupSum::PerGroup, reduction),
@@ -357,10 +545,13 @@ pub(super) fn gemm_source(staging: WtStaging, reduction: Reduction, cpu_tile: bo
     assemble(
       &[],
       &[
+        emit_gemm_params(true),
         GEMM_BODY,
+        GEMM_EPILOGUE,
         WEIGHTS,
         ACTIVATIONS,
         HALF,
+        pack4,
         st,
         &red,
         &gemv_b8[0],
@@ -372,7 +563,20 @@ pub(super) fn gemm_source(staging: WtStaging, reduction: Reduction, cpu_tile: bo
   } else {
     assemble(
       &[],
-      &[GEMM_BODY, WEIGHTS, ACTIVATIONS, HALF, st, &red, &gemv_b8[0], &gemv_b8[1], &gemv_b8[2]],
+      &[
+        emit_gemm_params(true),
+        GEMM_BODY,
+        GEMM_EPILOGUE,
+        WEIGHTS,
+        ACTIVATIONS,
+        HALF,
+        pack4,
+        st,
+        &red,
+        &gemv_b8[0],
+        &gemv_b8[1],
+        &gemv_b8[2],
+      ],
     )
   }
 }
@@ -397,7 +601,7 @@ impl F16WeightKind {
     match (self, compact) {
       (Self::Q8, _) => "half4(q8_dequant_at(col, q))",
       (Self::F16, false) => "vec4<f32>(wf16[w_off + q])",
-      (Self::F16, true) => "unpack_f16x4(wf16_u2[w_off + q])",
+      (Self::F16, true) => "unpack4(wf16_u2[w_off + q])",
       (Self::F32, _) => "half4(wf32[w_off + q])",
     }
   }
@@ -512,7 +716,7 @@ fn gemm_w_{s}(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_in
 fn emit_compact_dense_gemm(kind: F16WeightKind) -> String {
   let s = kind.suffix();
   let stage_w = match kind {
-    F16WeightKind::F16 => "vec4<f16>(unpack_f16x4(wf16_u2[w_off + nk]))",
+    F16WeightKind::F16 => "vec4<f16>(unpack4(wf16_u2[w_off + nk]))",
     F16WeightKind::F32 => "vec4<f16>(wf32[w_off + nk])",
     F16WeightKind::Q8 => unreachable!("Q8 uses gemm_q8"),
   };
@@ -616,7 +820,9 @@ pub(super) fn gemm_f16_source() -> String {
   assemble(
     &["enable f16;"],
     &[
+      emit_gemm_params(false),
       F16_GEMM_COMMON,
+      GEMM_EPILOGUE,
       GEMM_F16_BODY,
       HALF,
       ACTIVATIONS,
@@ -633,7 +839,16 @@ pub(super) fn gemm_f16_compact_source() -> String {
   let dense = [F16WeightKind::F16, F16WeightKind::F32].map(emit_compact_dense_gemm);
   assemble(
     &["enable f16;"],
-    &[F16_GEMM_COMMON, GEMM_F16_16K_BODY, ACTIVATIONS, &dense[0], &dense[1]],
+    &[
+      emit_gemm_params(false),
+      F16_GEMM_COMMON,
+      GEMM_EPILOGUE,
+      GEMM_F16_16K_BODY,
+      HALF_PACK4,
+      ACTIVATIONS,
+      &dense[0],
+      &dense[1],
+    ],
   )
 }
 
@@ -641,7 +856,18 @@ pub(super) fn gemm_f16_compact_exact_source() -> String {
   let exact = [F16WeightKind::Q8, F16WeightKind::F16, F16WeightKind::F32].map(emit_compact_exact);
   assemble(
     &[],
-    &[F16_GEMM_COMMON, GEMM_F16_16K_EXACT_BODY, HALF, ACTIVATIONS, &exact[0], &exact[1], &exact[2]],
+    &[
+      emit_gemm_params(false),
+      F16_GEMM_COMMON,
+      GEMM_EPILOGUE,
+      GEMM_F16_16K_EXACT_BODY,
+      HALF,
+      HALF_PACK4,
+      ACTIVATIONS,
+      &exact[0],
+      &exact[1],
+      &exact[2],
+    ],
   )
 }
 
@@ -926,7 +1152,104 @@ pub(super) fn gemm_fast_source(prelude: &str, stage: FastStage) -> String {
     FastStage::Packed => FAST_STAGE_PACKED,
     FastStage::F16 => FAST_STAGE_F16,
   };
-  assemble(&[prelude], &[GEMM_FAST_BODY, WEIGHTS, ACTIVATIONS, entry])
+  assemble(
+    &[prelude],
+    &[emit_gemm_params(true), GEMM_FAST_BODY, GEMM_EPILOGUE, WEIGHTS, ACTIVATIONS, entry],
+  )
+}
+
+pub(super) fn gemm_tensor_source(weights: &[super::GemmWeight]) -> String {
+  use std::fmt::Write as _;
+  let mut inst = String::new();
+  for &w in weights {
+    let _ = writeln!(
+      inst,
+      "template [[host_name(\"{}\")]] kernel void gemm<{}>(constant Params &, device half *, device const float *, device float *, device const char *, device const half *, uint3, ushort);",
+      w.tensor_entry(),
+      w as u8,
+    );
+  }
+  assemble(&[METAL_TENSOR_PRELUDE], &[METAL_COMMON, GEMM_TENSOR_BODY, &inst])
+}
+
+pub(super) fn gemm_simd_source() -> String {
+  assemble(&[METAL_SIMD_PRELUDE], &[METAL_COMMON, GEMM_SIMD_BODY])
+}
+
+pub(super) fn attention_source() -> String {
+  let pv_fk = emit_pv_acc("pv_acc_fk", "fk", false, Some(32));
+  let pv_rq = emit_pv_acc("pv_acc_rq", "rq", false, Some(32));
+  assemble(&[], &[emit_attn_params(true), ATTENTION_BODY, STORE_FP, PV_OUT_STRUCT, &pv_fk, &pv_rq])
+}
+
+pub(super) fn attention_fast_source() -> String {
+  assemble(&[COOP8_F32_PRELUDE], &[emit_attn_params(true), ATTENTION_FAST_BODY])
+}
+
+pub(super) fn flash_coop8_source() -> String {
+  assemble(&[COOP8_F32_PRELUDE], &[emit_attn_params(false), FLASH_COOP8_BODY])
+}
+
+pub(super) fn flash_f16_source(prelude: &str) -> String {
+  assemble(&[prelude], &[emit_attn_params(false), FLASH_F16_BODY])
+}
+
+pub(super) fn flash_sg_source() -> String {
+  let pv_fk = emit_pv_acc("pv_acc_fk", "fk", true, Some(32));
+  assemble(
+    &[],
+    &[
+      emit_attn_params(false),
+      HALF_PACK4,
+      LANE_REDUCE8,
+      FLASH_SG_TILE,
+      FLASH_SG_BODY,
+      STORE_FP,
+      PV_OUT_STRUCT,
+      &pv_fk,
+    ],
+  )
+}
+
+pub(super) fn flash_causal_source() -> String {
+  let pv_fk = emit_pv_acc("pv_acc_fk", "fk", true, None);
+  assemble(
+    &[],
+    &[
+      HALF,
+      HALF_PACK4,
+      LANE_REDUCE8,
+      FLASH_SG_TILE,
+      FLASH_CAUSAL_BODY,
+      STORE_FP,
+      PV_OUT_STRUCT,
+      &pv_fk,
+    ],
+  )
+}
+
+pub(super) fn relative_f16_source() -> String {
+  let pv_rr2 = emit_pv_acc("pv_acc_rr2", "rr2", true, Some(32));
+  assemble(
+    &[],
+    &[
+      emit_attn_params(true),
+      HALF_PACK4,
+      LANE_REDUCE8,
+      RELATIVE_F16_BODY,
+      STORE_FP,
+      PV_OUT_STRUCT,
+      &pv_rr2,
+    ],
+  )
+}
+
+pub(super) fn relative_16k_source() -> String {
+  assemble(&["enable f16;"], &[emit_attn_params(false), RELATIVE_16K_BODY])
+}
+
+pub(super) fn spatial_source() -> String {
+  assemble(&[], &[SPATIAL_BODY, ACTIVATIONS])
 }
 
 /// Physical KV/state lane index of a compact row from a `bits`-wide active-lane bitmask.
@@ -1305,7 +1628,11 @@ pub(super) fn decode_source(reduction: Reduction) -> String {
 
 pub(super) fn ops_source(reduction: Reduction) -> String {
   let r256 = emit_reduce("reduce", 256, "red", ReduceOp::Dynamic, reduction);
-  assemble(&[], &[OPS_BODY, &r256])
+  assemble(&[], &[emit_ops_params(true), OPS_NORM_CONV, OPS_BODY, ACTIVATIONS, ROPE, &r256])
+}
+
+pub(super) fn ops_fast_source() -> String {
+  assemble(&[], &[emit_ops_params(false), OPS_NORM_CONV, OPS_FAST_BODY, ACTIVATIONS])
 }
 
 pub(super) fn zap_source(reduction: Reduction) -> String {
@@ -1466,198 +1793,4 @@ pub(super) fn qwen3_batch_source(reduction: Reduction) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-  use std::collections::BTreeSet;
-
-  use super::*;
-
-  fn top_level_fns(src: &str) -> Vec<&str> {
-    let mut names = Vec::new();
-    for line in src.lines() {
-      let line = line.trim_start();
-      if let Some(rest) = line.strip_prefix("fn ")
-        && let Some(end) = rest.find('(')
-      {
-        names.push(rest[..end].trim());
-      }
-    }
-    names
-  }
-
-  fn assert_valid_module(label: &str, src: &str) {
-    let mut seen = BTreeSet::new();
-    for name in top_level_fns(src) {
-      assert!(seen.insert(name), "{label}: duplicate fn `{name}`");
-    }
-    let mut past_directives = false;
-    for line in src.lines() {
-      let t = line.trim();
-      if t.is_empty() || t.starts_with("//") {
-        continue;
-      }
-      if t.starts_with("enable ") {
-        assert!(!past_directives, "{label}: enable directive after declaration: {t}");
-      } else {
-        past_directives = true;
-      }
-    }
-  }
-
-  fn assert_naga_valid(label: &str, src: &str, caps: wgpu::naga::valid::Capabilities) {
-    let module = wgpu::naga::front::wgsl::parse_str(src)
-      .unwrap_or_else(|e| panic!("{label}: naga parse failed:\n{}", e.emit_to_string(src)));
-    let mut validator =
-      wgpu::naga::valid::Validator::new(wgpu::naga::valid::ValidationFlags::all(), caps);
-    validator
-      .validate(&module)
-      .unwrap_or_else(|e| panic!("{label}: naga validation failed:\n{}", e.emit_to_string(src)));
-  }
-
-  #[test]
-  fn assembled_shaders_have_unique_fns_and_leading_directives() {
-    use wgpu::naga::valid::Capabilities as Caps;
-    let portable_caps = Caps::IMMEDIATES | Caps::SHADER_FLOAT16_IN_FLOAT32;
-    let subgroup_caps = portable_caps | Caps::SUBGROUP;
-    let f16_caps = portable_caps | Caps::SHADER_FLOAT16;
-    let coop_caps = f16_caps | Caps::SUBGROUP | Caps::COOPERATIVE_MATRIX;
-    let caps_for = |red: Reduction| match red {
-      Reduction::Portable => portable_caps,
-      Reduction::Subgroup => subgroup_caps,
-    };
-    let m8_prelude = concat!(
-      "enable f16;\n",
-      "enable wgpu_cooperative_matrix;\n",
-      "const F: u32 = 8u;\n",
-      "alias AM = coop_mat8x8<f16, A>;\n",
-      "alias BM = coop_mat8x8<f16, B>;\n",
-      "alias CM = coop_mat8x8<f32, C>;\n",
-    );
-    for st in [WtStaging::F16, WtStaging::F32] {
-      for red in [Reduction::Portable, Reduction::Subgroup] {
-        for cpu in [false, true] {
-          let label = format!("gemm({st:?},{red:?},{cpu})");
-          let src = gemm_source(st, red, cpu);
-          assert_valid_module(&label, &src);
-          assert_naga_valid(&label, &src, caps_for(red));
-        }
-      }
-    }
-    for stage in [FastStage::Packed, FastStage::F16] {
-      let label = format!("gemm_fast({stage:?})");
-      let src = gemm_fast_source(m8_prelude, stage);
-      assert_valid_module(&label, &src);
-      assert_naga_valid(&label, &src, coop_caps);
-      let want = match stage {
-        FastStage::Packed => "stage_w_tile(n0, k0, lane);",
-        FastStage::F16 => "stage_wf16_tile(n0, k0, lane);",
-      };
-      assert!(src.contains(want), "missing {want}");
-    }
-    for (label, src, caps) in [
-      ("gemm_f16", gemm_f16_source(), f16_caps),
-      ("gemm_f16_compact", gemm_f16_compact_source(), f16_caps),
-      ("gemm_f16_compact_exact", gemm_f16_compact_exact_source(), portable_caps),
-      ("compact_reset", compact_reset_source().to_string(), portable_caps),
-      ("relative_16k", include_str!("relative_16k.wgsl").to_string(), f16_caps),
-      ("gemma3", gemma3_source(), portable_caps),
-      ("tiger", tiger_source(), portable_caps),
-    ] {
-      assert_valid_module(label, &src);
-      assert_naga_valid(label, &src, caps);
-    }
-    for red in [Reduction::Portable, Reduction::Subgroup] {
-      let caps = caps_for(red);
-      for (name, src) in [
-        ("decode", decode_source(red)),
-        ("ops", ops_source(red)),
-        ("zap", zap_source(red)),
-        ("cohere", cohere_source(red)),
-        ("qwen35", qwen35_source(red)),
-        ("gemma4", gemma4_source(red)),
-        ("qwen3_batch", qwen3_batch_source(red)),
-      ] {
-        let label = format!("{name}({red:?})");
-        assert_valid_module(&label, &src);
-        assert_naga_valid(&label, &src, caps);
-      }
-    }
-  }
-
-  #[test]
-  fn gemm_and_gemm_fast_bodies_share_no_duplicate_helpers() {
-    let a: BTreeSet<&str> = top_level_fns(GEMM_BODY).into_iter().collect();
-    let b: BTreeSet<&str> = top_level_fns(GEMM_FAST_BODY).into_iter().collect();
-    let overlap: Vec<&str> = a.intersection(&b).copied().collect();
-    assert_eq!(overlap, vec!["gemm"], "unexpected duplicated helpers: {overlap:?}");
-  }
-
-  #[test]
-  fn reductions_barrier_before_reusing_workgroup_memory() {
-    for mode in [PortableGroupSum::PerGroup, PortableGroupSum::WholeGroup] {
-      let src = emit_group_sum(mode, Reduction::Portable);
-      assert!(
-        src.contains("workgroupBarrier();\n  return r;"),
-        "portable {mode:?} group_sum: {src}"
-      );
-    }
-    let narrow = emit_group_sum(PortableGroupSum::PerGroup, Reduction::Subgroup);
-    assert!(narrow.contains("if (width == 32u) { return subgroupAdd(s); }"), "{narrow}");
-    assert!(narrow.contains("if (width >= 64u) {"), "{narrow}");
-    assert!(narrow.contains("red[lid] = s;"), "no portable fallback below 32 lanes: {narrow}");
-    assert!(narrow.contains("workgroupBarrier();\n  return r;"), "{narrow}");
-    let r256 = emit_reduce("reduce", 256, "red", ReduceOp::Dynamic, Reduction::Subgroup);
-    assert!(
-      r256.contains("if (width >= 256u) {\n    workgroupBarrier();\n    return r;"),
-      "{r256}"
-    );
-    let pair = emit_reduce256_pair(Reduction::Subgroup);
-    assert!(
-      pair.contains("if (width >= 256u) {\n    workgroupBarrier();\n    return vec2(r0, r1);"),
-      "{pair}"
-    );
-  }
-
-  #[test]
-  fn portable_sources_contain_no_subgroup_ops() {
-    let subgroup_ops = ["subgroupAdd(", "subgroupMax(", "subgroupShuffleXor("];
-    for (name, src) in [
-      ("gemm", gemm_source(WtStaging::F16, Reduction::Portable, false)),
-      ("gemm_f32_wt", gemm_source(WtStaging::F32, Reduction::Portable, false)),
-      ("gemm_cpu", gemm_source(WtStaging::F16, Reduction::Portable, true)),
-      ("decode", decode_source(Reduction::Portable)),
-      ("ops", ops_source(Reduction::Portable)),
-      ("zap", zap_source(Reduction::Portable)),
-      ("cohere", cohere_source(Reduction::Portable)),
-      ("gemma3", gemma3_source()),
-      ("tiger", tiger_source()),
-      ("qwen35", qwen35_source(Reduction::Portable)),
-      ("gemma4", gemma4_source(Reduction::Portable)),
-      ("qwen3_batch", qwen3_batch_source(Reduction::Portable)),
-      ("gemm_f16_compact_exact", gemm_f16_compact_exact_source()),
-      ("compact_reset", compact_reset_source().to_string()),
-    ] {
-      for op in subgroup_ops {
-        assert!(!src.contains(op), "portable {name} contains subgroup op `{op}`");
-      }
-      assert!(!src.contains("enable f16;"), "portable {name} contains `enable f16;`");
-      if !name.starts_with("gemm") {
-        let has_tanh_call = src.match_indices("tanh(").any(|(i, _)| {
-          !src
-            .as_bytes()
-            .get(i.wrapping_sub(1))
-            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
-        });
-        assert!(!has_tanh_call, "portable {name} contains FXC-unsafe `tanh(`");
-      }
-    }
-    for (name, src) in [
-      ("gemm_f16", gemm_f16_source()),
-      ("gemm_f16_compact", gemm_f16_compact_source()),
-      ("relative_16k", include_str!("relative_16k.wgsl").to_string()),
-    ] {
-      for op in subgroup_ops {
-        assert!(!src.contains(op), "{name} contains subgroup op `{op}`");
-      }
-    }
-  }
-}
+mod tests;

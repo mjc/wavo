@@ -22,34 +22,6 @@ var<immediate> p: Params;
 @group(0) @binding(1) var<storage, read> fc_kv: array<u32>;
 @group(0) @binding(2) var<storage, read_write> fc_o: array<f32>;
 
-// One 64-dim half of K as [col 0..63][key quad 0..7], then one 64-dim half of V as
-// [key 0..31][col quad 0..15], packed as 4×f16 (4 KiB).
-var<workgroup> fk: array<vec2<u32>, 512>;
-// Exponentiated block probabilities P[32 keys][16 query pairs] (4 KiB).
-var<workgroup> fp: array<vec2<f32>, 512>;
-
-fn to_half(x: f32) -> f32 {
-  let b = bitcast<u32>(x);
-  let normal = bitcast<f32>((b + 0xfffu + ((b >> 13u) & 1u)) & 0xffffe000u);
-  return select(normal, round(x * 0x1p24) * 0x1p-24, abs(x) < 0x1p-14);
-}
-
-fn unpack4(u: vec2<u32>) -> vec4<f32> {
-  return vec4(unpack2x16float(u.x), unpack2x16float(u.y));
-}
-
-fn max_lanes(v: vec2<f32>) -> vec2<f32> {
-  var r = max(v, subgroupShuffleXor(v, 1u));
-  r = max(r, subgroupShuffleXor(r, 2u));
-  return max(r, subgroupShuffleXor(r, 4u));
-}
-
-fn sum_lanes(v: vec2<f32>) -> vec2<f32> {
-  var r = v + subgroupShuffleXor(v, 1u);
-  r += subgroupShuffleXor(r, 2u);
-  return r + subgroupShuffleXor(r, 4u);
-}
-
 fn load_q_chunk(c0: u32, r: u32, hd: u32, stride: u32, h_off: u32, lx: u32) -> vec4<u32> {
   let d = 4u * (c0 + lx);
   var x = vec4(0.0);
@@ -74,12 +46,7 @@ fn load_q_chunk(c0: u32, r: u32, hd: u32, stride: u32, h_off: u32, lx: u32) -> v
       );
     }
   }
-  return vec4(
-    pack2x16float(vec2(x.x, y.x)),
-    pack2x16float(vec2(x.y, y.y)),
-    pack2x16float(vec2(x.z, y.z)),
-    pack2x16float(vec2(x.w, y.w)),
-  );
+  return pack_q_pair(x, y);
 }
 
 fn load_k_half(
@@ -135,26 +102,13 @@ fn load_v_half(
   }
 }
 
-fn score_chunk(qc: vec4<u32>, col_base: u32, row_base: u32, lx: u32) -> array<vec4<f32>, 2> {
-  var s0 = vec4(0.0);
-  var s1 = vec4(0.0);
-  for (var col = 0u; col < 8u; col++) {
-    let src = row_base + col;
-    let qv = array(
-      subgroupShuffle(qc.x, src),
-      subgroupShuffle(qc.y, src),
-      subgroupShuffle(qc.z, src),
-      subgroupShuffle(qc.w, src),
-    );
-    for (var i = 0u; i < 4u; i++) {
-      let c = col_base + col * 4u + i;
-      let q = unpack2x16float(qv[i]);
-      let k = unpack4(fk[c * 8u + lx]);
-      s0 += q.x * k;
-      s1 += q.y * k;
-    }
+fn store_o4(dst: u32, col: u32, hd: u32, v: vec4<f32>) {
+  if (col + 3u < hd) {
+    fc_o[dst + col] = v.x;
+    fc_o[dst + col + 1u] = v.y;
+    fc_o[dst + col + 2u] = v.z;
+    fc_o[dst + col + 3u] = v.w;
   }
-  return array(s0, s1);
 }
 
 @compute @workgroup_size(128)
@@ -262,37 +216,26 @@ fn flash_causal(
       ob3 *= alpha.y;
     }
 
-    fp[4u * lx * 16u + ly] = vec2(e0.x, e1.x);
-    fp[(4u * lx + 1u) * 16u + ly] = vec2(e0.y, e1.y);
-    fp[(4u * lx + 2u) * 16u + ly] = vec2(e0.z, e1.z);
-    fp[(4u * lx + 3u) * 16u + ly] = vec2(e0.w, e1.w);
+    store_fp(lx, ly, e0, e1);
     workgroupBarrier();
 
     let n_keys = min(32u, max_key - j0);
     load_v_half(lid, v0, kv_pairs, pairs, 0u, j0, max_key);
     workgroupBarrier();
-    for (var j = 0u; j < n_keys; j++) {
-      let pj = fp[j * 16u + ly];
-      let va = unpack4(fk[j * 16u + lx]);
-      let vb = unpack4(fk[j * 16u + 8u + lx]);
-      oa0 += pj.x * va;
-      ob0 += pj.x * vb;
-      oa1 += pj.y * va;
-      ob1 += pj.y * vb;
-    }
+    let dv0 = pv_acc_fk(n_keys, lx, ly);
+    oa0 += dv0.a0;
+    ob0 += dv0.b0;
+    oa1 += dv0.a1;
+    ob1 += dv0.b1;
     if (h4 > 16u) {
       workgroupBarrier();
       load_v_half(lid, v0, kv_pairs, pairs, 32u, j0, max_key);
       workgroupBarrier();
-      for (var j = 0u; j < n_keys; j++) {
-        let pj = fp[j * 16u + ly];
-        let va = unpack4(fk[j * 16u + lx]);
-        let vb = unpack4(fk[j * 16u + 8u + lx]);
-        oa2 += pj.x * va;
-        ob2 += pj.x * vb;
-        oa3 += pj.y * va;
-        ob3 += pj.y * vb;
-      }
+      let dv1 = pv_acc_fk(n_keys, lx, ly);
+      oa2 += dv1.a0;
+      ob2 += dv1.b0;
+      oa3 += dv1.a1;
+      ob3 += dv1.b1;
     }
     if (j0 + 32u < max_key) {
       workgroupBarrier();
@@ -304,64 +247,16 @@ fn flash_causal(
   let c0 = 4u * lx;
   if (q0 + r0 < p.rows) {
     let dst = (q0 + r0) * p.heads * hd + h_off;
-    if (c0 + 3u < hd) {
-      let v = oa0 * inv.x;
-      fc_o[dst + c0] = v.x;
-      fc_o[dst + c0 + 1u] = v.y;
-      fc_o[dst + c0 + 2u] = v.z;
-      fc_o[dst + c0 + 3u] = v.w;
-    }
-    if (c0 + 35u < hd) {
-      let v = ob0 * inv.x;
-      fc_o[dst + c0 + 32u] = v.x;
-      fc_o[dst + c0 + 33u] = v.y;
-      fc_o[dst + c0 + 34u] = v.z;
-      fc_o[dst + c0 + 35u] = v.w;
-    }
-    if (c0 + 67u < hd) {
-      let v = oa2 * inv.x;
-      fc_o[dst + c0 + 64u] = v.x;
-      fc_o[dst + c0 + 65u] = v.y;
-      fc_o[dst + c0 + 66u] = v.z;
-      fc_o[dst + c0 + 67u] = v.w;
-    }
-    if (c0 + 99u < hd) {
-      let v = ob2 * inv.x;
-      fc_o[dst + c0 + 96u] = v.x;
-      fc_o[dst + c0 + 97u] = v.y;
-      fc_o[dst + c0 + 98u] = v.z;
-      fc_o[dst + c0 + 99u] = v.w;
-    }
+    store_o4(dst, c0, hd, oa0 * inv.x);
+    store_o4(dst, c0 + 32u, hd, ob0 * inv.x);
+    store_o4(dst, c0 + 64u, hd, oa2 * inv.x);
+    store_o4(dst, c0 + 96u, hd, ob2 * inv.x);
   }
   if (q0 + r0 + 1u < p.rows) {
     let dst = (q0 + r0 + 1u) * p.heads * hd + h_off;
-    if (c0 + 3u < hd) {
-      let v = oa1 * inv.y;
-      fc_o[dst + c0] = v.x;
-      fc_o[dst + c0 + 1u] = v.y;
-      fc_o[dst + c0 + 2u] = v.z;
-      fc_o[dst + c0 + 3u] = v.w;
-    }
-    if (c0 + 35u < hd) {
-      let v = ob1 * inv.y;
-      fc_o[dst + c0 + 32u] = v.x;
-      fc_o[dst + c0 + 33u] = v.y;
-      fc_o[dst + c0 + 34u] = v.z;
-      fc_o[dst + c0 + 35u] = v.w;
-    }
-    if (c0 + 67u < hd) {
-      let v = oa3 * inv.y;
-      fc_o[dst + c0 + 64u] = v.x;
-      fc_o[dst + c0 + 65u] = v.y;
-      fc_o[dst + c0 + 66u] = v.z;
-      fc_o[dst + c0 + 67u] = v.w;
-    }
-    if (c0 + 99u < hd) {
-      let v = ob3 * inv.y;
-      fc_o[dst + c0 + 96u] = v.x;
-      fc_o[dst + c0 + 97u] = v.y;
-      fc_o[dst + c0 + 98u] = v.z;
-      fc_o[dst + c0 + 99u] = v.w;
-    }
+    store_o4(dst, c0, hd, oa1 * inv.y);
+    store_o4(dst, c0 + 32u, hd, ob1 * inv.y);
+    store_o4(dst, c0 + 64u, hd, oa3 * inv.y);
+    store_o4(dst, c0 + 96u, hd, ob3 * inv.y);
   }
 }

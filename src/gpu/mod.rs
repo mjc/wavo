@@ -793,8 +793,8 @@ impl Gpu {
           CompiledFast::None
         }
         KernelPlan::NonCoop { subgroup_attention: true, .. } => CompiledFast::Subgroup {
-          relative: compile_pipeline(&device, include_str!("relative_f16.wgsl"), "relative"),
-          flash: compile_pipeline(&device, include_str!("flash_sg.wgsl"), "flash"),
+          relative: compile_pipeline(&device, &shader::relative_f16_source(), "relative"),
+          flash: compile_pipeline(&device, &shader::flash_sg_source(), "flash"),
         },
         KernelPlan::Matrix8(gemm) => CompiledFast::Coop {
           tier: FastTier::Matrix8,
@@ -1570,7 +1570,7 @@ impl Gpu {
         && self.subgroups[0].is_multiple_of(8)
         && self.subgroups[1] <= 128
         && (self.fast.attention.is_some() || self.fast.relative.is_some()))
-      .then(|| compile_pipeline(device, include_str!("flash_causal.wgsl"), "flash_causal"))
+      .then(|| compile_pipeline(device, &shader::flash_causal_source(), "flash_causal"))
       .flatten();
       let ops = sg.then(|| module(device, &shader::ops_source(Reduction::Subgroup)));
       Decoder {
@@ -1882,20 +1882,8 @@ enum CompiledFast {
 
 /// Compiles `gemm_tensor.metal` from source; `None` if it fails.
 fn compile_tensor(device: &wgpu::Device) -> Option<TensorGemm> {
-  use std::fmt::Write as _;
   // One instantiation per weight type, generated from the registry.
-  let source = GemmWeight::ALL.iter().copied().fold(
-    include_str!("gemm_tensor.metal").to_owned(),
-    |mut source, w| {
-      let _ = writeln!(
-        source,
-        "template [[host_name(\"{}\")]] kernel void gemm<{}>(constant Params &, device half *, device const float *, device float *, device const char *, device const half *, uint3, ushort);",
-        w.tensor_entry(),
-        w as u8,
-      );
-      source
-    },
-  );
+  let source = shader::gemm_tensor_source(&GemmWeight::ALL);
   let (cast, gemm) = compile_msl(device, &source, true, &GemmWeight::ALL)?;
   Some(TensorGemm { cast: cast?, gemm })
 }
@@ -1906,7 +1894,7 @@ const SIMD_WEIGHTS: [GemmWeight; 3] = [GemmWeight::F32, GemmWeight::F16, GemmWei
 
 /// Compiles `gemm_simd.metal`'s three weight kernels; `None` if it fails.
 fn compile_simd(device: &wgpu::Device) -> Option<ByWeight<Pipeline>> {
-  compile_msl(device, include_str!("gemm_simd.metal"), false, &SIMD_WEIGHTS).map(|(_, gemm)| gemm)
+  compile_msl(device, &shader::gemm_simd_source(), false, &SIMD_WEIGHTS).map(|(_, gemm)| gemm)
 }
 
 /// Compiles `source`'s GEMMs for `weights` (and `cast`, if `cast`); `None` if it fails.
@@ -2101,7 +2089,7 @@ mod metal_simd_tests {
   /// exactly [`SIMD_WEIGHTS`].
   #[test]
   fn simd_weights_match_the_metal_exports() {
-    let source = include_str!("gemm_simd.metal");
+    let source = super::shader::gemm_simd_source();
     let exports: Vec<&str> = source
       .split("host_name(\"")
       .skip(1)

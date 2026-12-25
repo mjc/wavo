@@ -11,18 +11,6 @@
 
 // `compile_fast` prepends `enable` directives and `const WG` (128 at Wave32, 256 at Wave64).
 
-struct Params {
-  t: u32,
-  ch: u32,
-  head_dim: u32,
-  scale: f32,
-  stride: u32,
-  v_stride: u32,
-  v_offset: u32,
-}
-
-var<immediate> p: Params;
-
 alias AM = coop_mat16x16<f16, A>;
 alias BM = coop_mat16x16<f16, B>;
 alias CM = coop_mat16x16<f32, C>;

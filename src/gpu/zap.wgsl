@@ -3,40 +3,7 @@
 // frontend's 3×3 convs (columns for the GEMM) and causal depthwise ConvNeXt conv, the RMS norms,
 // the sigmoid gates of the attention, the conv module, and the stack's projections.
 
-// One immediate struct for all kernels: naga sizes a module's immediates from its first one.
-struct Params {
-  a: u32,
-  b: u32,
-  c: u32,
-  d: u32,
-  e: u32,
-  f: u32,
-  g: u32,
-  h: u32,
-}
-
-var<immediate> p: Params;
-
 var<workgroup> red: array<f32, 256>;
-
-fn sigmoid(x: f32) -> f32 {
-  return 1.0 / (1.0 + exp(-x));
-}
-
-// SiLU, SwishR and SwishL as gemm.wgsl's epilogues.
-fn silu(v: f32) -> f32 {
-  return v / (1.0 + exp(-v));
-}
-
-fn swish_r(v: f32) -> f32 {
-  return silu(0.683202862739563 * v - 0.31602001190185547) - 0.012898006476461887 * v
-    + 0.133248575988922;
-}
-
-fn swish_l(v: f32) -> f32 {
-  return silu(0.639521598815918 * v - 2.087040662765503) - 0.021007252857089043 * v
-    + 0.2303316444158554;
-}
 
 // 0: SiLU, 1: SwishR, 2: SwishL.
 fn act(mode: u32, v: f32) -> f32 {

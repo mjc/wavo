@@ -3,19 +3,6 @@
 // and subgroup reductions across the 8 key-lanes per query pair. A dispatch with t == 0 is a probe:
 // it writes the subgroup size and count to the first two floats of o.
 
-struct Params {
-  t: u32,
-  ch: u32,
-  head_dim: u32,
-  scale: f32,
-  stride: u32,
-  v_stride: u32,
-  v_offset: u32,
-  relative: u32,
-}
-
-var<immediate> p: Params;
-
 @group(0) @binding(0) var<storage, read> rl_qk: array<vec4<f32>>;
 @group(0) @binding(1) var<storage, read> rl_v: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read> rl_pos: array<vec4<f32>>;
@@ -59,26 +46,6 @@ fn load_q(c0: u32, r: u32, h4: u32, s4: u32, ch4: u32, head4: u32, lx: u32) -> Q
     pack4(vec4(u0.z, u1.z, v0.z, v1.z)),
     pack4(vec4(u0.w, u1.w, v0.w, v1.w)),
   );
-}
-
-fn pack4(v: vec4<f32>) -> vec2<u32> {
-  return vec2(pack2x16float(v.xy), pack2x16float(v.zw));
-}
-
-fn unpack4(u: vec2<u32>) -> vec4<f32> {
-  return vec4(unpack2x16float(u.x), unpack2x16float(u.y));
-}
-
-fn max_lanes(v: vec2<f32>) -> vec2<f32> {
-  var r = max(v, subgroupShuffleXor(v, 1u));
-  r = max(r, subgroupShuffleXor(r, 2u));
-  return max(r, subgroupShuffleXor(r, 4u));
-}
-
-fn sum_lanes(v: vec2<f32>) -> vec2<f32> {
-  var r = v + subgroupShuffleXor(v, 1u);
-  r += subgroupShuffleXor(r, 2u);
-  return r + subgroupShuffleXor(r, 4u);
 }
 
 // Stages columns 64·half.. of v for keys j0.. into rr2 (dead after the QK loop).
@@ -243,33 +210,22 @@ fn relative(
     ob1 *= alpha.y;
     oc1 *= alpha.y;
     od1 *= alpha.y;
-    fp[4u * l.x * 16u + l.y] = vec2(e0.x, e1.x);
-    fp[(4u * l.x + 1u) * 16u + l.y] = vec2(e0.y, e1.y);
-    fp[(4u * l.x + 2u) * 16u + l.y] = vec2(e0.z, e1.z);
-    fp[(4u * l.x + 3u) * 16u + l.y] = vec2(e0.w, e1.w);
+    store_fp(l.x, l.y, e0, e1);
     workgroupBarrier();
     stage_v(0u, j0, head4, lid);
-    for (var j = 0u; j < 32u; j++) {
-      let pj = fp[j * 16u + l.y];
-      let va = unpack4(rr2[j * 16u + l.x]);
-      let vb = unpack4(rr2[j * 16u + 8u + l.x]);
-      oa0 += pj.x * va;
-      ob0 += pj.x * vb;
-      oa1 += pj.y * va;
-      ob1 += pj.y * vb;
-    }
+    let dv0 = pv_acc_rr2(l.x, l.y);
+    oa0 += dv0.a0;
+    ob0 += dv0.b0;
+    oa1 += dv0.a1;
+    ob1 += dv0.b1;
     if (p.head_dim > 64u) {
       workgroupBarrier();
       stage_v(1u, j0, head4, lid);
-      for (var j = 0u; j < 32u; j++) {
-        let pj = fp[j * 16u + l.y];
-        let va = unpack4(rr2[j * 16u + l.x]);
-        let vb = unpack4(rr2[j * 16u + 8u + l.x]);
-        oc0 += pj.x * va;
-        od0 += pj.x * vb;
-        oc1 += pj.y * va;
-        od1 += pj.y * vb;
-      }
+      let dv1 = pv_acc_rr2(l.x, l.y);
+      oc0 += dv1.a0;
+      od0 += dv1.b0;
+      oc1 += dv1.a1;
+      od1 += dv1.b1;
     }
     if (j0 + 32u < p.t) {
       workgroupBarrier();

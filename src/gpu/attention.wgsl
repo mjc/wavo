@@ -8,20 +8,6 @@
 // from row 16 on (row 16 + r is position t − 1 − r). flash and relative compute the same without
 // the scores in memory, for the head sizes `Portable::portable_flash` names.
 
-struct Params {
-  t: u32,
-  ch: u32,
-  head_dim: u32,
-  scale: f32,
-  stride: u32,
-  // v [t][..] rows: their stride and the offset of v in them.
-  v_stride: u32,
-  v_offset: u32,
-  relative: u32,
-}
-
-var<immediate> p: Params;
-
 @group(0) @binding(0) var<storage, read> sc_qk: array<f32>;
 @group(0) @binding(1) var<storage, read> sc_pos: array<f32>;
 @group(0) @binding(2) var<storage, read_write> sc_s: array<f32>;
@@ -155,6 +141,28 @@ var<workgroup> fp: array<vec2<f32>, 512>;
 // Per thread column x, a value per query: [x][query].
 var<workgroup> fx: array<f32, 256>;
 
+fn fx_max(lx: u32, r0: u32, m: vec2<f32>, x0: vec4<f32>, x1: vec4<f32>) -> vec2<f32> {
+  fx[lx * 32u + r0] = max(max(x0.x, x0.y), max(x0.z, x0.w));
+  fx[lx * 32u + r0 + 1u] = max(max(x1.x, x1.y), max(x1.z, x1.w));
+  workgroupBarrier();
+  var top = m;
+  for (var i = 0u; i < 8u; i++) {
+    top = max(top, vec2(fx[i * 32u + r0], fx[i * 32u + r0 + 1u]));
+  }
+  return top;
+}
+
+fn fx_sum(lx: u32, r0: u32, sum: vec2<f32>) -> vec2<f32> {
+  fx[lx * 32u + r0] = sum.x;
+  fx[lx * 32u + r0 + 1u] = sum.y;
+  workgroupBarrier();
+  var total = vec2(0.0);
+  for (var i = 0u; i < 8u; i++) {
+    total += vec2(fx[i * 32u + r0], fx[i * 32u + r0 + 1u]);
+  }
+  return total;
+}
+
 // Without relative positions, head_dim ≤ 64 and a multiple of 4: attention without the scores in
 // memory. A workgroup takes 32 queries of one head and walks the keys in blocks of 32 with an online
 // softmax. Thread (x, y) scores queries 2y and 2y + 1 against keys 4x..4x + 3, then sums the
@@ -222,13 +230,7 @@ fn flash(
     let valid = keys < vec4(p.t - j0);
     let x0 = select(vec4(-3.0e38), s0 * p.scale, valid);
     let x1 = select(vec4(-3.0e38), s1 * p.scale, valid);
-    fx[l.x * 32u + r0] = max(max(x0.x, x0.y), max(x0.z, x0.w));
-    fx[l.x * 32u + r0 + 1u] = max(max(x1.x, x1.y), max(x1.z, x1.w));
-    workgroupBarrier();
-    var top = m;
-    for (var i = 0u; i < 8u; i++) {
-      top = max(top, vec2(fx[i * 32u + r0], fx[i * 32u + r0 + 1u]));
-    }
+    let top = fx_max(l.x, r0, m, x0, x1);
     let alpha = exp(m - top);
     m = top;
     let e0 = exp(x0 - top.x);
@@ -238,10 +240,7 @@ fn flash(
     ob0 *= alpha.x;
     oa1 *= alpha.y;
     ob1 *= alpha.y;
-    fp[4u * l.x * 16u + l.y] = vec2(e0.x, e1.x);
-    fp[(4u * l.x + 1u) * 16u + l.y] = vec2(e0.y, e1.y);
-    fp[(4u * l.x + 2u) * 16u + l.y] = vec2(e0.z, e1.z);
-    fp[(4u * l.x + 3u) * 16u + l.y] = vec2(e0.w, e1.w);
+    store_fp(l.x, l.y, e0, e1);
     for (var e = lid; e < 512u; e += 128u) {
       let r = e / 16u;
       let c = e % 16u;
@@ -252,25 +251,15 @@ fn flash(
       fk[e] = x;
     }
     workgroupBarrier();
-    for (var j = 0u; j < 32u; j++) {
-      let pj = fp[j * 16u + l.y];
-      let va = fk[j * 16u + l.x];
-      let vb = fk[j * 16u + 8u + l.x];
-      oa0 += pj.x * va;
-      ob0 += pj.x * vb;
-      oa1 += pj.y * va;
-      ob1 += pj.y * vb;
-    }
+    let dv = pv_acc_fk(l.x, l.y);
+    oa0 += dv.a0;
+    ob0 += dv.b0;
+    oa1 += dv.a1;
+    ob1 += dv.b1;
     workgroupBarrier();
   }
   // Each thread summed only its own keys' probabilities.
-  fx[l.x * 32u + r0] = sum.x;
-  fx[l.x * 32u + r0 + 1u] = sum.y;
-  workgroupBarrier();
-  var total = vec2(0.0);
-  for (var i = 0u; i < 8u; i++) {
-    total += vec2(fx[i * 32u + r0], fx[i * 32u + r0 + 1u]);
-  }
+  let total = fx_sum(l.x, r0, sum);
   let o = ((q0 + r0) * p.ch + head) / 4u;
   let ch4 = p.ch / 4u;
   if (q0 + r0 < p.t) {
@@ -434,13 +423,7 @@ fn relative(
     let valid = keys < vec4(p.t - j0);
     let x0 = select(vec4(-3.0e38), (a0 + b0) * p.scale, valid);
     let x1 = select(vec4(-3.0e38), (a1 + b1) * p.scale, valid);
-    fx[l.x * 32u + r0] = max(max(x0.x, x0.y), max(x0.z, x0.w));
-    fx[l.x * 32u + r0 + 1u] = max(max(x1.x, x1.y), max(x1.z, x1.w));
-    workgroupBarrier();
-    var top = m;
-    for (var i = 0u; i < 8u; i++) {
-      top = max(top, vec2(fx[i * 32u + r0], fx[i * 32u + r0 + 1u]));
-    }
+    let top = fx_max(l.x, r0, m, x0, x1);
     let alpha = exp(m - top);
     m = top;
     let e0 = exp(x0 - top.x);
@@ -454,42 +437,25 @@ fn relative(
     ob1 *= alpha.y;
     oc1 *= alpha.y;
     od1 *= alpha.y;
-    fp[4u * l.x * 16u + l.y] = vec2(e0.x, e1.x);
-    fp[(4u * l.x + 1u) * 16u + l.y] = vec2(e0.y, e1.y);
-    fp[(4u * l.x + 2u) * 16u + l.y] = vec2(e0.z, e1.z);
-    fp[(4u * l.x + 3u) * 16u + l.y] = vec2(e0.w, e1.w);
+    store_fp(l.x, l.y, e0, e1);
     stage_v(0u, j0, head4, lid);
-    for (var j = 0u; j < 32u; j++) {
-      let pj = fp[j * 16u + l.y];
-      let va = rq[j * 16u + l.x];
-      let vb = rq[j * 16u + 8u + l.x];
-      oa0 += pj.x * va;
-      ob0 += pj.x * vb;
-      oa1 += pj.y * va;
-      ob1 += pj.y * vb;
-    }
+    let dv0 = pv_acc_rq(l.x, l.y);
+    oa0 += dv0.a0;
+    ob0 += dv0.b0;
+    oa1 += dv0.a1;
+    ob1 += dv0.b1;
     workgroupBarrier();
     if (p.head_dim > 64u) {
       stage_v(1u, j0, head4, lid);
-      for (var j = 0u; j < 32u; j++) {
-        let pj = fp[j * 16u + l.y];
-        let va = rq[j * 16u + l.x];
-        let vb = rq[j * 16u + 8u + l.x];
-        oc0 += pj.x * va;
-        od0 += pj.x * vb;
-        oc1 += pj.y * va;
-        od1 += pj.y * vb;
-      }
+      let dv1 = pv_acc_rq(l.x, l.y);
+      oc0 += dv1.a0;
+      od0 += dv1.b0;
+      oc1 += dv1.a1;
+      od1 += dv1.b1;
       workgroupBarrier();
     }
   }
-  fx[l.x * 32u + r0] = sum.x;
-  fx[l.x * 32u + r0 + 1u] = sum.y;
-  workgroupBarrier();
-  var total = vec2(0.0);
-  for (var i = 0u; i < 8u; i++) {
-    total += vec2(fx[i * 32u + r0], fx[i * 32u + r0 + 1u]);
-  }
+  let total = fx_sum(l.x, r0, sum);
   let o = (q0 + r0) * ch4 + head4;
   var out = array(oa0 / total.x, ob0 / total.x, oc0 / total.x, od0 / total.x);
   var out1 = array(oa1 / total.y, ob1 / total.y, oc1 / total.y, od1 / total.y);
