@@ -222,6 +222,28 @@ impl ShortBatcher {
     self.enqueue_or_run(model, None, samples, JobWork::Task(Box::new(task)))
   }
 
+  /// Runs `task` on the lane as [`Self::run`] does, returning its value after the lane is
+  /// released so CPU-only post-processing can execute outside the lane.
+  fn run_value<T: Send + 'static>(
+    self: &Arc<Self>,
+    model: &'static ModelInfo,
+    samples: usize,
+    task: impl FnOnce(usize) -> Res<T> + Send + 'static,
+  ) -> Res<T> {
+    let out = Arc::new(Mutex::new(None));
+    let slot = Arc::clone(&out);
+    let _ = self.run(model, samples, move |id| {
+      let res = task(id);
+      *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(res);
+      Ok(Reply { content_type: TEXT, body: String::new(), note: String::new() })
+    })?;
+    out
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .take()
+      .unwrap_or_else(|| Err(fail(500, "wavo panicked")))
+  }
+
   /// Runs a batchable single-window clip immediately when the lane is free, else queues it so
   /// compatible clips run together in one `_transcribe_batch` call.
   fn run_clip(self: &Arc<Self>, clip: ClipJob) -> Res<Reply> {
@@ -492,7 +514,7 @@ struct Server {
   /// The speaker-embedding model for `--cluster-speakers` (CPU only, zero GPU VRAM).
   clusterer: Slot<wavo::SpeakerEmbedder>,
   /// The translation model, loaded on demand for `POST /asr?task=translate`.
-  translator: Slot<wavo::Translator>,
+  translator: Arc<Slot<wavo::Translator>>,
   /// Model name or `.gguf` path for `translator`.
   translate_model: String,
   /// `--vad`: default VAD setting for requests without a `vad` field.
@@ -872,7 +894,7 @@ pub fn serve(args: &[&str]) -> Result<()> {
     Ok(m) => m.name,
     Err(_) => Box::leak(translate_model.clone().into_boxed_str()),
   };
-  let translator = Slot::new(tr_name, None);
+  let translator = Arc::new(Slot::new(tr_name, None));
   let open = AtomicUsize::new(0);
   let uploads = AtomicUsize::new(0);
   // Opt-in and internal until the batched kernels land: an environment variable keeps it out of
@@ -1403,10 +1425,6 @@ impl Server {
       if diarize && !model.model.has_speakers() { Some(self.speakers()?) } else { None };
     // Holding `Arc<Vad>` inside `options.vad` keeps it alive against `--unload-after` eviction.
     options.vad = self.vad(use_vad)?;
-    let turns = match speakers {
-      Some(s) => Some(s.diarize(&pcm).map_err(|e| fail(500, format!("diarizing: {e}")))?),
-      None => None,
-    };
     let clusterer = if diarize && (self.cluster_default || include_embeddings) {
       Some(self.clusterer()?)
     } else {
@@ -1419,7 +1437,7 @@ impl Server {
       segment_ms,
       &format,
       diarize,
-      turns,
+      speakers,
       clusterer,
       include_embeddings,
       speaker_context,
@@ -1435,7 +1453,7 @@ impl Server {
     segment_ms: Option<u32>,
     format: &str,
     diarize: bool,
-    turns: Option<Vec<wavo::Turn>>,
+    speakers: Option<Arc<wavo::Diarizer>>,
     clusterer: Option<Arc<wavo::SpeakerEmbedder>>,
     include_embeddings: bool,
     speaker_context: Option<Arc<wavo::VoiceDictionary>>,
@@ -1447,7 +1465,7 @@ impl Server {
       && samples <= SHORT_MAX
       && model.model._supports_batch()
       && options.vad.is_none()
-      && turns.is_none()
+      && speakers.is_none()
       && clusterer.is_none()
       && !include_embeddings
       && speaker_context.is_none()
@@ -1461,21 +1479,26 @@ impl Server {
         diarize,
       });
     }
-    let format = format.to_string();
-    self.batch.run(model.info, samples, move |_| {
-      reply(
-        &model,
-        &pcm,
-        &options,
-        segment_ms,
-        &format,
-        diarize,
-        turns.as_deref(),
-        clusterer.as_deref(),
-        include_embeddings,
-        speaker_context.as_deref(),
-      )
-    })
+    let (pcm, turns, t, starts, model, options) =
+      self.batch.run_value(model.info, samples, move |_| {
+        let turns = diarize_pcm(speakers.as_deref(), &pcm)?;
+        let (t, starts) = transcribe_pcm(&model, &pcm, &options, segment_ms)?;
+        Ok((pcm, turns, t, starts, model, options))
+      })?;
+    // CPU clustering and profile matching run after the lane is released.
+    finish_reply(
+      &model,
+      t,
+      &starts,
+      &pcm,
+      &options,
+      format,
+      diarize,
+      turns.as_deref(),
+      clusterer.as_deref(),
+      include_embeddings,
+      speaker_context.as_deref(),
+    )
   }
 
   /// `POST /asr` of whisper-asr-webservice, as Bazarr calls it: the form field `audio_file`, and
@@ -1598,30 +1621,34 @@ impl Server {
 
     let pcm = stream_form_audio(r, w, head, "audio_file", raw, channel, &mut fields)?;
     options.vad = self.vad(use_vad)?;
-    let turns = match speakers {
-      Some(s) => Some(s.diarize(&pcm).map_err(|e| fail(500, format!("diarizing: {e}")))?),
-      None => None,
-    };
     let clusterer = if diarize && (self.cluster_default || include_embeddings) {
       Some(self.clusterer()?)
     } else {
       None
     };
     match translate_to.as_deref() {
-      Some(target) => reply_translate(
-        &model,
-        pcm,
-        &options,
-        segment_ms,
-        format,
-        diarize,
-        turns.as_deref(),
-        clusterer.as_deref(),
-        include_embeddings,
-        || self.translator(),
-        target,
-        &glossary,
-      ),
+      Some(target) => {
+        let translator = Arc::clone(&self.translator);
+        let translate_model = self.translate_model.clone();
+        let backend = self.backend;
+        let translate_info = hub::lookup(&translate_model).unwrap_or(model.info);
+        reply_translate(
+          &self.batch,
+          model,
+          pcm,
+          options,
+          segment_ms,
+          format,
+          diarize,
+          speakers,
+          clusterer,
+          include_embeddings,
+          translate_info,
+          move || load_translator_in(&translator, &translate_model, backend),
+          target,
+          &glossary,
+        )
+      }
       None => self.run_short(
         model,
         pcm,
@@ -1629,7 +1656,7 @@ impl Server {
         segment_ms,
         format,
         diarize,
-        turns,
+        speakers,
         clusterer,
         include_embeddings,
         None,
@@ -2104,18 +2131,7 @@ impl Server {
 
   /// Loads the translation model on demand; 404 when it is not downloaded.
   fn translator(&self) -> Res<Arc<wavo::Translator>> {
-    let name = &self.translate_model;
-    self.translator.get_or_load(|| {
-      let path = match Hub::new().resolve(name) {
-        Ok(p) => p,
-        Err(_) => {
-          return Err(fail(404, format!("{name} is not downloaded; run: wavo pull {name}")));
-        }
-      };
-      crate::load_translator(&path, self.backend)
-        .map(Arc::new)
-        .map_err(|e| fail(500, format!("{e:#}")))
-    })
+    load_translator_in(&self.translator, &self.translate_model, self.backend)
   }
 
   /// Loads a downloaded model from the cache by the `name` a request gave, which `Hub::find` takes
@@ -2612,7 +2628,36 @@ fn reply(
   include_embeddings: bool,
   speaker_context: Option<&wavo::VoiceDictionary>,
 ) -> Res<Reply> {
-  let (mut t, starts) = transcribe_pcm(m, pcm, o, segment_ms)?;
+  let (t, starts) = transcribe_pcm(m, pcm, o, segment_ms)?;
+  finish_reply(
+    m,
+    t,
+    &starts,
+    pcm,
+    o,
+    format,
+    diarize,
+    turns,
+    clusterer,
+    include_embeddings,
+    speaker_context,
+  )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_reply(
+  m: &Loaded,
+  mut t: wavo::Transcript,
+  starts: &[usize],
+  pcm: &[f32],
+  o: &wavo::Options,
+  format: &str,
+  diarize: bool,
+  turns: Option<&[wavo::Turn]>,
+  clusterer: Option<&wavo::SpeakerEmbedder>,
+  include_embeddings: bool,
+  speaker_context: Option<&wavo::VoiceDictionary>,
+) -> Res<Reply> {
   let (turns, profiles) = cluster_transcript(&mut t, pcm, turns, clusterer, include_embeddings)?;
   let matches = match (speaker_context, profiles.as_deref()) {
     (Some(dict), Some(profs)) => {
@@ -2627,7 +2672,7 @@ fn reply(
   Ok(reply_transcript_with_matches(
     m,
     &t,
-    &starts,
+    starts,
     (pcm.len() / 16) as u32,
     format,
     diarize,
@@ -2636,6 +2681,36 @@ fn reply(
     profiles.as_deref(),
     matches.as_deref(),
   ))
+}
+
+fn load_translator_in(
+  slot: &Slot<wavo::Translator>,
+  name: &str,
+  backend: Backend,
+) -> Res<Arc<wavo::Translator>> {
+  slot.get_or_load(|| {
+    let path = match Hub::new().resolve(name) {
+      Ok(p) => p,
+      Err(_) => {
+        return Err(fail(404, format!("{name} is not downloaded; run: wavo pull {name}")));
+      }
+    };
+    crate::load_translator(&path, backend).map(Arc::new).map_err(|e| fail(500, format!("{e:#}")))
+  })
+}
+
+/// Runs speaker diarization on `pcm` and logs turn count, audio duration, and elapsed time.
+fn diarize_pcm(speakers: Option<&wavo::Diarizer>, pcm: &[f32]) -> Res<Option<Vec<wavo::Turn>>> {
+  let Some(s) = speakers else { return Ok(None) };
+  let t0 = Instant::now();
+  let turns = s.diarize(pcm).map_err(|e| fail(500, format!("diarizing: {e}")))?;
+  eprintln!(
+    "diarize {} turns ({:.1} s of audio, {} ms)",
+    turns.len(),
+    pcm.len() as f64 / 16_000.0,
+    t0.elapsed().as_millis()
+  );
+  Ok(Some(turns))
 }
 
 /// `pcm` through [`split::transcribe`], with `segment_ms` as the piece length.
@@ -2760,41 +2835,55 @@ fn reply_transcript_with_matches(
 
 #[allow(clippy::too_many_arguments)]
 fn reply_translate(
-  m: &Loaded,
+  batch: &Arc<ShortBatcher>,
+  m: Arc<Loaded>,
   pcm: Vec<f32>,
-  o: &wavo::Options,
+  o: wavo::Options,
   segment_ms: Option<u32>,
-  format: &str,
+  format: &'static str,
   diarize: bool,
-  turns: Option<&[wavo::Turn]>,
-  clusterer: Option<&wavo::SpeakerEmbedder>,
+  speakers: Option<Arc<wavo::Diarizer>>,
+  clusterer: Option<Arc<wavo::SpeakerEmbedder>>,
   include_embeddings: bool,
-  load: impl FnOnce() -> Res<Arc<wavo::Translator>>,
+  translate_info: &'static ModelInfo,
+  load: impl FnOnce() -> Res<Arc<wavo::Translator>> + Send + 'static,
   target: &str,
   glossary: &[(String, String)],
 ) -> Res<Reply> {
-  let t_asr = Instant::now();
-  let (mut t, starts) = transcribe_pcm(m, &pcm, o, segment_ms)?;
-  let asr_ms = t_asr.elapsed().as_millis();
-  let (turns, profiles) = cluster_transcript(&mut t, &pcm, turns, clusterer, include_embeddings)?;
+  let samples = pcm.len();
+  let (pcm, turns, mut t, starts, asr_ms, m, o) = batch.run_value(m.info, samples, move |_| {
+    let turns = diarize_pcm(speakers.as_deref(), &pcm)?;
+    let t_asr = Instant::now();
+    let (t, starts) = transcribe_pcm(&m, &pcm, &o, segment_ms)?;
+    let asr_ms = t_asr.elapsed().as_millis();
+    Ok((pcm, turns, t, starts, asr_ms, m, o))
+  })?;
+  // CPU clustering runs after the lane is released, before the translator loads.
+  let (clustered, profiles) =
+    cluster_transcript(&mut t, &pcm, turns.as_deref(), clusterer.as_deref(), include_embeddings)?;
+  let turns = if clustered.is_some() { turns } else { None };
   let ms = (pcm.len() / 16) as u32;
   // The audio is no longer needed: free it before the translation model loads.
   drop(pcm);
-  reply_translate_transcript_with_profiles(
-    m,
-    t,
-    &starts,
-    ms,
-    format,
-    diarize,
-    turns,
-    o,
-    load,
-    target,
-    glossary,
-    asr_ms,
-    profiles.as_deref(),
-  )
+  let target = target.to_string();
+  let glossary = glossary.to_vec();
+  batch.run(translate_info, samples, move |_| {
+    reply_translate_transcript_with_profiles(
+      &m,
+      t,
+      &starts,
+      ms,
+      format,
+      diarize,
+      turns.as_deref(),
+      &o,
+      load,
+      &target,
+      &glossary,
+      asr_ms,
+      profiles.as_deref(),
+    )
+  })
 }
 
 /// The translation of an already transcribed `t`, with `starts` and `ms` as in [`reply`].
@@ -4416,5 +4505,49 @@ mod tests {
     drop(lane);
     let Err(err) = rx.recv().unwrap() else { panic!("expected 500 error") };
     assert_eq!(err.status, 500);
+  }
+
+  /// `run_value` holds the lane only during the GPU step and releases it before post-processing.
+  #[test]
+  fn run_value_releases_lane_before_post_processing() {
+    let batcher = Arc::new(ShortBatcher::new(true));
+    let model = short_model();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+
+    let probe = Arc::clone(&batcher);
+    let log = Arc::clone(&seen);
+    let value = batcher
+      .run_value(model, 16_000, move |_| {
+        let running = probe.lane.lock().unwrap().running;
+        log.lock().unwrap().push(("gpu1", running));
+        Ok(42usize)
+      })
+      .unwrap();
+    assert_eq!(value, 42);
+
+    let running = batcher.lane.lock().unwrap().running;
+    seen.lock().unwrap().push(("cpu", running));
+
+    let probe = Arc::clone(&batcher);
+    let log = Arc::clone(&seen);
+    let reply = batcher
+      .run(model, 16_000, move |_| {
+        let running = probe.lane.lock().unwrap().running;
+        log.lock().unwrap().push(("gpu2", running));
+        Ok(short_reply("done"))
+      })
+      .unwrap();
+    assert_eq!(reply.note, "done");
+    assert!(!batcher.lane.lock().unwrap().running);
+    assert_eq!(*seen.lock().unwrap(), vec![("gpu1", true), ("cpu", false), ("gpu2", true)]);
+
+    let err =
+      batcher.run_value::<usize>(model, 16_000, |_| Err(fail(500, "diarizing: boom"))).unwrap_err();
+    assert_eq!(err, fail(500, "diarizing: boom"));
+    assert!(!batcher.lane.lock().unwrap().running);
+
+    let panicked = batcher.run_value::<usize>(model, 16_000, |_| panic!("boom")).unwrap_err();
+    assert_eq!(panicked, fail(500, "wavo panicked"));
+    assert!(!batcher.lane.lock().unwrap().running);
   }
 }
