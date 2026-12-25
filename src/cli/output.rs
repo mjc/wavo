@@ -645,4 +645,157 @@ mod tests {
     assert_eq!(parsed["proposed_updates"][0]["speaker"], "S1");
     assert_eq!(parsed["proposed_updates"][0]["action"], "add_observation");
   }
+
+  /// Exact byte-for-byte goldens for every response format rendered by `wavo serve`.
+  #[test]
+  fn serve_formats_golden() {
+    let mut t = Transcript::default();
+    t.text = "Hello world. Wait.".into();
+    t.language = Some("en".into());
+    t.tokens = tokens(&[("▁Hello", 0), ("▁world.", 300), ("▁Wait.", 1500)]);
+    let u = t.utterances(&[turn(0, 0, 900), turn(1, 1400, 2200)]);
+    let mut ev = AcousticEvent::default();
+    (ev.start_ms, ev.end_ms, ev.speaker, ev.label) = (900, 1300, Some(0), "laughter".into());
+    t.events.push(ev);
+
+    let cues = speaker_cues(&t.tokens, &[], &u, 3000, true);
+    assert_eq!(
+      json(&t, None),
+      "{\"text\": \"Hello world. Wait.\", \"language\": \"en\", \"tokens\": [\
+       \n  {\"id\": 0, \"piece\": \"▁Hello\", \"start_ms\": 0},\
+       \n  {\"id\": 1, \"piece\": \"▁world.\", \"start_ms\": 300},\
+       \n  {\"id\": 2, \"piece\": \"▁Wait.\", \"start_ms\": 1500}\n], \
+       \"events\": [\
+       \n  {\"speaker\": 1, \"start_ms\": 900, \"end_ms\": 1300, \"label\": \"laughter\"}\n]}"
+    );
+    assert_eq!(
+      json(&t, Some(&u)),
+      "{\"text\": \"Hello world. Wait.\", \"language\": \"en\", \"tokens\": [\
+       \n  {\"id\": 0, \"piece\": \"▁Hello\", \"start_ms\": 0},\
+       \n  {\"id\": 1, \"piece\": \"▁world.\", \"start_ms\": 300},\
+       \n  {\"id\": 2, \"piece\": \"▁Wait.\", \"start_ms\": 1500}\n], \
+       \"utterances\": [\
+       \n  {\"speaker\": 1, \"start_ms\": 0, \"end_ms\": 500, \"text\": \"Hello world.\"},\
+       \n  {\"speaker\": 2, \"start_ms\": 1500, \"end_ms\": 1700, \"text\": \"Wait.\"}\n], \
+       \"events\": [\
+       \n  {\"speaker\": 1, \"start_ms\": 900, \"end_ms\": 1300, \"label\": \"laughter\"}\n]}"
+    );
+    assert_eq!(by_speaker(&u), "Speaker 1: Hello world.\nSpeaker 2: Wait.\n");
+    assert_eq!(
+      srt(&cues),
+      "1\n00:00:00,000 --> 00:00:01,300\nHello world.\n\n\
+       2\n00:00:01,500 --> 00:00:02,500\nWait.\n\n"
+    );
+    assert_eq!(
+      crate::subtitles::vtt(&cues),
+      "WEBVTT\n\n00:00:00.000 --> 00:00:01.300\nHello world.\n\n\
+       00:00:01.500 --> 00:00:02.500\nWait.\n\n"
+    );
+    assert_eq!(
+      verbose_json(&t, &cues, "en", 3000),
+      "{\"task\": \"transcribe\", \"language\": \"en\", \"duration\": 3.0, \
+       \"text\": \"Hello world. Wait.\", \"segments\": [\
+       \n  {\"id\": 0, \"seek\": 0, \"start\": 0.0, \"end\": 1.3, \"text\": \"Hello world.\", \
+       \"tokens\": [0, 1], \"temperature\": 0.0},\
+       \n  {\"id\": 1, \"seek\": 0, \"start\": 1.5, \"end\": 2.5, \"text\": \"Wait.\", \
+       \"tokens\": [2], \"temperature\": 0.0}\n], \
+       \"words\": [\
+       \n  {\"word\": \"Hello\", \"start\": 0.0, \"end\": 0.3},\
+       \n  {\"word\": \"world.\", \"start\": 0.3, \"end\": 1.3},\
+       \n  {\"word\": \"Wait.\", \"start\": 1.5, \"end\": 2.5}\n]}"
+    );
+    assert_eq!(
+      diarized_json(&t.text, &u, &t.events, 3000),
+      "{\"task\": \"transcribe\", \"duration\": 3.0, \"text\": \"Hello world. Wait.\", \
+       \"segments\": [\
+       \n  {\"type\": \"transcript.text.segment\", \"id\": \"seg_0\", \"start\": 0.0, \"end\": 0.5, \
+       \"text\": \"Hello world.\", \"speaker\": \"S1\"},\
+       \n  {\"type\": \"transcript.text.segment\", \"id\": \"seg_1\", \"start\": 1.5, \"end\": 1.7, \
+       \"text\": \"Wait.\", \"speaker\": \"S2\"}\n], \
+       \"events\": [\
+       \n  {\"speaker\": \"S1\", \"start\": 0.9, \"end\": 1.3, \"label\": \"laughter\"}\n]}"
+    );
+
+    let pin = wavo::hub::lookup(crate::CLUSTERER).unwrap();
+    let mut p0 = wavo::SpeakerProfile::default();
+    (p0.id, p0.speech_ms, p0.clean_ms, p0.merged_from) = (0, 5000, 4500, 1);
+    p0.embedding = Some(vec![1.0, 0.0]);
+    let mut p1 = wavo::SpeakerProfile::default();
+    (p1.id, p1.speech_ms, p1.clean_ms, p1.merged_from) = (1, 800, 500, 1);
+    let profiles = [p0, p1];
+    assert_eq!(
+      diarized_json_with_matches(&t.text, &u, &t.events, 3000, Some(&profiles), None),
+      format!(
+        "{{\"task\": \"transcribe\", \"duration\": 3.0, \"text\": \"Hello world. Wait.\", \
+         \"segments\": [\
+         \n  {{\"type\": \"transcript.text.segment\", \"id\": \"seg_0\", \"start\": 0.0, \"end\": 0.5, \
+         \"text\": \"Hello world.\", \"speaker\": \"S1\"}},\
+         \n  {{\"type\": \"transcript.text.segment\", \"id\": \"seg_1\", \"start\": 1.5, \"end\": 1.7, \
+         \"text\": \"Wait.\", \"speaker\": \"S2\"}}\n], \
+         \"events\": [\
+         \n  {{\"speaker\": \"S1\", \"start\": 0.9, \"end\": 1.3, \"label\": \"laughter\"}}\n], \
+         \"embedding_model\": \"{}\", \"embedding_revision\": \"{}\", \
+         \"speakers\": [\
+         \n  {{\"id\": \"S1\", \"speech_ms\": 5000, \"clean_ms\": 4500, \"merged_from\": 1, \
+         \"min_pair_cos\": null, \"embedding\": [1.000000, 0.000000], \"members\": []}},\
+         \n  {{\"id\": \"S2\", \"speech_ms\": 800, \"clean_ms\": 500, \"merged_from\": 1, \
+         \"min_pair_cos\": null, \"embedding\": null, \"members\": []}}\n]}}",
+        pin.name,
+        pin.revision()
+      )
+    );
+
+    let mut dict = wavo::VoiceDictionary::default();
+    dict.embedding_model = pin.name.into();
+    dict.embedding_revision = pin.revision().into();
+    let mut v = wavo::KnownVoice::default();
+    (v.id, v.embedding) = ("v1".into(), vec![1.0, 0.0]);
+    dict.voices.push(v);
+    let mut c = wavo::CharacterEntry::default();
+    (c.id, c.name) = ("c1".into(), "Alice".into());
+    dict.characters.push(c);
+    let mut a = wavo::VoiceAssociation::default();
+    (a.voice_id, a.character_id, a.status) =
+      ("v1".into(), "c1".into(), wavo::AssociationStatus::Confirmed);
+    dict.associations.push(a);
+    let matches = wavo::match_profiles(
+      &profiles,
+      pin.name,
+      pin.revision(),
+      &dict,
+      &wavo::MatchOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(
+      diarized_json_with_matches(&t.text, &u, &t.events, 3000, Some(&profiles), Some(&matches)),
+      format!(
+        "{{\"task\": \"transcribe\", \"duration\": 3.0, \"text\": \"Hello world. Wait.\", \
+         \"segments\": [\
+         \n  {{\"type\": \"transcript.text.segment\", \"id\": \"seg_0\", \"start\": 0.0, \"end\": 0.5, \
+         \"text\": \"Hello world.\", \"speaker\": \"S1\"}},\
+         \n  {{\"type\": \"transcript.text.segment\", \"id\": \"seg_1\", \"start\": 1.5, \"end\": 1.7, \
+         \"text\": \"Wait.\", \"speaker\": \"S2\"}}\n], \
+         \"events\": [\
+         \n  {{\"speaker\": \"S1\", \"start\": 0.9, \"end\": 1.3, \"label\": \"laughter\"}}\n], \
+         \"embedding_model\": \"{}\", \"embedding_revision\": \"{}\", \
+         \"speakers\": [\
+         \n  {{\"id\": \"S1\", \"speech_ms\": 5000, \"clean_ms\": 4500, \"merged_from\": 1, \
+         \"min_pair_cos\": null, \"embedding\": [1.000000, 0.000000], \"members\": [], \
+         \"match\": {{\"voice_id\": \"v1\", \"cosine\": 1.0000, \"second_cosine\": null, \
+         \"margin\": null, \"abstain_reason\": null, \"character_id\": \"c1\", \
+         \"name\": \"Alice\", \"association_status\": \"confirmed\"}}}},\
+         \n  {{\"id\": \"S2\", \"speech_ms\": 800, \"clean_ms\": 500, \"merged_from\": 1, \
+         \"min_pair_cos\": null, \"embedding\": null, \"members\": [], \
+         \"match\": {{\"voice_id\": null, \"cosine\": null, \"second_cosine\": null, \
+         \"margin\": null, \"abstain_reason\": \"no_embedding\", \"character_id\": null, \
+         \"name\": null, \"association_status\": null}}}}\n], \
+         \"proposed_updates\": [\
+         \n  {{\"speaker\": \"S1\", \"voice_id\": \"v1\", \"action\": \"add_observation\", \
+         \"reason\": \"eligible\", \"clean_ms\": 4500, \"min_pair_cos\": null, \
+         \"cosine\": 1.0000, \"margin\": null}}\n]}}",
+        pin.name,
+        pin.revision()
+      )
+    );
+  }
 }
