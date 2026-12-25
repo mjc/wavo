@@ -125,6 +125,17 @@ pub(crate) enum AttentionInput<'a> {
   Relative(&'a Buffer),
 }
 
+/// Dispatch specification for a compact kernel that spills overflowing workgroups to an indirect
+/// exact fallback pass and resets the indirect args afterward.
+pub(super) struct OverflowDispatch<'a> {
+  pub(super) main: &'a Pipeline,
+  pub(super) exact: &'a Pipeline,
+  pub(super) buffers: &'a [&'a Buffer; 5],
+  pub(super) guard: &'a super::tiers::OverflowGuard,
+  pub(super) params: &'a [u32],
+  pub(super) grid: [usize; 3],
+}
+
 struct GemvBatchArgs {
   m: usize,
   out_n: usize,
@@ -353,6 +364,19 @@ impl<'a> Pass<'a> {
     self.run_with(kernel, Some(layout), buffers, params, size);
   }
 
+  fn ensure_bind_group(
+    device: &wgpu::Device,
+    groups: &mut Groups,
+    kernel: &Pipeline,
+    buffers: &[&Buffer],
+  ) {
+    let key = GroupKeyRef::Pipeline(kernel);
+    if groups.get(key, buffers).is_none() {
+      let bg = Self::bind_group(device, kernel, buffers);
+      groups.insert(key.into_owned(), buffers, bg);
+    }
+  }
+
   fn run_with(
     &mut self,
     kernel: &Pipeline,
@@ -369,8 +393,8 @@ impl<'a> Pass<'a> {
       bg
     } else {
       let bg = match shared {
-        Some(l) => self.bind_group_with_layout(l, buffers),
-        None => self.bind_group(kernel, buffers),
+        Some(l) => Self::bind_group_with_layout(&self.gpu.device, l, buffers),
+        None => Self::bind_group(&self.gpu.device, kernel, buffers),
       };
       self.groups.insert(key.into_owned(), buffers, bg)
     };
@@ -382,13 +406,13 @@ impl<'a> Pass<'a> {
     Self::dispatch(self.pass.as_mut().unwrap(), kernel, set_pipe, group, params, size);
   }
 
-  fn bind_group(&self, kernel: &Pipeline, buffers: &[&Buffer]) -> BindGroup {
+  fn bind_group(device: &wgpu::Device, kernel: &Pipeline, buffers: &[&Buffer]) -> BindGroup {
     let layout = kernel.get_bind_group_layout(0);
-    self.bind_group_with_layout(&layout, buffers)
+    Self::bind_group_with_layout(device, &layout, buffers)
   }
 
   fn bind_group_with_layout(
-    &self,
+    device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
     buffers: &[&Buffer],
   ) -> BindGroup {
@@ -405,11 +429,11 @@ impl<'a> Pass<'a> {
         std::slice::from_raw_parts(stack.as_ptr().cast::<wgpu::BindGroupEntry<'_>>(), buffers.len())
       };
       let desc = wgpu::BindGroupDescriptor { label: None, layout, entries };
-      self.gpu.device.create_bind_group(&desc)
+      device.create_bind_group(&desc)
     } else {
       let entries: Vec<_> = buffers.iter().enumerate().map(|(i, b)| entry(i, b)).collect();
       let desc = wgpu::BindGroupDescriptor { label: None, layout, entries: &entries };
-      self.gpu.device.create_bind_group(&desc)
+      device.create_bind_group(&desc)
     }
   }
 
@@ -463,14 +487,21 @@ impl<'a> Pass<'a> {
       self.run(pipe, bind, &params, grid);
     } else if let super::PortableGemm::F16 { module, rows64, exact: Some(ex), .. } =
       &gpu.kernels.gemm
-      && let Some(ovf) = &gpu.compact_ovf
+      && let Some(guard) = &gpu.compact_ovf
     {
-      let (cols, rows) = (l.n.div_ceil(64), m.div_ceil(64));
-      if cols * rows <= super::tiers::COMPACT_OVF_MAX_WGS
+      let grid = [l.n.div_ceil(64), m.div_ceil(64), 1];
+      if super::tiers::OverflowGuard::can_track(grid)
         && let Some(pipe) = rows64.get_or_init(&gpu.device, module, l.weight.kind())
         && let Some(ex_pipe) = ex.get_or_init(&gpu.device, l.weight.kind())
       {
-        self.compact_gemm(pipe, ex_pipe, &ex.reset, &buffers, ovf, &params[..6], [cols, rows, 1]);
+        self.run_guarded(OverflowDispatch {
+          main: pipe,
+          exact: ex_pipe,
+          buffers: &buffers,
+          guard,
+          params: &params[..6],
+          grid,
+        });
       } else {
         let (pipe, bind, grid) = gpu.kernels.dispatch_wide(&gpu.device, l, m, &buffers);
         self.run(pipe, bind, &params, grid);
@@ -486,39 +517,23 @@ impl<'a> Pass<'a> {
     }
   }
 
-  /// Dispatches compact `gemm_f16_16k.wgsl` followed by an indirect exact fallback and reset.
-  #[allow(clippy::too_many_arguments)]
-  pub(super) fn compact_gemm(
-    &mut self,
-    pipe: &Pipeline,
-    exact_pipe: &Pipeline,
-    reset_pipe: &Pipeline,
-    buffers: &[&Buffer; 5],
-    ovf: &super::tiers::CompactOvf,
-    params: &[u32],
-    grid: [usize; 3],
-  ) {
-    let main_bufs =
-      [buffers[0], buffers[1], buffers[2], buffers[3], buffers[4], &ovf.ind, &ovf.bits];
-    self.run(pipe, &main_bufs, params, grid);
-    let exact_bufs = [buffers[0], buffers[1], buffers[2], buffers[3], buffers[4], &ovf.bits];
-    if self.groups.get(GroupKeyRef::Pipeline(exact_pipe), &exact_bufs).is_none() {
-      let bg = self.bind_group(exact_pipe, &exact_bufs);
-      self.groups.insert(GroupKeyRef::Pipeline(exact_pipe).into_owned(), &exact_bufs, bg);
-    }
-    if self.groups.get(GroupKeyRef::Pipeline(reset_pipe), &[&ovf.ind]).is_none() {
-      let bg = self.bind_group(reset_pipe, &[&ovf.ind]);
-      self.groups.insert(GroupKeyRef::Pipeline(reset_pipe).into_owned(), &[&ovf.ind], bg);
-    }
-    self.last_pipeline = Some(std::ptr::from_ref(reset_pipe));
-    let bg = self.groups.get(GroupKeyRef::Pipeline(exact_pipe), &exact_bufs).unwrap();
-    let rbg = self.groups.get(GroupKeyRef::Pipeline(reset_pipe), &[&ovf.ind]).unwrap();
+  /// Dispatches a compact kernel followed by an indirect exact fallback and indirect-args reset.
+  pub(super) fn run_guarded(&mut self, d: OverflowDispatch<'_>) {
+    let b = d.buffers;
+    let main_bufs = [b[0], b[1], b[2], b[3], b[4], &d.guard.ind, &d.guard.bits];
+    self.run(d.main, &main_bufs, d.params, d.grid);
+    let exact_bufs = [b[0], b[1], b[2], b[3], b[4], &d.guard.bits];
+    Self::ensure_bind_group(&self.gpu.device, self.groups, d.exact, &exact_bufs);
+    Self::ensure_bind_group(&self.gpu.device, self.groups, &d.guard.reset, &[&d.guard.ind]);
+    self.last_pipeline = Some(std::ptr::from_ref(&d.guard.reset));
+    let bg = self.groups.get(GroupKeyRef::Pipeline(d.exact), &exact_bufs).unwrap();
+    let rbg = self.groups.get(GroupKeyRef::Pipeline(&d.guard.reset), &[&d.guard.ind]).unwrap();
     let pass = self.pass.as_mut().unwrap();
-    pass.set_pipeline(exact_pipe);
+    pass.set_pipeline(d.exact);
     pass.set_bind_group(0, bg, &[]);
-    pass.set_immediates(0, bytemuck::cast_slice(params));
-    pass.dispatch_workgroups_indirect(&ovf.ind, 0);
-    pass.set_pipeline(reset_pipe);
+    pass.set_immediates(0, bytemuck::cast_slice(d.params));
+    pass.dispatch_workgroups_indirect(&d.guard.ind, 0);
+    pass.set_pipeline(&d.guard.reset);
     pass.set_bind_group(0, rbg, &[]);
     pass.dispatch_workgroups(1, 1, 1);
   }

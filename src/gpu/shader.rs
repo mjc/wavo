@@ -33,6 +33,8 @@ pub(super) enum FastStage {
 
 const WEIGHTS: &str = include_str!("wgsl/weights.wgsl");
 const ACTIVATIONS: &str = include_str!("wgsl/activations.wgsl");
+const HALF: &str = include_str!("wgsl/half.wgsl");
+const F16_GEMM_COMMON: &str = include_str!("wgsl/f16_gemm_common.wgsl");
 const STAGING_F16: &str = include_str!("wgsl/staging_f16.wgsl");
 const STAGING_F32: &str = include_str!("wgsl/staging_f32.wgsl");
 const FAST_STAGE_PACKED: &str = include_str!("wgsl/fast_stage_packed.wgsl");
@@ -41,6 +43,15 @@ const FAST_STAGE_F16: &str = include_str!("wgsl/fast_stage_f16.wgsl");
 const GEMM_BODY: &str = include_str!("gemm.wgsl");
 const GEMM_CPU: &str = include_str!("gemm_cpu.wgsl");
 const GEMM_FAST_BODY: &str = include_str!("gemm_fast.wgsl");
+const GEMM_F16_BODY: &str = include_str!("gemm_f16.wgsl");
+const GEMM_F16_16K_BODY: &str = include_str!("gemm_f16_16k.wgsl");
+const GEMM_F16_16K_EXACT_BODY: &str = include_str!("gemm_f16_16k_exact.wgsl");
+const COMPACT_RESET: &str = "\
+@group(0) @binding(0) var<storage, read_write> ind: array<u32>;
+@compute @workgroup_size(1) fn reset_ovf() {
+  if (ind[2] != 0u) { ind[0] = 0u; ind[1] = 0u; ind[2] = 0u; }
+}
+";
 const DECODE_BODY: &str = include_str!("decode.wgsl");
 const OPS_BODY: &str = include_str!("ops.wgsl");
 const ZAP_BODY: &str = include_str!("zap.wgsl");
@@ -341,14 +352,41 @@ pub(super) fn gemm_source(staging: WtStaging, reduction: Reduction, cpu_tile: bo
   if cpu_tile {
     assemble(
       &[],
-      &[GEMM_BODY, WEIGHTS, ACTIVATIONS, st, &red, &gemv_b8[0], &gemv_b8[1], &gemv_b8[2], GEMM_CPU],
+      &[
+        GEMM_BODY,
+        WEIGHTS,
+        ACTIVATIONS,
+        HALF,
+        st,
+        &red,
+        &gemv_b8[0],
+        &gemv_b8[1],
+        &gemv_b8[2],
+        GEMM_CPU,
+      ],
     )
   } else {
     assemble(
       &[],
-      &[GEMM_BODY, WEIGHTS, ACTIVATIONS, st, &red, &gemv_b8[0], &gemv_b8[1], &gemv_b8[2]],
+      &[GEMM_BODY, WEIGHTS, ACTIVATIONS, HALF, st, &red, &gemv_b8[0], &gemv_b8[1], &gemv_b8[2]],
     )
   }
+}
+
+pub(super) fn gemm_f16_source() -> String {
+  assemble(&["enable f16;"], &[F16_GEMM_COMMON, GEMM_F16_BODY, HALF, ACTIVATIONS])
+}
+
+pub(super) fn gemm_f16_compact_source() -> String {
+  assemble(&["enable f16;"], &[F16_GEMM_COMMON, GEMM_F16_16K_BODY, ACTIVATIONS])
+}
+
+pub(super) fn gemm_f16_compact_exact_source() -> String {
+  assemble(&[], &[F16_GEMM_COMMON, GEMM_F16_16K_EXACT_BODY, HALF, ACTIVATIONS])
+}
+
+pub(super) const fn compact_reset_source() -> &'static str {
+  COMPACT_RESET
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -739,6 +777,16 @@ mod tests {
       };
       assert!(src.contains(want), "missing {want}");
     }
+    assert_valid_module("gemm_f16", &gemm_f16_source());
+    assert_valid_module("gemm_f16_compact", &gemm_f16_compact_source());
+    assert_valid_module("gemm_f16_compact_exact", &gemm_f16_compact_exact_source());
+    assert_valid_module("compact_reset", compact_reset_source());
+    assert_valid_module("relative_16k", include_str!("relative_16k.wgsl"));
+    assert_valid_module("gemm_f16", &gemm_f16_source());
+    assert_valid_module("gemm_f16_compact", &gemm_f16_compact_source());
+    assert_valid_module("gemm_f16_compact_exact", &gemm_f16_compact_exact_source());
+    assert_valid_module("compact_reset", compact_reset_source());
+    assert_valid_module("relative_16k", include_str!("relative_16k.wgsl"));
     for red in [Reduction::Portable, Reduction::Subgroup] {
       assert_valid_module(&format!("decode({red:?})"), &decode_source(red));
       assert_valid_module(&format!("ops({red:?})"), &ops_source(red));
@@ -798,6 +846,11 @@ mod tests {
       ("qwen35", qwen35_source(Reduction::Portable)),
       ("gemma4", gemma4_source(Reduction::Portable)),
       ("qwen3_batch", qwen3_batch_source(Reduction::Portable)),
+      ("gemm_f16", gemm_f16_source()),
+      ("gemm_f16_compact", gemm_f16_compact_source()),
+      ("gemm_f16_compact_exact", gemm_f16_compact_exact_source()),
+      ("compact_reset", compact_reset_source().to_string()),
+      ("relative_16k", include_str!("relative_16k.wgsl").to_string()),
     ] {
       for op in ops {
         assert!(!src.contains(op), "portable {name} contains subgroup op `{op}`");

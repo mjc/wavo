@@ -489,8 +489,8 @@ pub struct Gpu {
   spare: Buffer,
   /// Partial (value_bits, index) pairs for two-stage `Pass::argmax`.
   argmax_part: Buffer,
-  /// Overflow indirect-args + workgroup bitmask for compact `gemm_f16_16k.wgsl`.
-  compact_ovf: Option<CompactOvf>,
+  /// Overflow indirect-args, workgroup bitmask, and reset kernel for compact `gemm_f16_16k.wgsl`.
+  compact_ovf: Option<OverflowGuard>,
   /// One slot per submission of a call, set to the call's number when its work is done. A driver
   /// may cancel a long submission and report success (i915 does after 20 s), which would read
   /// back the previous call's output; a slot without the number makes the call an error instead.
@@ -563,9 +563,9 @@ fn armed_weights() -> Option<Arc<Mutex<Vec<WeightBytes>>>> {
 
 mod tiers;
 use tiers::{
-  AttentionTier, ByWeight, CompactOvf, Decoder, Fast, FastPipelines, FastTier, GemmWeight,
-  MatrixSize, MetalGemm, Portable, PortableGemm, PortableTile, ProbeSpec, TensorGemm, compile_fast,
-  compile_pipeline, try_compile,
+  AttentionTier, ByWeight, Decoder, Fast, FastPipelines, FastTier, GemmWeight, MatrixSize,
+  MetalGemm, OverflowGuard, Portable, PortableGemm, PortableTile, ProbeSpec, TensorGemm,
+  compile_fast, compile_pipeline, try_compile,
 };
 
 /// Uploaded weights of a [`Linear`] layer, pairing packed data with its required block scales.
@@ -828,7 +828,7 @@ impl Gpu {
     let marks_read = buffer(MARKS * 4, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
     let argmax_part = buffer(64 * 2 * 4, wgpu::BufferUsages::STORAGE);
     let compact_ovf = matches!(kernels.gemm, PortableGemm::F16 { exact: Some(_), .. })
-      .then(|| CompactOvf::new(&device));
+      .then(|| OverflowGuard::new(&device));
     let vram_bytes = detect_vram_bytes(&adapter.get_info());
     let mut gpu = Self {
       info,
@@ -975,18 +975,17 @@ impl Gpu {
       };
       let bias = self.buffer(64);
       let c = self.buffer(64);
-      if let (Some(ex), Some(ovf)) = (f16_exact, &self.compact_ovf)
+      if let (Some(ex), Some(guard)) = (f16_exact, &self.compact_ovf)
         && let Some(ex_pipe) = ex.probe_pipe()
       {
-        p.compact_gemm(
-          pipe,
-          ex_pipe,
-          &ex.reset,
-          &[&a, &bias, &c, &w, &bias],
-          ovf,
-          &[1, 64, 32, 0, 0, 0],
-          [1, 1, 1],
-        );
+        p.run_guarded(pass::OverflowDispatch {
+          main: pipe,
+          exact: ex_pipe,
+          buffers: &[&a, &bias, &c, &w, &bias],
+          guard,
+          params: &[1, 64, 32, 0, 0, 0],
+          grid: [1, 1, 1],
+        });
       } else {
         p.run(pipe, &[&a, &bias, &c, &w], &[1, 64, 32, 0, 0, 0], [1, 1, 1]);
       }

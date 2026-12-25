@@ -8,24 +8,8 @@
 // because drivers like PowerVR saturate `vec4<f16>(65520.0)` to finite `65504.0`; overflowing
 // workgroups skip writing `c` and record themselves for `gemm_f16_16k_exact.wgsl` via indirect
 // dispatch so the exact loop never inflates register usage here.
-enable f16;
-
 override ROWS: u32 = 64u;
 
-struct Params {
-  m: u32,
-  n: u32,
-  k: u32,
-  mode: u32,
-  alpha: f32,
-  dual: u32,
-}
-
-var<immediate> p: Params;
-
-@group(0) @binding(0) var<storage, read> a4: array<vec4<f32>>;
-@group(0) @binding(1) var<storage, read> bias: array<f32>;
-@group(0) @binding(2) var<storage, read_write> c: array<f32>;
 @group(0) @binding(3) var<storage, read> w2: array<vec2<u32>>;
 @group(0) @binding(3) var<storage, read> wf16_u2: array<vec2<u32>>;
 @group(0) @binding(3) var<storage, read> wf32: array<vec4<f32>>;
@@ -36,48 +20,6 @@ var<immediate> p: Params;
 var<workgroup> at: array<vec4<f16>, 128>;
 var<workgroup> wt: array<vec4<f16>, 128>;
 var<workgroup> a_ovf: atomic<u32>;
-
-fn gelu(x: f32) -> f32 {
-  let z = abs(0.70710678118654752440 * x);
-  let t = 1.0 / (1.0 + 0.3275911 * z);
-  let e = 1.0 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * exp(-z * z);
-  return 0.5 * x * (1.0 + sign(x) * e);
-}
-
-fn swish_r(v: f32) -> f32 {
-  let u = 0.683202862739563 * v - 0.31602001190185547;
-  return u / (1.0 + exp(-u)) - 0.012898006476461887 * v + 0.133248575988922;
-}
-
-fn swish_l(v: f32) -> f32 {
-  let u = 0.639521598815918 * v - 2.087040662765503;
-  return u / (1.0 + exp(-u)) - 0.021007252857089043 * v + 0.2303316444158554;
-}
-
-fn store_one(i: u32, v: f32) {
-  switch p.mode {
-    case 1u: { c[i] = v / (1.0 + exp(-v)); }
-    case 2u: { c[i] = max(v, 0.0); }
-    case 3u: { c[i] += p.alpha * v; }
-    case 4u: { c[i] = gelu(v); }
-    case 5u: { c[i] += gelu(v); }
-    case 6u: { c[i] = tanh(clamp(v, -10.0, 10.0)); }
-    case 7u: { c[i] = swish_r(v); }
-    case 8u: { c[i] = swish_l(v); }
-    default: { c[i] = v; }
-  }
-}
-
-fn epilogue(row_offset: u32, n: u32, acc: f32) {
-  if (n >= p.n) {
-    return;
-  }
-  let i = row_offset + n;
-  store_one(i, acc + bias[n]);
-  if (n < p.dual) {
-    c[i + p.n] = acc + bias[p.n + n];
-  }
-}
 
 fn store_row(m: u32, col0: u32, acc: vec4<f32>) {
   if (m < p.m) {

@@ -1,23 +1,7 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
 // Portable GEMM on GPUs with shader-f16 (without cooperative matrices).
-enable f16;
-
 override ROWS: u32 = 64u;
 
-struct Params {
-  m: u32,
-  n: u32,
-  k: u32,
-  mode: u32,
-  alpha: f32,
-  dual: u32,
-}
-
-var<immediate> p: Params;
-
-@group(0) @binding(0) var<storage, read> a4: array<vec4<f32>>;
-@group(0) @binding(1) var<storage, read> bias: array<f32>;
-@group(0) @binding(2) var<storage, read_write> c: array<f32>;
 @group(0) @binding(3) var<storage, read> w2: array<vec2<u32>>;
 @group(0) @binding(3) var<storage, read> wf16: array<vec4<f16>>;
 @group(0) @binding(3) var<storage, read> wf32: array<vec4<f32>>;
@@ -25,17 +9,6 @@ var<immediate> p: Params;
 
 var<workgroup> at: array<vec4<f16>, 1024>;
 var<workgroup> wt: array<vec4<f16>, 1024>;
-
-// Rounds to the nearest f16, ties to even, keeping the f32 exponent past binary16's range.
-fn to_half(x: f32) -> f32 {
-  let b = bitcast<u32>(x);
-  let normal = bitcast<f32>((b + 0xfffu + ((b >> 13u) & 1u)) & 0xffffe000u);
-  return select(normal, round(x * 0x1p24) * 0x1p-24, abs(x) < 0x1p-14);
-}
-
-fn half4(v: vec4<f32>) -> vec4<f32> {
-  return vec4(to_half(v.x), to_half(v.y), to_half(v.z), to_half(v.w));
-}
 
 // Any activation outside binary16's finite range (>= 65520) converts to ±inf in f16, making any
 // dot product on that row ±inf or NaN (including inf * 0 = NaN). Summing all accumulator lanes
@@ -151,48 +124,6 @@ fn exact_acc_f32(m0: u32, n0: u32, tx: u32, ty: u32) -> Acc {
     acc.c3 = exact_row_f32(m0 + ty + 48u, n0, tx);
   }
   return acc;
-}
-
-fn gelu(x: f32) -> f32 {
-  let z = abs(0.70710678118654752440 * x);
-  let t = 1.0 / (1.0 + 0.3275911 * z);
-  let e = 1.0 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * exp(-z * z);
-  return 0.5 * x * (1.0 + sign(x) * e);
-}
-
-fn swish_r(v: f32) -> f32 {
-  let u = 0.683202862739563 * v - 0.31602001190185547;
-  return u / (1.0 + exp(-u)) - 0.012898006476461887 * v + 0.133248575988922;
-}
-
-fn swish_l(v: f32) -> f32 {
-  let u = 0.639521598815918 * v - 2.087040662765503;
-  return u / (1.0 + exp(-u)) - 0.021007252857089043 * v + 0.2303316444158554;
-}
-
-fn store_one(i: u32, v: f32) {
-  switch p.mode {
-    case 1u: { c[i] = v / (1.0 + exp(-v)); }
-    case 2u: { c[i] = max(v, 0.0); }
-    case 3u: { c[i] += p.alpha * v; }
-    case 4u: { c[i] = gelu(v); }
-    case 5u: { c[i] += gelu(v); }
-    case 6u: { c[i] = tanh(clamp(v, -10.0, 10.0)); }
-    case 7u: { c[i] = swish_r(v); }
-    case 8u: { c[i] = swish_l(v); }
-    default: { c[i] = v; }
-  }
-}
-
-fn epilogue(row_offset: u32, n: u32, acc: f32) {
-  if (n >= p.n) {
-    return;
-  }
-  let i = row_offset + n;
-  store_one(i, acc + bias[n]);
-  if (n < p.dual) {
-    c[i + p.n] = acc + bias[p.n + n];
-  }
 }
 
 fn store_strided(m: u32, n0: u32, acc: vec4<f32>) {
