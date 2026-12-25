@@ -8,9 +8,9 @@ use super::gpu::{
 };
 use crate::error::Result;
 use crate::gpu::{
-  Api, Buffer, DeviceKind, Epilogue, Gpu, Groups, Pass, Q35ArgmaxArgs, Q35AttendArgs,
+  Api, Buffer, DeviceKind, Epilogue, GemvRmsArgs, Gpu, Groups, Pass, Q35ArgmaxArgs, Q35AttendArgs,
   Q35AttnPrepArgs, Q35AttnPrepAt, Q35BatchLanes, Q35ConvArgs, Q35ConvAt, Q35GdnArgs, Q35GdnAt,
-  Q35LaneMask, Q35LaneSlice, RmsNormArgs, attend_len,
+  Q35LaneMask, Q35LaneSlice, RmsNormArgs, StackedOut, attend_len,
 };
 use crate::lanes::{
   ActiveLane, BatchPlan, LaneMask, LaneScheduler, SpeculativeLoop, drive_speculative, sort_lpt,
@@ -71,10 +71,7 @@ impl GpuModel {
             &b.x,
             &l.norm_attn,
             &r.qkvz,
-            &b.qkvz,
-            self.qkvz_stride,
-            &b.qkv_scratch,
-            rows,
+            StackedOut { dst: &b.qkvz, scratch: &b.qkv_scratch, stride: self.qkvz_stride, rows },
             c.rms_eps,
           );
           p.q35_conv_silu_b(
@@ -132,10 +129,12 @@ impl GpuModel {
             &b.x,
             &l.norm_attn,
             &a.qkv,
-            &b.qkvz,
-            self.attn_qkv_stride,
-            &b.qkv_scratch,
-            rows,
+            StackedOut {
+              dst: &b.qkvz,
+              scratch: &b.qkv_scratch,
+              stride: self.attn_qkv_stride,
+              rows,
+            },
             c.rms_eps,
           );
           let lanes = Q35BatchLanes { pos_buf, active_mask, lane_map };
@@ -167,7 +166,14 @@ impl GpuModel {
           p.gemv_batch(&b.att, &a.out, &b.x, rows, Epilogue::Residual(1.0));
         }
       }
-      p.gemv_batch_rms(&b.x, &l.norm_ffn, &l.up, &b.f, rows, c.rms_eps, true);
+      p.gemv_batch_rms(
+        &b.x,
+        &l.norm_ffn,
+        &l.up,
+        &b.f,
+        rows,
+        GemvRmsArgs { eps: c.rms_eps, swiglu: true },
+      );
       p.gemv_batch(&b.f, &l.down, &b.x, rows, Epilogue::Residual(1.0));
     }
     p.rms_norm(&b.x, &self.norm, &b.y, None, RmsNormArgs { rows, cols: c.d, eps: c.rms_eps });
@@ -226,10 +232,12 @@ impl GpuModel {
           p.gemm_stacked(
             &b.y,
             &r.qkvz,
-            &b.qkvz,
-            self.qkvz_stride,
-            &b.qkv_scratch,
-            total_rows,
+            StackedOut {
+              dst: &b.qkvz,
+              scratch: &b.qkv_scratch,
+              stride: self.qkvz_stride,
+              rows: total_rows,
+            },
             Epilogue::Bias,
           );
           for &lane in zero_lanes {
@@ -295,10 +303,12 @@ impl GpuModel {
           p.gemm_stacked(
             &b.y,
             &a.qkv,
-            &b.qkvz,
-            self.attn_qkv_stride,
-            &b.qkv_scratch,
-            total_rows,
+            StackedOut {
+              dst: &b.qkvz,
+              scratch: &b.qkv_scratch,
+              stride: self.attn_qkv_stride,
+              rows: total_rows,
+            },
             Epilogue::Bias,
           );
           for &(lane, start, len) in ranges {

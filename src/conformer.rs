@@ -10,7 +10,8 @@
 use crate::error::{Result, bail};
 use crate::gguf::Gguf;
 use crate::gpu::{
-  Buffer, Channels, ConvNorm, Epilogue, Gpu, Linear, Pass, RmsNormArgs, half, pos_rows,
+  AttentionArgs, Buffer, Channels, ConvGluArgs, ConvNorm, DepthwiseArgs, Epilogue, Gpu, Linear,
+  Pass, RmsNormArgs, half, pos_rows,
 };
 
 #[derive(Clone, Copy)]
@@ -318,13 +319,25 @@ impl Block {
         p.layer_norm(x, &self.norm_attn, y, t, d, Some((&b.pos, &b.yr, hd)));
         p.gemm(&b.yr, qk, &b.qk, t, Epilogue::Bias);
         p.gemm(y, v, &b.h, t, Epilogue::Bias);
-        p.attention(&b.qk, Pass::attention_split(&b.h), &b.s, y, t, c.heads, hd);
+        p.attention(
+          &b.qk,
+          Pass::attention_split(&b.h),
+          &b.s,
+          y,
+          AttentionArgs { t, heads: c.heads, head_dim: hd },
+        );
       }
       Mhsa::Relative { qkv, pos } => {
         p.layer_norm(x, &self.norm_attn, y, t, d, None);
         p.gemm(y, qkv, &b.qk, t, Epilogue::Bias);
         p.gemm(&b.pos, pos, &b.yr, pos_rows(t), Epilogue::Bias);
-        p.attention(&b.qk, Pass::attention_relative(&b.yr), &b.s, y, t, c.heads, hd);
+        p.attention(
+          &b.qk,
+          Pass::attention_relative(&b.yr),
+          &b.s,
+          y,
+          AttentionArgs { t, heads: c.heads, head_dim: hd },
+        );
       }
       Mhsa::Normed { qkv, norms } => {
         norm(p, &self.norm_attn);
@@ -332,14 +345,26 @@ impl Block {
         let eps = c.rms.unwrap_or(0.0);
         let rope = Some((&b.pos, 0));
         p.qk_norm(&b.qk, norms, t, [3 * d, c.heads, c.heads, hd], eps, rope);
-        p.attention(&b.qk, Pass::attention_packed(), &b.s, y, t, c.heads, hd);
+        p.attention(
+          &b.qk,
+          Pass::attention_packed(),
+          &b.s,
+          y,
+          AttentionArgs { t, heads: c.heads, head_dim: hd },
+        );
       }
     }
     p.gemm(y, &self.out, x, t, Epilogue::Residual(1.0));
 
     norm(p, &self.norm_conv);
     p.gemm(y, &self.pw1, &b.qk, t, Epilogue::Bias);
-    p.conv_glu(&b.qk, &self.dw, c.kernel, &self.conv_norm, c.conv_norm, y, t, d);
+    p.conv_glu(
+      &b.qk,
+      &self.dw,
+      &self.conv_norm,
+      y,
+      ConvGluArgs { kernel: c.kernel, norm: c.conv_norm, t, ch: d },
+    );
     p.gemm(y, &self.pw2, x, t, Epilogue::Residual(1.0));
 
     norm(p, &self.norm_ff2);
@@ -442,9 +467,21 @@ impl Subsampling {
       let n = c.min(t.saturating_sub(t0));
       let rows = if n == 0 { 0 } else { 2 * n + 1 };
       let first = Some((&self.conv0, cohere));
-      p.depthwise(mel, first, &self.conv2, &b.yr, [valid, mels, ch], t0, rows);
+      p.depthwise(
+        mel,
+        first,
+        &self.conv2,
+        &b.yr,
+        DepthwiseArgs { image: [valid, mels, ch], t0, rows },
+      );
       p.gemm(&b.yr, &self.conv3, &b.qk, rows * f2, act);
-      p.depthwise(&b.qk, None, &self.conv5, &b.h, [t2, f2, ch], t0, n);
+      p.depthwise(
+        &b.qk,
+        None,
+        &self.conv5,
+        &b.h,
+        DepthwiseArgs { image: [t2, f2, ch], t0, rows: n },
+      );
     }
     p.gemm(&b.h, &self.conv6, &b.qk, t * f, act);
     p.flatten(&b.qk, (&b.h, 0), t, f, ch);

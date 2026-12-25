@@ -121,15 +121,17 @@ pub(super) fn linear_one(x: &[f32], lin: &Linear) -> Vec<f32> {
   let mut out = vec![0.0f32; lin.out_dim];
   cpu::gemm::product_bias(
     x,
-    lin.in_dim,
-    1,
     &lin.w,
-    lin.out_dim,
-    lin.in_dim,
     &lin.b,
     &mut out,
-    lin.out_dim,
-    Epilogue::Bias,
+    cpu::gemm::ProductBiasArgs {
+      lda: lin.in_dim,
+      m: 1,
+      n: lin.out_dim,
+      k: lin.in_dim,
+      ldc: lin.out_dim,
+      epilogue: Epilogue::Bias,
+    },
   );
   out
 }
@@ -146,15 +148,17 @@ pub(super) fn linear_seq_into(x: &[f32], lin: &Linear, out: &mut [f32], parallel
     let rows = xc.len() / lin.in_dim;
     cpu::gemm::product_bias(
       xc,
-      lin.in_dim,
-      rows,
       &lin.w,
-      lin.out_dim,
-      lin.in_dim,
       &lin.b,
       oc,
-      lin.out_dim,
-      Epilogue::Bias,
+      cpu::gemm::ProductBiasArgs {
+        lda: lin.in_dim,
+        m: rows,
+        n: lin.out_dim,
+        k: lin.in_dim,
+        ldc: lin.out_dim,
+        epilogue: Epilogue::Bias,
+      },
     );
   };
   let items = x.chunks(chunk * lin.in_dim).zip(out.chunks_mut(chunk * lin.out_dim));
@@ -253,15 +257,17 @@ pub(super) fn conv2d_down(
     }
     cpu::gemm::product_bias(
       patch,
-      k_total,
-      count,
       w_packed,
-      out_c,
-      k_total,
       b,
       dst,
-      out_c,
-      Epilogue::Bias,
+      cpu::gemm::ProductBiasArgs {
+        lda: k_total,
+        m: count,
+        n: out_c,
+        k: k_total,
+        ldc: out_c,
+        epilogue: Epilogue::Bias,
+      },
     );
   };
   if parallel {
@@ -324,7 +330,20 @@ pub(super) fn run_resblock(
     let n_rows = t_rows * f;
     patch.resize(oc.len(), 0.0);
     dwconv3x3_rows(h, t, f, c, &blk.dw1, fr0, patch);
-    cpu::gemm::product_bias(patch, c, n_rows, &blk.pw1.w, c, c, &blk.pw1.b, oc, c, Epilogue::Relu);
+    cpu::gemm::product_bias(
+      patch,
+      &blk.pw1.w,
+      &blk.pw1.b,
+      oc,
+      cpu::gemm::ProductBiasArgs {
+        lda: c,
+        m: n_rows,
+        n: c,
+        k: c,
+        ldc: c,
+        epilogue: Epilogue::Relu,
+      },
+    );
     for row in oc.chunks_exact_mut(c) {
       for ((v, &sc), &sh) in row.iter_mut().zip(&blk.bn1_scale).zip(&blk.bn1_shift) {
         *v = *v * sc + sh;
@@ -345,7 +364,20 @@ pub(super) fn run_resblock(
     patch.resize(hc.len(), 0.0);
     tmp.resize(hc.len(), 0.0);
     dwconv3x3_rows(mid, t, f, c, &blk.dw2, fr0, patch);
-    cpu::gemm::product_bias(patch, c, n_rows, &blk.pw2.w, c, c, &blk.pw2.b, tmp, c, Epilogue::Bias);
+    cpu::gemm::product_bias(
+      patch,
+      &blk.pw2.w,
+      &blk.pw2.b,
+      tmp,
+      cpu::gemm::ProductBiasArgs {
+        lda: c,
+        m: n_rows,
+        n: c,
+        k: c,
+        ldc: c,
+        epilogue: Epilogue::Bias,
+      },
+    );
     for (dst, &v) in hc.iter_mut().zip(tmp.iter()) {
       *dst = (*dst + v).max(0.0);
     }
@@ -597,30 +629,34 @@ pub(super) fn astp_pool(
       h_chunk.resize(n * l1.out_dim, 0.0);
       cpu::gemm::product_bias(
         x_chunk,
-        l1.in_dim,
-        n,
         &l1.w,
-        l1.out_dim,
-        l1.in_dim,
         &l1.b,
         h_chunk,
-        l1.out_dim,
-        Epilogue::Bias,
+        cpu::gemm::ProductBiasArgs {
+          lda: l1.in_dim,
+          m: n,
+          n: l1.out_dim,
+          k: l1.in_dim,
+          ldc: l1.out_dim,
+          epilogue: Epilogue::Bias,
+        },
       );
       for hv in h_chunk.iter_mut() {
         *hv = hv.tanh();
       }
       cpu::gemm::product_bias(
         h_chunk,
-        l2.in_dim,
-        n,
         &l2.w,
-        l2.out_dim,
-        l2.in_dim,
         &l2.b,
         dst,
-        l2.out_dim,
-        Epilogue::Bias,
+        cpu::gemm::ProductBiasArgs {
+          lda: l2.in_dim,
+          m: n,
+          n: l2.out_dim,
+          k: l2.in_dim,
+          ldc: l2.out_dim,
+          epilogue: Epilogue::Bias,
+        },
       );
     };
   let items = x.chunks(chunk * dim).zip(logits.chunks_mut(chunk * dim));

@@ -703,15 +703,17 @@ fn run_lstm_batch(
     let step = LstmStep { m, seq_len, t, h_dim, gates };
     crate::cpu::gemm::product_bias(
       h_state,
-      h_dim,
-      m,
       &lstm.w_hh.panels,
-      gates,
-      h_dim,
       zeros_gates,
       gh,
-      gates,
-      Epilogue::Bias,
+      crate::cpu::gemm::ProductBiasArgs {
+        lda: h_dim,
+        m,
+        n: gates,
+        k: h_dim,
+        ldc: gates,
+        epilogue: Epilogue::Bias,
+      },
     );
     #[cfg(target_arch = "x86_64")]
     match isa {

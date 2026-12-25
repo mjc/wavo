@@ -12,7 +12,7 @@
 //! - `Mhsa2d`: `ATTConvActNorm` (`Conv1x1 -> PReLU -> LayerNorm4D(eps=1e-5)`) on fused Q/K/V and
 //!   `attn_concat_proj`, plus residual.
 
-use crate::cpu::gemm::{Linear, NR, panels, product, product_bias};
+use crate::cpu::gemm::{Linear, NR, ProductBiasArgs, panels, product, product_bias};
 use crate::cpu::{ops, par_each};
 use crate::error::{Result, bail};
 use crate::gguf::{Tensor, Type};
@@ -232,7 +232,13 @@ impl PackedLinear {
     ldc: usize,
     ep: Epilogue,
   ) {
-    product_bias(x, lda, m, &self.panels, self.n, self.k, &self.bias, out, ldc, ep);
+    product_bias(
+      x,
+      &self.panels,
+      &self.bias,
+      out,
+      ProductBiasArgs { lda, m, n: self.n, k: self.k, ldc, epilogue: ep },
+    );
   }
 }
 

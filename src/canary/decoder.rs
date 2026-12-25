@@ -9,7 +9,9 @@ use super::Config;
 use crate::conformer;
 use crate::error::Result;
 use crate::gguf::Gguf;
-use crate::gpu::{Buffer, Channels, Epilogue, Gpu, Groups, Linear, Pass, attend_len};
+use crate::gpu::{
+  AttendArgs, Buffer, Channels, Epilogue, Gpu, Groups, Linear, PackArgs, Pass, attend_len,
+};
 use crate::transformer::norm;
 
 /// Steps recorded per pass: each step's token stays on the GPU, so a pass reads back once.
@@ -232,7 +234,7 @@ impl Decoder {
     let d = self.cfg.d;
     for (l, cache) in self.layers.iter().zip(&b.cross) {
       p.gemm(enc, &l.cross_kv, &b.scratch, t, Epilogue::Bias);
-      p.pack(&b.scratch, [0, 2 * d], cache, t, d, [t, 0]);
+      p.pack(&b.scratch, cache, PackArgs { src: [0, 2 * d], rows: t, d, cache: [t, 0] });
     }
   }
 
@@ -269,13 +271,25 @@ impl Decoder {
     for (l, (own, cross)) in self.layers.iter().zip(b.own.iter().zip(&b.cross)) {
       p.layer_norm_row(&b.y, &l.norm1, &b.x, d);
       p.gemv(&b.x, &l.self_qkv, &b.qkv, Epilogue::Bias, 0);
-      p.pack(&b.qkv, [d, 0], own, 1, d, [c.context, pos]);
-      p.attend(&b.qkv, own, &b.part, &b.att, pos + 1, c.context, heads, hd, 1);
+      p.pack(&b.qkv, own, PackArgs { src: [d, 0], rows: 1, d, cache: [c.context, pos] });
+      p.attend(
+        &b.qkv,
+        own,
+        &b.part,
+        &b.att,
+        AttendArgs { cache: [pos + 1, c.context], heads: [heads, hd, 1] },
+      );
       p.gemv(&b.att, &l.self_out, &b.y, Epilogue::Residual(1.0), 0);
 
       p.layer_norm_row(&b.y, &l.norm2, &b.x, d);
       p.gemv(&b.x, &l.cross_q, &b.qkv, Epilogue::Bias, 0);
-      p.attend(&b.qkv, cross, &b.part, &b.att, frames, frames, heads, hd, 1);
+      p.attend(
+        &b.qkv,
+        cross,
+        &b.part,
+        &b.att,
+        AttendArgs { cache: [frames, frames], heads: [heads, hd, 1] },
+      );
       p.gemv(&b.att, &l.cross_out, &b.y, Epilogue::Residual(1.0), 0);
 
       p.layer_norm_row(&b.y, &l.norm3, &b.x, d);

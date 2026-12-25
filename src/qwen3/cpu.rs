@@ -8,10 +8,12 @@ use half::f16;
 
 use super::encoder::Config;
 use super::lm;
-use crate::cpu::gemm::{Linear, NR, Out, gemm, gemv, gemv_argmax, product, product_strided};
+use crate::cpu::gemm::{
+  Linear, NR, Out, ProductStridedArgs, gemm, gemv, gemv_argmax, product, product_strided,
+};
 use crate::cpu::ops::{head_norm_order, im2col2d, rms_norm, softmax_row, swiglu};
 use crate::cpu::transformer::{Encoder as Blocks, linear, parallel};
-use crate::cpu::{attend_head_f16, f16_to_f32, f32_to_f16, par_range, round_f16};
+use crate::cpu::{F16Kv, attend_head_f16, f16_to_f32, f32_to_f16, par_range, round_f16};
 use crate::error::Result;
 use crate::gguf::Gguf;
 use crate::gpu::Epilogue;
@@ -348,7 +350,7 @@ impl Lm {
         // SAFETY: each `h` owns disjoint slices of `scores_buf` and `o`.
         let s = unsafe { s_ptr.slice_mut(h * n, n) };
         let out = unsafe { o_ptr.slice_mut(h * hd, hd) };
-        attend_head_f16(&qkv[h * hd..][..hd], k, v, n, hd, scale, s, out);
+        attend_head_f16(&qkv[h * hd..][..hd], F16Kv { k, v, n }, hd, scale, s, out);
       },
     );
   }
@@ -480,13 +482,9 @@ impl Lm {
             }
             product_strided(
               &scores[..m * np],
-              np,
-              m,
               &vals_ref[kh * v_per..][..v_per],
-              tp,
-              n_keys,
               &mut out_blk[..m * hp],
-              hp,
+              ProductStridedArgs { lda: np, m, b_rows: tp, k: n_keys, ldc: hp },
             );
             for a in 0..m {
               // SAFETY: `(h, qb)` jobs write disjoint `[q0 + a][h * hd .. (h + 1) * hd]` slices.
