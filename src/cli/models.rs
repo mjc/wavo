@@ -19,6 +19,7 @@ pub fn about(m: &ModelInfo) -> String {
     ModelRole::Vad => "speech or not, for --vad".into(),
     ModelRole::SpeakerEmbedding => "clusters matching speakers across scenes".into(),
     ModelRole::Translation => "text translation (wavo translate, --translate-to)".into(),
+    ModelRole::Separation => "soundtrack separation, for --separate".into(),
     ModelRole::Speech => {
       let lower = if m.punctuated { "" } else { ", lowercase without punctuation" };
       let ctc = if m.full_name.ends_with("-ctc") { ", CTC head" } else { "" };

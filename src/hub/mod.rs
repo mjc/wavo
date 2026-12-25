@@ -188,7 +188,9 @@ impl ModelInfo {
     }
     match self.role() {
       ModelRole::Translation => format!("{}/{}-GGUF", self.owner, self.full_name),
-      ModelRole::SpeakerEmbedding => format!("{}/{}", self.owner, self.full_name),
+      ModelRole::SpeakerEmbedding | ModelRole::Separation => {
+        format!("{}/{}", self.owner, self.full_name)
+      }
       ModelRole::Speech if self.meta().and_then(|f| f.arch) == Some(Arch::Moss) => {
         format!("{}/{}.cpp-gguf", self.owner, self.full_name)
       }
@@ -215,7 +217,7 @@ impl ModelInfo {
         format!("{}{sep}Q8_0.gguf", self.full_name)
       }
       ModelRole::SpeakerEmbedding => format!("{}-F32.gguf", self.full_name),
-      ModelRole::Vad => format!("{}-F16.gguf", self.full_name),
+      ModelRole::Vad | ModelRole::Separation => format!("{}-F16.gguf", self.full_name),
       ModelRole::Diarization | ModelRole::Speech => {
         let file = format!("{}-Q8_0.gguf", self.full_name);
         if self.owner == MU { file.to_lowercase() } else { file }
@@ -285,7 +287,8 @@ impl ModelInfo {
       ModelRole::Diarization
       | ModelRole::Vad
       | ModelRole::SpeakerEmbedding
-      | ModelRole::Translation => false,
+      | ModelRole::Translation
+      | ModelRole::Separation => false,
     }
   }
 
@@ -365,7 +368,8 @@ impl ModelInfo {
       ModelRole::Diarization
       | ModelRole::Vad
       | ModelRole::SpeakerEmbedding
-      | ModelRole::Translation => false,
+      | ModelRole::Translation
+      | ModelRole::Separation => false,
     }
   }
 
@@ -1313,6 +1317,16 @@ mod tests {
           assert_eq!(
             (m.diarization(), m.vad(), m.translation(), m.speaker_embedding()),
             (false, false, true, false),
+            "{}",
+            m.name
+          );
+          assert!(!m.neural_engine() && !m.word_times() && m.langs.is_empty(), "{}", m.name);
+        }
+        ModelRole::Separation => {
+          // No pinned HF GGUF exists in MODELS yet; keep the invariant if one is added later.
+          assert_eq!(
+            (m.diarization(), m.vad(), m.translation(), m.speaker_embedding()),
+            (false, false, false, false),
             "{}",
             m.name
           );

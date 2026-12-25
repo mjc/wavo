@@ -70,9 +70,18 @@ fn decode_bytes(bytes: Vec<u8>, ext: Option<&str>, max_secs: usize) -> Result<Ve
 /// [`read`] using an explicit [`ChannelMode`], returning selected mono PCM and metadata.
 #[allow(dead_code)]
 pub fn read_with_mode(path: &str, mode: ChannelMode) -> Result<SelectedAudio> {
+  read_at_rate_with_mode(path, mode, RATE)
+}
+
+/// [`read_with_mode`] targeting an explicit output sample rate `target_rate` Hz.
+pub fn read_at_rate_with_mode(
+  path: &str,
+  mode: ChannelMode,
+  target_rate: usize,
+) -> Result<SelectedAudio> {
   let file = File::open(path).with_context(|| format!("reading {path}"))?;
   let ext = Path::new(path).extension().and_then(|e| e.to_str());
-  pcm_with_mode(Box::new(file), ext, None, mode, MixTrack::Keep).map_err(|e| {
+  pcm_at_rate_with_mode(Box::new(file), ext, None, mode, MixTrack::Keep, target_rate).map_err(|e| {
     match e.is::<Unsupported>() {
       true => anyhow!("{path}: {e}"),
       false => e.context(format!("reading {path}")),
@@ -88,7 +97,14 @@ pub fn decode_bytes_with_mode(
   max_secs: usize,
   mode: ChannelMode,
 ) -> Result<SelectedAudio> {
-  pcm_with_mode(Box::new(Cursor::new(bytes)), ext, Some(max_secs), mode, MixTrack::Keep)
+  pcm_at_rate_with_mode(
+    Box::new(Cursor::new(bytes)),
+    ext,
+    Some(max_secs),
+    mode,
+    MixTrack::Keep,
+    RATE,
+  )
 }
 
 /// Decodes `bytes` to 16 kHz mono using `mode`, without retaining a separate comparison `Mix`
@@ -99,7 +115,14 @@ pub fn decode_bytes_channel(
   max_secs: usize,
   mode: ChannelMode,
 ) -> Result<SelectedAudio> {
-  pcm_with_mode(Box::new(Cursor::new(bytes)), ext, Some(max_secs), mode, MixTrack::Drop)
+  pcm_at_rate_with_mode(
+    Box::new(Cursor::new(bytes)),
+    ext,
+    Some(max_secs),
+    mode,
+    MixTrack::Drop,
+    RATE,
+  )
 }
 
 fn pcm(source: Box<dyn MediaSource>, ext: Option<&str>, max: Option<usize>) -> Result<Vec<f32>> {
@@ -126,39 +149,55 @@ fn pcm(source: Box<dyn MediaSource>, ext: Option<&str>, max: Option<usize>) -> R
   Ok(pcm)
 }
 
-fn pcm_with_mode(
+fn pcm_at_rate_with_mode(
   source: Box<dyn MediaSource>,
   ext: Option<&str>,
   max: Option<usize>,
   mode: ChannelMode,
   mix_track: MixTrack,
+  target_rate: usize,
 ) -> Result<SelectedAudio> {
+  if target_rate == 0 {
+    bail!("target sample rate must be > 0");
+  }
   let decoded = decode_multi(source, ext, max).map_err(|e| match e.downcast_ref() {
     Some(Error::Unsupported(_)) => Unsupported.into(),
     _ => e,
   })?;
   let mut selected =
     select_with_mix(&decoded.interleaved, &decoded.channels, decoded.sample_rate, mode, mix_track)?;
-  if decoded.sample_rate != RATE {
+  if decoded.sample_rate != target_rate {
     let same_mix = selected.selection.selected_source == SelectedSource::Mix;
-    selected.pcm = resample_to_16k(selected.pcm, decoded.sample_rate)?;
+    selected.pcm = resample_mono(&selected.pcm, decoded.sample_rate, target_rate)?;
     selected.mix_pcm = match selected.mix_pcm {
       Some(_) if same_mix => Some(selected.pcm.clone()),
-      Some(mix) => Some(resample_to_16k(mix, decoded.sample_rate)?),
+      Some(mix) => Some(resample_mono(&mix, decoded.sample_rate, target_rate)?),
       None => None,
     };
   }
   Ok(selected)
 }
 
+/// Resamples mono PCM from `from_rate` Hz to `to_rate` Hz using rubato's FFT resampler.
+pub fn resample_mono(pcm: &[f32], from_rate: usize, to_rate: usize) -> Result<Vec<f32>> {
+  if from_rate == 0 || to_rate == 0 {
+    bail!("resample rates must be > 0 (got {from_rate} -> {to_rate})");
+  }
+  if pcm.is_empty() || from_rate == to_rate {
+    return Ok(pcm.to_vec());
+  }
+
+  let mut resampler = Fft::<f32>::new(from_rate, to_rate, 1024, 1, FixedSync::Input)?;
+  let input = InterleavedSlice::new(pcm, 1, pcm.len())?;
+  Ok(resampler.process_all(&input, pcm.len(), None)?.take_data())
+}
+
+#[cfg(test)]
 fn resample_to_16k(pcm: Vec<f32>, rate: usize) -> Result<Vec<f32>> {
   if pcm.is_empty() || rate == RATE {
     return Ok(pcm);
   }
-
-  let mut resampler = Fft::<f32>::new(rate, RATE, 1024, 1, FixedSync::Input)?;
-  let input = InterleavedSlice::new(&pcm, 1, pcm.len())?;
-  Ok(resampler.process_all(&input, pcm.len(), None)?.take_data())
+  resample_mono(&pcm, rate, RATE)
 }
 
 /// What [`decode_into`] reports: the expected length before the samples, then the samples.
@@ -960,6 +999,30 @@ mod tests {
     }
     let peak = pcm[1000..15000].iter().fold(0f32, |m, s| m.max(s.abs()));
     assert!((peak - 0.75).abs() < 0.005, "peak {peak}");
+  }
+
+  #[test]
+  fn resample_mono_44k_to_16k_preserves_duration_and_finiteness() {
+    let src_rate = 44_100usize;
+    let dst_rate = 16_000usize;
+    let secs = 2;
+    let input = sine(src_rate * secs, src_rate, 440.0, 0.6);
+    let out = resample_mono(&input, src_rate, dst_rate).unwrap();
+    let expected_len = dst_rate * secs;
+    assert!(
+      out.len().abs_diff(expected_len) <= 1,
+      "got {} samples, expected ~{expected_len}",
+      out.len()
+    );
+    assert!(out.iter().all(|s| s.is_finite()));
+    let peak = out[1000..expected_len - 1000].iter().fold(0.0f32, |m, s| m.max(s.abs()));
+    assert!((peak - 0.6).abs() < 0.01, "peak {peak}");
+
+    // Same-rate and empty inputs pass through cleanly; zero rates error.
+    assert!(resample_mono(&[], src_rate, dst_rate).unwrap().is_empty());
+    assert_eq!(resample_mono(&input[..16], dst_rate, dst_rate).unwrap(), &input[..16]);
+    assert!(resample_mono(&input[..16], 0, dst_rate).is_err());
+    assert!(resample_mono(&input[..16], src_rate, 0).is_err());
   }
 
   /// Interleaves per-channel impulse tracks into a flat interleaved buffer.

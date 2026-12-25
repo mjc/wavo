@@ -309,8 +309,6 @@ mod canary_qwen;
 mod cohere;
 mod conformer;
 mod cpu;
-// Standalone CPU reference prototype; not yet wired into the public API or CLI.
-#[allow(dead_code)]
 mod dbs_tiger;
 mod error;
 mod fft;
@@ -1877,6 +1875,90 @@ impl Diarizer {
   }
 }
 
+/// A soundtrack separation model (`DBS-TIGER-DnR`) that splits mono audio into
+/// `[music, sfx, speech]` stems at its native sample rate (44.1 kHz).
+///
+/// Load it once with [`Separator::load`] or [`Separator::load_with`], then call
+/// [`Separator::separate`] for each clip. Resampling to or from 16 kHz for [`Model::transcribe`]
+/// is left to the caller. It is `Send` and `Sync`: share it between threads, and concurrent calls
+/// take turns.
+#[non_exhaustive]
+pub struct Separator(Box<dbs_tiger::DbsTiger>);
+
+impl Separator {
+  /// Loads a `dbs_tiger` GGUF file on the GPU, or on the CPU when the GPU is a software one or
+  /// there is none, as [`Model::load`] picks them; [`load_with`](Self::load_with) picks the
+  /// backend.
+  ///
+  /// # Errors
+  ///
+  /// - [`Error::Io`]: the file can't be read.
+  /// - [`Error::Model`]: not a GGUF, not a `dbs_tiger` model, or a missing or mismatched tensor or
+  ///   metadata key.
+  /// - [`Error::Adapter`], [`Error::Device`]: no GPU, or not one the separator can run on.
+  ///
+  /// # Examples
+  ///
+  /// ```no_run
+  /// let sep = wavo::Separator::load("dbs-tiger-dnr-F16.gguf")?;
+  /// let pcm = vec![0.0f32; sep.sample_rate()]; // 1 s at 44.1 kHz mono
+  /// let [music, sfx, speech] = sep.separate(&pcm);
+  /// # Ok::<(), wavo::Error>(())
+  /// ```
+  pub fn load(path: impl AsRef<Path>) -> Result<Self> {
+    Self::load_with(path, Backend::Auto)
+  }
+
+  /// Loads the separator on `backend`: [`Gpu`](Backend::Gpu) the GPU [`Model::device`]
+  /// describes, [`GpuAt`](Backend::GpuAt) an adapter of [`devices`], [`Cpu`](Backend::Cpu) the
+  /// CPU, and [`Auto`](Backend::Auto) as [`load`](Self::load).
+  ///
+  /// # Errors
+  ///
+  /// As [`load`](Self::load); [`Error::Model`] for [`Backend::NeuralEngine`], which doesn't run
+  /// this model; [`Error::Adapter`], [`Error::Device`] for no GPU, or not one the separator can
+  /// run on; and [`Error::Gpu`] for a `GpuAt` index past the GPUs.
+  ///
+  /// # Examples
+  ///
+  /// ```no_run
+  /// let sep = wavo::Separator::load_with("dbs-tiger-dnr-F16.gguf", wavo::Backend::Cpu)?;
+  /// assert_eq!(sep.sample_rate(), 44_100);
+  /// # Ok::<(), wavo::Error>(())
+  /// ```
+  pub fn load_with(path: impl AsRef<Path>, backend: Backend) -> Result<Self> {
+    let g = gguf::Gguf::open(path.as_ref())?;
+    g.check("general.architecture", &[meta::SEPARATION_ARCH])?;
+    let target = ComputeTarget::resolve(backend, "the soundtrack separator runs")?;
+    let inner = match target {
+      ComputeTarget::Cpu => dbs_tiger::DbsTiger::from_gguf(&g)?,
+      ComputeTarget::Gpu(index) => dbs_tiger::DbsTiger::from_gguf_gpu(&g, true, index)?,
+    };
+    Ok(Self(Box::new(inner)))
+  }
+
+  /// The sample rate in Hz expected by [`separate`](Self::separate) and returned in each stem
+  /// (44 100 Hz for `DBS-TIGER-DnR`).
+  pub fn sample_rate(&self) -> usize {
+    self.0.config.sample_rate
+  }
+
+  /// Separates mono PCM samples at [`sample_rate`](Self::sample_rate) Hz in [-1, 1] into
+  /// `[music, sfx, speech]`, each matching `pcm_44k.len()`. Empty input returns three empty
+  /// vectors.
+  ///
+  /// Audio longer than the model's chunk window (6 s by default) is processed with uniform
+  /// rectangular overlap-add.
+  pub fn separate(&self, pcm_44k: &[f32]) -> [Vec<f32>; 3] {
+    self.0.separate(pcm_44k)
+  }
+
+  /// The GPU or the CPU the separator runs on, as [`Model::device`] reports it.
+  pub fn device(&self) -> &Device {
+    self.0.device()
+  }
+}
+
 /// The architecture of `g`; an error naming the loader of a diarization model or a voice activity
 /// detector, or the architectures wavo runs.
 fn speech_to_text(g: &gguf::Gguf) -> Result<Arch> {
@@ -2068,6 +2150,7 @@ mod tests {
     fn check<T: Send + Sync>() {}
     check::<super::Model>();
     check::<super::Diarizer>();
+    check::<super::Separator>();
     check::<super::Translator>();
     check::<super::TranslateOptions>();
     check::<super::Vad>();
