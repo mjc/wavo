@@ -1095,7 +1095,7 @@ fn moss_transcribe() {
       "/v1/audio/transcriptions",
       &[&jfk_f, "model=moss-transcribe", "response_format=diarized_json", "window_ms=0"],
     );
-    assert!(diar.contains("\"speaker\": \"A\"") && diar.contains("\"start\": 0.28"), "{diar}");
+    assert!(diar.contains("\"speaker\": \"S1\"") && diar.contains("\"start\": 0.28"), "{diar}");
 
     let hinted_http = curl(
       "/v1/audio/transcriptions",
@@ -1117,7 +1117,7 @@ fn moss_transcribe() {
       "/asr?model=moss-transcribe&language=en&output=diarized_json&vad=false",
       &[&format!("audio_file=@{}", jfk_path.display())],
     );
-    assert!(asr_diar.contains("\"speaker\": \"A\""), "{asr_diar}");
+    assert!(asr_diar.contains("\"speaker\": \"S1\""), "{asr_diar}");
 
     drop(child);
   }
