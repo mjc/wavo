@@ -510,6 +510,7 @@ pub static MODELS: &[ModelInfo] = &[
   ModelInfo { name: "qwen3-asr-0.6b", owner: HC, full_name: "Qwen3-ASR-0.6B", size: 850_423_456, languages: "30 languages", langs: QWEN3_ASR, punctuated: true, family: "Qwen3-ASR", maker: "Alibaba", card: "https://huggingface.co/Qwen/Qwen3-ASR-0.6B", commit: "7e7c69a577fa2725dfedbe34b5e999336e30a19b", sha256: "f081b2d5e23bd669d92cc331d722a8a0681943b8e6f34b48996fd5c319b5acd8", custom: None },
   ModelInfo { name: "qwen3-asr-1.7b", owner: HC, full_name: "Qwen3-ASR-1.7B", size: 2_185_030_624, languages: "30 languages", langs: QWEN3_ASR, punctuated: true, family: "Qwen3-ASR", maker: "Alibaba", card: "https://huggingface.co/Qwen/Qwen3-ASR-1.7B", commit: "0e0a596e3959c3f3f2ab7d443a5b6f0f4a4bba6f", sha256: "9a0d81792dfea2d5f278b8a63deb3ea6e02139ce42c2301f32ea19c4f77526b7", custom: None },
   ModelInfo { name: "moss-transcribe", owner: MU, full_name: "moss-transcribe", size: 986_881_024, languages: "32 languages", langs: MOSS, punctuated: true, family: "MOSS", maker: "OpenMOSS", card: "https://huggingface.co/OpenMOSS-Team/MOSS-Transcribe-Diarize", commit: "54e4bbd17da3f84adf1c1bcf7791b9b9266f741e", sha256: "ed6c35d0d527c5d03171c3eb448e2150a42c76a51e3e73aa821e351c3da8307c", custom: None },
+  ModelInfo { name: "canary-1b-v2", owner: HC, full_name: "canary-1b-v2", size: 1_144_290_016, languages: "25 European languages", langs: PARAKEET_V3, punctuated: true, family: "Canary", maker: "NVIDIA", card: "https://huggingface.co/nvidia/canary-1b-v2", commit: "692af661b140183b60e44f55ad03c59e1e77d078", sha256: "224f83d1bc487b3303b495a7d6874912fdece93de19d1a04b550829c30a5d289", custom: None },
   ModelInfo { name: "index-translate-2b", owner: IT, full_name: "Index-Translate-2B", size: 2_076_674_560, languages: "multilingual text translation", langs: &[], punctuated: true, family: "Translation", maker: "IndexTeam", card: "https://huggingface.co/IndexTeam/Index-Translate-2B", commit: "3a0eca6ce931d88d00614d427ab3ed8ff0743902", sha256: "a09d287f41d297206947a2e51acc29dd03c8b22356111fdb1e289c0c97c173f3", custom: None },
   ModelInfo { name: "hy-mt3-1.8b", owner: TC, full_name: "Hy-MT3-1.8B", size: 1_908_528_448, languages: "multilingual text translation", langs: &[], punctuated: true, family: "Translation", maker: "Tencent", card: "https://huggingface.co/tencent/Hy-MT3-1.8B", commit: "02969629feae5b30a9c084179517a5de188f8862", sha256: "03e246991a57d31fe01ac203331e032eabd327ffd0098e570411b811f6119af8", custom: None },
   ModelInfo { name: "qwen3-4b-translate", owner: US, full_name: "Qwen3-4B-Instruct-2507", size: 4_280_405_600, languages: "multilingual text translation", langs: &[], punctuated: true, family: "Translation", maker: "Qwen", card: "https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF", commit: "a06e946bb6b655725eafa393f4a9745d460374c9", sha256: "391c1e410fd9f4cf2de2b510273b56a84c19ce18f4fa3bfb3774031dac4ef068", custom: None },
@@ -1149,6 +1150,10 @@ mod tests {
     assert_eq!(m.repo(), "mudler/moss-transcribe.cpp-gguf");
     assert_eq!(m.file(), "moss-transcribe-q8_0.gguf");
     assert!(m.speakers() && m.hotwords() && !m.word_times());
+    let m = lookup("canary-1b-v2").unwrap();
+    assert_eq!(m.repo(), "handy-computer/canary-1b-v2-gguf");
+    assert_eq!(m.file(), "canary-1b-v2-Q8_0.gguf");
+    assert!(!m.speakers() && !m.hotwords() && !m.word_times() && !m.neural_engine());
     let m = lookup("gigaam-vad").unwrap();
     assert_eq!(m.repo(), "vladkens/gigaam-vad-gguf");
     assert_eq!(m.file(), "gigaam-vad-F16.gguf");
@@ -1213,6 +1218,7 @@ mod tests {
         "Cohere",
         "Qwen3-ASR",
         "MOSS",
+        "Canary",
         "Sortformer",
         "Translation",
         "ReDimNet",

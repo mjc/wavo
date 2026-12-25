@@ -2941,11 +2941,12 @@ fn translate_name(name: &str) -> &str {
 }
 
 /// Whether `wavo::Model::takes_language` is true for `m`: models with language tokens or prompt
-/// hints (multilingual Whisper, Cohere Transcribe, Qwen3-ASR, MOSS) and single-language models.
+/// hints (multilingual Whisper, Cohere Transcribe, Qwen3-ASR, MOSS, Canary) and single-language
+/// models.
 fn takes_language(m: &ModelInfo) -> bool {
   let tokens = match m.family {
     "Whisper" => !m.variant().ends_with(".en"),
-    "Cohere" | "Qwen3-ASR" | "MOSS" => true,
+    "Cohere" | "Qwen3-ASR" | "MOSS" | "Canary" => true,
     _ => false,
   };
   tokens || m.langs.len() == 1

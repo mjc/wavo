@@ -75,6 +75,7 @@
 //! | `qwen3-asr-0.6b` | `Qwen3-ASR-0.6B` | 0.85 GB | 30 languages | cased, punctuated |
 //! | `qwen3-asr-1.7b` | `Qwen3-ASR-1.7B` | 2.19 GB | 30 languages | cased, punctuated |
 //! | `moss-transcribe` | `moss-transcribe` | 0.99 GB | 32 languages | cased, punctuated |
+//! | `canary-1b-v2` | `canary-1b-v2` | 1.14 GB | 25 European languages | cased, punctuated |
 //! | `index-translate-2b` | `Index-Translate-2B` | 2.08 GB | multilingual text translation | text translation |
 //! | `hy-mt3-1.8b` | `Hy-MT3-1.8B` | 1.91 GB | multilingual text translation | text translation |
 //! | `qwen3-4b-translate` | `Qwen3-4B-Instruct-2507` | 4.28 GB | multilingual text translation | text translation |
@@ -451,6 +452,7 @@ enum Family {
   Cohere(Box<cohere::Cohere>),
   Qwen3(Box<qwen3::Qwen3>),
   Moss(Box<moss::Moss>),
+  Canary(Box<canary::Canary>),
   CanaryQwen(Box<canary_qwen::CanaryQwen>),
 }
 
@@ -988,6 +990,7 @@ impl Model {
       Arch::Moonshine => Family::Moonshine(Box::new(moonshine::Moonshine::load(g, target)?)),
       Arch::Cohere => Family::Cohere(Box::new(cohere::Cohere::load(g, target)?)),
       Arch::Moss => Family::Moss(Box::new(moss::Moss::load(g, target)?)),
+      Arch::Canary => Family::Canary(Box::new(canary::Canary::load(g, target)?)),
       Arch::CanaryQwen => Family::CanaryQwen(Box::new(canary_qwen::CanaryQwen::load(g, target)?)),
       Arch::Qwen3 => Family::Qwen3(Box::new(qwen3::Qwen3::load(g, target)?)),
     };
@@ -1060,6 +1063,7 @@ impl Model {
       | Family::Cohere(_)
       | Family::Qwen3(_)
       | Family::Moss(_)
+      | Family::Canary(_)
       | Family::CanaryQwen(_) => None,
     }
   }
@@ -1110,6 +1114,7 @@ impl Model {
       Family::Moss(m) => {
         m.transcribe(pcm, language.map(|i| self.languages[i].as_str()), &options.hotwords)?
       }
+      Family::Canary(m) => m.transcribe(pcm, language.map(|i| self.languages[i].as_str()))?,
       Family::CanaryQwen(m) => m.transcribe(pcm)?,
     };
 
@@ -1205,6 +1210,8 @@ impl Model {
       Family::Cohere(_) => Some(35_000),
       // Bounded overlapping windows keep KV-cache VRAM within 8 GiB while stitching speakers.
       Family::Moss(_) => Some(moss::WINDOW_MS),
+      // Canary-1B-v2 is trained on up to 40 s before chunking.
+      Family::Canary(_) => Some(40_000),
       Family::CanaryQwen(m) => Some(m.max_audio_ms()),
       Family::Parakeet(_) | Family::Qwen3(_) => None,
     }
@@ -1512,7 +1519,7 @@ impl Model {
   fn language_tokens(&self) -> bool {
     match &self.family {
       Family::Whisper(m) => m.multilingual(),
-      Family::Cohere(_) | Family::Qwen3(_) | Family::Moss(_) => true,
+      Family::Cohere(_) | Family::Qwen3(_) | Family::Moss(_) | Family::Canary(_) => true,
       _ => false,
     }
   }
@@ -1560,6 +1567,7 @@ impl Model {
       Family::Cohere(m) => m.device(),
       Family::Qwen3(m) => m.device(),
       Family::Moss(m) => m.device(),
+      Family::Canary(m) => m.device(),
       Family::CanaryQwen(m) => m.device(),
     }
   }
@@ -1817,6 +1825,7 @@ pub(crate) enum Arch {
   Cohere,
   Qwen3,
   Moss,
+  Canary,
   CanaryQwen,
 }
 
@@ -1831,6 +1840,7 @@ impl Arch {
       "cohere_v2" => Self::Cohere,
       "qwen3_asr" => Self::Qwen3,
       "moss_transcribe_diarize" => Self::Moss,
+      "canary" => Self::Canary,
       "canary_qwen" => Self::CanaryQwen,
       _ => return None,
     })
@@ -1841,7 +1851,7 @@ impl Arch {
     Self::from_name(name).ok_or_else(|| {
       Error::Model(format!(
         "general.architecture is {name:?}, only gigaam, parakeet, whisper, moonshine, cohere_v2, \
-         qwen3_asr, moss_transcribe_diarize and canary_qwen are supported"
+         qwen3_asr, moss_transcribe_diarize, canary and canary_qwen are supported"
       ))
     })
   }
@@ -1857,6 +1867,7 @@ impl Arch {
       Self::Cohere => "cohere_v2",
       Self::Qwen3 => "qwen3_asr",
       Self::Moss => "moss_transcribe_diarize",
+      Self::Canary => "canary",
       Self::CanaryQwen => "canary_qwen",
     }
   }
@@ -1926,9 +1937,11 @@ pub(crate) fn check(g: gguf::Gguf) -> Result<Facts> {
     hotwords: match &model.family {
       Family::Gigaam(m) => m.rnnt(),
       Family::Parakeet(_) | Family::Qwen3(_) | Family::Moss(_) => true,
-      Family::Whisper(_) | Family::Moonshine(_) | Family::Cohere(_) | Family::CanaryQwen(_) => {
-        false
-      }
+      Family::Whisper(_)
+      | Family::Moonshine(_)
+      | Family::Cohere(_)
+      | Family::Canary(_)
+      | Family::CanaryQwen(_) => false,
     },
     word_times: matches!(model.family, Family::Gigaam(_) | Family::Parakeet(_)),
     neural_engine: program_of(&g)?.is_some(),

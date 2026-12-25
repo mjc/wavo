@@ -97,7 +97,8 @@ fn check_languages(name: &str, model: &wavo::Model) {
   // the ones they hear (Qwen3-ASR names it with speech); the transcript of nothing names the same.
   let ranked = model.detect_language(&[]).unwrap();
   let language = model.transcribe(&[]).unwrap().language;
-  let cohere = matches!(wavo::hub::lookup(name).unwrap().family, "Cohere" | "Qwen3-ASR" | "MOSS");
+  let cohere =
+    matches!(wavo::hub::lookup(name).unwrap().family, "Cohere" | "Qwen3-ASR" | "MOSS" | "Canary");
   match codes {
     [only] => {
       assert_eq!(ranked.len(), 1, "{name}: detect_language");
@@ -1240,6 +1241,16 @@ fn cohere_transcribe_2_nano_cpu() {
 #[test]
 fn cohere_transcribe_2_cpu() {
   check_on("cohere-transcribe-2.0", wavo::Backend::Cpu, COHERE);
+}
+
+#[test]
+fn canary_1b_v2() {
+  check("canary-1b-v2", &["jfk", "dots", "jobs-silence"]);
+}
+
+#[test]
+fn canary_1b_v2_cpu() {
+  check_on("canary-1b-v2", wavo::Backend::Cpu, &["jfk", "dots", "jobs-silence"]);
 }
 
 #[test]

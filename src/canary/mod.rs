@@ -6,16 +6,12 @@
 //! tokens for the source and target language, so one model transcribes (ASR) and translates speech
 //! into text (S2TT) across English and 24 European languages, Russian included.
 //!
-//! This is an internal runner: the module is private and not yet wired into [`crate::Model`].
-
-#![allow(dead_code)]
+//! This model is wired into [`crate::Model`] for ASR (`Options::language`, defaulting to English
+//! when unset).
 
 mod cpu;
 mod decoder;
 mod encoder;
-mod runner;
-
-use std::path::Path;
 
 use crate::ane::{Compute, Target};
 use crate::cpu::argmax;
@@ -159,7 +155,6 @@ impl Config {
 /// The special token ids of `stt.canary.special.*`, and the language tokens.
 struct Ids {
   eos: usize,
-  nospeech: usize,
   start: usize,
   context: usize,
   pnc: usize,
@@ -177,9 +172,9 @@ struct Ids {
 impl Ids {
   fn load(g: &Gguf, vocab: &[&str], languages: &[String]) -> Result<Self> {
     let u = |key: &str| g.get::<u32>(&format!("stt.canary.special.{key}_id")).map(|v| v as usize);
+    let nospeech = u("nospeech")?;
     let mut ids = Self {
       eos: u("endoftext")?,
-      nospeech: u("nospeech")?,
       start: u("startoftranscript")?,
       context: u("startofcontext")?,
       pnc: u("pnc")?,
@@ -218,7 +213,7 @@ impl Ids {
     }
     let all = [
       ids.eos,
-      ids.nospeech,
+      nospeech,
       ids.start,
       ids.context,
       ids.pnc,
@@ -310,24 +305,8 @@ pub struct Canary {
 }
 
 impl Canary {
-  /// Loads a Canary GGUF on `backend`.
-  pub fn load(path: impl AsRef<Path>, backend: crate::Backend) -> Result<Self> {
-    let g = Gguf::open(path.as_ref())?;
-    let target = match backend {
-      crate::Backend::Gpu => Target::Gpu(None),
-      crate::Backend::GpuAt(i) => Target::Gpu(Some(i)),
-      crate::Backend::Cpu => Target::Cpu,
-      crate::Backend::Auto if crate::hardware_gpu() => Target::Gpu(None),
-      crate::Backend::Auto => Target::Cpu,
-      crate::Backend::NeuralEngine => {
-        bail!("Canary runs on the GPU or the CPU, not the Neural Engine")
-      }
-    };
-    Self::from_gguf(&g, target)
-  }
-
   /// The model of an open GGUF, its encoder and decoder on `target`.
-  pub fn from_gguf(g: &Gguf, target: Target) -> Result<Self> {
+  pub fn load(g: &Gguf, target: Target) -> Result<Self> {
     let cfg = Config::load(g)?;
     encoder_config(&cfg).check()?;
     let languages = g.array::<&str>("general.languages")?;
@@ -358,32 +337,47 @@ impl Canary {
     self.backend.device()
   }
 
-  /// The languages the model reads and writes, as `general.languages` lists them.
-  pub fn languages(&self) -> Vec<&str> {
-    self.ids.languages.iter().map(|(c, _)| c.as_str()).collect()
+  /// Transcribes speech in `language` (a code of `general.languages`), defaulting to `"en"` (or
+  /// the model's first language) when `None`.
+  pub fn transcribe(&self, pcm: &[f32], language: Option<&str>) -> Result<Transcript> {
+    let chosen = match language {
+      Some(code) => code,
+      None => self
+        .ids
+        .languages
+        .iter()
+        .find(|(c, _)| c == "en")
+        .or_else(|| self.ids.languages.first())
+        .map(|(c, _)| c.as_str())
+        .ok_or_else(|| Error::Model("general.languages lists no language".into()))?,
+    };
+    let id = self.ids.language(chosen)?;
+    self.run(pcm, id, id, language, chosen)
   }
 
-  /// Transcribes speech in `language` (a code of `languages`).
-  pub fn transcribe(&self, pcm: &[f32], language: &str) -> Result<Transcript> {
-    let id = self.ids.language(language)?;
-    self.run(pcm, id, id, language)
-  }
-
-  /// Translates speech in `source` into text in `target` (both codes of `languages`).
+  /// Translates speech in `source` into text in `target` (both codes of `general.languages`).
+  #[allow(dead_code)]
   pub fn translate(&self, pcm: &[f32], source: &str, target: &str) -> Result<Transcript> {
     let (s, t) = (self.ids.language(source)?, self.ids.language(target)?);
-    self.run(pcm, s, t, target)
+    self.run(pcm, s, t, Some(target), target)
   }
 
   /// Encodes `pcm`, decodes greedily from the prompt of `source` to `target`, and returns the
-  /// text in `language`.
-  fn run(&self, pcm: &[f32], source: usize, target: usize, language: &str) -> Result<Transcript> {
+  /// text with `reported` when empty or `Some(chosen)` when speech was decoded.
+  fn run(
+    &self,
+    pcm: &[f32],
+    source: usize,
+    target: usize,
+    reported: Option<&str>,
+    chosen: &str,
+  ) -> Result<Transcript> {
     let prompt = self.prompt.tokens(&self.ids, source, target);
     let mel = self.frontend.compute(pcm);
-    if mel.is_empty() {
-      return Ok(Transcript { language: Some(language.to_string()), ..Default::default() });
-    }
     let t = encoder_frames(mel.len() / MELS);
+    if mel.is_empty() || t == 0 {
+      return Ok(Transcript { language: reported.map(str::to_string), ..Default::default() });
+    }
     let generated = match &self.backend {
       Compute::Gpu(b) => {
         let (gpu, on) = &**b;
@@ -397,7 +391,7 @@ impl Canary {
         on.decoder.generate(&enc, t, &prompt, self.ids.eos)?
       }
     };
-    Ok(self.transcript(&generated, language))
+    Ok(self.transcript(&generated, chosen))
   }
 
   /// The text and tokens of `ids`, without special tokens.
@@ -406,11 +400,16 @@ impl Canary {
       ids.iter().copied().filter(|&id| self.special.get(id) == Some(&false)).collect();
     let pieces = self.tok.pieces(&kept);
     let text = sentencepiece::text(&pieces);
-    let tokens = kept
-      .iter()
-      .zip(pieces)
-      .map(|(&id, piece)| Token { id: id as u32, piece, start_ms: 0 })
-      .collect();
+    // A piece of silence can be a lone `▁`: no text, no tokens.
+    let tokens = if text.is_empty() {
+      Vec::new()
+    } else {
+      kept
+        .iter()
+        .zip(pieces)
+        .map(|(&id, piece)| Token { id: id as u32, piece, start_ms: 0 })
+        .collect()
+    };
     Transcript {
       text,
       tokens,
@@ -458,7 +457,6 @@ mod tests {
   fn ids() -> Ids {
     Ids {
       eos: 3,
-      nospeech: 1,
       start: 4,
       context: 7,
       pnc: 5,
@@ -545,38 +543,6 @@ mod tests {
       [(3, 1), (8, 1), (9, 1), (10, 2), (16, 2), (17, 2), (18, 3), (505, 63), (1057, 132)];
     for (mel_frames, want) in table {
       assert_eq!(encoder_frames(mel_frames), want, "{mel_frames} mel frames");
-    }
-  }
-
-  #[test]
-  #[ignore = "requires /tmp/wavo_cand/canary-1b-v2-Q4_K_M.gguf"]
-  fn canary_1b_v2_live_eval() {
-    use std::path::Path;
-    use std::time::Instant;
-    let model_path = Path::new("/tmp/wavo_cand/canary-1b-v2-Q4_K_M.gguf");
-    let t0 = Instant::now();
-    let model = Canary::load(model_path, crate::Backend::Auto).unwrap();
-    eprintln!("device: {}, load: {:.1} ms", model.device(), t0.elapsed().as_secs_f64() * 1000.0);
-    for (clip, src, tgt) in [
-      ("3rd/transcribe.cpp/samples/jfk.wav", "en", "en"),
-      ("3rd/transcribe.cpp/samples/jfk.wav", "en", "ru"),
-      ("3rd/transcribe.cpp/samples/dots.wav", "en", "en"),
-      ("3rd/transcribe.cpp/samples/fleurs-ru.wav", "ru", "ru"),
-      ("3rd/transcribe.cpp/samples/fleurs-ru.wav", "ru", "en"),
-      ("3rd/transcribe.cpp/samples/fleurs-es.wav", "es", "en"),
-    ] {
-      let pcm = runner::read_wav(Path::new(clip)).unwrap();
-      let t = Instant::now();
-      let out = if src == tgt {
-        model.transcribe(&pcm, src).unwrap()
-      } else {
-        model.translate(&pcm, src, tgt).unwrap()
-      };
-      eprintln!(
-        "[{src}->{tgt}] {clip} ({:.1} ms): {}",
-        t.elapsed().as_secs_f64() * 1000.0,
-        out.text
-      );
     }
   }
 }
