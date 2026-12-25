@@ -325,10 +325,15 @@ fn failed_gemm_probe() {
   let mut compiled = compile_fast(&gpu.device, tier).unwrap();
   let expected = compiled.clone();
   // The portable GEMM writes nothing for m = 0.
-  let PortableGemm::F32 { pipes, .. } = &gpu.kernels.gemm else {
+  let PortableGemm::F32 { module, pipes, tile } = &gpu.kernels.gemm else {
     panic!("cooperative adapter should use F32 fallback GEMM");
   };
-  *compiled.gemm.short.get_mut(GemmWeight::F32) = pipes.get(GemmWeight::F32).clone();
+  let f32_pipe = pipes
+    .get_or_init(GemmWeight::F32, || {
+      Portable::compile_f32_pipe(&gpu.device, module, *tile, GemmWeight::F32)
+    })
+    .clone();
+  *compiled.gemm.short.get_mut(GemmWeight::F32) = f32_pipe;
   let fast = gpu.probe(tier, compiled);
   assert!(fast.gemm.is_none());
   // Fast attention keeps its cooperative-matrix tier, which picks its head sizes.

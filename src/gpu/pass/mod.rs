@@ -461,7 +461,9 @@ impl<'a> Pass<'a> {
     } else if !l.fits_f16 {
       let (pipe, bind, grid) = gpu.kernels.dispatch_wide(&gpu.device, l, m, &buffers);
       self.run(pipe, bind, &params, grid);
-    } else if let Some((pipe, bind, grid, params_len)) = gpu.kernels.gemm.dispatch(l, m, &buffers) {
+    } else if let Some((pipe, bind, grid, params_len)) =
+      gpu.kernels.gemm.dispatch(&gpu.device, l, m, &buffers)
+    {
       // `gemm_f16.wgsl` reads fewer immediates than `gemm.wgsl`; `dispatch` reports how many.
       self.run(pipe, bind, &params[..params_len], grid);
     } else {

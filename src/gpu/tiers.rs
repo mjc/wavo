@@ -4,7 +4,7 @@ use std::sync::OnceLock;
 
 pub(super) use super::formats::GemmWeight;
 use super::pass::{Cohere, Gemma3, Gemma4, Qwen3Batch, Qwen35, Tiger, Zap};
-use super::pipelines::GemvCache;
+use super::pipelines::{GemvCache, LazyByWeight};
 use super::shader::{self, FastStage, Reduction, WtStaging};
 use super::{Buffer, Linear, Pipeline, WEIGHT_TYPES, module, pipeline};
 
@@ -49,25 +49,29 @@ pub(super) enum PortableGemmMode {
 }
 
 /// Portable GEMM pipelines: either `gemm.wgsl` (`F32`) or `gemm_f16.wgsl` (`F16`) on
-/// non-cooperative GPUs with `SHADER_F16`.
+/// non-cooperative GPUs with `SHADER_F16`, compiled lazily per weight type on first use.
 pub(super) enum PortableGemm {
   /// `gemm.wgsl` (`gemm` or `gemm64`), all 5 bindings.
-  F32 { pipes: ByWeight<Pipeline>, tile: PortableTile },
+  F32 { module: wgpu::ShaderModule, pipes: LazyByWeight, tile: PortableTile },
   /// `gemm_f16.wgsl` (64-column tiles, 4 bindings for F32/F16 and 5 for `Q8_0`), specialized for
-  /// 64- and 32-row tiles.
-  F16 { rows64: F16GemmTile, rows32: F16GemmTile },
+  /// 64- and 32-row tiles. Only `rows32`'s `F16` pipeline compiles upfront for the overflow probe.
+  F16 { module: wgpu::ShaderModule, rows64: F16GemmTile, rows32: F16GemmTile },
 }
 
-/// `gemm_f16.wgsl` pipelines for one tile geometry: one per weight type it reads.
+/// `gemm_f16.wgsl` pipelines for one tile geometry: one lazy slot per weight type it reads.
 pub(super) struct F16GemmTile {
-  f32: Pipeline,
-  f16: Pipeline,
-  q8: Pipeline,
+  rows: u16,
+  f32: OnceLock<Pipeline>,
+  f16: OnceLock<Pipeline>,
+  q8: OnceLock<Pipeline>,
 }
 
 impl F16GemmTile {
-  /// The pipeline for `w`; `None` for weight types `gemm_f16.wgsl` doesn't read.
-  pub(super) const fn get(&self, w: GemmWeight) -> Option<&Pipeline> {
+  const fn new(rows: u16) -> Self {
+    Self { rows, f32: OnceLock::new(), f16: OnceLock::new(), q8: OnceLock::new() }
+  }
+
+  const fn slot(&self, w: GemmWeight) -> Option<&OnceLock<Pipeline>> {
     match w {
       GemmWeight::F32 => Some(&self.f32),
       GemmWeight::F16 => Some(&self.f16),
@@ -75,26 +79,46 @@ impl F16GemmTile {
       _ => None,
     }
   }
+
+  /// The pipeline for `w`, compiling it on first use; `None` for unsupported weight types.
+  pub(super) fn get_or_init(
+    &self,
+    device: &wgpu::Device,
+    module: &wgpu::ShaderModule,
+    w: GemmWeight,
+  ) -> Option<&Pipeline> {
+    let slot = self.slot(w)?;
+    Some(slot.get_or_init(|| {
+      let entry = w.f16_entry().expect("gemm_f16 tile weights have an entry");
+      pipeline(device, module, entry, &[("ROWS", f64::from(self.rows))])
+    }))
+  }
+
+  /// The precompiled probe pipeline (`rows32` `F16` only, populated by `compile_f16_gemm`).
+  pub(super) fn probe_pipe(&self) -> Option<&Pipeline> {
+    self.f16.get()
+  }
 }
 
 impl PortableGemm {
-  /// Picks the portable GEMM pipeline, active buffer bindings, dispatch grid and immediate length
-  /// (in `u32` words) for `l` × `m`.
+  /// Picks the portable GEMM pipeline (compiling it on first use), active buffer bindings,
+  /// dispatch grid and immediate length (in `u32` words) for `l` × `m`.
   pub(super) fn dispatch<'a>(
     &'a self,
+    device: &wgpu::Device,
     l: &Linear,
     m: usize,
     buffers: &'a [&'a Buffer; 5],
   ) -> Option<(&'a Pipeline, &'a [&'a Buffer], [usize; 3], usize)> {
     let ty = l.weight.kind();
     match self {
-      Self::F16 { rows64, rows32 } => {
+      Self::F16 { module, rows64, rows32 } => {
         let cols = l.n.div_ceil(64);
         let (m4, m8) = (m.div_ceil(32), m.div_ceil(64));
         // Prefer 32-row tiles when 64-row tiles leave too few workgroups or pad more rows.
         let use_32 = m8 * cols < 64 || (m <= 224 && m4 * 32 < m8 * 64);
         let (tile, rows) = if use_32 { (rows32, 32) } else { (rows64, 64) };
-        let pipe = tile.get(ty)?;
+        let pipe = tile.get_or_init(device, module, ty)?;
         // `gemm_w_f32` and `gemm_w_f16` bind 4 slots; `gemm_q8` binds all 5 (including scales).
         let bind = match ty {
           GemmWeight::Q8_0 => &buffers[..],
@@ -103,10 +127,11 @@ impl PortableGemm {
         // `gemm_f16.wgsl`'s `Params` is 6 words (no `offset` or `src_k`).
         Some((pipe, bind, [cols, m.div_ceil(rows), 1], 6))
       }
-      Self::F32 { pipes, tile } => {
+      Self::F32 { module, pipes, tile } => {
         let (cols, rows) = tile.dims_for(ty);
+        let pipe = pipes.get_or_init(ty, || Portable::compile_f32_pipe(device, module, *tile, ty));
         Some((
-          pipes.get(ty),
+          pipe,
           &buffers[..],
           [l.n.div_ceil(usize::from(cols)), m.div_ceil(usize::from(rows)), 1],
           8,
@@ -185,19 +210,34 @@ impl Portable {
   pub(super) fn compile_f16_gemm(device: &wgpu::Device) -> Option<PortableGemm> {
     try_compile(device, || {
       let m = module(device, include_str!("gemm_f16.wgsl"));
-      let tile = |rows: u16| {
-        let compile = |w: GemmWeight| {
-          let entry = w.f16_entry().expect("gemm_f16 tile weights have an entry");
-          pipeline(device, &m, entry, &[("ROWS", f64::from(rows))])
-        };
-        F16GemmTile {
-          f32: compile(GemmWeight::F32),
-          f16: compile(GemmWeight::F16),
-          q8: compile(GemmWeight::Q8_0),
-        }
-      };
-      PortableGemm::F16 { rows64: tile(64), rows32: tile(32) }
+      let rows32 = F16GemmTile::new(32);
+      // Compile only the pipeline `probe_non_coop` dispatches; the others compile on first use.
+      rows32.get_or_init(device, &m, GemmWeight::F16);
+      PortableGemm::F16 { module: m, rows64: F16GemmTile::new(64), rows32 }
     })
+  }
+
+  pub(super) fn compile_f32_pipe(
+    device: &wgpu::Device,
+    module: &wgpu::ShaderModule,
+    tile: PortableTile,
+    w: GemmWeight,
+  ) -> Pipeline {
+    match tile {
+      PortableTile::Cpu => pipeline(device, module, "gemm64", &[("WTYPE", w.wtype())]),
+      PortableTile::Rows64 | PortableTile::Rows32 => {
+        let (cols, rows) = tile.dims_for(w);
+        // One f16 quad per k-step is `cols * 8` entries; activation stride is 9 quads per row.
+        let constants = [
+          ("WTYPE", w.wtype()),
+          ("ROWS", f64::from(rows)),
+          ("COLS", f64::from(cols)),
+          ("AT", f64::from(rows * 9)),
+          ("WT", f64::from(cols * 8)),
+        ];
+        pipeline(device, module, "gemm", &constants)
+      }
+    }
   }
 
   pub(super) fn compile_f32_gemm(
@@ -212,26 +252,8 @@ impl Portable {
         module(device, &shader::gemm_source(WtStaging::F16, Reduction::Portable, false))
       }
     };
-    let pipes = match tile {
-      PortableTile::Cpu => {
-        ByWeight::new(|w| pipeline(device, &gemm_module, "gemm64", &[("WTYPE", w.wtype())]))
-      }
-      PortableTile::Rows64 | PortableTile::Rows32 => {
-        ByWeight::new(|w| {
-          let (cols, rows) = tile.dims_for(w);
-          // One f16 quad per k-step is `cols * 8` entries; activation stride is 9 quads per row.
-          let constants = [
-            ("WTYPE", w.wtype()),
-            ("ROWS", f64::from(rows)),
-            ("COLS", f64::from(cols)),
-            ("AT", f64::from(rows * 9)),
-            ("WT", f64::from(cols * 8)),
-          ];
-          pipeline(device, &gemm_module, "gemm", &constants)
-        })
-      }
-    };
-    (gemm_module, PortableGemm::F32 { pipes, tile })
+    let gemm = PortableGemm::F32 { module: gemm_module.clone(), pipes: LazyByWeight::new(), tile };
+    (gemm_module, gemm)
   }
 
   /// Dispatches the exponent-preserving GEMM (`wt` in F32) for weights that may exceed binary16.
@@ -245,10 +267,12 @@ impl Portable {
     let ty = l.weight.kind();
     let tile = match &self.gemm {
       // `gemm_cpu.wgsl` already stages weights in F32 (`wt64: array<f32, 2112>`).
-      PortableGemm::F32 { pipes, tile: PortableTile::Cpu } => {
+      PortableGemm::F32 { module, pipes, tile: PortableTile::Cpu } => {
         let (cols, rows) = PortableTile::Cpu.dims();
+        let pipe =
+          pipes.get_or_init(ty, || Self::compile_f32_pipe(device, module, PortableTile::Cpu, ty));
         return (
-          pipes.get(ty),
+          pipe,
           &buffers[..],
           [l.n.div_ceil(usize::from(cols)), m.div_ceil(usize::from(rows)), 1],
         );

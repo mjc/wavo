@@ -940,7 +940,7 @@ impl Gpu {
     flash: Option<Pipeline>,
   ) -> (bool, Option<Pipeline>, Option<Pipeline>) {
     let f16_pipe = match &self.kernels.gemm {
-      PortableGemm::F16 { rows32, .. } => rows32.get(GemmWeight::F16),
+      PortableGemm::F16 { rows32, .. } => rows32.probe_pipe(),
       PortableGemm::F32 { .. } => None,
     };
     let read = self.readback(6);
