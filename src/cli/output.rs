@@ -111,6 +111,7 @@ pub fn verbose_json(
   language: &str,
   audio_ms: u32,
   task: &str,
+  channel_selection: Option<&crate::audio::ChannelSelection>,
 ) -> String {
   let (task, language, duration, text) =
     (quote(task), quote(language), secs(audio_ms), quote(text));
@@ -133,17 +134,19 @@ pub fn verbose_json(
 
   out += if cues.is_empty() { "]" } else { "\n]" };
   let words: Vec<&(u32, u32, String)> = cues.iter().flat_map(|c| &c.words).collect();
-  if words.is_empty() {
-    return out + "}";
+  if !words.is_empty() {
+    out += ", \"words\": [";
+    for (i, (start, end, word)) in words.into_iter().enumerate() {
+      let (sep, start, end, word) =
+        (if i == 0 { "" } else { "," }, secs(*start), secs(*end), quote(word));
+      write!(out, "{sep}\n  {{\"word\": {word}, \"start\": {start}, \"end\": {end}}}").unwrap();
+    }
+    out += "\n]";
   }
-
-  out += ", \"words\": [";
-  for (i, (start, end, word)) in words.into_iter().enumerate() {
-    let (sep, start, end, word) =
-      (if i == 0 { "" } else { "," }, secs(*start), secs(*end), quote(word));
-    write!(out, "{sep}\n  {{\"word\": {word}, \"start\": {start}, \"end\": {end}}}").unwrap();
+  if let Some(sel) = channel_selection {
+    write!(out, ", \"channel_selection\": {}", format_channel_selection(sel)).unwrap();
   }
-  out + "\n]}"
+  out + "}"
 }
 
 /// Utterances of a model without word times (Whisper) end where the next starts, the last at
@@ -171,6 +174,20 @@ pub struct Diarized<'a> {
   pub task: &'a str,
   pub profiles: Option<&'a [wavo::SpeakerProfile]>,
   pub matches: Option<&'a [wavo::ProfileMatch]>,
+  pub channel_selection: Option<&'a crate::audio::ChannelSelection>,
+}
+
+fn format_channel_selection(sel: &crate::audio::ChannelSelection) -> String {
+  format!(
+    "{{\"mode\": {}, \"selected_source\": {}, \"fallback_reason\": {}, \
+     \"fallback_windows\": {}, \"fallback_spans\": {}, \"whole_track_fallback\": {}}}",
+    quote(sel.mode.as_str()),
+    quote(sel.selected_source.as_str()),
+    format_opt_str(sel.fallback_reason.map(crate::audio::FallbackReason::as_str)),
+    sel.fallback_windows,
+    sel.fallback_spans,
+    sel.whole_track_fallback,
+  )
 }
 
 fn format_opt_f64(val: Option<f64>) -> String {
@@ -350,6 +367,9 @@ pub fn diarized_json(d: &Diarized<'_>) -> String {
         .unwrap();
     }
   }
+  if let Some(sel) = d.channel_selection {
+    write!(out, ", \"channel_selection\": {}", format_channel_selection(sel)).unwrap();
+  }
 
   out + "}"
 }
@@ -383,7 +403,7 @@ mod tests {
     (t.text, t.tokens) = ("Hello you. Go".into(), tokens(&pieces));
     let cues = cues(&t.tokens, &[], 4500, true);
     assert_eq!(
-      verbose_json(&t.text, &t.tokens, &cues, "en", 4500, "transcribe"),
+      verbose_json(&t.text, &t.tokens, &cues, "en", 4500, "transcribe", None),
       "{\"task\": \"transcribe\", \"language\": \"en\", \"duration\": 4.5, \"text\": \"Hello you. Go\", \"segments\": [\
        \n  {\"id\": 0, \"seek\": 0, \"start\": 0.0, \"end\": 1.4, \"text\": \"Hello you.\", \"tokens\": [0, 1, 2], \"temperature\": 0.0},\
        \n  {\"id\": 1, \"seek\": 0, \"start\": 4.0, \"end\": 4.5, \"text\": \"Go\", \"tokens\": [3], \"temperature\": 0.0}\
@@ -395,10 +415,10 @@ mod tests {
     );
     // Segment times only: no words.
     let cues = crate::subtitles::cues(&t.tokens, &[], 4500, false);
-    let json = verbose_json(&t.text, &t.tokens, &cues, "", 4500, "transcribe");
+    let json = verbose_json(&t.text, &t.tokens, &cues, "", 4500, "transcribe", None);
     assert!(json.contains("\"language\": \"\"") && !json.contains("words"), "{json}");
     assert!(json.ends_with("\"temperature\": 0.0}\n]}"), "{json}");
-    let empty = verbose_json("", &[], &[], "", 40, "transcribe");
+    let empty = verbose_json("", &[], &[], "", 40, "transcribe", None);
     assert!(empty.ends_with("\"duration\": 0.04, \"text\": \"\", \"segments\": []}"), "{empty}");
   }
 
@@ -445,6 +465,7 @@ mod tests {
         task: "transcribe",
         profiles: None,
         matches: None,
+        channel_selection: None,
       }),
       "{\"task\": \"transcribe\", \"duration\": 6.0, \"text\": \"Hi. Yes. And then\", \
        \"segments\": [\
@@ -464,6 +485,7 @@ mod tests {
         task: "transcribe",
         profiles: None,
         matches: None,
+        channel_selection: None,
       })
       .contains("\"speaker\": \"S?\"")
     );
@@ -476,6 +498,7 @@ mod tests {
         task: "transcribe",
         profiles: None,
         matches: None,
+        channel_selection: None,
       })
       .ends_with("\"segments\": []}")
     );
@@ -489,6 +512,7 @@ mod tests {
       task: "translate",
       profiles: Some(&[]),
       matches: None,
+      channel_selection: None,
     });
     let empty: serde_json::Value = serde_json::from_str(&empty).unwrap();
     assert_eq!(empty["embedding_model"], pin.model);
@@ -521,6 +545,7 @@ mod tests {
       task: "transcribe",
       profiles: Some(&[p0, p1]),
       matches: None,
+      channel_selection: None,
     });
     let parsed: serde_json::Value = serde_json::from_str(&with_sp).unwrap();
     assert_eq!(parsed["embedding_model"], pin.model);
@@ -556,6 +581,7 @@ mod tests {
       task: "transcribe",
       profiles: None,
       matches: None,
+      channel_selection: None,
     });
     assert!(
       diar.contains(
@@ -614,7 +640,7 @@ mod tests {
       "WEBVTT\n\n00:00:43.800 --> 00:00:46.400\nStraddling utterance.\n\n\
        00:00:45.000 --> 00:01:35.000\nPlain fallback.\n\n"
     );
-    let verbose = verbose_json(&t.text, &t.tokens, &cues, "en", 95_000, "transcribe");
+    let verbose = verbose_json(&t.text, &t.tokens, &cues, "en", 95_000, "transcribe", None);
     assert!(verbose.contains("\"text\": \"Plain fallback.\", \"tokens\": []"), "{verbose}");
     assert!(!verbose.contains("\"words\""), "{verbose}");
     let rendered = json(&t, Some(&t.utterances));
@@ -678,6 +704,7 @@ mod tests {
       task: "transcribe",
       profiles: Some(&[p0, p1]),
       matches: Some(&matches),
+      channel_selection: None,
     });
     let parsed: serde_json::Value = serde_json::from_str(&rendered).unwrap();
     assert_eq!(parsed["speakers"][0]["match"]["voice_id"], "v1");
@@ -740,7 +767,7 @@ mod tests {
        00:00:01.500 --> 00:00:02.500\nWait.\n\n"
     );
     assert_eq!(
-      verbose_json(&t.text, &t.tokens, &cues, "en", 3000, "transcribe"),
+      verbose_json(&t.text, &t.tokens, &cues, "en", 3000, "transcribe", None),
       "{\"task\": \"transcribe\", \"language\": \"en\", \"duration\": 3.0, \
        \"text\": \"Hello world. Wait.\", \"segments\": [\
        \n  {\"id\": 0, \"seek\": 0, \"start\": 0.0, \"end\": 1.3, \"text\": \"Hello world.\", \
@@ -761,6 +788,7 @@ mod tests {
         task: "transcribe",
         profiles: None,
         matches: None,
+        channel_selection: None,
       }),
       "{\"task\": \"transcribe\", \"duration\": 3.0, \"text\": \"Hello world. Wait.\", \
        \"segments\": [\
@@ -788,6 +816,7 @@ mod tests {
         task: "transcribe",
         profiles: Some(&profiles),
         matches: None,
+        channel_selection: None,
       }),
       format!(
         "{{\"task\": \"transcribe\", \"duration\": 3.0, \"text\": \"Hello world. Wait.\", \
@@ -840,6 +869,7 @@ mod tests {
         task: "transcribe",
         profiles: Some(&profiles),
         matches: Some(&matches),
+        channel_selection: None,
       }),
       format!(
         "{{\"task\": \"transcribe\", \"duration\": 3.0, \"text\": \"Hello world. Wait.\", \
@@ -868,6 +898,160 @@ mod tests {
          \"cosine\": 1.0000, \"margin\": null}}\n]}}",
         pin.model, pin.revision
       )
+    );
+  }
+
+  #[test]
+  fn channel_selection_json() {
+    use crate::audio::{ChannelMode, ChannelSelection, FallbackReason, SelectedSource};
+
+    let clean = ChannelSelection {
+      mode: ChannelMode::AutoCenter,
+      selected_source: SelectedSource::FrontCenter,
+      fallback_reason: None,
+      layout: "[FL,FR,FC]".into(),
+      channel_count: 3,
+      sample_rate: 48_000,
+      fallback_windows: 0,
+      fallback_spans: 0,
+      whole_track_fallback: false,
+    };
+    let hybrid = ChannelSelection {
+      mode: ChannelMode::AutoCenter,
+      selected_source: SelectedSource::HybridCenterMix,
+      fallback_reason: Some(FallbackReason::OffAxisDialogue),
+      layout: "[FL,FR,FC,LFE1,SL,SR]".into(),
+      channel_count: 6,
+      sample_rate: 48_000,
+      fallback_windows: 12,
+      fallback_spans: 2,
+      whole_track_fallback: false,
+    };
+    let whole = ChannelSelection {
+      mode: ChannelMode::AutoCenter,
+      selected_source: SelectedSource::Mix,
+      fallback_reason: Some(FallbackReason::NoFrontCenter),
+      layout: "[FL,FR]".into(),
+      channel_count: 2,
+      sample_rate: 44_100,
+      fallback_windows: 0,
+      fallback_spans: 0,
+      whole_track_fallback: true,
+    };
+
+    let mut t = Transcript::default();
+    (t.text, t.tokens) = ("Hi.".into(), tokens(&[("▁Hi.", 0)]));
+    let timed_cues = cues(&t.tokens, &[], 1000, true);
+    let untimed_cues = cues(&t.tokens, &[], 1000, false);
+
+    // Omitted when None (default mix / center).
+    let plain_v = verbose_json(&t.text, &t.tokens, &timed_cues, "en", 1000, "transcribe", None);
+    let plain_d = diarized_json(&Diarized {
+      text: &t.text,
+      utterances: &[],
+      events: &[],
+      audio_ms: 1000,
+      task: "transcribe",
+      profiles: None,
+      matches: None,
+      channel_selection: None,
+    });
+    assert!(!plain_v.contains("channel_selection"), "{plain_v}");
+    assert!(!plain_d.contains("channel_selection"), "{plain_d}");
+
+    // verbose_json with words, without fallback.
+    let v_clean: serde_json::Value = serde_json::from_str(&verbose_json(
+      &t.text,
+      &t.tokens,
+      &timed_cues,
+      "en",
+      1000,
+      "transcribe",
+      Some(&clean),
+    ))
+    .unwrap();
+    assert_eq!(
+      v_clean["channel_selection"],
+      serde_json::json!({
+        "mode": "auto-center",
+        "selected_source": "center",
+        "fallback_reason": null,
+        "fallback_windows": 0,
+        "fallback_spans": 0,
+        "whole_track_fallback": false,
+      })
+    );
+
+    // verbose_json without words, with hybrid fallback.
+    let v_hybrid: serde_json::Value = serde_json::from_str(&verbose_json(
+      &t.text,
+      &t.tokens,
+      &untimed_cues,
+      "en",
+      1000,
+      "translate",
+      Some(&hybrid),
+    ))
+    .unwrap();
+    assert!(v_hybrid.get("words").is_none());
+    assert_eq!(
+      v_hybrid["channel_selection"],
+      serde_json::json!({
+        "mode": "auto-center",
+        "selected_source": "hybrid_center_mix",
+        "fallback_reason": "off_axis_dialogue",
+        "fallback_windows": 12,
+        "fallback_spans": 2,
+        "whole_track_fallback": false,
+      })
+    );
+
+    // diarized_json without fallback.
+    let d_clean: serde_json::Value = serde_json::from_str(&diarized_json(&Diarized {
+      text: &t.text,
+      utterances: &[],
+      events: &[],
+      audio_ms: 1000,
+      task: "transcribe",
+      profiles: None,
+      matches: None,
+      channel_selection: Some(&clean),
+    }))
+    .unwrap();
+    assert_eq!(
+      d_clean["channel_selection"],
+      serde_json::json!({
+        "mode": "auto-center",
+        "selected_source": "center",
+        "fallback_reason": null,
+        "fallback_windows": 0,
+        "fallback_spans": 0,
+        "whole_track_fallback": false,
+      })
+    );
+
+    // diarized_json with whole-track fallback.
+    let d_whole: serde_json::Value = serde_json::from_str(&diarized_json(&Diarized {
+      text: &t.text,
+      utterances: &[],
+      events: &[],
+      audio_ms: 1000,
+      task: "transcribe",
+      profiles: None,
+      matches: None,
+      channel_selection: Some(&whole),
+    }))
+    .unwrap();
+    assert_eq!(
+      d_whole["channel_selection"],
+      serde_json::json!({
+        "mode": "auto-center",
+        "selected_source": "mix",
+        "fallback_reason": "no_front_center",
+        "fallback_windows": 0,
+        "fallback_spans": 0,
+        "whole_track_fallback": true,
+      })
     );
   }
 }

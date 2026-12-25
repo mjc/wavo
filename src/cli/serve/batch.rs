@@ -11,6 +11,7 @@ use super::reply::{Report, reply};
 use super::slots::Loaded;
 use super::transcribe::transcribe_error;
 use super::{Reply, TEXT};
+use crate::audio;
 use crate::http::{Fail, Res, fail};
 
 /// The most short requests one batch runs.
@@ -37,6 +38,7 @@ pub(super) struct ClipJob {
   pub(super) options: wavo::Options,
   pub(super) format: ResponseFormat,
   pub(super) diarize: bool,
+  pub(super) channel_selection: Option<audio::ChannelSelection>,
 }
 
 /// Work queued inside a [`ShortBatcher`]: a generic request closure, or a batchable short clip.
@@ -268,7 +270,15 @@ fn run_single_clip(clip: ClipJob) -> Res<Reply> {
 fn run_single_clip_ref(clip: &ClipJob) -> Res<Reply> {
   let speakers = if clip.diarize { Speakers::Native { cluster: None } } else { Speakers::None };
   catch_unwind(AssertUnwindSafe(|| {
-    reply(&clip.model, &clip.pcm, &clip.options, Window::Auto, clip.format, &speakers)
+    reply(
+      &clip.model,
+      &clip.pcm,
+      &clip.options,
+      Window::Auto,
+      clip.format,
+      &speakers,
+      clip.channel_selection.as_ref(),
+    )
   }))
   .unwrap_or_else(|_| Err(fail(500, "wavo panicked")))
 }
@@ -290,6 +300,7 @@ fn run_batch_clips(batch: &[ClipJob]) -> Vec<Res<Reply>> {
         catch_unwind(AssertUnwindSafe(|| {
           Report {
             diarize: job.diarize,
+            channel_selection: job.channel_selection.as_ref(),
             ..Report::new(&job.model, t, &[0], (job.pcm.len() / 16) as u32, &job.options)
           }
           .render(job.format)

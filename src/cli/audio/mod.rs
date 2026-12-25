@@ -1288,6 +1288,18 @@ mod tests {
       None,
       "only auto-center is reported"
     );
+    assert_eq!(ChannelMode::Mix.as_str(), "mix");
+    assert_eq!(ChannelMode::Center.as_str(), "center");
+    assert_eq!(ChannelMode::AutoCenter.as_str(), "auto-center");
+    assert_eq!(SelectedSource::MonoPassthrough.as_str(), "mono_passthrough");
+    assert_eq!(SelectedSource::Mix.as_str(), "mix");
+    assert_eq!(SelectedSource::FrontCenter.as_str(), "center");
+    assert_eq!(SelectedSource::HybridCenterMix.as_str(), "hybrid_center_mix");
+    assert_eq!(FallbackReason::NoFrontCenter.as_str(), "no_front_center");
+    assert_eq!(FallbackReason::UnknownLayout.as_str(), "unknown_layout");
+    assert_eq!(FallbackReason::SilentCenter.as_str(), "silent_center");
+    assert_eq!(FallbackReason::OffAxisDialogue.as_str(), "off_axis_dialogue");
+    assert_eq!(FallbackReason::ShortReplyMissing.as_str(), "short_reply_missing");
   }
 
   #[test]

@@ -100,6 +100,11 @@ Options:
   --language CODE              the language of the speech (en, he, ...) for
                                multilingual Whisper, Cohere, Qwen3-ASR and MOSS
                                models, instead of detecting it
+  --channel mix|center|auto-center
+                               multi-channel selection before resampling (mix):
+                               mix averages channels, center picks FRONT_CENTER
+                               if present and non-silent, auto-center falls
+                               back to mix when dialogue is missing from center
 {hotwords}
 {clean}
   --diarize                    tell who speaks with nemotron-diarization
@@ -203,8 +208,10 @@ response_format (json, text, srt, vtt, verbose_json, diarized_json), {field}:
 terms separated by commas or line breaks, which replace --hotwords (empty for
 none), clean, true or false, which replaces --clean, vad, true or false, which
 replaces --vad, diarize, true or false (also implied by diarized_json; MOSS
-uses its own speakers without nemotron-diarization), and window_ms (in
-milliseconds) or segment (in seconds; 0 for one pass). With language and no
+uses its own speakers without nemotron-diarization), channel (mix, center,
+auto-center; auto-center adds channel_selection to verbose_json and
+diarized_json), and window_ms (in milliseconds) or segment (in seconds; 0 for
+one pass). With language and no
 model (or model=auto), wavo picks a downloaded model that transcribes it. GET
 /v1/models lists the downloaded models in OpenAI's format, GET /models their
 capabilities, GET /health the GPU and the loaded models. A downloaded model not
@@ -215,7 +222,7 @@ GET /status answer as whisper-asr-webservice does, for Bazarr's subtitles, with
 --hotwords, --clean and --vad by default; POST /asr also accepts
 task=translate (target in to=en, keeping language= as the ASR hint),
 output=verbose_json|diarized_json and query params model, {field}, clean, vad,
-diarize, glossary, window_ms and segment.
+diarize, channel, glossary, window_ms and segment.
 
 For diarized_json, set include_embeddings=true before file on
 /v1/audio/transcriptions or in the /asr query. This clusters speakers with
@@ -530,6 +537,16 @@ fn backend(arg: Option<&&str>) -> Result<Backend> {
     Some("ane") => Backend::NeuralEngine,
     Some("cpu") => Backend::Cpu,
     _ => bail!("--backend takes auto, gpu, ane or cpu"),
+  })
+}
+
+/// The value of `--channel`.
+fn channel(arg: Option<&&str>) -> Result<audio::ChannelMode> {
+  Ok(match arg.copied() {
+    Some("mix") => audio::ChannelMode::Mix,
+    Some("center") => audio::ChannelMode::Center,
+    Some("auto-center") => audio::ChannelMode::AutoCenter,
+    _ => bail!("--channel takes mix, center or auto-center"),
   })
 }
 
@@ -918,15 +935,15 @@ fn readability_summary(r: &metrics::ReadabilityReport) -> String {
 
 fn run(args: &[&str]) -> Result<()> {
   const USAGE: &str = "usage: wavo run [MODEL] AUDIO [--json | --srt] [--segment SECS] \
-                       [--language CODE] [--hotwords TERMS|@FILE] [--clean] [--diarize] \
-                       [--cluster-speakers] [--vad] [--translate-to CODE] \
+                       [--language CODE] [--channel MODE] [--hotwords TERMS|@FILE] [--clean] \
+                       [--diarize] [--cluster-speakers] [--vad] [--translate-to CODE] \
                        [--translate-model MODEL] [--glossary TERMS|@FILE] [--backend B] \
                        [--device D] [-y]";
 
   wavo::cli_user_initiated_qos();
 
   let mut common = CommonOpts::default();
-  let (mut format, mut segment, mut rest) = (None, None, Vec::new());
+  let (mut format, mut segment, mut channel_mode, mut rest) = (None, None, None, Vec::new());
   let (mut diarize, mut cluster_speakers, mut vad) = (false, false, false);
   let (mut translate_to, mut translate_model) =
     (None::<String>, models::DEFAULT_TRANSLATOR.to_string());
@@ -960,6 +977,7 @@ fn run(args: &[&str]) -> Result<()> {
         let code = args.next().context("--language takes a code such as en or he")?;
         options.language = Some(code.to_string());
       }
+      "--channel" if channel_mode.is_none() => channel_mode = Some(channel(args.next())?),
 
       "--clean" if !options.clean => options.clean = true,
       "--diarize" if !diarize => diarize = true,
@@ -969,6 +987,7 @@ fn run(args: &[&str]) -> Result<()> {
       _ => rest.push(arg),
     }
   }
+  let channel_mode = channel_mode.unwrap_or(audio::ChannelMode::Mix);
 
   let (model, audio) = match *rest {
     [arg] if hub::lookup(arg).is_ok() && !Path::new(arg).exists() => {
@@ -1068,7 +1087,15 @@ fn run(args: &[&str]) -> Result<()> {
   };
   let bar = spinner(); // cleared on errors too
   bar.set_message("decoding the audio");
-  let pcm = audio::read(audio)?;
+  let pcm = if channel_mode == audio::ChannelMode::Mix {
+    audio::read(audio)?
+  } else {
+    let selected = audio::read_with_mode(audio, channel_mode)?;
+    if let Some(note) = selected.selection.fallback_note() {
+      bar.suspend(|| eprintln!("{note}"));
+    }
+    selected.pcm
+  };
   if diarizer {
     let turns = diarize_with(&path, on, &pcm, &bar)?;
     bar.finish_and_clear();
@@ -1919,5 +1946,22 @@ mod tests {
     let copy = [("Hello world", "Hello world")];
     assert!(tag_summary("en-ru", &copy).contains("UntranslatedCopy: 1"));
     assert!(tag_summary("en-en", &copy).contains("UntranslatedCopy: 0"));
+  }
+
+  #[test]
+  fn run_channel_flag_parses_and_is_documented() {
+    assert_eq!(channel(Some(&"mix")).unwrap(), audio::ChannelMode::Mix);
+    assert_eq!(channel(Some(&"center")).unwrap(), audio::ChannelMode::Center);
+    assert_eq!(channel(Some(&"auto-center")).unwrap(), audio::ChannelMode::AutoCenter);
+    let expected = "--channel takes mix, center or auto-center";
+    assert_eq!(channel(Some(&"left")).unwrap_err().to_string(), expected);
+    assert_eq!(channel(None).unwrap_err().to_string(), expected);
+    assert_eq!(error("run gigaam-v3 Cargo.toml --channel left"), expected);
+    assert_eq!(error("run gigaam-v3 Cargo.toml --channel"), expected);
+    assert!(
+      error("run gigaam-v3 Cargo.toml --channel mix --channel center")
+        .starts_with("unknown or repeated option --channel\nusage: wavo run")
+    );
+    assert!(help(Some("run")).unwrap().contains("--channel mix|center|auto-center"));
   }
 }
