@@ -621,7 +621,7 @@ impl Server {
       if req.model == used.model_name && req.language == used.language && diarize == used.diarize {
         Some(model)
       } else {
-        self.choose_model_info(&req.model, req.language.as_deref(), diarize)
+        self.route_request(&req.model, req.language.as_deref(), diarize).info()
       };
     check_streamed_effective(used, model, speakers, takes_language, languages, req, routed)
   }

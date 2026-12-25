@@ -7,7 +7,7 @@ use wavo::hub::{self, Hub, ModelInfo};
 
 use super::Server;
 use super::slots::Loaded;
-use crate::http::{Res, fail};
+use crate::http::{Fail, Res, fail};
 use crate::models;
 use crate::output::quote;
 
@@ -116,14 +116,130 @@ pub(super) fn supports_diarize(m: &ModelInfo) -> bool {
   models::supports_diarize(m)
 }
 
+/// Returns the standard 400 error when `m` cannot be used for diarization.
+pub(super) fn diarize_error(m: &ModelInfo) -> Fail {
+  let name = m.name;
+  let e = format!("diarization needs the time of each word, which {name} doesn't give");
+  fail(400, e + ": use Parakeet, GigaAM, Whisper or MOSS")
+}
+
 /// Rejects `diarized_json` / `diarize=true` before loading models whose tokens have no timings.
+#[cfg(test)]
 pub(super) fn check_diarize(m: &ModelInfo, diarize: bool) -> Res<()> {
   if diarize && !supports_diarize(m) {
-    let name = m.name;
-    let e = format!("diarization needs the time of each word, which {name} doesn't give");
-    return Err(fail(400, e + ": use Parakeet, GigaAM, Whisper or MOSS"));
+    return Err(diarize_error(m));
   }
   Ok(())
+}
+
+/// A CLI-given model candidate for pure routing.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct GivenModel<'a> {
+  pub(super) info: &'static ModelInfo,
+  pub(super) langs: &'a [String],
+}
+
+/// Result of pure model routing before loading any model weights.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Route<'a> {
+  /// A CLI-given model slot at `index`.
+  Given { index: usize, info: &'static ModelInfo, check_language: bool },
+  /// An explicit or downloaded model outside the CLI-given slots.
+  Model { info: &'static ModelInfo, name: &'a str, check_language: bool },
+  /// Diarization was requested, but `info` does not provide word/segment timings.
+  NeedsDiarize(&'static ModelInfo),
+  /// A catalog model supports `code`, but no matching downloaded model fits.
+  NotDownloaded { code: &'a str, suggested: &'static str },
+  /// No catalog model supports `code` with the requested diarization setting.
+  UnsupportedLanguage { code: &'a str },
+  /// No CLI-given model is configured and neither an explicit model nor a language was given.
+  NoModels,
+}
+
+impl Route<'_> {
+  /// The routed [`ModelInfo`] when routing selected a usable model (used to detect trailing
+  /// form-field rerouting on a started stream).
+  pub(super) fn info(&self) -> Option<&'static ModelInfo> {
+    match *self {
+      Self::Given { info, .. } | Self::Model { info, .. } => Some(info),
+      Self::NeedsDiarize(_)
+      | Self::NotDownloaded { .. }
+      | Self::UnsupportedLanguage { .. }
+      | Self::NoModels => None,
+    }
+  }
+}
+
+/// Pure routing decision for `(explicit, name, language, diarize)` over `given`, `downloaded`,
+/// and `catalog` models.
+///
+/// An explicit speech model (`explicit`) is used directly (matching a CLI-given slot when
+/// present) and flagged for GGUF language checking. Otherwise (`""`, `"auto"`, an alias such as
+/// `"whisper-1"`, or a non-speech model name): without `language`, selects `given[0]`; with
+/// `language` and `name == "auto"`, picks the lowest-WER downloaded speech model; with any other
+/// default/alias, prefers the first CLI-given speech model listing `language`, then falls back to
+/// the lowest-WER downloaded model (or a CLI-given fine-tune whose GGUF carries `language`).
+pub(super) fn route<'a>(
+  given: &[GivenModel<'_>],
+  downloaded: &[&'static ModelInfo],
+  catalog: &[&'static ModelInfo],
+  explicit: Option<&'static ModelInfo>,
+  name: &'a str,
+  language: Option<&'a str>,
+  diarize: bool,
+) -> Route<'a> {
+  if let Some(m) = explicit.filter(|m| is_speech_model(m)) {
+    let given_idx = given.iter().position(|x| x.info == m || x.info.name == name);
+    let info = given_idx.map_or(m, |i| given[i].info);
+    if diarize && !supports_diarize(info) {
+      return Route::NeedsDiarize(info);
+    }
+    return match given_idx {
+      Some(index) => Route::Given { index, info, check_language: true },
+      None => Route::Model { info, name, check_language: true },
+    };
+  }
+
+  let Some(code) = language else {
+    let Some(first) = given.first() else { return Route::NoModels };
+    if diarize && !supports_diarize(first.info) {
+      return Route::NeedsDiarize(first.info);
+    }
+    return Route::Given { index: 0, info: first.info, check_language: false };
+  };
+
+  let given_infos: Vec<&'static ModelInfo> = given.iter().map(|x| x.info).collect();
+  let prefer_given = name != "auto";
+  if let Some(m) = choose_by_language(&given_infos, downloaded, code, diarize, prefer_given) {
+    return match given.iter().position(|x| x.info == m || x.info.name == m.name) {
+      Some(index) => Route::Given { index, info: m, check_language: true },
+      None => Route::Model { info: m, name: m.name, check_language: true },
+    };
+  }
+
+  // Fine-tunes such as whisper-turbo-he list only their target language in `ModelInfo::langs`,
+  // while their GGUF carries all base-model languages (cached at startup in `Given`).
+  if let Some((index, g)) = given
+    .iter()
+    .enumerate()
+    .find(|(_, g)| (!diarize || supports_diarize(g.info)) && g.langs.iter().any(|l| l == code))
+  {
+    return Route::Given { index, info: g.info, check_language: false };
+  }
+
+  if diarize {
+    if let Some(m) = choose_by_language(&given_infos, downloaded, code, false, prefer_given) {
+      return Route::NeedsDiarize(m);
+    }
+    if let Some(g) = given.iter().find(|g| g.langs.iter().any(|l| l == code)) {
+      return Route::NeedsDiarize(g.info);
+    }
+  }
+
+  match choose_by_language(&[], catalog, code, diarize, false) {
+    Some(m) => Route::NotDownloaded { code, suggested: m.name },
+    None => Route::UnsupportedLanguage { code },
+  }
 }
 
 /// Picks a speech-to-text model supporting `code` from CLI-given and downloaded models. When
@@ -196,100 +312,57 @@ impl Server {
     found
   }
 
-  /// Picks and validates the model for `name`, optional `language`, and `diarize`.
-  ///
-  /// An explicit known wavo model (`wanted(name)`) is used directly (404 if not downloaded) and
-  /// checked against its GGUF `languages()`. Otherwise (`""`, `"auto"`, or an OpenAI alias such as
-  /// `"whisper-1"`): without `language`, uses the first CLI-given model; with `language` and
-  /// `name == "auto"`, picks the lowest-WER downloaded model for it; with `language` and any other
-  /// default/alias, prefers the first CLI-given model that lists it, then falls back to the
-  /// lowest-WER downloaded model (or a CLI-given fine-tune whose GGUF carries `language`).
+  /// Computes the routing decision for `(name, language, diarize)` without loading model weights.
+  /// Only scans the Hugging Face cache when routing needs language selection.
+  pub(super) fn route_request<'a>(
+    &self,
+    name: &'a str,
+    language: Option<&'a str>,
+    diarize: bool,
+  ) -> Route<'a> {
+    let given: Vec<GivenModel<'_>> =
+      self.models.iter().map(|g| GivenModel { info: g.info, langs: &g.langs }).collect();
+    let explicit = wanted(name);
+    if explicit.is_some() || language.is_none() {
+      return route(&given, &[], &[], explicit, name, language, diarize);
+    }
+    let downloaded: Vec<&'static ModelInfo> =
+      self.downloaded().into_iter().filter(|m| self.fits(m)).collect();
+    let catalog: Vec<&'static ModelInfo> = hub::MODELS.iter().filter(|m| self.fits(m)).collect();
+    route(&given, &downloaded, &catalog, explicit, name, language, diarize)
+  }
+
+  /// Picks, loads, and validates the model for `name`, optional `language`, and `diarize`.
   pub(super) fn select(
     &self,
     name: &str,
     language: Option<&str>,
     diarize: bool,
   ) -> Res<Arc<Loaded>> {
-    if let Some(m) = wanted(name) {
-      let info =
-        self.models.iter().find(|x| x.info == m || x.info.name == name).map_or(m, |x| x.info);
-      check_diarize(info, diarize)?;
-      let model = self.pick_info(info, name)?;
-      check_language(model.info.name, model.model.languages(), language)?;
-      return Ok(model);
-    }
-
-    let Some(code) = language else {
-      check_diarize(self.models[0].info, diarize)?;
-      return self.given(0);
-    };
-
-    let given: Vec<&'static ModelInfo> = self.models.iter().map(|x| x.info).collect();
-    let downloaded: Vec<&'static ModelInfo> =
-      self.downloaded().into_iter().filter(|m| self.fits(m)).collect();
-    let prefer_given = name != "auto";
-    if let Some(m) = choose_by_language(&given, &downloaded, code, diarize, prefer_given) {
-      let model = self.pick_info(m, m.name)?;
-      check_language(model.info.name, model.model.languages(), Some(code))?;
-      return Ok(model);
-    }
-
-    // Fine-tunes such as whisper-turbo-he list only their target language in `ModelInfo::langs`,
-    // while their GGUF carries all base-model languages (cached at startup in `Given`).
-    if let Some(i) = self
-      .models
-      .iter()
-      .position(|g| (!diarize || supports_diarize(g.info)) && g.langs.iter().any(|l| l == code))
-    {
-      return self.given(i);
-    }
-
-    if diarize {
-      if let Some(m) = choose_by_language(&given, &downloaded, code, false, prefer_given) {
-        check_diarize(m, true)?;
+    match self.route_request(name, language, diarize) {
+      Route::Given { index, check_language: check_lang, .. } => {
+        let model = self.given(index)?;
+        if check_lang {
+          check_language(model.info.name, model.model.languages(), language)?;
+        }
+        Ok(model)
       }
-      if let Some(g) = self.models.iter().find(|g| g.langs.iter().any(|l| l == code)) {
-        check_diarize(g.info, true)?;
+      Route::Model { info, name, check_language: check_lang } => {
+        let model = self.pick_info(info, name)?;
+        if check_lang {
+          check_language(model.info.name, model.model.languages(), language)?;
+        }
+        Ok(model)
       }
-    }
-
-    let catalog: Vec<&'static ModelInfo> = hub::MODELS.iter().filter(|m| self.fits(m)).collect();
-    match choose_by_language(&[], &catalog, code, diarize, false) {
-      Some(m) => {
-        Err(fail(404, format!("no downloaded model transcribes {code}; run: wavo pull {}", m.name)))
+      Route::NeedsDiarize(info) => Err(diarize_error(info)),
+      Route::NotDownloaded { code, suggested } => Err(fail(
+        404,
+        format!("no downloaded model transcribes {code}; run: wavo pull {suggested}"),
+      )),
+      Route::UnsupportedLanguage { code } => {
+        Err(fail(400, format!("no model transcribes {code:?}")))
       }
-      None => Err(fail(400, format!("no model transcribes {code:?}"))),
+      Route::NoModels => Err(fail(404, "no models are configured")),
     }
-  }
-
-  /// Picks the [`ModelInfo`] for `(name, language, diarize)` without loading a model when the
-  /// request names an alias or `auto`, returning `Ok(None)` if the request routes to a model
-  /// outside the loaded set (so `select` handles the 404/400).
-  pub(super) fn choose_model_info(
-    &self,
-    name: &str,
-    language: Option<&str>,
-    diarize: bool,
-  ) -> Option<&'static ModelInfo> {
-    if let Some(m) = wanted(name) {
-      return Some(
-        self.models.iter().find(|x| x.info == m || x.info.name == name).map_or(m, |x| x.info),
-      );
-    }
-    let Some(code) = language else {
-      return Some(self.models[0].info);
-    };
-    let given: Vec<&'static ModelInfo> = self.models.iter().map(|x| x.info).collect();
-    let downloaded: Vec<&'static ModelInfo> =
-      self.downloaded().into_iter().filter(|m| self.fits(m)).collect();
-    let prefer_given = name != "auto";
-    if let Some(m) = choose_by_language(&given, &downloaded, code, diarize, prefer_given) {
-      return Some(m);
-    }
-    self
-      .models
-      .iter()
-      .find(|g| (!diarize || supports_diarize(g.info)) && g.langs.iter().any(|l| l == code))
-      .map(|g| g.info)
   }
 }
