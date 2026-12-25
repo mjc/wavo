@@ -344,7 +344,7 @@ use std::ops::{ControlFlow, Range};
 use std::path::Path;
 use std::sync::Arc;
 
-use ane::Target;
+use ane::{ComputeTarget, Target};
 use error::bail;
 pub use error::{Error, Result};
 #[doc(hidden)]
@@ -1807,16 +1807,8 @@ impl Diarizer {
       bail!("not a speaker diarization model: Model::load takes speech-to-text models");
     }
 
-    let target = match backend {
-      Backend::Auto if !hardware_gpu() => Target::Cpu,
-      Backend::Auto | Backend::Gpu => Target::Gpu(None),
-      Backend::GpuAt(i) => Target::Gpu(Some(i)),
-      Backend::Cpu => Target::Cpu,
-      Backend::NeuralEngine => {
-        bail!("the diarization model runs on the GPU or the CPU, not the Neural Engine")
-      }
-    };
-    Ok(Self(Box::new(sortformer::Sortformer::load(&g, target)?)))
+    let target = ComputeTarget::resolve(backend, "the diarization model runs")?;
+    Ok(Self(Box::new(sortformer::Sortformer::load(&g, target.into())?)))
   }
 
   /// Who speaks when in 16 kHz mono PCM samples in [-1, 1], of any length: the [`Turn`]s of each

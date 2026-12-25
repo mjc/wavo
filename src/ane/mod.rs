@@ -39,6 +39,7 @@ pub use conformer::Graph;
 pub use coreml::Model;
 pub use mil::{Program, Var};
 
+use crate::error::bail;
 use crate::gguf::Gguf;
 use crate::gpu::Gpu;
 use crate::{Api, Device, DeviceKind, Error, Kernels, PrepareStep, Result};
@@ -73,11 +74,46 @@ pub enum Backend<E, C> {
 }
 
 /// Where a model without a Neural Engine program runs.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ComputeTarget {
   /// The GPU at an index of `crate::devices`, by default the first.
   Gpu(Option<usize>),
   Cpu,
+}
+
+impl ComputeTarget {
+  /// Resolves a [`crate::Backend`] for a model without a Neural Engine program.
+  ///
+  /// `what` is the subject and verb prefix for the Neural Engine error, such as
+  /// `"the diarization model runs"` or `"translation models run"`.
+  pub fn resolve(backend: crate::Backend, what: &str) -> Result<Self> {
+    Self::resolve_with(backend, what, crate::hardware_gpu)
+  }
+
+  fn resolve_with(
+    backend: crate::Backend,
+    what: &str,
+    has_hardware_gpu: impl FnOnce() -> bool,
+  ) -> Result<Self> {
+    match backend {
+      crate::Backend::Auto if !has_hardware_gpu() => Ok(Self::Cpu),
+      crate::Backend::Auto | crate::Backend::Gpu => Ok(Self::Gpu(None)),
+      crate::Backend::GpuAt(i) => Ok(Self::Gpu(Some(i))),
+      crate::Backend::Cpu => Ok(Self::Cpu),
+      crate::Backend::NeuralEngine => {
+        bail!("{what} on the GPU or the CPU, not the Neural Engine")
+      }
+    }
+  }
+}
+
+impl From<ComputeTarget> for Target {
+  fn from(target: ComputeTarget) -> Self {
+    match target {
+      ComputeTarget::Gpu(index) => Self::Gpu(index),
+      ComputeTarget::Cpu => Self::Cpu,
+    }
+  }
 }
 
 impl TryFrom<Target> for ComputeTarget {
@@ -627,5 +663,51 @@ mod tests {
       .filter(|e| e.as_ref().unwrap().path().extension().is_some_and(|x| x == "source"));
     assert_eq!(left.count(), 1, "the live file's source");
     fs::remove_dir_all(dir).unwrap();
+  }
+
+  #[test]
+  fn compute_target_resolves_backends_and_preserves_ane_errors() {
+    use crate::Backend as B;
+
+    let probe = || panic!("has_hardware_gpu must not be called for explicit backends");
+    assert_eq!(
+      ComputeTarget::resolve_with(B::Auto, "m runs", || true).unwrap(),
+      ComputeTarget::Gpu(None)
+    );
+    assert_eq!(
+      ComputeTarget::resolve_with(B::Auto, "m runs", || false).unwrap(),
+      ComputeTarget::Cpu
+    );
+    assert_eq!(
+      ComputeTarget::resolve_with(B::Gpu, "m runs", probe).unwrap(),
+      ComputeTarget::Gpu(None)
+    );
+    assert_eq!(
+      ComputeTarget::resolve_with(B::GpuAt(2), "m runs", probe).unwrap(),
+      ComputeTarget::Gpu(Some(2))
+    );
+    assert_eq!(ComputeTarget::resolve_with(B::Cpu, "m runs", probe).unwrap(), ComputeTarget::Cpu);
+
+    for (what, expected) in [
+      (
+        "the diarization model runs",
+        "the diarization model runs on the GPU or the CPU, not the Neural Engine",
+      ),
+      (
+        "the voice activity detector runs",
+        "the voice activity detector runs on the GPU or the CPU, not the Neural Engine",
+      ),
+      (
+        "translation models run",
+        "translation models run on the GPU or the CPU, not the Neural Engine",
+      ),
+    ] {
+      let err = ComputeTarget::resolve_with(B::NeuralEngine, what, probe).unwrap_err();
+      assert!(matches!(&err, Error::Model(msg) if msg == expected), "got {err:?}");
+    }
+
+    assert!(matches!(Target::from(ComputeTarget::Gpu(None)), Target::Gpu(None)));
+    assert!(matches!(Target::from(ComputeTarget::Gpu(Some(1))), Target::Gpu(Some(1))));
+    assert!(matches!(Target::from(ComputeTarget::Cpu), Target::Cpu));
   }
 }
