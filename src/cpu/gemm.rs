@@ -180,6 +180,32 @@ impl Linear {
   }
 }
 
+/// Whether Q8_0 weights may use per-32 i16 activation quantization (VNNI / NEON `dotprod`).
+///
+/// Transformer `fc2` down-projections (`k > 2n` into `Residual(1.0)`) follow GELU with large
+/// activation outliers, where per-32 i16 quantization pushes `ivrit he-long` across its
+/// near-tie; leave them to the f16-rounded f32 tile while keeping Conformer `Residual(0.5)`
+/// down-projections on the fast integer path.
+fn allows_i16_q8(k: usize, n: usize, epilogue: Epilogue) -> bool {
+  !(k > 2 * n && matches!(epilogue, Epilogue::Residual(alpha) if alpha > 0.5))
+}
+
+/// Runs `f(row)` for every row in `0..m`, split into `~4 * threads` contiguous chunks.
+fn par_row_chunks(m: usize, f: impl Fn(usize) + Sync) {
+  let rows = m.div_ceil(4 * super::threads()).max(1);
+  let chunks = m.div_ceil(rows);
+  par_range(
+    chunks,
+    || (),
+    |_, ci| {
+      let r0 = ci * rows;
+      for row in r0..(r0 + rows).min(m) {
+        f(row);
+      }
+    },
+  );
+}
+
 /// `c = epilogue(a·Wᵀ + b)` for `m` rows of `a` `[m][k]` into `c` `[m][n]`.
 pub fn gemm(a: &[f32], l: &Linear, c: &mut [f32], m: usize, epilogue: Epilogue) {
   let k = l.k;
@@ -189,14 +215,10 @@ pub fn gemm(a: &[f32], l: &Linear, c: &mut [f32], m: usize, epilogue: Epilogue) 
   if m == 0 || k == 0 || l.n == 0 {
     return;
   }
-  // Transformer `fc2` down-projections (`k > 2n` into `Residual(1.0)`) follow GELU with large
-  // activation outliers, where per-32 i16 quantization pushes `ivrit he-long` across its
-  // near-tie; leave them to the f16-rounded f32 tile while keeping Conformer `Residual(0.5)`
-  // down-projections on VNNI.
   #[cfg(target_arch = "x86_64")]
   if let Weights::Q8(q8) = &l.w
     && let Some(vnni) = super::x86::vnni()
-    && !(k > 2 * l.n && matches!(epilogue, Epilogue::Residual(alpha) if alpha > 0.5))
+    && allows_i16_q8(k, l.n, epilogue)
   {
     // Pad row stride by 1 cache line (32 i16 = 64 B) so power-of-2 `k` rows never alias L1d sets.
     let k_stride = k + 32;
@@ -206,33 +228,18 @@ pub fn gemm(a: &[f32], l: &Linear, c: &mut [f32], m: usize, epilogue: Epilogue) 
     return GEMM_A_SCRATCH.with(|cell| {
       let mut scratch = cell.borrow_mut();
       let (q, d) = &mut *scratch;
-      if q.len() < q_need {
-        q.resize(q_need, 0);
-      }
-      if d.len() < d_need {
-        d.resize(d_need, 0.0);
-      }
-      let rows = m.div_ceil(4 * super::threads());
-      let chunks = m.div_ceil(rows);
+      super::ensure_len(q, q_need, 0);
+      super::ensure_len(d, d_need, 0.0);
       let q_ptr = Out(q.as_mut_ptr());
       let d_ptr = Out(d.as_mut_ptr());
-      par_range(
-        chunks,
-        || (),
-        |_, ci| {
-          let r0 = ci * rows;
-          let len = (m - r0).min(rows);
-          for r in 0..len {
-            let row = r0 + r;
-            // SAFETY: disjoint row slices of `q` and `d`.
-            unsafe {
-              let qs = q_ptr.slice_mut(row * k_stride, k);
-              let ds = d_ptr.slice_mut(row * d_stride, d_stride);
-              x86::quantize(&a[row * k..][..k], qs, ds);
-            }
-          }
-        },
-      );
+      par_row_chunks(m, |row| {
+        // SAFETY: disjoint row slices of `q` and `d`.
+        unsafe {
+          let qs = q_ptr.slice_mut(row * k_stride, k);
+          let ds = d_ptr.slice_mut(row * d_stride, d_stride);
+          x86::quantize(&a[row * k..][..k], qs, ds);
+        }
+      });
       let (aq, ad) = (&q[..q_need], &d[..d_need]);
       let (kq, kd) = (k * NR, d_stride * NR);
       jobs_vnni(l, q8, c, VnniArgs { aq, ad, k_stride, m, epilogue, kq, kd, vnni });
@@ -241,7 +248,7 @@ pub fn gemm(a: &[f32], l: &Linear, c: &mut [f32], m: usize, epilogue: Epilogue) 
   #[cfg(target_arch = "aarch64")]
   if let Weights::Q8(q8) = &l.w
     && neon::dotprod()
-    && !(k > 2 * l.n && matches!(epilogue, Epilogue::Residual(alpha) if alpha > 0.5))
+    && allows_i16_q8(k, l.n, epilogue)
   {
     // Pad row stride by 1 cache line (64 B) so power-of-2 `k` rows never alias L1d sets.
     let k_stride = k + 64;
@@ -251,39 +258,27 @@ pub fn gemm(a: &[f32], l: &Linear, c: &mut [f32], m: usize, epilogue: Epilogue) 
     return GEMM_DOT_A_SCRATCH.with(|cell| {
       let mut scratch = cell.borrow_mut();
       let (ah, al, ad) = &mut *scratch;
-      if ah.len() < q_need {
-        ah.resize(q_need, 0);
-      }
-      if al.len() < q_need {
-        al.resize(q_need, 0);
-      }
-      if ad.len() < d_need {
-        ad.resize(d_need, 0.0);
-      }
-      let rows = m.div_ceil(4 * super::threads()).max(1);
-      let chunks = m.div_ceil(rows);
+      super::ensure_len(ah, q_need, 0);
+      super::ensure_len(al, q_need, 0);
+      super::ensure_len(ad, d_need, 0.0);
       let ah_ptr = Out(ah.as_mut_ptr());
       let al_ptr = Out(al.as_mut_ptr());
       let ad_ptr = Out(ad.as_mut_ptr());
-      par_range(
-        chunks,
-        || (),
-        |_, ci| {
-          let r0 = ci * rows;
-          let len = (m - r0).min(rows);
-          for r in 0..len {
-            let row = r0 + r;
-            // SAFETY: disjoint row slices of `ah`, `al`, and `ad`, and `dotprod` was checked.
-            unsafe {
-              let hs = ah_ptr.slice_mut(row * k_stride, k);
-              let ls = al_ptr.slice_mut(row * k_stride, k);
-              let ds = ad_ptr.slice_mut(row * d_stride, d_stride);
-              neon::quantize_i16(&a[row * k..][..k], hs, ls, ds);
-            }
-          }
-        },
+      par_row_chunks(m, |row| {
+        // SAFETY: disjoint row slices of `ah`, `al`, and `ad`, and `dotprod` was checked.
+        unsafe {
+          let hs = ah_ptr.slice_mut(row * k_stride, k);
+          let ls = al_ptr.slice_mut(row * k_stride, k);
+          let ds = ad_ptr.slice_mut(row * d_stride, d_stride);
+          neon::quantize_i16(&a[row * k..][..k], hs, ls, ds);
+        }
+      });
+      jobs_dotprod(
+        l,
+        q8,
+        c,
+        DotAct { ah: &ah[..q_need], al: &al[..q_need], ad: &ad[..d_need], k_stride, m, epilogue },
       );
-      jobs_dotprod(l, q8, c, &ah[..q_need], &al[..q_need], &ad[..d_need], k_stride, m, epilogue);
     });
   }
   #[cfg(target_arch = "aarch64")]
@@ -296,28 +291,15 @@ pub fn gemm(a: &[f32], l: &Linear, c: &mut [f32], m: usize, epilogue: Epilogue) 
     let overflow = std::sync::atomic::AtomicBool::new(false);
     let ran = GEMM_F16_A_SCRATCH.with(|cell| {
       let mut a_buf = cell.borrow_mut();
-      if a_buf.len() < a_need {
-        a_buf.resize(a_need, 0);
-      }
-      let rows = m.div_ceil(4 * super::threads()).max(1);
-      let chunks = m.div_ceil(rows);
+      super::ensure_len(&mut a_buf, a_need, 0);
       let a_ptr = Out(a_buf.as_mut_ptr());
-      par_range(
-        chunks,
-        || (),
-        |_, ci| {
-          let r0 = ci * rows;
-          let len = (m - r0).min(rows);
-          for r in 0..len {
-            let row = r0 + r;
-            // SAFETY: disjoint row slices of `a_buf` and CPU has `fp16`.
-            let dst = unsafe { a_ptr.slice_mut(row * k_stride, k) };
-            if !unsafe { neon::f32_to_f16_checked(&a[row * k..][..k], dst) } {
-              overflow.store(true, std::sync::atomic::Ordering::Relaxed);
-            }
-          }
-        },
-      );
+      par_row_chunks(m, |row| {
+        // SAFETY: disjoint row slices of `a_buf` and CPU has `fp16`.
+        let dst = unsafe { a_ptr.slice_mut(row * k_stride, k) };
+        if !unsafe { neon::f32_to_f16_checked(&a[row * k..][..k], dst) } {
+          overflow.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+      });
       if overflow.load(std::sync::atomic::Ordering::Relaxed) {
         return false;
       }
@@ -335,26 +317,13 @@ pub fn gemm(a: &[f32], l: &Linear, c: &mut [f32], m: usize, epilogue: Epilogue) 
   let kb = k * NR;
   GEMM_F32_A_SCRATCH.with(|cell| {
     let mut a_buf = cell.borrow_mut();
-    if a_buf.len() < a_need {
-      a_buf.resize(a_need, 0.0);
-    }
-    let rows = m.div_ceil(4 * super::threads()).max(1);
-    let chunks = m.div_ceil(rows);
+    super::ensure_len(&mut a_buf, a_need, 0.0);
     let a_ptr = Out(a_buf.as_mut_ptr());
-    par_range(
-      chunks,
-      || (),
-      |_, ci| {
-        let r0 = ci * rows;
-        let len = (m - r0).min(rows);
-        for r in 0..len {
-          let row = r0 + r;
-          // SAFETY: disjoint row slices of `a_buf`.
-          let dst = unsafe { a_ptr.slice_mut(row * k_stride, k) };
-          to_half_slice(&a[row * k..][..k], dst);
-        }
-      },
-    );
+    par_row_chunks(m, |row| {
+      // SAFETY: disjoint row slices of `a_buf`.
+      let dst = unsafe { a_ptr.slice_mut(row * k_stride, k) };
+      to_half_slice(&a[row * k..][..k], dst);
+    });
     let a_ref = &a_buf[..a_need];
     jobs_f32(l, a_ref, k_stride, c, m, epilogue, kb);
   });
@@ -624,6 +593,107 @@ fn to_half_slice_avx2(src: &[f32], dst: &mut [f32]) {
   }
 }
 
+/// Panel-group and row-split schedule for one tiled GEMM pass.
+struct TileGrid {
+  panels: usize,
+  per_group: usize,
+  splits: usize,
+  rows: usize,
+  m: usize,
+}
+
+impl TileGrid {
+  /// Groups panels up to `GROUP` bytes while targeting `4 * threads` jobs (x86 VNNI and the
+  /// portable f32 tile).
+  fn by_bytes(n: usize, m: usize, mr: usize, nr: usize, bytes: usize, even: bool) -> Self {
+    let panels = n.div_ceil(nr);
+    let target_groups = 4 * super::threads();
+    let min_per = if even { 2 } else { 1 };
+    let mut per_group = (GROUP / bytes).clamp(1, panels);
+    if panels.div_ceil(per_group) < target_groups {
+      per_group = (panels / target_groups).max(min_per).min(per_group);
+    }
+    if even && per_group > 2 {
+      per_group &= !1;
+    }
+    Self::finish(panels, per_group, target_groups, m, mr)
+  }
+
+  /// Targets `8 * threads` jobs with smaller cache groups (NEON `dotprod` and `fp16` on
+  /// heterogeneous big.LITTLE cores).
+  #[cfg(target_arch = "aarch64")]
+  fn by_budget(
+    n: usize,
+    m: usize,
+    mr: usize,
+    nr: usize,
+    budget: usize,
+    panel_elems: usize,
+  ) -> Self {
+    let panels = n.div_ceil(nr);
+    let target_groups = 8 * super::threads();
+    let per_group = (panels / target_groups).clamp(1, (budget / panel_elems).max(1));
+    Self::finish(panels, per_group, target_groups, m, mr)
+  }
+
+  fn finish(panels: usize, per_group: usize, target_groups: usize, m: usize, mr: usize) -> Self {
+    let groups = panels.div_ceil(per_group);
+    let splits = target_groups.div_ceil(groups).min(m.div_ceil(8 * mr)).max(1);
+    let rows = m.div_ceil(splits).next_multiple_of(mr);
+    Self { panels, per_group, splits, rows, m }
+  }
+
+  fn run(&self, f: impl Fn(std::ops::Range<usize>, std::ops::Range<usize>) + Sync) {
+    let jobs = self.panels.div_ceil(self.per_group) * self.splits;
+    par_range(
+      jobs,
+      || (),
+      |_, job| {
+        let (g, s) = (job / self.splits, job % self.splits);
+        let ps = g * self.per_group..((g + 1) * self.per_group).min(self.panels);
+        let rows = s * self.rows..((s + 1) * self.rows).min(self.m);
+        f(ps, rows);
+      },
+    );
+  }
+}
+
+/// Slices `M` consecutive rows starting at `row` (clamping past `r1 - 1`) with stride `stride`
+/// and active width `k`.
+#[inline(always)]
+fn clamped_rows<T, const M: usize>(
+  src: &[T],
+  stride: usize,
+  k: usize,
+  row: usize,
+  r1: usize,
+) -> [&[T]; M] {
+  std::array::from_fn(|r| &src[(row + r).min(r1 - 1) * stride..][..k])
+}
+
+/// Writes one `MR × NR` accumulator tile into disjoint rows/columns of `c`.
+///
+/// # Safety
+/// The `(rows, col0..col0 + NR)` rectangle (clamped to `n`) must lie inside `c` with stride `n`
+/// and not alias any concurrent access.
+unsafe fn finish_tile<const M: usize, const N: usize>(
+  c: Out<f32>,
+  acc: &[[f32; N]; M],
+  rows: std::ops::Range<usize>,
+  col0: usize,
+  n: usize,
+  bias: &[f32],
+  epilogue: Epilogue,
+) {
+  let cols = col0..(col0 + N).min(n);
+  let bias = &bias[cols.clone()];
+  for (rr, acc_row) in rows.zip(acc) {
+    // SAFETY: caller guarantees disjoint, in-bounds slices of `c`.
+    let dst = unsafe { c.slice_mut(rr * n + cols.start, cols.len()) };
+    finish(dst, &acc_row[..cols.len()], bias, epilogue);
+  }
+}
+
 #[cfg(target_arch = "x86_64")]
 struct VnniArgs<'a> {
   aq: &'a [i16],
@@ -640,176 +710,133 @@ struct VnniArgs<'a> {
 fn jobs_vnni(l: &Linear, q8: &Q8, c: &mut [f32], args: VnniArgs<'_>) {
   let VnniArgs { aq, ad, k_stride, m, epilogue, kq, kd, vnni } = args;
   let (n, k) = (l.n, l.k);
-  let panels = n.div_ceil(NR);
   let bytes = 2 * kq + 4 * kd;
   let use_avx512 = vnni == super::x86::Vnni::Avx512 && super::x86::avx512f();
-  let target_groups = 4 * super::threads();
-  let mut per_group = (GROUP / bytes).clamp(1, panels);
-  if panels.div_ceil(per_group) < target_groups {
-    per_group = (panels / target_groups).max(if use_avx512 { 2 } else { 1 }).min(per_group);
-  }
-  if use_avx512 && per_group > 2 {
-    per_group &= !1;
-  }
-  let groups = panels.div_ceil(per_group);
-  let splits = target_groups.div_ceil(groups).min(m.div_ceil(8 * MR)).max(1);
-  let rows = m.div_ceil(splits).next_multiple_of(MR);
+  let grid = TileGrid::by_bytes(n, m, MR, NR, bytes, use_avx512);
   let c = Out(c.as_mut_ptr());
   let d_stride = k / 32;
-  let pq_need = per_group * kq;
-  let pd_need = per_group * kd;
-  par_range(
-    groups * splits,
-    || (),
-    |_, job| {
-      GEMM_B_SCRATCH.with(|cell| {
-        let mut scratch = cell.borrow_mut();
-        let (pq, pd) = &mut *scratch;
-        if pq.len() < pq_need {
-          pq.resize(pq_need, 0);
-        }
-        if pd.len() < pd_need {
-          pd.resize(pd_need, 0.0);
-        }
-        let (g, s) = (job / splits, job % splits);
-        let ps = g * per_group..((g + 1) * per_group).min(panels);
-        let count = ps.len();
-        for (i, p) in ps.clone().enumerate() {
-          x86::pack(q8, n, p, &mut pq[i * kq..][..kq], &mut pd[i * kd..][..kd]);
-        }
+  let pq_need = grid.per_group * kq;
+  let pd_need = grid.per_group * kd;
+  grid.run(|ps, rows| {
+    GEMM_B_SCRATCH.with(|cell| {
+      let mut scratch = cell.borrow_mut();
+      let (pq, pd) = &mut *scratch;
+      super::ensure_len(pq, pq_need, 0);
+      super::ensure_len(pd, pd_need, 0.0);
+      let count = ps.len();
+      for (i, p) in ps.clone().enumerate() {
+        x86::pack(q8, n, p, &mut pq[i * kq..][..kq], &mut pd[i * kd..][..kd]);
+      }
 
-        let (r0, r1) = (s * rows, ((s + 1) * rows).min(m));
-        for row in (r0..r1).step_by(MR) {
-          let at = |r: usize| (row + r).min(r1 - 1);
-          let a = std::array::from_fn(|r| &aq[at(r) * k_stride..][..k]);
-          let ad_r = std::array::from_fn(|r| &ad[at(r) * d_stride..][..d_stride]);
-          let mut i = 0;
-          if use_avx512 {
-            while i + 1 < count {
-              let p0 = ps.start + i;
-              let p1 = p0 + 1;
-              // SAFETY: CPU has AVX512F + AVX512VNNI + AVX512VL.
-              let (acc0, acc1) = unsafe {
-                x86::tile_i16_avx512_x2(
-                  a,
-                  ad_r,
-                  &pq[i * kq..][..kq],
-                  &pd[i * kd..][..kd],
-                  &pq[(i + 1) * kq..][..kq],
-                  &pd[(i + 1) * kd..][..kd],
-                  k,
-                )
-              };
-              let cols0 = NR * p0..(NR * p0 + NR).min(n);
-              let cols1 = NR * p1..(NR * p1 + NR).min(n);
-              // SAFETY: jobs write disjoint tiles of `c`, rows r0..r1 of their panels' columns.
-              unsafe {
-                c.store(&acc0, row..(row + MR).min(r1), cols0.clone(), n, &l.bias[cols0], epilogue);
-                c.store(&acc1, row..(row + MR).min(r1), cols1.clone(), n, &l.bias[cols1], epilogue);
-              }
-              i += 2;
-            }
-          }
-          while i < count {
-            let p = ps.start + i;
-            // SAFETY: the CPU has this VNNI.
-            let acc = unsafe {
-              if use_avx512 {
-                x86::tile_i16_avx512(a, ad_r, &pq[i * kq..][..kq], &pd[i * kd..][..kd], k)
-              } else {
-                match vnni {
-                  super::x86::Vnni::Avx => {
-                    x86::tile_i16(a, ad_r, &pq[i * kq..][..kq], &pd[i * kd..][..kd], k)
-                  }
-                  super::x86::Vnni::Avx512 => {
-                    x86::tile_i16_evex(a, ad_r, &pq[i * kq..][..kq], &pd[i * kd..][..kd], k)
-                  }
-                }
-              }
+      let (r0, r1) = (rows.start, rows.end);
+      for row in (r0..r1).step_by(MR) {
+        let a = clamped_rows(aq, k_stride, k, row, r1);
+        let ad_r = clamped_rows(ad, d_stride, d_stride, row, r1);
+        let tile_rows = row..(row + MR).min(r1);
+        let mut i = 0;
+        if use_avx512 {
+          while i + 1 < count {
+            let p0 = ps.start + i;
+            let p1 = p0 + 1;
+            // SAFETY: CPU has AVX512F + AVX512VNNI + AVX512VL.
+            let (acc0, acc1) = unsafe {
+              x86::tile_i16_avx512_x2(
+                a,
+                ad_r,
+                &pq[i * kq..][..kq],
+                &pd[i * kd..][..kd],
+                &pq[(i + 1) * kq..][..kq],
+                &pd[(i + 1) * kd..][..kd],
+                k,
+              )
             };
-            let cols = NR * p..(NR * p + NR).min(n);
             // SAFETY: jobs write disjoint tiles of `c`, rows r0..r1 of their panels' columns.
             unsafe {
-              c.store(&acc, row..(row + MR).min(r1), cols.clone(), n, &l.bias[cols], epilogue);
+              finish_tile(c, &acc0, tile_rows.clone(), NR * p0, n, &l.bias, epilogue);
+              finish_tile(c, &acc1, tile_rows.clone(), NR * p1, n, &l.bias, epilogue);
             }
-            i += 1;
+            i += 2;
           }
         }
-      });
-    },
-  );
+        while i < count {
+          let p = ps.start + i;
+          // SAFETY: the CPU has this VNNI.
+          let acc = unsafe {
+            if use_avx512 {
+              x86::tile_i16_avx512(a, ad_r, &pq[i * kq..][..kq], &pd[i * kd..][..kd], k)
+            } else {
+              match vnni {
+                super::x86::Vnni::Avx => {
+                  x86::tile_i16(a, ad_r, &pq[i * kq..][..kq], &pd[i * kd..][..kd], k)
+                }
+                super::x86::Vnni::Avx512 => {
+                  x86::tile_i16_evex(a, ad_r, &pq[i * kq..][..kq], &pd[i * kd..][..kd], k)
+                }
+              }
+            }
+          };
+          // SAFETY: jobs write disjoint tiles of `c`, rows r0..r1 of their panels' columns.
+          unsafe {
+            finish_tile(c, &acc, tile_rows.clone(), NR * p, n, &l.bias, epilogue);
+          }
+          i += 1;
+        }
+      }
+    });
+  });
 }
 
 #[cfg(target_arch = "aarch64")]
-#[allow(clippy::too_many_arguments)]
-fn jobs_dotprod(
-  l: &Linear,
-  q8: &Q8,
-  c: &mut [f32],
-  ah: &[i8],
-  al: &[i8],
-  ad: &[f32],
+struct DotAct<'a> {
+  ah: &'a [i8],
+  al: &'a [i8],
+  ad: &'a [f32],
   k_stride: usize,
   m: usize,
   epilogue: Epilogue,
-) {
+}
+
+#[cfg(target_arch = "aarch64")]
+fn jobs_dotprod(l: &Linear, q8: &Q8, c: &mut [f32], act: DotAct<'_>) {
   use neon::{DOT_MR, DOT_NR};
   // `DOT_NR = 16` halves `ah`/`al` reads across the shared DRAM bus (big win on Cortex-A55 at
   // `k = 4096`), and running full `k` in registers avoids `acc_buf` load/store overhead.
   let (n, k) = (l.n, l.k);
-  let panels = n.div_ceil(DOT_NR);
   let d_stride = k / 32;
   let kq = k * DOT_NR;
   let kd = d_stride * DOT_NR;
-  let target_groups = 8 * super::threads();
-  let per_group = (panels / target_groups).clamp(1, (65536 / kq).max(1));
-  let groups = panels.div_ceil(per_group);
-  let splits = target_groups.div_ceil(groups).min(m.div_ceil(8 * DOT_MR)).max(1);
-  let rows = m.div_ceil(splits).next_multiple_of(DOT_MR);
+  let grid = TileGrid::by_budget(n, act.m, DOT_MR, DOT_NR, 65536, kq);
   let c = Out(c.as_mut_ptr());
-  let pq_need = per_group * kq;
-  let pd_need = per_group * kd;
-  par_range(
-    groups * splits,
-    || (),
-    |_, job| {
-      GEMM_DOT_B_SCRATCH.with(|cell| {
-        let mut scratch = cell.borrow_mut();
-        let (pq, pd) = &mut *scratch;
-        if pq.len() < pq_need {
-          pq.resize(pq_need, 0);
-        }
-        if pd.len() < pd_need {
-          pd.resize(pd_need, 0.0);
-        }
-        let (g, s) = (job / splits, job % splits);
-        let ps = g * per_group..((g + 1) * per_group).min(panels);
+  let pq_need = grid.per_group * kq;
+  let pd_need = grid.per_group * kd;
+  grid.run(|ps, rows| {
+    GEMM_DOT_B_SCRATCH.with(|cell| {
+      let mut scratch = cell.borrow_mut();
+      let (pq, pd) = &mut *scratch;
+      super::ensure_len(pq, pq_need, 0);
+      super::ensure_len(pd, pd_need, 0.0);
+      for (i, p) in ps.clone().enumerate() {
+        neon::pack_q8_i8_16(q8, n, p, &mut pq[i * kq..][..kq], &mut pd[i * kd..][..kd]);
+      }
+      let (r0, r1) = (rows.start, rows.end);
+      for row in (r0..r1).step_by(DOT_MR) {
+        let ah_r = clamped_rows(act.ah, act.k_stride, k, row, r1);
+        let al_r = clamped_rows(act.al, act.k_stride, k, row, r1);
+        let ad_r = clamped_rows(act.ad, d_stride, d_stride, row, r1);
+        let tile_rows = row..(row + DOT_MR).min(r1);
         for (i, p) in ps.clone().enumerate() {
-          neon::pack_q8_i8_16(q8, n, p, &mut pq[i * kq..][..kq], &mut pd[i * kd..][..kd]);
-        }
-        let (r0, r1) = (s * rows, ((s + 1) * rows).min(m));
-        for row in (r0..r1).step_by(DOT_MR) {
-          let at = |r: usize| (row + r).min(r1 - 1);
-          let ah_r = std::array::from_fn(|r| &ah[at(r) * k_stride..][..k]);
-          let al_r = std::array::from_fn(|r| &al[at(r) * k_stride..][..k]);
-          let ad_r = std::array::from_fn(|r| &ad[at(r) * d_stride..][..d_stride]);
-          for (i, p) in ps.clone().enumerate() {
-            // SAFETY: CPU has `dotprod`, checked by caller.
-            let acc = unsafe {
-              neon::tile_i16_2x16(ah_r, al_r, ad_r, &pq[i * kq..][..kq], &pd[i * kd..][..kd], k)
-            };
-            let cols = DOT_NR * p..(DOT_NR * p + DOT_NR).min(n);
-            let bias = &l.bias[cols.clone()];
-            for (rr, acc_row) in (row..(row + DOT_MR).min(r1)).zip(&acc) {
-              // SAFETY: jobs write disjoint `(r0..r1, cols)` tiles of `c`.
-              let dst = unsafe { c.slice_mut(rr * n + cols.start, cols.len()) };
-              finish(dst, &acc_row[..cols.len()], bias, epilogue);
-            }
+          // SAFETY: CPU has `dotprod`, checked by caller.
+          let acc = unsafe {
+            neon::tile_i16_2x16(ah_r, al_r, ad_r, &pq[i * kq..][..kq], &pd[i * kd..][..kd], k)
+          };
+          // SAFETY: jobs write disjoint `(r0..r1, cols)` tiles of `c`.
+          unsafe {
+            finish_tile(c, &acc, tile_rows.clone(), DOT_NR * p, n, &l.bias, act.epilogue);
           }
         }
-      });
-    },
-  );
+      }
+    });
+  });
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -824,49 +851,34 @@ fn jobs_f16_neon(
 ) {
   use neon::{F16_MR, F16_NR};
   let (n, k) = (l.n, l.k);
-  let panels = n.div_ceil(F16_NR);
   let kb = k * F16_NR;
-  let target_groups = 8 * super::threads();
-  let per_group = (panels / target_groups).clamp(1, (32768 / kb).max(1));
-  let groups = panels.div_ceil(per_group);
-  let splits = target_groups.div_ceil(groups).min(m.div_ceil(8 * F16_MR)).max(1);
-  let rows = m.div_ceil(splits).next_multiple_of(F16_MR);
+  let grid = TileGrid::by_budget(n, m, F16_MR, F16_NR, 32768, kb);
   let c = Out(c.as_mut_ptr());
-  let b_need = per_group * kb;
-  par_range(
-    groups * splits,
-    || (),
-    |_, job| {
-      GEMM_F16_B_SCRATCH.with(|cell| {
-        let mut b = cell.borrow_mut();
-        if b.len() < b_need {
-          b.resize(b_need, 0);
-        }
-        let (g, s) = (job / splits, job % splits);
-        let ps = g * per_group..((g + 1) * per_group).min(panels);
+  let b_need = grid.per_group * kb;
+  grid.run(|ps, rows| {
+    GEMM_F16_B_SCRATCH.with(|cell| {
+      let mut b = cell.borrow_mut();
+      super::ensure_len(&mut b, b_need, 0);
+      for (i, p) in ps.clone().enumerate() {
+        neon::pack_f16_24(w, n, k, p, &mut b[i * kb..][..kb]);
+      }
+      let (r0, r1) = (rows.start, rows.end);
+      for row in (r0..r1).step_by(F16_MR) {
+        let a_r = clamped_rows(a, k_stride, k, row, r1);
+        let tile_rows = row..(row + F16_MR).min(r1);
         for (i, p) in ps.clone().enumerate() {
-          neon::pack_f16_24(w, n, k, p, &mut b[i * kb..][..kb]);
-        }
-        let (r0, r1) = (s * rows, ((s + 1) * rows).min(m));
-        for row in (r0..r1).step_by(F16_MR) {
-          let at = |r: usize| (row + r).min(r1 - 1);
-          let a_r = std::array::from_fn(|r| &a[at(r) * k_stride..][..k]);
-          for (i, p) in ps.clone().enumerate() {
-            // SAFETY: CPU has `fp16`, checked by caller.
-            let acc = unsafe { neon::tile_f16_6x24_f32(a_r, &b[i * kb..][..kb], k) };
-            let cols = F16_NR * p..(F16_NR * p + F16_NR).min(n);
-            let bias = &l.bias[cols.clone()];
-            for (rr, acc_row) in (row..(row + F16_MR).min(r1)).zip(&acc) {
-              // SAFETY: jobs write disjoint `(r0..r1, cols)` tiles of `c`.
-              let dst = unsafe { c.slice_mut(rr * n + cols.start, cols.len()) };
-              finish(dst, &acc_row[..cols.len()], bias, epilogue);
-            }
+          // SAFETY: CPU has `fp16`, checked by caller.
+          let acc = unsafe { neon::tile_f16_6x24_f32(a_r, &b[i * kb..][..kb], k) };
+          // SAFETY: jobs write disjoint `(r0..r1, cols)` tiles of `c`.
+          unsafe {
+            finish_tile(c, &acc, tile_rows.clone(), F16_NR * p, n, &l.bias, epilogue);
           }
         }
-      });
-    },
-  );
+      }
+    });
+  });
 }
+
 fn jobs_f32(
   l: &Linear,
   a: &[f32],
@@ -877,53 +889,33 @@ fn jobs_f32(
   kb: usize,
 ) {
   let (n, k) = (l.n, l.k);
-  let panels = n.div_ceil(NR);
-  let bytes = 4 * kb;
-  let target_groups = 4 * super::threads();
-  let mut per_group = (GROUP / bytes).clamp(1, panels);
-  if panels.div_ceil(per_group) < target_groups {
-    per_group = (panels / target_groups).max(1).min(per_group);
-  }
-  let groups = panels.div_ceil(per_group);
-  let splits = target_groups.div_ceil(groups).min(m.div_ceil(8 * MR)).max(1);
-  let rows = m.div_ceil(splits).next_multiple_of(MR);
+  let grid = TileGrid::by_bytes(n, m, MR, NR, 4 * kb, false);
   let c = Out(c.as_mut_ptr());
-  let b_need = per_group * kb;
-  par_range(
-    groups * splits,
-    || (),
-    |_, job| {
-      GEMM_F32_B_SCRATCH.with(|cell| {
-        let mut scratch = cell.borrow_mut();
-        let (b, wide) = &mut *scratch;
-        if b.len() < b_need {
-          b.resize(b_need, 0.0);
-        }
-        if wide.len() < k {
-          wide.resize(k, 0.0);
-        }
-        let (g, s) = (job / splits, job % splits);
-        let ps = g * per_group..((g + 1) * per_group).min(panels);
-        for (i, p) in ps.clone().enumerate() {
-          l.pack(p, &mut b[i * kb..][..kb], &mut wide[..k]);
-        }
+  let b_need = grid.per_group * kb;
+  grid.run(|ps, rows| {
+    GEMM_F32_B_SCRATCH.with(|cell| {
+      let mut scratch = cell.borrow_mut();
+      let (b, wide) = &mut *scratch;
+      super::ensure_len(b, b_need, 0.0);
+      super::ensure_len(wide, k, 0.0);
+      for (i, p) in ps.clone().enumerate() {
+        l.pack(p, &mut b[i * kb..][..kb], &mut wide[..k]);
+      }
 
-        let (r0, r1) = (s * rows, ((s + 1) * rows).min(m));
-        for row in (r0..r1).step_by(MR) {
-          let at = |r: usize| (row + r).min(r1 - 1);
-          let a_rows = std::array::from_fn(|r| &a[at(r) * k_stride..][..k]);
-          for (i, p) in ps.clone().enumerate() {
-            let acc = tile(a_rows, &b[i * kb..][..kb], k);
-            let cols = NR * p..(NR * p + NR).min(n);
-            // SAFETY: jobs write disjoint tiles of `c`, rows r0..r1 of their panels' columns.
-            unsafe {
-              c.store(&acc, row..(row + MR).min(r1), cols.clone(), n, &l.bias[cols], epilogue)
-            };
+      let (r0, r1) = (rows.start, rows.end);
+      for row in (r0..r1).step_by(MR) {
+        let a_rows = clamped_rows(a, k_stride, k, row, r1);
+        let tile_rows = row..(row + MR).min(r1);
+        for (i, p) in ps.clone().enumerate() {
+          let acc = tile(a_rows, &b[i * kb..][..kb], k);
+          // SAFETY: jobs write disjoint tiles of `c`, rows r0..r1 of their panels' columns.
+          unsafe {
+            finish_tile(c, &acc, tile_rows.clone(), NR * p, n, &l.bias, epilogue);
           }
         }
-      });
-    },
-  );
+      }
+    });
+  });
 }
 
 /// The panels `[k][NR]` of `b`, a matrix `[n][k]` (row stride `ld`) or with `transposed`
@@ -1034,7 +1026,7 @@ pub fn product_strided(a: &[f32], b: &[f32], c: &mut [f32], args: ProductStrided
   #[cfg(target_arch = "x86_64")]
   let use_avx512 = super::x86::avx512f();
   for i in (0..m).step_by(MR) {
-    let a = std::array::from_fn(|r| &a[(i + r).min(m - 1) * lda..][..k]);
+    let a = clamped_rows(a, lda, k, i, m);
     let mut p = 0;
     #[cfg(target_arch = "x86_64")]
     if use_avx512 {
@@ -1123,7 +1115,7 @@ pub fn product_bias(a: &[f32], b: &[f32], bias: &[f32], c: &mut [f32], args: Pro
   let use_avx512 = super::x86::avx512f();
   for i in (0..m).step_by(MR) {
     let rows = i..(i + MR).min(m);
-    let a = std::array::from_fn(|r| &a[(i + r).min(m - 1) * lda..][..k]);
+    let a = clamped_rows(a, lda, k, i, m);
     let mut p = 0;
     #[cfg(target_arch = "x86_64")]
     if use_avx512 {
@@ -1205,31 +1197,6 @@ impl<T> Out<T> {
   }
 }
 
-impl Out<f32> {
-  /// `epilogue(acc + bias)` into the rows `rows` and columns `cols` of `c` (row stride `ld`),
-  /// `bias` from the first of `cols`.
-  ///
-  /// # Safety
-  ///
-  /// The tile is inside `c` and no other thread touches it.
-  unsafe fn store(
-    self,
-    acc: &[[f32; NR]; MR],
-    rows: std::ops::Range<usize>,
-    cols: std::ops::Range<usize>,
-    ld: usize,
-    bias: &[f32],
-    epilogue: Epilogue,
-  ) {
-    for (r, acc) in rows.zip(acc) {
-      // SAFETY: as the caller promises.
-      let c =
-        unsafe { std::slice::from_raw_parts_mut(self.0.add(r * ld + cols.start), cols.len()) };
-      finish(c, &acc[..cols.len()], bias, epilogue);
-    }
-  }
-}
-
 /// `c = epilogue(acc + bias)`, as long as `c`.
 fn finish(c: &mut [f32], acc: &[f32], bias: &[f32], epilogue: Epilogue) {
   #[cfg(target_arch = "x86_64")]
@@ -1285,6 +1252,24 @@ fn tile(a: [&[f32]; MR], b: &[f32], k: usize) -> [[f32; NR]; MR] {
     }
 
     acc
+  }
+}
+
+/// Copies four rows of Q8_0 block scales into panel layout `[blk][N]`.
+///
+/// # Safety
+/// `r0 + 4` rows of `w` must exist and `d` must hold at least `(w.k / 32) * N` floats with
+/// `j0 + 4 <= N`.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[inline(always)]
+unsafe fn pack_scales_4<const N: usize>(w: &Q8, r0: usize, j0: usize, d: &mut [f32]) {
+  let blocks = w.k / 32;
+  for j in 0..4 {
+    let src = &w.d[(r0 + j) * blocks..][..blocks];
+    for (blk, &s) in src.iter().enumerate() {
+      // SAFETY: guaranteed by caller.
+      unsafe { *d.get_unchecked_mut(blk * N + j0 + j) = s };
+    }
   }
 }
 
@@ -1410,7 +1395,6 @@ mod x86 {
   #[target_feature(enable = "avx2")]
   fn pack_full_avx2(w: &Q8, row0: usize, q: &mut [i16], d: &mut [f32]) {
     let k = w.k;
-    let blocks = k / 32;
     let qp = q.as_mut_ptr();
     for j0 in (0..NR).step_by(4) {
       let r0 = row0 + j0;
@@ -1441,12 +1425,7 @@ mod x86 {
           _mm_storeu_si128(base.add(12 * NR).cast(), _mm256_extracti128_si256::<1>(u2));
           _mm_storeu_si128(base.add(14 * NR).cast(), _mm256_extracti128_si256::<1>(u3));
         }
-        for j in 0..4 {
-          let src = &w.d[(r0 + j) * blocks..][..blocks];
-          for (blk, &s) in src.iter().enumerate() {
-            *d.get_unchecked_mut(blk * NR + j0 + j) = s;
-          }
-        }
+        super::pack_scales_4::<NR>(w, r0, j0, d);
       }
     }
   }
@@ -1704,8 +1683,7 @@ mod neon {
   pub fn dotprod() -> bool {
     static DOTPROD: OnceLock<bool> = OnceLock::new();
     *DOTPROD.get_or_init(|| {
-      !std::env::var_os("WAVO_KERNELS").is_some_and(|v| v == "portable")
-        && std::arch::is_aarch64_feature_detected!("dotprod")
+      !crate::cpu::portable_forced() && std::arch::is_aarch64_feature_detected!("dotprod")
     })
   }
 
@@ -1713,8 +1691,7 @@ mod neon {
   pub fn fp16() -> bool {
     static FP16: OnceLock<bool> = OnceLock::new();
     *FP16.get_or_init(|| {
-      !std::env::var_os("WAVO_KERNELS").is_some_and(|v| v == "portable")
-        && std::arch::is_aarch64_feature_detected!("fp16")
+      !crate::cpu::portable_forced() && std::arch::is_aarch64_feature_detected!("fp16")
     })
   }
 
@@ -1753,6 +1730,59 @@ mod neon {
     max_bits < max_limit
   }
 
+  /// Transposes an 8×8 block of `u16` rows into 8 columns.
+  ///
+  /// # Safety
+  /// Requires NEON (mandatory on `aarch64`).
+  #[inline(always)]
+  unsafe fn transpose_8x8_u16(r: [uint16x8_t; 8]) -> [uint16x8_t; 8] {
+    // SAFETY: NEON intrinsics are always available on aarch64.
+    unsafe {
+      let a01 = vtrnq_u16(r[0], r[1]);
+      let a23 = vtrnq_u16(r[2], r[3]);
+      let a45 = vtrnq_u16(r[4], r[5]);
+      let a67 = vtrnq_u16(r[6], r[7]);
+      let b0 = vtrnq_u32(vreinterpretq_u32_u16(a01.0), vreinterpretq_u32_u16(a23.0));
+      let b1 = vtrnq_u32(vreinterpretq_u32_u16(a01.1), vreinterpretq_u32_u16(a23.1));
+      let b2 = vtrnq_u32(vreinterpretq_u32_u16(a45.0), vreinterpretq_u32_u16(a67.0));
+      let b3 = vtrnq_u32(vreinterpretq_u32_u16(a45.1), vreinterpretq_u32_u16(a67.1));
+      [
+        vreinterpretq_u16_u64(vcombine_u64(
+          vget_low_u64(vreinterpretq_u64_u32(b0.0)),
+          vget_low_u64(vreinterpretq_u64_u32(b2.0)),
+        )),
+        vreinterpretq_u16_u64(vcombine_u64(
+          vget_low_u64(vreinterpretq_u64_u32(b1.0)),
+          vget_low_u64(vreinterpretq_u64_u32(b3.0)),
+        )),
+        vreinterpretq_u16_u64(vcombine_u64(
+          vget_low_u64(vreinterpretq_u64_u32(b0.1)),
+          vget_low_u64(vreinterpretq_u64_u32(b2.1)),
+        )),
+        vreinterpretq_u16_u64(vcombine_u64(
+          vget_low_u64(vreinterpretq_u64_u32(b1.1)),
+          vget_low_u64(vreinterpretq_u64_u32(b3.1)),
+        )),
+        vreinterpretq_u16_u64(vcombine_u64(
+          vget_high_u64(vreinterpretq_u64_u32(b0.0)),
+          vget_high_u64(vreinterpretq_u64_u32(b2.0)),
+        )),
+        vreinterpretq_u16_u64(vcombine_u64(
+          vget_high_u64(vreinterpretq_u64_u32(b1.0)),
+          vget_high_u64(vreinterpretq_u64_u32(b3.0)),
+        )),
+        vreinterpretq_u16_u64(vcombine_u64(
+          vget_high_u64(vreinterpretq_u64_u32(b0.1)),
+          vget_high_u64(vreinterpretq_u64_u32(b2.1)),
+        )),
+        vreinterpretq_u16_u64(vcombine_u64(
+          vget_high_u64(vreinterpretq_u64_u32(b1.1)),
+          vget_high_u64(vreinterpretq_u64_u32(b3.1)),
+        )),
+      ]
+    }
+  }
+
   /// Packs 24 rows of `F16` weights into `[k][24]` raw f16 bits using three NEON 8×8 `u16`
   /// transposes.
   pub fn pack_f16_24(w: &[half::f16], n: usize, k: usize, p: usize, out: &mut [u16]) {
@@ -1766,51 +1796,10 @@ mod neon {
           let rp: [*const u16; 8] = std::array::from_fn(|j| wp_base.add((row0 + j0 + j) * k));
           for kk in (0..k).step_by(8) {
             let r: [uint16x8_t; 8] = std::array::from_fn(|j| vld1q_u16(rp[j].add(kk)));
-            let a01 = vtrnq_u16(r[0], r[1]);
-            let a23 = vtrnq_u16(r[2], r[3]);
-            let a45 = vtrnq_u16(r[4], r[5]);
-            let a67 = vtrnq_u16(r[6], r[7]);
-            let b0 = vtrnq_u32(vreinterpretq_u32_u16(a01.0), vreinterpretq_u32_u16(a23.0));
-            let b1 = vtrnq_u32(vreinterpretq_u32_u16(a01.1), vreinterpretq_u32_u16(a23.1));
-            let b2 = vtrnq_u32(vreinterpretq_u32_u16(a45.0), vreinterpretq_u32_u16(a67.0));
-            let b3 = vtrnq_u32(vreinterpretq_u32_u16(a45.1), vreinterpretq_u32_u16(a67.1));
-            let cols = [
-              vcombine_u64(
-                vget_low_u64(vreinterpretq_u64_u32(b0.0)),
-                vget_low_u64(vreinterpretq_u64_u32(b2.0)),
-              ),
-              vcombine_u64(
-                vget_low_u64(vreinterpretq_u64_u32(b1.0)),
-                vget_low_u64(vreinterpretq_u64_u32(b3.0)),
-              ),
-              vcombine_u64(
-                vget_low_u64(vreinterpretq_u64_u32(b0.1)),
-                vget_low_u64(vreinterpretq_u64_u32(b2.1)),
-              ),
-              vcombine_u64(
-                vget_low_u64(vreinterpretq_u64_u32(b1.1)),
-                vget_low_u64(vreinterpretq_u64_u32(b3.1)),
-              ),
-              vcombine_u64(
-                vget_high_u64(vreinterpretq_u64_u32(b0.0)),
-                vget_high_u64(vreinterpretq_u64_u32(b2.0)),
-              ),
-              vcombine_u64(
-                vget_high_u64(vreinterpretq_u64_u32(b1.0)),
-                vget_high_u64(vreinterpretq_u64_u32(b3.0)),
-              ),
-              vcombine_u64(
-                vget_high_u64(vreinterpretq_u64_u32(b0.1)),
-                vget_high_u64(vreinterpretq_u64_u32(b2.1)),
-              ),
-              vcombine_u64(
-                vget_high_u64(vreinterpretq_u64_u32(b1.1)),
-                vget_high_u64(vreinterpretq_u64_u32(b3.1)),
-              ),
-            ];
+            let cols = transpose_8x8_u16(r);
             let base = op.add(kk * F16_NR + j0);
             for (c_i, col) in cols.into_iter().enumerate() {
-              vst1q_u16(base.add(c_i * F16_NR), vreinterpretq_u16_u64(col));
+              vst1q_u16(base.add(c_i * F16_NR), col);
             }
           }
         }
@@ -2019,6 +2008,53 @@ mod neon {
     }
   }
 
+  /// Transposes a 4×4 block of `u32` rows into 4 columns.
+  ///
+  /// # Safety
+  /// Requires NEON (mandatory on `aarch64`).
+  #[inline(always)]
+  unsafe fn transpose_4x4_u32(r: [uint32x4_t; 4]) -> [uint32x4_t; 4] {
+    // SAFETY: NEON intrinsics are always available on aarch64.
+    unsafe {
+      let t01 = vtrnq_u32(r[0], r[1]);
+      let t23 = vtrnq_u32(r[2], r[3]);
+      [
+        vreinterpretq_u32_u64(vcombine_u64(
+          vget_low_u64(vreinterpretq_u64_u32(t01.0)),
+          vget_low_u64(vreinterpretq_u64_u32(t23.0)),
+        )),
+        vreinterpretq_u32_u64(vcombine_u64(
+          vget_low_u64(vreinterpretq_u64_u32(t01.1)),
+          vget_low_u64(vreinterpretq_u64_u32(t23.1)),
+        )),
+        vreinterpretq_u32_u64(vcombine_u64(
+          vget_high_u64(vreinterpretq_u64_u32(t01.0)),
+          vget_high_u64(vreinterpretq_u64_u32(t23.0)),
+        )),
+        vreinterpretq_u32_u64(vcombine_u64(
+          vget_high_u64(vreinterpretq_u64_u32(t01.1)),
+          vget_high_u64(vreinterpretq_u64_u32(t23.1)),
+        )),
+      ]
+    }
+  }
+
+  /// Stores `M` rows of 4 NEON `float32x4_t` accumulators into `[[f32; 16]; M]`.
+  ///
+  /// # Safety
+  /// Requires NEON (mandatory on `aarch64`).
+  #[inline(always)]
+  unsafe fn store_f32x4_rows<const M: usize>(acc: [[float32x4_t; 4]; M]) -> [[f32; 16]; M] {
+    let mut out = [[0.0f32; 16]; M];
+    for (row, acc) in out.iter_mut().zip(acc) {
+      for (c, v) in acc.into_iter().enumerate() {
+        // SAFETY: 4 floats per chunk, 16 floats per row.
+        unsafe { vst1q_f32(row.as_mut_ptr().add(4 * c), v) };
+      }
+    }
+    out
+  }
+
   /// Packs 16 rows of `Q8_0` panel `p` into `[blk][sub: 0..8][row_half: 0..4][4 rows × 4 k] i8`
   /// and `[blk][16] f32` scales, zeroing rows `>= n`.
   pub fn pack_q8_i8_16(w: &Q8, n: usize, p: usize, pq: &mut [i8], pd: &mut [f32]) {
@@ -2036,41 +2072,15 @@ mod neon {
           for blk in 0..blocks {
             for half in 0..2 {
               let kk = blk * 32 + half * 16;
-              let r0v = vreinterpretq_u32_s8(vld1q_s8(wp[0].add(kk)));
-              let r1v = vreinterpretq_u32_s8(vld1q_s8(wp[1].add(kk)));
-              let r2v = vreinterpretq_u32_s8(vld1q_s8(wp[2].add(kk)));
-              let r3v = vreinterpretq_u32_s8(vld1q_s8(wp[3].add(kk)));
-              let t01 = vtrnq_u32(r0v, r1v);
-              let t23 = vtrnq_u32(r2v, r3v);
-              let c0 = vcombine_u64(
-                vget_low_u64(vreinterpretq_u64_u32(t01.0)),
-                vget_low_u64(vreinterpretq_u64_u32(t23.0)),
-              );
-              let c1 = vcombine_u64(
-                vget_low_u64(vreinterpretq_u64_u32(t01.1)),
-                vget_low_u64(vreinterpretq_u64_u32(t23.1)),
-              );
-              let c2 = vcombine_u64(
-                vget_high_u64(vreinterpretq_u64_u32(t01.0)),
-                vget_high_u64(vreinterpretq_u64_u32(t23.0)),
-              );
-              let c3 = vcombine_u64(
-                vget_high_u64(vreinterpretq_u64_u32(t01.1)),
-                vget_high_u64(vreinterpretq_u64_u32(t23.1)),
-              );
+              let rows = [0, 1, 2, 3].map(|j| vreinterpretq_u32_s8(vld1q_s8(wp[j].add(kk))));
+              let cols = transpose_4x4_u32(rows);
               let base = pqp.add(blk * (32 * DOT_NR) + half * (16 * DOT_NR) + dst_off);
-              vst1q_u8(base.cast(), vreinterpretq_u8_u64(c0));
-              vst1q_u8(base.add(4 * DOT_NR).cast(), vreinterpretq_u8_u64(c1));
-              vst1q_u8(base.add(8 * DOT_NR).cast(), vreinterpretq_u8_u64(c2));
-              vst1q_u8(base.add(12 * DOT_NR).cast(), vreinterpretq_u8_u64(c3));
+              for (c_i, col) in cols.into_iter().enumerate() {
+                vst1q_u8(base.add(c_i * 4 * DOT_NR).cast(), vreinterpretq_u8_u32(col));
+              }
             }
           }
-          for j in 0..4 {
-            let src = &w.d[(r0 + j) * blocks..][..blocks];
-            for (blk, &s) in src.iter().enumerate() {
-              *pd.get_unchecked_mut(blk * DOT_NR + j0 + j) = s;
-            }
-          }
+          super::pack_scales_4::<DOT_NR>(w, r0, j0, pd);
         }
       }
       return;
@@ -2079,23 +2089,17 @@ mod neon {
       let row = row0 + j;
       let rh = j / 4;
       let rl = j % 4;
-      if row >= n {
-        for blk in 0..blocks {
-          for sub in 0..8 {
-            pq[blk * (32 * DOT_NR) + sub * (4 * DOT_NR) + rh * 16 + rl * 4..][..4].fill(0);
-          }
-          pd[blk * DOT_NR + j] = 0.0;
-        }
-        continue;
-      }
-      let src_q = &w.q[row * k..][..k];
-      let src_d = &w.d[row * blocks..][..blocks];
+      let valid = row < n;
       for blk in 0..blocks {
         for sub in 0..8 {
-          pq[blk * (32 * DOT_NR) + sub * (4 * DOT_NR) + rh * 16 + rl * 4..][..4]
-            .copy_from_slice(&src_q[blk * 32 + sub * 4..][..4]);
+          let dst = &mut pq[blk * (32 * DOT_NR) + sub * (4 * DOT_NR) + rh * 16 + rl * 4..][..4];
+          if valid {
+            dst.copy_from_slice(&w.q[row * k + blk * 32 + sub * 4..][..4]);
+          } else {
+            dst.fill(0);
+          }
         }
-        pd[blk * DOT_NR + j] = src_d[blk];
+        pd[blk * DOT_NR + j] = if valid { w.d[row * blocks + blk] } else { 0.0 };
       }
     }
   }
@@ -2224,13 +2228,7 @@ mod neon {
           acc[r][3] = vfmaq_f32(acc[r][3], vcvtq_f32_s32(s3), vmulq_f32(da, d3));
         }
       }
-      let mut out = [[0.0f32; DOT_NR]; DOT_MR];
-      for r in 0..DOT_MR {
-        for c in 0..4 {
-          vst1q_f32(out[r].as_mut_ptr().add(4 * c), acc[r][c]);
-        }
-      }
-      out
+      store_f32x4_rows(acc)
     }
   }
 
@@ -2251,14 +2249,7 @@ mod neon {
         }
       }
 
-      let mut out = [[0.0; NR]; MR];
-      for (out, acc) in out.iter_mut().zip(acc) {
-        for (i, v) in acc.into_iter().enumerate() {
-          vst1q_f32(out.as_mut_ptr().add(4 * i), v);
-        }
-      }
-
-      out
+      store_f32x4_rows(acc)
     }
   }
 }

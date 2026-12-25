@@ -68,53 +68,44 @@ pub(super) enum PortableGemm {
 /// Separate exact F32 fallback pipelines for compact `gemm_f16_16k.wgsl`.
 pub(super) struct CompactExact {
   module: wgpu::ShaderModule,
-  f32: OnceLock<Pipeline>,
-  f16: OnceLock<Pipeline>,
-  q8: OnceLock<Pipeline>,
-  pub(super) reset: Pipeline,
+  pipes: F16WeightPipes,
 }
 
 impl CompactExact {
   /// Exact F32 fallback pipelines for compact `gemm_f16_16k.wgsl`.
   fn new(device: &wgpu::Device) -> Self {
-    let module = super::module(device, include_str!("gemm_f16_16k_exact.wgsl"));
-    let reset_mod = super::module(
-      device,
-      "@group(0) @binding(0) var<storage, read_write> ind: array<u32>;\n\
-       @compute @workgroup_size(1) fn reset_ovf() {\n\
-         if (ind[2] != 0u) { ind[0] = 0u; ind[1] = 0u; ind[2] = 0u; }\n\
-       }\n",
-    );
-    let reset = pipeline(device, &reset_mod, "reset_ovf", &[]);
-    Self { module, f32: OnceLock::new(), f16: OnceLock::new(), q8: OnceLock::new(), reset }
+    let module = super::module(device, &shader::gemm_f16_compact_exact_source());
+    Self { module, pipes: F16WeightPipes::new() }
   }
 
   pub(super) fn get_or_init(&self, device: &wgpu::Device, w: GemmWeight) -> Option<&Pipeline> {
-    let (slot, entry) = match w {
-      GemmWeight::F32 => (&self.f32, "exact_f32"),
-      GemmWeight::F16 => (&self.f16, "exact_f16"),
-      GemmWeight::Q8_0 => (&self.q8, "exact_q8"),
+    let entry = match w {
+      GemmWeight::F32 => "exact_f32",
+      GemmWeight::F16 => "exact_f16",
+      GemmWeight::Q8_0 => "exact_q8",
       _ => return None,
     };
-    Some(slot.get_or_init(|| pipeline(device, &self.module, entry, &[])))
+    self.pipes.get_or_init(w, || pipeline(device, &self.module, entry, &[]))
   }
 
   pub(super) fn probe_pipe(&self) -> Option<&Pipeline> {
-    self.f16.get()
+    self.pipes.probe_pipe()
   }
 }
 
-/// Max workgroups tracked by `CompactOvf`'s bitmask (`4096 * 32 = 131,072`).
-pub(super) const COMPACT_OVF_WORDS: usize = 4096;
-pub(super) const COMPACT_OVF_MAX_WGS: usize = COMPACT_OVF_WORDS * 32;
-
-/// Indirect dispatch args + per-workgroup bitmask used by compact `gemm_f16_16k.wgsl`.
-pub(super) struct CompactOvf {
+/// Indirect dispatch args, per-workgroup overflow bitmask, and reset kernel for compact kernels
+/// that spill out-of-range workgroups to an indirect exact fallback module.
+pub(super) struct OverflowGuard {
   pub(super) ind: Buffer,
   pub(super) bits: Buffer,
+  pub(super) reset: Pipeline,
 }
 
-impl CompactOvf {
+impl OverflowGuard {
+  /// `u32` words in the overflow bitmask (`4096 * 32 = 131,072` workgroups).
+  pub(super) const WORDS: usize = 4096;
+  pub(super) const MAX_WGS: usize = Self::WORDS * 32;
+
   pub(super) fn new(device: &wgpu::Device) -> Self {
     let make = |size, usage| {
       let b = device.create_buffer(&wgpu::BufferDescriptor {
@@ -131,24 +122,36 @@ impl CompactOvf {
       b.unmap();
       b
     };
+    let reset_mod = module(device, shader::compact_reset_source());
     Self {
       ind: make(16, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT),
-      bits: make((COMPACT_OVF_WORDS * 4) as u64, wgpu::BufferUsages::STORAGE),
+      bits: make((Self::WORDS * 4) as u64, wgpu::BufferUsages::STORAGE),
+      reset: pipeline(device, &reset_mod, "reset_ovf", &[]),
     }
+  }
+
+  /// Whether `grid` fits inside the bitmask (`<= MAX_WGS` workgroups).
+  pub(super) const fn can_track(grid: [usize; 3]) -> bool {
+    let Some(xy) = grid[0].checked_mul(grid[1]) else {
+      return false;
+    };
+    let Some(n) = xy.checked_mul(grid[2]) else {
+      return false;
+    };
+    n <= Self::MAX_WGS
   }
 }
 
-/// `gemm_f16.wgsl` pipelines for one tile geometry: one lazy slot per weight type it reads.
-pub(super) struct F16GemmTile {
-  rows: u16,
+/// Lazy pipeline slots for the three weight types handled by `gemm_f16*.wgsl`.
+struct F16WeightPipes {
   f32: OnceLock<Pipeline>,
   f16: OnceLock<Pipeline>,
   q8: OnceLock<Pipeline>,
 }
 
-impl F16GemmTile {
-  const fn new(rows: u16) -> Self {
-    Self { rows, f32: OnceLock::new(), f16: OnceLock::new(), q8: OnceLock::new() }
+impl F16WeightPipes {
+  const fn new() -> Self {
+    Self { f32: OnceLock::new(), f16: OnceLock::new(), q8: OnceLock::new() }
   }
 
   const fn slot(&self, w: GemmWeight) -> Option<&OnceLock<Pipeline>> {
@@ -160,6 +163,26 @@ impl F16GemmTile {
     }
   }
 
+  fn get_or_init(&self, w: GemmWeight, init: impl FnOnce() -> Pipeline) -> Option<&Pipeline> {
+    Some(self.slot(w)?.get_or_init(init))
+  }
+
+  fn probe_pipe(&self) -> Option<&Pipeline> {
+    self.f16.get()
+  }
+}
+
+/// `gemm_f16*.wgsl` pipelines for one tile geometry: one lazy slot per weight type it reads.
+pub(super) struct F16GemmTile {
+  rows: u16,
+  pipes: F16WeightPipes,
+}
+
+impl F16GemmTile {
+  const fn new(rows: u16) -> Self {
+    Self { rows, pipes: F16WeightPipes::new() }
+  }
+
   /// The pipeline for `w`, compiling it on first use; `None` for unsupported weight types.
   pub(super) fn get_or_init(
     &self,
@@ -167,16 +190,15 @@ impl F16GemmTile {
     module: &wgpu::ShaderModule,
     w: GemmWeight,
   ) -> Option<&Pipeline> {
-    let slot = self.slot(w)?;
-    Some(slot.get_or_init(|| {
+    self.pipes.get_or_init(w, || {
       let entry = w.f16_entry().expect("gemm_f16 tile weights have an entry");
       pipeline(device, module, entry, &[("ROWS", f64::from(self.rows))])
-    }))
+    })
   }
 
-  /// The precompiled probe pipeline (`rows32` `F16` only, populated by `compile_f16_gemm`).
+  /// The precompiled probe pipeline (`F16` only, populated by `compile_f16_gemm`).
   pub(super) fn probe_pipe(&self) -> Option<&Pipeline> {
-    self.f16.get()
+    self.pipes.probe_pipe()
   }
 }
 
@@ -299,22 +321,40 @@ impl Portable {
   pub(super) fn compile_f16_gemm(device: &wgpu::Device) -> Option<PortableGemm> {
     let compact = device.limits().max_compute_workgroup_storage_size < F16_COMPACT_LDS;
     try_compile(device, || {
-      let src =
-        if compact { include_str!("gemm_f16_16k.wgsl") } else { include_str!("gemm_f16.wgsl") };
-      let m = module(device, src);
+      let src = if compact { shader::gemm_f16_compact_source() } else { shader::gemm_f16_source() };
+      let m = module(device, &src);
       let rows64 = F16GemmTile::new(64);
       let rows32 = F16GemmTile::new(32);
       // Compile only the pipeline `probe_non_coop` dispatches; the others compile on first use.
-      if compact {
+      let exact = if compact {
         rows64.get_or_init(device, &m, GemmWeight::F16);
         let ex = CompactExact::new(device);
         ex.get_or_init(device, GemmWeight::F16);
-        PortableGemm::F16 { module: m, rows64, rows32, exact: Some(ex) }
+        Some(ex)
       } else {
         rows32.get_or_init(device, &m, GemmWeight::F16);
-        PortableGemm::F16 { module: m, rows64, rows32, exact: None }
-      }
+        None
+      };
+      PortableGemm::F16 { module: m, rows64, rows32, exact }
     })
+  }
+
+  fn compile_gemm_tile_pipe(
+    device: &wgpu::Device,
+    module: &wgpu::ShaderModule,
+    cols: u16,
+    rows: u16,
+    w: GemmWeight,
+  ) -> Pipeline {
+    // One f16 quad per k-step is `cols * 8` entries; activation stride is 9 quads per row.
+    let constants = [
+      ("WTYPE", w.wtype()),
+      ("ROWS", f64::from(rows)),
+      ("COLS", f64::from(cols)),
+      ("AT", f64::from(rows * 9)),
+      ("WT", f64::from(cols * 8)),
+    ];
+    pipeline(device, module, "gemm", &constants)
   }
 
   pub(super) fn compile_f32_pipe(
@@ -327,15 +367,7 @@ impl Portable {
       PortableTile::Cpu => pipeline(device, module, "gemm64", &[("WTYPE", w.wtype())]),
       PortableTile::Rows64 | PortableTile::Rows32 => {
         let (cols, rows) = tile.dims_for(w);
-        // One f16 quad per k-step is `cols * 8` entries; activation stride is 9 quads per row.
-        let constants = [
-          ("WTYPE", w.wtype()),
-          ("ROWS", f64::from(rows)),
-          ("COLS", f64::from(cols)),
-          ("AT", f64::from(rows * 9)),
-          ("WT", f64::from(cols * 8)),
-        ];
-        pipeline(device, module, "gemm", &constants)
+        Self::compile_gemm_tile_pipe(device, module, cols, rows, w)
       }
     }
   }
@@ -344,14 +376,9 @@ impl Portable {
     device: &wgpu::Device,
     tile: PortableTile,
   ) -> (wgpu::ShaderModule, PortableGemm) {
-    let gemm_module = match tile {
-      PortableTile::Cpu => {
-        module(device, &shader::gemm_source(WtStaging::F16, Reduction::Portable, true))
-      }
-      PortableTile::Rows64 | PortableTile::Rows32 => {
-        module(device, &shader::gemm_source(WtStaging::F16, Reduction::Portable, false))
-      }
-    };
+    let cpu_tile = matches!(tile, PortableTile::Cpu);
+    let gemm_module =
+      module(device, &shader::gemm_source(WtStaging::F16, Reduction::Portable, cpu_tile));
     let gemm = PortableGemm::F32 { module: gemm_module.clone(), pipes: LazyByWeight::new(), tile };
     (gemm_module, gemm)
   }
@@ -383,16 +410,7 @@ impl Portable {
     let (cols, rows) = wide_tile(tile, device.limits().max_compute_workgroup_storage_size);
     let pipes = self.gemm_wide.get_or_init(|| {
       let m = module(device, &shader::gemm_source(WtStaging::F32, Reduction::Portable, false));
-      ByWeight::new(|w| {
-        let constants = [
-          ("WTYPE", w.wtype()),
-          ("ROWS", f64::from(rows)),
-          ("COLS", f64::from(cols)),
-          ("AT", f64::from(rows * 9)),
-          ("WT", f64::from(cols * 8)),
-        ];
-        pipeline(device, &m, "gemm", &constants)
-      })
+      ByWeight::new(|w| Self::compile_gemm_tile_pipe(device, &m, cols, rows, w))
     });
     (
       pipes.get(ty),

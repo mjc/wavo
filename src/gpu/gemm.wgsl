@@ -63,16 +63,6 @@ var<immediate> p: Params;
 // RMS norm weights for gemv_wide_rms (reuses binding 1, bias is zero).
 @group(0) @binding(1) var<storage, read> norm_w4: array<vec4<f32>>;
 
-// Rounds to the nearest f16, ties to even, by hand: NVIDIA's Vulkan driver folds
-// unpack2x16float(pack2x16float(x)) into x and AMD's truncates. Normal halves keep 10 mantissa
-// bits, subnormal ones are multiples of 2^-24. Values past the f16 range keep their exponent
-// rather than become inf.
-fn to_half(x: f32) -> f32 {
-  let b = bitcast<u32>(x);
-  let normal = bitcast<f32>((b + 0xfffu + ((b >> 13u) & 1u)) & 0xffffe000u);
-  return select(normal, round(x * 0x1p24) * 0x1p-24, abs(x) < 0x1p-14);
-}
-
 // The [ROWS][32] tile of a ([row][k quad], rows padded to 9 quads against bank conflicts) and the
 // [32][COLS] tile of W ([k][column quad]) live in the staging fragment (`staging_f16.wgsl` packs
 // both as f16 pairs for 12.5 KiB total; `staging_f32.wgsl` keeps full f32).
@@ -155,10 +145,6 @@ fn w_floats(v: vec4<u32>) -> vec4<f32> {
     x = vec4<f32>(unpack4xI8(v.x)) * select(s.x, s.y, v.z == 1u);
   }
   return vec4(to_half(x.x), to_half(x.y), to_half(x.z), to_half(x.w));
-}
-
-fn half4(v: vec4<f32>) -> vec4<f32> {
-  return vec4(to_half(v.x), to_half(v.y), to_half(v.z), to_half(v.w));
 }
 
 // What a thread stages per K step: a quads of rows r and r + 32, and W words of 4 rows.

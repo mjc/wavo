@@ -47,6 +47,19 @@ pub fn dot(a: &[f32], b: &[f32]) -> f32 {
   acc[0] + a_tail.iter().zip(b_tail).map(|(x, y)| x * y).sum::<f32>()
 }
 
+/// Grows `buf` to at least `len` elements using `fill`, preserving existing capacity when reused.
+#[inline]
+pub(super) fn ensure_len<T: Copy>(buf: &mut Vec<T>, len: usize, fill: T) {
+  if buf.len() < len {
+    buf.resize(len, fill);
+  }
+}
+
+/// Whether `WAVO_KERNELS=portable` disables architecture-specific CPU kernels.
+pub(super) fn portable_forced() -> bool {
+  std::env::var_os("WAVO_KERNELS").is_some_and(|v| v == "portable")
+}
+
 /// The index of the largest value, the first of equal ones, and 0 for an empty slice.
 ///
 /// It compares with `>`, like the decoders' own argmax did: a NaN never beats a number, and as
@@ -1028,7 +1041,7 @@ mod x86 {
   pub fn vnni() -> Option<Vnni> {
     static VNNI: OnceLock<Option<Vnni>> = OnceLock::new();
     *VNNI.get_or_init(|| {
-      if !avx2() || std::env::var_os("WAVO_KERNELS").is_some_and(|v| v == "portable") {
+      if !avx2() || super::portable_forced() {
         return None;
       }
 
