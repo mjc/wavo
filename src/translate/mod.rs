@@ -3,10 +3,6 @@
 //! `Qwen3`, `Index-Translate-2B` / `qwen35` hybrid Gated DeltaNet + gated full attention, and
 //! `TranslateGemma-4B` / `gemma3` with alternating sliding-window and global attention).
 
-#![allow(dead_code)]
-
-pub(crate) mod adapter_cache;
-pub(crate) mod dialogue;
 pub(crate) mod gemma3;
 pub(crate) mod gemma4;
 #[cfg(test)]
@@ -14,7 +10,6 @@ mod goldens;
 pub(crate) mod lanes;
 pub(crate) mod prefix;
 pub(crate) mod qwen35;
-pub(crate) mod sampler;
 pub(crate) mod tekken;
 
 use std::path::Path;
@@ -396,6 +391,7 @@ pub(crate) enum FamilyConfig {
   Gemma4(gemma4::Config),
 }
 
+#[cfg(test)]
 impl FamilyConfig {
   pub(super) fn arch(&self) -> Arch {
     match self {
@@ -450,6 +446,7 @@ pub(crate) struct Config {
 }
 
 impl Config {
+  #[cfg(test)]
   pub(super) fn arch(&self) -> Arch {
     self.family.arch()
   }
@@ -1222,7 +1219,7 @@ fn riva_lang_name(code: &str) -> &str {
 /// `language_pairs` template, e.g. `ru-en` is Russian to English), a `User` turn with the text,
 /// and the `Assistant` turn to generate. Each turn is wrapped in `<s>`/`</s>` control tags.
 /// Breaks literal `<s>` / `</s>` control tags in untrusted Riva prompt fields so the Tekken
-/// encoder cannot promote them into BOS/EOS tokens (matching `dialogue::escape_delimiters`).
+/// encoder cannot promote them into BOS/EOS tokens.
 fn escape_riva_tags(text: &str) -> std::borrow::Cow<'_, str> {
   if !text.contains("<s>") && !text.contains("</s>") {
     return std::borrow::Cow::Borrowed(text);
@@ -1393,15 +1390,6 @@ impl Engine {
     self.prefix.lock().unwrap_or_else(|e| e.into_inner())
   }
 
-  /// Drops the reusable KV prefix and its buffers: the next translation starts from token 0.
-  pub(crate) fn clear_prefix_cache(&self) {
-    let mut state = self.prefix_state();
-    state.session.clear();
-    state.gpu_dense = None;
-    state.gpu_gemma3 = None;
-    state.cpu_dense = None;
-  }
-
   /// The identity of the KV prefix a translation may share with the previous one. An empty
   /// `client_scope` disables reuse (see [`prefix::SessionPrefix::plan`]).
   pub(crate) fn prefix_key(
@@ -1420,6 +1408,7 @@ impl Engine {
     )
   }
 
+  #[cfg(test)]
   pub fn translate(
     &self,
     text: &str,
@@ -1435,6 +1424,7 @@ impl Engine {
     self.translate_formatted_for(Some(source), target, &FormattedPrompt::Single(prompt), max_new)
   }
 
+  #[cfg(test)]
   pub fn translate_prompt(&self, prompt: &str, max_new: usize) -> Result<String> {
     self.translate_formatted(&FormattedPrompt::Single(prompt.to_owned()), max_new)
   }
@@ -1499,6 +1489,7 @@ impl Engine {
 
   /// Translates independent prompts together on GPU when supported; falls back to sequential
   /// [`Self::translate_prompt`] on CPU or when batched decode is unavailable.
+  #[cfg(all(test, feature = "hub"))]
   pub(crate) fn translate_batch_prompts(
     &self,
     prompts: &[&str],

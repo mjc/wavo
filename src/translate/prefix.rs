@@ -1,8 +1,6 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
 //! Exact common-prefix KV reuse bookkeeping for consecutive translation sessions.
 
-#![allow(dead_code)]
-
 /// Identity of a KV prefix that may be shared between translation sessions.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct PrefixKey {
@@ -26,10 +24,12 @@ pub(crate) struct KvBudget {
 }
 
 impl KvBudget {
+  #[cfg(test)]
   pub fn bytes_for(&self, tokens: usize) -> usize {
     self.checked_bytes_for(tokens).unwrap_or(usize::MAX)
   }
 
+  #[cfg(test)]
   pub fn max_bytes(&self) -> usize {
     self.bytes_for(self.max_tokens)
   }

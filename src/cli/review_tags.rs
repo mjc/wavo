@@ -4,8 +4,6 @@
 //! The tagger emits only structural error tags for a translation row. It never stores or returns
 //! source/target dialogue text, so tagged rows are safe to aggregate in review manifests.
 
-#![allow(dead_code)]
-
 /// Structural error labels for a machine-translated dialogue turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ErrorTag {
@@ -308,6 +306,7 @@ fn has_negation_mismatch(source: &str, hypothesis: &str) -> bool {
 }
 
 /// A paired bootstrap confidence interval over work-grouped score differences.
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BootstrapCi {
   /// Mean of the observed per-work differences.
@@ -325,6 +324,7 @@ pub struct BootstrapCi {
 /// `work_diffs` contains one paired difference per work/group (for example candidate minus
 /// baseline). Resampling is done over works with replacement using a deterministic SplitMix64
 /// generator, so the result is reproducible for the same inputs.
+#[cfg(test)]
 pub fn bootstrap_paired_diff(work_diffs: &[f64], samples: usize, seed: u64) -> BootstrapCi {
   let n_works = work_diffs.len();
   if n_works == 0 || samples == 0 {
@@ -350,6 +350,7 @@ pub fn bootstrap_paired_diff(work_diffs: &[f64], samples: usize, seed: u64) -> B
   BootstrapCi { mean, low_95, high_95, n_works }
 }
 
+#[cfg(test)]
 fn percentile_sorted(sorted: &[f64], q: f64) -> f64 {
   if sorted.is_empty() {
     return f64::NAN;
@@ -369,11 +370,13 @@ fn percentile_sorted(sorted: &[f64], q: f64) -> f64 {
 }
 
 /// Small deterministic RNG for bootstrap resampling (SplitMix64).
+#[cfg(test)]
 #[derive(Debug, Clone)]
 struct SplitMix64 {
   state: u64,
 }
 
+#[cfg(test)]
 impl SplitMix64 {
   fn new(seed: u64) -> Self {
     Self { state: seed }

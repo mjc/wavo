@@ -3,8 +3,6 @@
 //! full attention (with proportional RoPE on the full layers), shared K/V for the last layers,
 //! per-layer input embeddings (PLE), GeGLU feed-forward blocks and a softcapped LM head.
 
-#![allow(dead_code)]
-
 use half::f16;
 
 use super::{DecodePiece, FormattedPrompt, decode_pieces, gelu_tanh};
@@ -470,13 +468,9 @@ impl Tokenizer {
 // ============================================================================
 
 /// The final logit softcap: `cap · tanh(x / cap)`, or `x` without one.
+#[cfg(test)]
 pub(crate) fn softcap(x: f32, cap: f32) -> f32 {
   if cap > 0.0 { cap * (x / cap).tanh() } else { x }
-}
-
-fn rms_inv(x: &[f32], eps: f32) -> f32 {
-  let sum: f32 = x.iter().map(|v| v * v).sum();
-  1.0 / (sum / x.len() as f32 + eps).sqrt()
 }
 
 // ============================================================================
