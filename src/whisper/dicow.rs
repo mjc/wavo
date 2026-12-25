@@ -239,7 +239,7 @@ impl StnoMask {
 
   /// Whether any frame in the mask has nonzero target or overlap activity (channels 1 or 3).
   pub(crate) fn has_target_activity(&self) -> bool {
-    self.channel(1).iter().any(|&v| v > 0.0) || self.channel(3).iter().any(|&v| v > 0.0)
+    range_has_target_activity(&self.data, self.frames, 0, self.frames)
   }
 
   /// Whether any frame in the window starting at `seek_mel_frame` has nonzero target or overlap
@@ -254,8 +254,7 @@ impl StnoMask {
     if avail == 0 {
       return Ok(false);
     }
-    let active = |ch| self.channel(ch)[seek_vad..seek_vad + avail].iter().any(|&v| v > 0.0);
-    Ok(active(1) || active(3))
+    Ok(range_has_target_activity(&self.data, self.frames, seek_vad, avail))
   }
 
   fn validate_window(seek_mel_frame: usize, window_frames: usize) -> Result<usize> {
@@ -526,6 +525,7 @@ impl DiCoW {
     let mut win_mask_buf = vec![0.0f32; STNO_CHANNELS * FRAMES];
     let mut chunk_buf = vec![0.0f32; window * mels];
     let mut active_indices = Vec::with_capacity(states.len());
+    let mut window_text = Vec::new();
     loop {
       let mut min_seek = usize::MAX;
       for st in &mut states {
@@ -557,16 +557,17 @@ impl DiCoW {
           Conv1Mode::Reuse
         };
         let st = &mut states[idx];
-        let win_mask = match &mut a {
+        let (win_mask, mask_slice) = match &mut a {
           Run::Gpu(_, _, arena) => {
             st.mask.slice_window_into(min_seek, FRAMES, &mut arena.win_mask)?;
-            &[]
+            (&[][..], &arena.win_mask[..])
           }
           Run::Cpu(_, _) => {
             st.mask.slice_window_into(min_seek, FRAMES, &mut win_mask_buf)?;
-            &win_mask_buf[..]
+            (&win_mask_buf[..], &win_mask_buf[..])
           }
         };
+        let allow_eos = allow_eos_for_window(self.allow_eos_at_start, mask_slice, FRAMES);
         let sot = self.window_cached(&mut a, chunk, win_mask, conv1_mode, &mut cpu_conv1_cache)?;
         let no_speech = search::probability(&sot, self.no_speech);
         let prompt = if !self.languages.is_empty() {
@@ -584,7 +585,7 @@ impl DiCoW {
           logits,
           prompt_len,
           no_speech > NO_SPEECH,
-          self.allow_eos_at_start,
+          allow_eos,
           |token, pos| Self::steps(&mut a, &[token], pos),
         )?;
         if no_speech > NO_SPEECH && logprob < LOGPROB {
@@ -601,9 +602,11 @@ impl DiCoW {
           let token = |(&id, piece): (&usize, String)| Token { id: id as u32, piece, start_ms };
           st.tokens.extend(s.text.iter().zip(pieces).map(token));
         }
-        st.text.extend(
+        window_text.clear();
+        window_text.extend(
           generated.iter().filter(|&&id| id < self.ids.eot).flat_map(|&id| self.tok.bytes(id)),
         );
+        append_window_bytes(&mut st.text, &window_text);
         st.seek += if advance == 0 { frames } else { advance };
       }
     }
@@ -773,6 +776,34 @@ impl DiCoW {
       }
     })
   }
+}
+
+fn range_has_target_activity(data: &[f32], frames: usize, start: usize, len: usize) -> bool {
+  debug_assert_eq!(data.len(), STNO_CHANNELS * frames);
+  debug_assert!(start.saturating_add(len) <= frames);
+  let active =
+    |ch: usize| data[ch * frames + start..ch * frames + start + len].iter().any(|&v| v > 0.0);
+  active(1) || active(3)
+}
+
+/// Whether step-0 EOT is permitted for a sliced `[4][frames]` STNO window.
+/// Disables early EOT when target (channel 1) or overlap (channel 3) is active so late-entering
+/// target speakers are not dropped at step 0.
+fn allow_eos_for_window(model_allows: bool, win_mask: &[f32], frames: usize) -> bool {
+  model_allows && !range_has_target_activity(win_mask, frames, 0, frames)
+}
+
+/// Appends one window's decoded text bytes to `out`, trimming leading/trailing ASCII whitespace
+/// and inserting a single ASCII space between non-empty segments.
+fn append_window_bytes(out: &mut Vec<u8>, chunk: &[u8]) {
+  let trimmed = chunk.trim_ascii();
+  if trimmed.is_empty() {
+    return;
+  }
+  if !out.is_empty() && !out.last().is_some_and(u8::is_ascii_whitespace) {
+    out.push(b' ');
+  }
+  out.extend_from_slice(trimmed);
 }
 
 fn window_mel_slice<'a>(
@@ -1159,6 +1190,63 @@ mod tests {
       })
       .unwrap();
     assert!(mass_out.is_empty());
+  }
+
+  #[test]
+  fn allow_eos_for_window_disables_early_eos_when_target_active() {
+    let check = |mask: &StnoMask, when_model_allows: bool| {
+      assert_eq!(allow_eos_for_window(true, mask.as_slice(), mask.frames()), when_model_allows);
+      assert!(!allow_eos_for_window(false, mask.as_slice(), mask.frames()));
+    };
+
+    // Late-entering target speaker near the end of a window.
+    let late_entry =
+      StnoMask::from_turns(&[Turn { speaker: 0, start_ms: 140, end_ms: 200 }], 0, 0, 10).unwrap();
+    check(&late_entry, false);
+
+    // Overlap-only target activity (channel 3 > 0, channel 1 == 0).
+    let overlap_only = StnoMask::new(
+      2,
+      vec![
+        1.0, 0.0, // S
+        0.0, 0.0, // T
+        0.0, 0.0, // N
+        0.0, 1.0, // O
+      ],
+    )
+    .unwrap();
+    check(&overlap_only, false);
+
+    // Empty / silence and non-target-only windows keep the model setting.
+    let silence = StnoMask::from_turns(&[], 0, 0, 4).unwrap();
+    check(&silence, true);
+
+    let non_target =
+      StnoMask::from_turns(&[Turn { speaker: 1, start_ms: 0, end_ms: 80 }], 0, 0, 4).unwrap();
+    check(&non_target, true);
+  }
+
+  #[test]
+  fn append_window_bytes_normalizes_segment_boundaries() {
+    let cases = [
+      (b"hello".as_slice(), b"world".as_slice(), b"hello world".as_slice()),
+      (b"hello".as_slice(), b" world".as_slice(), b"hello world".as_slice()),
+      (b"hello ".as_slice(), b"world".as_slice(), b"hello world".as_slice()),
+      (b"".as_slice(), b" world".as_slice(), b"world".as_slice()),
+      (b"hello".as_slice(), b"".as_slice(), b"hello".as_slice()),
+    ];
+    for (initial, chunk, expected) in cases {
+      let mut out = initial.to_vec();
+      append_window_bytes(&mut out, chunk);
+      assert_eq!(out, expected);
+    }
+
+    // Sequential appends never introduce double spaces or leading/trailing whitespace.
+    let mut seq = Vec::new();
+    append_window_bytes(&mut seq, b"  hello ");
+    append_window_bytes(&mut seq, b"   ");
+    append_window_bytes(&mut seq, b" world  ");
+    assert_eq!(seq, b"hello world");
   }
 
   #[test]
