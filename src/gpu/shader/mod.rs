@@ -12,7 +12,7 @@ mod gemm;
 mod gemv_b8;
 mod models;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 mod tiger;
 
 #[cfg(test)]

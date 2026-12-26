@@ -1099,8 +1099,9 @@ mod tests {
   /// Lanes of different prompt lengths decode to the same tokens in one batched pass as each
   /// does alone, also after a lane stops (frozen) while the others go on.
   #[test]
+  #[ignore = "requires a GPU"]
   fn batch_step_matches_single_sequence() {
-    let Ok(gpu) = Gpu::new(false, None) else { return };
+    let gpu = Gpu::new(false, None).expect("GPU required");
     let lm = tiny(&gpu);
     let prompts: [&[u32]; 3] = [&[1, 5, 7], &[2, 3, 9, 11, 13], &[4, 6]];
     check_batch(&gpu, &lm, &prompts, 64, 6, &[2, 4, 6]);
@@ -1108,8 +1109,9 @@ mod tests {
 
   /// A model without learned Q/K head norms (interleaved RoPE) also batches like it decodes alone.
   #[test]
+  #[ignore = "requires a GPU"]
   fn batch_step_no_qk_norm_matches_single_sequence() {
-    let Ok(gpu) = Gpu::new(false, None) else { return };
+    let gpu = Gpu::new(false, None).expect("GPU required");
     let lm = tiny_model(&gpu, 32, false, false, 40);
     let prompts: [&[u32]; 3] = [&[1, 5, 7], &[2, 3, 9, 11, 13], &[4, 6]];
     check_batch(&gpu, &lm, &prompts, 64, 6, &[2, 4, 6]);
@@ -1118,8 +1120,9 @@ mod tests {
   /// One lane and four lanes: the batch kernels must hold the single-sequence path for one, and
   /// the four KV caches stay apart for four.
   #[test]
+  #[ignore = "requires a GPU"]
   fn batch_step_one_and_four_lanes_match_single_sequence() {
-    let Ok(gpu) = Gpu::new(false, None) else { return };
+    let gpu = Gpu::new(false, None).expect("GPU required");
     let lm = tiny(&gpu);
     check_batch(&gpu, &lm, &[&[1, 5, 7, 9]], 64, 5, &[5]);
     let four: [&[u32]; 4] = [&[1, 5], &[2, 3, 9, 11], &[4, 6, 8], &[7]];
@@ -1129,8 +1132,9 @@ mod tests {
   /// A prompt past 256 keys (and a 320-position cache) makes `attend_lane` split attention into
   /// parts and combine them.
   #[test]
+  #[ignore = "requires a GPU"]
   fn batch_step_wide_attention_matches_single_sequence() {
-    let Ok(gpu) = Gpu::new(false, None) else { return };
+    let gpu = Gpu::new(false, None).expect("GPU required");
     let lm = tiny(&gpu);
     let prompt: Vec<u32> = (0..260).map(|i| (i % 30 + 1) as u32).collect();
     let short: &[u32] = &[9, 4];
@@ -1139,8 +1143,9 @@ mod tests {
 
   /// `rope_first` applies the rotary table before the learned head norms in the batch path too.
   #[test]
+  #[ignore = "requires a GPU"]
   fn batch_step_rope_first_matches_single_sequence() {
-    let Ok(gpu) = Gpu::new(false, None) else { return };
+    let gpu = Gpu::new(false, None).expect("GPU required");
     let lm = tiny_with(&gpu, true, 40);
     let prompts: [&[u32]; 2] = [&[1, 5, 7], &[2, 3, 9, 11]];
     check_batch(&gpu, &lm, &prompts, 64, 5, &[5, 5]);
@@ -1148,8 +1153,9 @@ mod tests {
 
   /// A vocabulary past 4096 takes `argmax_at`'s two-stage path; 4128 leaves a partial part.
   #[test]
+  #[ignore = "requires a GPU"]
   fn argmax_at_two_stage_matches_cpu() {
-    let Ok(gpu) = Gpu::new(false, None) else { return };
+    let gpu = Gpu::new(false, None).expect("GPU required");
     let n = 4128;
     let (out, read) = (gpu.buffer(1), gpu.readback(1));
     for offset in [0, 64, n] {
@@ -1172,8 +1178,9 @@ mod tests {
 
   /// A full LM with a vocabulary past 4096 decodes its batch step as the single path does.
   #[test]
+  #[ignore = "requires a GPU"]
   fn batch_step_wide_vocab_matches_single_sequence() {
-    let Ok(gpu) = Gpu::new(false, None) else { return };
+    let gpu = Gpu::new(false, None).expect("GPU required");
     let lm = tiny_with(&gpu, false, 4128);
     let prompts: [&[u32]; 2] = [&[1, 5, 7], &[2, 3, 9, 11]];
     check_batch(&gpu, &lm, &prompts, 64, 4, &[4, 4]);
