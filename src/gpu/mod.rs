@@ -19,6 +19,7 @@ mod linear;
 mod metal;
 mod pass;
 mod probes;
+mod source;
 mod tiers;
 
 pub(crate) use device::Vram;

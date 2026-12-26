@@ -20,13 +20,25 @@ fn top_level_fns(src: &str) -> Vec<&str> {
   names
 }
 
-fn assert_naga_valid(label: &str, src: &str, caps: Caps) -> (naga::Module, ModuleInfo) {
-  let module = naga::front::wgsl::parse_str(src)
-    .unwrap_or_else(|e| panic!("{label}: naga parse failed:\n{}", e.emit_to_string(src)));
+fn assert_naga_valid(
+  def: &crate::gpu::kernel::Def,
+  src: &str,
+  caps: Caps,
+) -> (naga::Module, ModuleInfo) {
+  let label = def.name;
+  let module = naga::front::wgsl::parse_str(src).unwrap_or_else(|e| {
+    panic!(
+      "naga parse failed:\n{}",
+      def.diagnostic(e.location(src).map(Into::into), e.emit_to_string(src))
+    )
+  });
   let mut validator = Validator::new(ValidationFlags::all(), caps);
-  let info = validator
-    .validate(&module)
-    .unwrap_or_else(|e| panic!("{label}: naga validation failed:\n{}", e.emit_to_string(src)));
+  let info = validator.validate(&module).unwrap_or_else(|e| {
+    panic!(
+      "naga validation failed:\n{}",
+      def.diagnostic(e.location(src).map(Into::into), e.emit_to_string(src))
+    )
+  });
   let gctx = module.to_ctx();
   for (_, g) in module.global_variables.iter() {
     if g.space == naga::AddressSpace::Immediate {
@@ -920,7 +932,7 @@ fn validation_suite() -> &'static ValidationSuite {
     for def in crate::gpu::kernels::ALL {
       let src = def.wgsl();
       let caps = def.needs.to_naga();
-      let (base_module, base_info) = assert_naga_valid(def.name, &src, caps);
+      let (base_module, base_info) = assert_naga_valid(def, &src, caps);
       reflect_def_interface(def, &base_module, &base_info, &mut reflection_issues);
 
       for variant in 0..def.variants {
@@ -1383,7 +1395,7 @@ pub(crate) fn wgsl_sections() {
   type Sections = BTreeSet<(String, String)>;
   fn visit(used: &mut Sections, source: Source, deps: &[&Frag]) {
     if let Some(key) = source.section {
-      used.insert((key.0.into(), key.1.into()));
+      used.insert((key.path.into(), key.name.into()));
     }
     for frag in deps {
       visit(used, frag.src, frag.uses);

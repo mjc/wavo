@@ -560,13 +560,13 @@ pub(crate) fn kernel_frag_dedup_packed_and_interface() {
 }
 
 pub(super) fn section_boundaries() {
-  use crate::gpu::kernel::wgsl_section;
+  use crate::gpu::source::wgsl_section;
   const SAMPLE: &str =
     "// @section gemv_k\r\n\r\n  a\r\n b\r\n \r\n// @section empty\n\t\n// @section gemv\nend";
-  const FIRST: &str = wgsl_section(SAMPLE, "gemv_k");
-  assert_eq!(FIRST, "  a\r\n b");
-  assert_eq!(wgsl_section(SAMPLE, "empty"), "");
-  assert_eq!(wgsl_section(SAMPLE, "gemv"), "end");
+  const FIRST: (&str, usize) = wgsl_section(SAMPLE, "gemv_k");
+  assert_eq!(FIRST, ("  a\r\n b", 3));
+  assert_eq!(wgsl_section(SAMPLE, "empty"), ("", 0));
+  assert_eq!(wgsl_section(SAMPLE, "gemv"), ("end", 9));
   assert!(std::panic::catch_unwind(|| wgsl_section(SAMPLE, "gem")).is_err());
   assert!(std::panic::catch_unwind(|| wgsl_section("// @section a\n// @section a", "a")).is_err());
 }

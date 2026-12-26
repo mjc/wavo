@@ -352,12 +352,10 @@ impl Gpu {
     &self,
   ) -> Option<(kernel::Abi<kernels::ops_test::RelAttnStreamSg>, Pipeline)> {
     let abi = kernel::Abi::<kernels::ops_test::RelAttnStreamSg>::new(&self.device);
-    let pipe = kernel::compile_def_cached(
+    let pipe = kernel::compile_single(
       self.compile_ctx(),
       &abi.layout,
       <kernels::ops_test::RelAttnStreamSgKernel as kernel::Kernel>::DEF,
-      &std::sync::OnceLock::new(),
-      0,
     )
     .ok()?;
     let spec =

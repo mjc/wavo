@@ -1,4 +1,5 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
+mod tiger;
 
 use std::sync::OnceLock;
 

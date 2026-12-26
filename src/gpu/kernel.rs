@@ -2,12 +2,12 @@
 //! Single declaration per GPU interface and per kernel; the WGSL header, explicit bind-group
 //! layout, immediate size checks, lazy pipeline slots, and tier selection derive from it.
 
-use std::fmt::Write as _;
 use std::marker::PhantomData;
 use std::sync::OnceLock;
 
 use bytemuck::Pod;
 
+pub(super) use super::source::{Frag, Source, section};
 use super::tiers::{CompileResult, try_compile};
 use super::{Buffer, KernelId, KernelRejection, Pipeline, RejectionReason};
 
@@ -34,121 +34,6 @@ unsafe impl Scalar for u32 {
 unsafe impl Scalar for f32 {
   const WGSL: &'static str = "f32";
   const MSL: &'static str = "float";
-}
-
-/// Select a whole section at compile time. Scan past its end to catch duplicate names.
-/// Keep indentation on the first line and whitespace inside the section.
-pub(crate) const fn wgsl_section(src: &'static str, name: &'static str) -> &'static str {
-  const MARKER: &[u8] = b"// @section ";
-  let bytes = src.as_bytes();
-  let mut offset = 0;
-  let mut found = false;
-  let mut inside = false;
-  let mut start = 0;
-  let mut end = 0;
-  while offset < bytes.len() {
-    let line = offset;
-    while offset < bytes.len() && bytes[offset] != b'\n' {
-      offset += 1;
-    }
-    let stop = if offset > line && bytes[offset - 1] == b'\r' { offset - 1 } else { offset };
-    let mut i = 0;
-    while i < MARKER.len() && line + i < stop && bytes[line + i] == MARKER[i] {
-      i += 1;
-    }
-    if i == MARKER.len() {
-      let at = line + i;
-      inside = stop - at == name.len();
-      let mut j = 0;
-      while inside && j < name.len() {
-        inside = bytes[at + j] == name.as_bytes()[j];
-        j += 1;
-      }
-      if inside {
-        assert!(!found, "duplicate WGSL section");
-        found = true;
-      }
-    } else if inside {
-      let mut first = line;
-      while first < stop && bytes[first].is_ascii_whitespace() {
-        first += 1;
-      }
-      if first == stop {
-        offset += 1;
-        continue;
-      }
-      if end == 0 {
-        start = line;
-      }
-      end = stop;
-    }
-    offset += 1;
-  }
-  assert!(found, "missing WGSL section");
-  // Both offsets fall on line boundaries, so these are UTF-8 boundaries too.
-  src.split_at(end).0.split_at(start).1
-}
-
-/// Retain the original per-file license line in assembled shaders, including cache keys.
-/// Inline fragments (packed accessors, aliases, etc.) have no file header.
-#[derive(Clone, Copy)]
-pub(super) struct Source {
-  pub text: &'static str,
-  header: &'static str,
-  #[cfg(test)]
-  pub section: Option<(&'static str, &'static str)>,
-}
-
-impl Source {
-  pub const fn inline(text: &'static str) -> Self {
-    Self {
-      text,
-      header: "",
-      #[cfg(test)]
-      section: None,
-    }
-  }
-
-  pub const fn section(src: &'static str, _path: &'static str, name: &'static str) -> Self {
-    let mut end = 0;
-    while src.as_bytes()[end] != b'\n' {
-      end += 1;
-    }
-    Self {
-      text: wgsl_section(src, name),
-      header: src.split_at(end + 1).0,
-      #[cfg(test)]
-      section: Some((_path, name)),
-    }
-  }
-
-  fn append(self, out: &mut String) {
-    out.push_str(self.header);
-    out.push_str(self.text);
-    if !self.text.ends_with('\n') {
-      out.push('\n');
-    }
-  }
-}
-
-macro_rules! section {
-  ($file:literal, $name:literal) => {
-    const {
-      crate::gpu::kernel::Source::section(
-        include_str!(concat!("../", $file, ".wgsl")),
-        concat!($file, ".wgsl"),
-        $name,
-      )
-    }
-  };
-}
-pub(super) use section;
-
-/// A WGSL fragment and the fragments it depends on. Stored as a `static`, so its address is its
-/// identity during deduplicated DAG assembly.
-pub(super) struct Frag {
-  pub src: Source,
-  pub uses: &'static [&'static Frag],
 }
 
 /// One immediate-parameter field declared by [`interface!`].
@@ -292,59 +177,6 @@ impl std::fmt::Debug for Def {
   }
 }
 
-impl Def {
-  /// Assembles the full WGSL module: required `enable` directives, `WG`, generated `Params`
-  /// and `@binding` declarations, each transitively used [`Frag`] once in dependency order, and
-  /// the kernel body.
-  pub fn wgsl(&self) -> String {
-    fn visit(frag: &'static Frag, seen: &mut Vec<&'static Frag>) {
-      if seen.iter().any(|&s| std::ptr::eq(s, frag)) {
-        return;
-      }
-      for &dep in frag.uses {
-        visit(dep, seen);
-      }
-      seen.push(frag);
-    }
-
-    let mut frags = Vec::new();
-    for &frag in self.uses {
-      visit(frag, &mut frags);
-    }
-
-    let frag_bytes: usize = frags.iter().map(|f| f.src.header.len() + f.src.text.len() + 2).sum();
-    let mut s = String::with_capacity(1024 + self.body.text.len() + frag_bytes);
-    if self.needs.has(Caps::F16) {
-      s += "enable f16;\n";
-    }
-    if self.needs.has(Caps::COOP) {
-      s += "enable wgpu_cooperative_matrix;\n";
-    }
-    let _ = writeln!(s, "const WG: u32 = {}u;\n", self.wg);
-    if !self.params.is_empty() {
-      s += "struct Params {\n";
-      for f in self.params {
-        let _ = writeln!(s, "  {}: {},", f.name, f.wgsl);
-      }
-      s += "}\n\nvar<immediate> p: Params;\n\n";
-    }
-    for (i, b) in self.binds.iter().enumerate() {
-      let _ = writeln!(
-        s,
-        "@group(0) @binding({i}) var<storage, {}> {}: array<{}>;",
-        b.access, b.name, b.elem
-      );
-    }
-    s.push('\n');
-    for frag in frags {
-      frag.src.append(&mut s);
-      s.push('\n');
-    }
-    self.body.append(&mut s);
-    s
-  }
-}
-
 /// A typed kernel bound to one [`Interface`] and one specialization [`Axis`].
 pub(super) trait Kernel: Copy + 'static {
   type Abi: Interface;
@@ -391,12 +223,29 @@ pub(super) fn elem_bytes(elem: &str) -> Option<u64> {
   }
 }
 
+type PipelineSlot = OnceLock<CompileResult<Pipeline>>;
+
+// Report a failed compilation only to the caller that initialized the slot. Run the
+// callback after releasing the lock, even if several dispatches race on first use.
+fn cached_pipeline(
+  slot: &PipelineSlot,
+  compile: impl FnOnce() -> CompileResult<Pipeline>,
+  on_failure: impl FnOnce(&RejectionReason),
+) -> Result<&Pipeline, &RejectionReason> {
+  let mut first = false;
+  let result = slot.get_or_init(|| {
+    first = true;
+    compile()
+  });
+  if first && let Err(reason) = result {
+    on_failure(reason);
+  }
+  result.as_ref()
+}
+
 enum SlotStore {
-  Single(OnceLock<CompileResult<Pipeline>>),
-  Multi {
-    module: OnceLock<CompileResult<wgpu::ShaderModule>>,
-    pipes: Box<[OnceLock<CompileResult<Pipeline>>]>,
-  },
+  Single(PipelineSlot),
+  Multi { module: OnceLock<CompileResult<wgpu::ShaderModule>>, pipes: Box<[PipelineSlot]> },
 }
 
 /// Borrowed device and optional driver [`wgpu::PipelineCache`] threaded through every production
@@ -441,35 +290,30 @@ impl<K: Kernel> Slots<K> {
     layout: &wgpu::PipelineLayout,
     variant: K::Axis,
   ) -> std::result::Result<&Pipeline, &RejectionReason> {
-    self.get_tracked(ctx, layout, variant).map_err(|(reason, _)| reason)
+    self.get_tracked(ctx, layout, variant, |_| {})
   }
 
-  /// Like [`Self::get`], also returning whether this call ran the initial compile attempt so
-  /// callers can record compile failures once without duplicating entries.
-  pub fn get_tracked(
+  fn get_tracked(
     &self,
     ctx: CompileCtx<'_>,
     layout: &wgpu::PipelineLayout,
     variant: K::Axis,
-  ) -> std::result::Result<&Pipeline, (&RejectionReason, bool)> {
+    on_failure: impl FnOnce(&RejectionReason),
+  ) -> Result<&Pipeline, &RejectionReason> {
     let i = variant.index();
-    let mut freshly = false;
-    let res = match &self.store {
+    match &self.store {
       SlotStore::Single(slot) => {
         debug_assert_eq!(i, 0, "single-variant kernel index must be 0");
-        slot.get_or_init(|| {
-          freshly = true;
-          compile_single(ctx, layout, K::DEF, i)
-        })
+        cached_pipeline(slot, || compile_single(ctx, layout, K::DEF), on_failure)
       }
-      SlotStore::Multi { module, pipes } => pipes[i].get_or_init(|| {
-        freshly = true;
-        compile_def_cached(ctx, layout, K::DEF, module, i)
-      }),
-    };
-    match res {
-      Ok(pipe) => Ok(pipe),
-      Err(reason) => Err((reason, freshly)),
+      SlotStore::Multi { module, pipes } => cached_pipeline(
+        &pipes[i],
+        || {
+          let shader = module.get_or_init(|| compile_shader(ctx.device, K::DEF));
+          compile_variant(ctx, layout, K::DEF, shader.as_ref().map_err(Clone::clone)?, i)
+        },
+        on_failure,
+      ),
     }
   }
 
@@ -557,21 +401,12 @@ where
     variant: P::Axis,
     on_reject: impl FnOnce(KernelRejection),
   ) -> std::result::Result<&Pipeline, &RejectionReason> {
-    if use_sg {
-      match self.subgroup.get_tracked(ctx, &self.abi.layout, variant) {
-        Ok(pipe) => return Ok(pipe),
-        Err((reason, freshly)) => {
-          if freshly {
-            let detail = match reason {
-              RejectionReason::Compile(msg) => {
-                RejectionReason::Compile(format!("{}: {msg}", S::DEF.name))
-              }
-              other => other.clone(),
-            };
-            on_reject(KernelRejection::new(KernelId::OpsSg, detail));
-          }
-        }
-      }
+    if use_sg
+      && let Ok(pipe) = self.subgroup.get_tracked(ctx, &self.abi.layout, variant, |reason| {
+        on_reject(KernelRejection::new(KernelId::OpsSg, reason.clone()));
+      })
+    {
+      return Ok(pipe);
     }
     self.portable.get(ctx, &self.abi.layout, variant)
   }
@@ -596,14 +431,21 @@ where
   }
 }
 
-fn compile_shader(device: &wgpu::Device, def: &Def) -> CompileResult<wgpu::ShaderModule> {
-  try_compile(device, || {
-    let desc = wgpu::ShaderModuleDescriptor {
-      label: Some(def.name),
-      source: wgpu::ShaderSource::Wgsl(def.wgsl().into()),
-    };
-    // SAFETY: the bundled kernels only index inside the buffers their callers size for them.
-    unsafe { device.create_shader_module_trusted(desc, wgpu::ShaderRuntimeChecks::unchecked()) }
+pub(super) fn compile_shader(
+  device: &wgpu::Device,
+  def: &Def,
+) -> CompileResult<wgpu::ShaderModule> {
+  super::tiers::compile_scoped(device, || {
+    super::module_labeled(device, Some(def.name), &def.wgsl())
+  })
+  .map_err(|(shader, message)| {
+    let info = pollster::block_on(shader.get_compilation_info());
+    let location = info
+      .messages
+      .iter()
+      .filter(|m| m.message_type == wgpu::CompilationMessageType::Error)
+      .find_map(|m| m.location);
+    RejectionReason::Compile(def.diagnostic(location, message))
   })
 }
 
@@ -629,26 +471,13 @@ fn compile_variant(
   })
 }
 
-fn compile_single(
+pub(super) fn compile_single(
   ctx: CompileCtx<'_>,
   layout: &wgpu::PipelineLayout,
   def: &Def,
-  variant: usize,
 ) -> CompileResult<Pipeline> {
   let shader = compile_shader(ctx.device, def)?;
-  compile_variant(ctx, layout, def, &shader, variant)
-}
-
-pub(super) fn compile_def_cached(
-  ctx: CompileCtx<'_>,
-  layout: &wgpu::PipelineLayout,
-  def: &Def,
-  module: &OnceLock<CompileResult<wgpu::ShaderModule>>,
-  variant: usize,
-) -> CompileResult<Pipeline> {
-  let compiled_module = module.get_or_init(|| compile_shader(ctx.device, def));
-  let shader = compiled_module.as_ref().map_err(Clone::clone)?;
-  compile_variant(ctx, layout, def, shader, variant)
+  compile_variant(ctx, layout, def, &shader, 0)
 }
 
 /// Adapter capabilities and limits inspected by tier rules; built from a device or synthesized in
@@ -728,6 +557,10 @@ impl<I: Interface> Candidate<I> {
     (self.fits)(facts).map_err(Rejection::DoesNotFit)
   }
 
+  fn accepts(&self, facts: &Facts, params: &I::Params) -> bool {
+    self.check(facts).is_ok() && (self.takes)(params)
+  }
+
   pub const fn of<K: Kernel<Abi = I>>(
     id: Option<KernelId>,
     fits: fn(&Facts) -> std::result::Result<(), &'static str>,
@@ -773,10 +606,7 @@ pub(super) enum TierOutcome {
   /// Compiled and accepted by its runtime probe.
   #[cfg(test)]
   Selected,
-  MissingCaps(Caps),
-  DoesNotFit(&'static str),
-  #[cfg(test)]
-  Compile(String),
+  Rejected(Rejection),
 }
 
 /// One row of a typed tier-selection report for `wavo debug` and tests.
@@ -795,15 +625,14 @@ impl std::fmt::Display for TierEntry {
       TierOutcome::Compiled => write!(f, "{} -> {}: compiled", self.op, self.kernel),
       #[cfg(test)]
       TierOutcome::Selected => write!(f, "{} -> {}: selected", self.op, self.kernel),
-      TierOutcome::MissingCaps(caps) => {
+      TierOutcome::Rejected(Rejection::MissingCaps(caps)) => {
         write!(f, "{} -> {}: missing caps ({})", self.op, self.kernel, caps.describe())
       }
-      TierOutcome::DoesNotFit(why) => {
+      TierOutcome::Rejected(Rejection::DoesNotFit(why)) => {
         write!(f, "{} -> {}: does not fit ({why})", self.op, self.kernel)
       }
-      #[cfg(test)]
-      TierOutcome::Compile(err) => {
-        let one_line = err.split_whitespace().collect::<Vec<_>>().join(" ");
+      TierOutcome::Rejected(Rejection::Compile { reason, .. }) => {
+        let one_line = reason.to_string().split_whitespace().collect::<Vec<_>>().join(" ");
         write!(f, "{} -> {}: compile error ({one_line})", self.op, self.kernel)
       }
     }
@@ -818,13 +647,7 @@ impl<I: Interface> Op<I> {
   /// compiling any shader, appending typed [`TierEntry`] rows to `out`.
   pub fn evaluate(&self, op_name: &'static str, facts: &Facts, out: &mut Vec<TierEntry>) {
     for c in self.0 {
-      let outcome = if !facts.caps.has(c.def.needs) {
-        TierOutcome::MissingCaps(facts.caps.missing(c.def.needs))
-      } else if let Err(why) = (c.fits)(facts) {
-        TierOutcome::DoesNotFit(why)
-      } else {
-        TierOutcome::Eligible
-      };
+      let outcome = c.check(facts).map_or_else(TierOutcome::Rejected, |()| TierOutcome::Eligible);
       out.push(TierEntry { op: op_name, kernel: c.def.name, outcome });
     }
   }
@@ -832,10 +655,7 @@ impl<I: Interface> Op<I> {
   /// Whether any candidate fits `facts` and accepts `params`, without creating a layout or
   /// compiling any shader.
   pub fn supports_on(&self, facts: &Facts, params: &I::Params) -> bool {
-    self
-      .0
-      .iter()
-      .any(|c| facts.caps.has(c.def.needs) && (c.fits)(facts).is_ok() && (c.takes)(params))
+    self.0.iter().any(|c| c.accepts(facts, params))
   }
 
   /// Compiles every candidate allowed by `facts`, pushing each skipped or failed candidate and
@@ -855,7 +675,7 @@ impl<I: Interface> Op<I> {
         continue;
       }
       let abi = abi.get_or_insert_with(|| Abi::<I>::new(ctx.device));
-      match compile_def_cached(ctx, &abi.layout, c.def, &OnceLock::new(), 0) {
+      match compile_single(ctx, &abi.layout, c.def) {
         Ok(pipeline) => tiers.push(Selected { candidate: c, pipeline }),
         Err(reason) => rejected.push((c.def, Rejection::Compile { id: c.id, reason })),
       }
@@ -872,7 +692,7 @@ impl<I: Interface> Op<I> {
 pub(super) struct LazyOp<I: Interface> {
   op: &'static Op<I>,
   abi: OnceLock<Abi<I>>,
-  pipes: Box<[OnceLock<CompileResult<Pipeline>>]>,
+  pipes: Box<[PipelineSlot]>,
 }
 
 impl<I: Interface> LazyOp<I> {
@@ -880,14 +700,28 @@ impl<I: Interface> LazyOp<I> {
     Self { op, abi: OnceLock::new(), pipes: (0..op.0.len()).map(|_| OnceLock::new()).collect() }
   }
 
+  fn pipeline(
+    &self,
+    ctx: CompileCtx<'_>,
+    i: usize,
+    on_failure: impl FnOnce(&RejectionReason),
+  ) -> Result<(&Pipeline, &wgpu::BindGroupLayout), &RejectionReason> {
+    let abi = self.abi.get_or_init(|| Abi::new(ctx.device));
+    let pipe = cached_pipeline(
+      &self.pipes[i],
+      || compile_single(ctx, &abi.layout, self.op.0[i].def),
+      on_failure,
+    )?;
+    Ok((pipe, &abi.bgl))
+  }
+
   /// Compile the sole candidate for a batched startup probe, before any shape is known.
-  pub fn prepare(&mut self, ctx: CompileCtx<'_>, facts: &Facts) -> Result<(), Rejection> {
+  pub fn prepare(&self, ctx: CompileCtx<'_>, facts: &Facts) -> Result<(), Rejection> {
     let candidate = &self.op.0[0];
     candidate.check(facts)?;
-    let abi = self.abi.get_or_init(|| Abi::new(ctx.device));
-    let pipe = compile_def_cached(ctx, &abi.layout, candidate.def, &OnceLock::new(), 0)
-      .map_err(|reason| Rejection::Compile { id: candidate.id, reason })?;
-    self.pipes[0] = OnceLock::from(Ok(pipe));
+    self
+      .pipeline(ctx, 0, |_| {})
+      .map_err(|reason| Rejection::Compile { id: candidate.id, reason: reason.clone() })?;
     Ok(())
   }
 
@@ -947,23 +781,15 @@ impl<I: Interface> LazyOp<I> {
     mut on_reject: impl FnMut(KernelRejection),
   ) -> Option<(&Pipeline, &wgpu::BindGroupLayout, [u32; 3])> {
     for (i, c) in self.op.0.iter().enumerate() {
-      if c.check(facts).is_err() || !(c.takes)(params) {
+      if !c.accepts(facts, params) {
         continue;
       }
-      let abi = self.abi.get_or_init(|| Abi::<I>::new(ctx.device));
-      let mut freshly = false;
-      let res = self.pipes[i].get_or_init(|| {
-        freshly = true;
-        compile_def_cached(ctx, &abi.layout, c.def, &OnceLock::new(), 0)
-      });
-      match res {
-        Ok(pipeline) => return Some((pipeline, &abi.bgl, (c.grid)(params))),
-        Err(reason) if freshly => {
-          if let Some(id) = c.id {
-            on_reject(KernelRejection::new(id, reason.clone()));
-          }
+      if let Ok((pipe, bgl)) = self.pipeline(ctx, i, |reason| {
+        if let Some(id) = c.id {
+          on_reject(KernelRejection::new(id, reason.clone()));
         }
-        Err(_) => {}
+      }) {
+        return Some((pipe, bgl, (c.grid)(params)));
       }
     }
     None

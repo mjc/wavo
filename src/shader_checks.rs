@@ -65,3 +65,8 @@ fn dump_kernel_stats() {
 fn wgsl_sections() {
   shader_checks::wgsl_sections();
 }
+
+#[test]
+fn shader_error_locations() {
+  shader_checks::shader_error_locations();
+}
