@@ -2244,3 +2244,187 @@ fn decoder_compiles_only_requested_weight_pipelines() {
   let _ = run(&gpu, &vec![0.0f32; 4 * n], |p, out| p.gemv_batch(&x, &l_q4, out, 4, Epilogue::Bias));
   assert_eq!(gpu.decoder_pipeline_count(), 2);
 }
+
+#[test]
+fn rel_attn_stream_matches_cpu() {
+  let cases = [
+    (14usize, 70usize, 70usize, 2usize, 128usize),
+    (14, 70, 0, 2, 128),
+    (13, 70, 35, 2, 128),
+    (3, 10, 5, 2, 64),
+    (5, 8, 4, 1, 160),
+  ];
+  for (idx, &(t_q, t_cache, valid_cache, heads, hd)) in cases.iter().enumerate() {
+    let ch = heads * hd;
+    let t_virt = t_cache + t_q;
+    let first_valid = t_cache - valid_cache;
+    let qkv = random(t_q * 4 * ch, 100 + idx as u32);
+    let kc = random(t_cache * ch, 200 + idx as u32);
+    let vc = random(t_cache * ch, 300 + idx as u32);
+    let pos = random((t_cache + 2 * t_q - 1) * ch, 400 + idx as u32);
+    let scale = 1.0 / (hd as f32).sqrt();
+    let mut want = vec![0.0f32; t_q * ch];
+    for qi in 0..t_q {
+      for h in 0..heads {
+        let h_off = h * hd;
+        let qu = &qkv[qi * 4 * ch + h_off..][..hd];
+        let qv = &qkv[qi * 4 * ch + 3 * ch + h_off..][..hd];
+        let p_base = (t_q - 1 - qi) * ch + h_off;
+        let scores: Vec<f32> = (first_valid..t_virt)
+          .map(|j| {
+            let k = if j < t_cache {
+              &kc[j * ch + h_off..][..hd]
+            } else {
+              &qkv[(j - t_cache) * 4 * ch + ch + h_off..][..hd]
+            };
+            let pr = &pos[p_base + j * ch..][..hd];
+            (0..hd).map(|c| qu[c] * k[c] + qv[c] * pr[c]).sum::<f32>() * scale
+          })
+          .collect();
+        let mx = scores.iter().fold(f32::MIN, |m, &x| m.max(x));
+        let exps: Vec<f32> = scores.iter().map(|&x| (x - mx).exp()).collect();
+        let sum: f32 = exps.iter().sum();
+        for c in 0..hd {
+          want[qi * ch + h_off + c] = (first_valid..t_virt)
+            .enumerate()
+            .map(|(si, j)| {
+              let v = if j < t_cache {
+                vc[j * ch + h_off + c]
+              } else {
+                qkv[(j - t_cache) * 4 * ch + 2 * ch + h_off + c]
+              };
+              exps[si] * v
+            })
+            .sum::<f32>()
+            / sum;
+        }
+      }
+    }
+    for gpu in gpus() {
+      let (qb, kcb, vcb, pb) = (up(gpu, &qkv), up(gpu, &kc), up(gpu, &vc), up(gpu, &pos));
+      let got = run(gpu, &vec![0.0; t_q * ch], |p, o| {
+        p.rel_attn_stream(&qb, &kcb, &vcb, &pb, o, [t_q, t_cache, valid_cache, heads, hd]);
+      });
+      assert_close(&got, &want);
+    }
+  }
+}
+
+#[test]
+fn causal_conv_glu_matches_cpu() {
+  for (idx, &(t_q, ch, kernel)) in
+    [(14usize, 128usize, 9usize), (3, 70, 9), (5, 32, 1)].iter().enumerate()
+  {
+    let k_pad = kernel - 1;
+    let h = random(t_q * 2 * ch, 500 + idx as u32);
+    let cache_in = random(k_pad.max(1) * ch, 510 + idx as u32);
+    let dw = random(ch * kernel, 520 + idx as u32);
+    let (g, b) = (random(ch, 530 + idx as u32), random(ch, 540 + idx as u32));
+    let glu = |t: usize, c: usize| {
+      let base = t * 2 * ch;
+      h[base + c] / (1.0 + (-h[base + ch + c]).exp())
+    };
+    let mut conv = vec![0.0f32; t_q * ch];
+    for t in 0..t_q {
+      for c in 0..ch {
+        let mut acc = 0.0f32;
+        for k in 0..kernel {
+          let vidx = t + k;
+          let xv = if vidx < k_pad { cache_in[vidx * ch + c] } else { glu(vidx - k_pad, c) };
+          acc += dw[c * kernel + k] * xv;
+        }
+        conv[t * ch + c] = acc;
+      }
+    }
+    let want_y: Vec<f32> = layer_norm(&conv, &g, &b).into_iter().map(silu).collect();
+    let mut want_cache = vec![0.0f32; k_pad * ch];
+    for r in 0..k_pad {
+      for c in 0..ch {
+        let src = t_q + r;
+        want_cache[r * ch + c] =
+          if src < k_pad { cache_in[src * ch + c] } else { glu(src - k_pad, c) };
+      }
+    }
+    for gpu in gpus() {
+      let (hb, cib, dwb) = (up(gpu, &h), up(gpu, &cache_in), up(gpu, &dw));
+      let norm = gpu.channels(&g, &b).unwrap();
+      let y = gpu.buffer(t_q * ch);
+      let cache_out = gpu.buffer(k_pad.max(1) * ch);
+      gpu.write(&cache_out, &vec![0.0; k_pad.max(1) * ch]);
+      let y_read = gpu.readback(t_q * ch);
+      let c_read = gpu.readback(k_pad.max(1) * ch);
+      let got_y = gpu
+        .run(&mut Groups::new(), &y, &y_read, t_q * ch, |p| {
+          p.causal_conv_glu(&hb, [&cib, &cache_out], &dwb, &norm, &y, [t_q, ch, kernel]);
+        })
+        .unwrap();
+      assert_close(&got_y, &want_y);
+      if k_pad > 0 {
+        let got_cache = gpu
+          .run(&mut Groups::new(), &cache_out, &c_read, k_pad * ch, |p| {
+            p.causal_conv_glu(&hb, [&cib, &cache_out], &dwb, &norm, &y, [t_q, ch, kernel]);
+          })
+          .unwrap();
+        assert_close(&got_cache, &want_cache);
+      }
+    }
+  }
+}
+
+#[test]
+fn fddt_matches_cpu() {
+  for (idx, &(t, ch)) in [(5usize, 1280usize), (5, 13)].iter().enumerate() {
+    let x = random(t * ch, 600 + idx as u32);
+    let w = random(4 * ch, 610 + idx as u32);
+    let b = random(4 * ch, 620 + idx as u32);
+    let mask = random(4 * t, 630 + idx as u32);
+    let mut want = x.clone();
+    for r in 0..t {
+      for c in 0..ch {
+        let ws: f32 = (0..4).map(|k| mask[k * t + r] * w[k * ch + c]).sum();
+        let bs: f32 = (0..4).map(|k| mask[k * t + r] * b[k * ch + c]).sum();
+        want[r * ch + c] = x[r * ch + c] * ws + bs;
+      }
+    }
+    for gpu in gpus() {
+      let (wb, bb, mb) = (up(gpu, &w), up(gpu, &b), up(gpu, &mask));
+      let got = run(gpu, &x, |p, xb| p.fddt(xb, &wb, &bb, &mb, t, ch));
+      assert_close(&got, &want);
+    }
+  }
+}
+
+#[test]
+fn argmax_rows_matches_cpu() {
+  let (rows, n, stride) = (44usize, 5000usize, 5056usize);
+  let mut x = random(rows * stride, 700);
+  let mut want = vec![0u32; rows];
+  for r in 0..rows {
+    // Sentinel larger than random values in the padding columns must be ignored.
+    x[r * stride + n] = 99.0;
+    if r == 0 {
+      x[r * stride + 300] = 5.0;
+      x[r * stride + 300 + 256] = 5.0;
+    } else if r == 7 {
+      x[r * stride + 4998] = 7.0;
+      x[r * stride + 4999] = 7.0;
+    } else if r == 19 {
+      x[r * stride + 17] = 6.0;
+      x[r * stride + 4017] = 6.0;
+    }
+    let row = &x[r * stride..][..n];
+    let mut best = 0usize;
+    for i in 1..n {
+      if row[i] > row[best] {
+        best = i;
+      }
+    }
+    want[r] = best as u32;
+  }
+  for gpu in gpus() {
+    let xb = up(gpu, &x);
+    let got = run(gpu, &vec![0.0; rows], |p, out| p.argmax_rows(&xb, stride, out, rows, n));
+    let got_bits: Vec<u32> = got.into_iter().map(f32::to_bits).collect();
+    assert_eq!(got_bits, want);
+  }
+}

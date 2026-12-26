@@ -9,9 +9,8 @@ struct Params {
   pos: u32,
   cols: u32,
   stride: u32,
-  heads: u32,
-  hd: u32,
-  group: u32,
+  // heads (bits 0..16) | group (bits 16..24) | hd (bits 24..32), kept <= 32 B for max_immediate_size.
+  shape: u32,
   scale: f32,
   kv_off: u32,
 }
@@ -119,15 +118,16 @@ fn flash_causal(
   @builtin(subgroup_size) sg_size: u32,
 ) {
   let lid = sg_id * sg_size + sg_lane;
-  let hd = p.hd;
+  let heads = p.shape & 0xffffu;
+  let group = max((p.shape >> 16u) & 0xffu, 1u);
+  let hd = (p.shape >> 24u) & 0xffu;
   let pairs = hd / 2u;
   let h4 = hd / 4u;
   let q0 = wg.x * 32u;
   let h = wg.y;
-  let group = max(p.group, 1u);
   let kv = h / group;
   let k0 = kv * pairs * p.cols;
-  let kv_pairs = (p.heads / group) * pairs;
+  let kv_pairs = (heads / group) * pairs;
   let v0 = kv_pairs * p.cols + kv * pairs;
   let h_off = h * hd;
 
@@ -243,14 +243,14 @@ fn flash_causal(
   let inv = vec2(select(0.0, 1.0 / sl.x, sl.x > 0.0), select(0.0, 1.0 / sl.y, sl.y > 0.0));
   let c0 = 4u * lx;
   if (q0 + r0 < p.rows) {
-    let dst = (q0 + r0) * p.heads * hd + h_off;
+    let dst = (q0 + r0) * heads * hd + h_off;
     store_o4(dst, c0, hd, oa0 * inv.x);
     store_o4(dst, c0 + 32u, hd, ob0 * inv.x);
     store_o4(dst, c0 + 64u, hd, oa2 * inv.x);
     store_o4(dst, c0 + 96u, hd, ob2 * inv.x);
   }
   if (q0 + r0 + 1u < p.rows) {
-    let dst = (q0 + r0 + 1u) * p.heads * hd + h_off;
+    let dst = (q0 + r0 + 1u) * heads * hd + h_off;
     store_o4(dst, c0, hd, oa1 * inv.y);
     store_o4(dst, c0 + 32u, hd, ob1 * inv.y);
     store_o4(dst, c0 + 64u, hd, oa3 * inv.y);

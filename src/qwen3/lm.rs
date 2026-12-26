@@ -358,9 +358,15 @@ impl Lm {
       #[cfg(test)]
       KvAlloc::Prefill => false,
     };
-    // All rows' attention at once up to 64 MB, else in groups that fit it.
+    // All rows' attention at once up to 64 MB, else in groups that fit it. When `flash_causal`
+    // is active for single-pass prefill, `rows >= 16` skips `part` entirely; keep scratch only for
+    // `< 16`-row fallbacks on a shared arena.
     let one_part = attend_len(cols, c.heads, c.hd);
-    let part_len = (rows.max(lanes) * one_part).min(PART).max(lanes * one_part);
+    let part_len = if !decode && gpu.flash_causal_supports(c.heads, c.heads / c.kv_heads, c.hd) {
+      rows.min(15) * one_part
+    } else {
+      (rows.max(lanes) * one_part).min(PART).max(lanes * one_part)
+    };
     let rope = gpu.buffer(cols * c.hd);
     gpu.write(&rope, &table[..cols * c.hd]);
     // Ping-pong two KV cache buffers for single-pass prefill so consecutive layers inside an
@@ -478,10 +484,7 @@ impl Lm {
       RmsNormArgs { rows: ts_rows.len(), cols: c.d, eps: c.eps },
     );
     p.gemm(ts_y, head, ts_logits, ts_rows.len(), Epilogue::Bias);
-    let w = head.width();
-    for k in 0..ts_rows.len() {
-      p.argmax_at(ts_logits, k * w, (out_ids, k), classes);
-    }
+    p.argmax_rows(ts_logits, head.width(), out_ids, ts_rows.len(), classes);
   }
 
   /// [`record_rows`](Self::record_rows) into lane `lane`'s KV cache, for a batch's prefill.

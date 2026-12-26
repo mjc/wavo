@@ -249,12 +249,10 @@ fn argmax(@builtin(local_invocation_index) lid: u32) {
 // Two-stage parallel argmax for large vocabularies (n > 4096): 64 workgroups read x once in
 // parallel and emit (max_value_bits, lowest_index) pairs; argmax_merge reduces the 64 pairs.
 
-@compute @workgroup_size(256)
-fn argmax_part(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+fn argmax_scan(base: u32, start: u32, step: u32, lid: u32) {
   var best_v = -3.0e38;
   var best_i = 0xffffffffu;
-  let base = p.head_dim;
-  for (var i = wg.x * 256u + lid; i < p.t; i += 64u * 256u) {
+  for (var i = start; i < p.t; i += step) {
     let v = am_x[base + i];
     if (v > best_v || (v == best_v && i < best_i)) {
       best_v = v;
@@ -262,6 +260,21 @@ fn argmax_part(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_i
     }
   }
   argmax_reduce256(best_v, best_i, lid);
+}
+
+// One workgroup per row: argmax over am_x[row * p.stride .. + p.t] into am_out[row] as u32 bits,
+// with lowest-index tie-breaking. Grid: (rows, 1, 1).
+@compute @workgroup_size(256)
+fn argmax_rows(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+  argmax_scan(wg.x * p.stride, lid, 256u, lid);
+  if (lid == 0u) {
+    am_out[wg.x] = select(0u, am_i[0], am_i[0] != 0xffffffffu);
+  }
+}
+
+@compute @workgroup_size(256)
+fn argmax_part(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+  argmax_scan(p.head_dim, wg.x * 256u + lid, 64u * 256u, lid);
   if (lid == 0u) {
     am_out[2u * wg.x] = bitcast<u32>(am_v[0]);
     am_out[2u * wg.x + 1u] = am_i[0];
@@ -333,6 +346,42 @@ fn fddt(@builtin(global_invocation_id) id: vec3<u32>) {
     + fddt_m[2u * p.t + t] * (x * fddt_w[2u * p.ch + c] + fddt_b[2u * p.ch + c])
     + fddt_m[3u * p.t + t] * (x * fddt_w[3u * p.ch + c] + fddt_b[3u * p.ch + c]);
   fddt_x[idx] = y;
+}
+
+// Vectorized FDDT for `ch % 4 == 0`: each thread holds w[0..4][c4] and b[0..4][c4] in registers
+// across 2 consecutive frames, issuing vec4 loads/stores while keeping VGPR pressure low.
+// Grid: (ceil((ch / 4) / 64), ceil(t / 2), 1).
+@group(0) @binding(0) var<storage, read_write> fddt_x4: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read> fddt_w4: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> fddt_b4: array<vec4<f32>>;
+
+@compute @workgroup_size(64)
+fn fddt4(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+  let ch4 = p.ch >> 2u;
+  let c4 = wg.x * 64u + lid;
+  if (c4 >= ch4) {
+    return;
+  }
+  let w0 = fddt_w4[c4];
+  let w1 = fddt_w4[ch4 + c4];
+  let w2 = fddt_w4[2u * ch4 + c4];
+  let w3 = fddt_w4[3u * ch4 + c4];
+  let b0 = fddt_b4[c4];
+  let b1 = fddt_b4[ch4 + c4];
+  let b2 = fddt_b4[2u * ch4 + c4];
+  let b3 = fddt_b4[3u * ch4 + c4];
+  let t0 = wg.y * 2u;
+  let t_end = min(t0 + 2u, p.t);
+  for (var t = t0; t < t_end; t++) {
+    let m0 = fddt_m[t];
+    let m1 = fddt_m[p.t + t];
+    let m2 = fddt_m[2u * p.t + t];
+    let m3 = fddt_m[3u * p.t + t];
+    let ws = m0 * w0 + m1 * w1 + m2 * w2 + m3 * w3;
+    let bs = m0 * b0 + m1 * b1 + m2 * b2 + m3 * b3;
+    let idx = t * ch4 + c4;
+    fddt_x4[idx] = fddt_x4[idx] * ws + bs;
+  }
 }
 
 // Elementwise residual add over [t][ch] rows: add_dst[idx] += add_src[idx].
@@ -414,68 +463,79 @@ fn scale_rows(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_in
   sr_y[idx] = sr_x[idx] * sr_m[t];
 }
 
-// Streaming causal Conformer conv module: GLU -> causal depthwise 1D conv (left pad K-1, right
-// pad 0) reading prior frames from `ccg_cache` `[K-1][ch]` -> LayerNorm (eps in p.scale) -> SiLU.
-// Also writes the trailing `K-1` GLU frames to `ccg_cache_out` `[K-1][ch]` (distinct buffer).
+// Two-pass streaming causal Conformer conv module (portable, FXC-safe):
+//   p1: GLU + causal depthwise 1D conv + distributed trailing-cache write across (ceil(ch/64), T_q)
+//       so all CUs stay busy instead of launching only T_q workgroups.
+//   p2: in-place LayerNorm (eps in p.scale) + SiLU over [T_q][ch] (arbitrary ch, no 1024 cap).
 // Params: t=T_q, ch=ch, scale=eps, kernel=K.
-// Grid: (T_q, 1, 1).
 @group(0) @binding(0) var<storage, read> ccg_h: array<f32>;
 @group(0) @binding(1) var<storage, read> ccg_cache: array<f32>;
 @group(0) @binding(2) var<storage, read> ccg_w: array<f32>;
-@group(0) @binding(3) var<storage, read> ccg_g: array<f32>;
-@group(0) @binding(4) var<storage, read> ccg_beta: array<f32>;
-@group(0) @binding(5) var<storage, read_write> ccg_y: array<f32>;
-@group(0) @binding(6) var<storage, read_write> ccg_cache_out: array<f32>;
+@group(0) @binding(3) var<storage, read_write> ccg_y_p1: array<f32>;
+@group(0) @binding(4) var<storage, read_write> ccg_cache_out_p1: array<f32>;
+
+@group(0) @binding(0) var<storage, read_write> ccg_y_p2: array<f32>;
+@group(0) @binding(1) var<storage, read> ccg_g_p2: array<f32>;
+@group(0) @binding(2) var<storage, read> ccg_beta_p2: array<f32>;
 
 fn ccg_glu(frame: u32, c: u32) -> f32 {
   let base = frame * 2u * p.ch;
   return ccg_h[base + c] / (1.0 + exp(-ccg_h[base + p.ch + c]));
 }
 
-@compute @workgroup_size(256)
-fn causal_conv_glu(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
-  let t = wg.x;
+@compute @workgroup_size(64)
+fn causal_conv_glu_p1(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+  let c = wg.x * 64u + lid;
+  let t = wg.y;
+  let ch = p.ch;
+  if (c >= ch) {
+    return;
+  }
   let k_pad = p.kernel - 1u;
+  let write_cache = t + k_pad >= p.t;
+  let dst_row = t + k_pad - p.t;
+  var acc = 0.0;
+  for (var k = 0u; k < p.kernel; k++) {
+    let vidx = t + k;
+    var xv = 0.0;
+    if (vidx < k_pad) {
+      xv = ccg_cache[vidx * ch + c];
+    } else {
+      xv = ccg_glu(vidx - k_pad, c);
+      // Reuse this frame's GLU value for the trailing cache window instead of recomputing it
+      // in workgroup 0.
+      if (k == k_pad && write_cache) {
+        ccg_cache_out_p1[dst_row * ch + c] = xv;
+      }
+    }
+    acc += ccg_w[c * p.kernel + k] * xv;
+  }
+  ccg_y_p1[t * ch + c] = acc;
+  // When t_q < k_pad, row 0 copies the surviving prefix rows straight from ccg_cache.
+  if (t == 0u && p.t < k_pad) {
+    let keep = k_pad - p.t;
+    for (var r = 0u; r < keep; r++) {
+      ccg_cache_out_p1[r * ch + c] = ccg_cache[(p.t + r) * ch + c];
+    }
+  }
+}
+
+@compute @workgroup_size(256)
+fn causal_conv_glu_p2(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+  let base = wg.x * p.ch;
   var s = 0.0;
   for (var i = lid; i < p.ch; i += 256u) {
-    var acc = 0.0;
-    for (var k = 0u; k < p.kernel; k++) {
-      let vidx = t + k;
-      var xv = 0.0;
-      if (vidx < k_pad) {
-        xv = ccg_cache[vidx * p.ch + i];
-      } else {
-        xv = ccg_glu(vidx - k_pad, i);
-      }
-      acc += ccg_w[i * p.kernel + k] * xv;
-    }
-    row[i] = acc;
-    s += acc;
+    s += ccg_y_p2[base + i];
   }
   let mean = reduce(s, lid, false) / f32(p.ch);
   var q = 0.0;
   for (var i = lid; i < p.ch; i += 256u) {
-    let d = row[i] - mean;
+    let d = ccg_y_p2[base + i] - mean;
     q += d * d;
   }
   let rstd = inverseSqrt(reduce(q, lid, false) / f32(p.ch) + p.scale);
   for (var i = lid; i < p.ch; i += 256u) {
-    ccg_y[t * p.ch + i] = silu((row[i] - mean) * rstd * ccg_g[i] + ccg_beta[i]);
-  }
-  if (t == 0u) {
-    let total = k_pad + p.t;
-    for (var r = 0u; r < k_pad; r++) {
-      let src = total - k_pad + r;
-      for (var i = lid; i < p.ch; i += 256u) {
-        var xv = 0.0;
-        if (src < k_pad) {
-          xv = ccg_cache[src * p.ch + i];
-        } else {
-          xv = ccg_glu(src - k_pad, i);
-        }
-        ccg_cache_out[r * p.ch + i] = xv;
-      }
-    }
+    ccg_y_p2[base + i] = silu((ccg_y_p2[base + i] - mean) * rstd * ccg_g_p2[i] + ccg_beta_p2[i]);
   }
 }
 
@@ -490,7 +550,21 @@ fn causal_conv_glu(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocati
 @group(0) @binding(3) var<storage, read> ra_pos: array<f32>;
 @group(0) @binding(4) var<storage, read_write> ra_o: array<f32>;
 
-@compute @workgroup_size(256)
+fn ra_key(j: u32, t_cache: u32, col: u32) -> f32 {
+  if (j < t_cache) {
+    return ra_kc[j * p.ch + col];
+  }
+  return ra_qkv[(j - t_cache) * 4u * p.ch + p.ch + col];
+}
+
+fn ra_val(j: u32, t_cache: u32, col: u32) -> f32 {
+  if (j < t_cache) {
+    return ra_vc[j * p.ch + col];
+  }
+  return ra_qkv[(j - t_cache) * 4u * p.ch + 2u * p.ch + col];
+}
+
+@compute @workgroup_size(128)
 fn rel_attn_stream(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
   let qi = wg.x;
   let h = wg.y;
@@ -500,52 +574,116 @@ fn rel_attn_stream(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocati
   let first_valid = t_cache - p.pad;
   let h_off = h * hd;
   let q_base = qi * 4u * p.ch;
+  let p_base = (p.t - 1u - qi) * p.ch + h_off;
+  let ls = p.scale * 1.4426950408889634;
 
-  // Stage q+u in row[0..hd] and q+v in row[hd..2*hd].
-  for (var c = lid; c < hd; c += 256u) {
+  // Fast tiled path for head_dim <= 128: one thread per column keeps q+u, q+v, and acc in
+  // registers, skips invalid cache prefix keys, and reduces 8 keys per 3 barriers using disjoint
+  // row[0..1024] -> red[0..128] -> red[128..136] stages (FXC-safe, zero subgroup ops).
+  if (hd <= 128u) {
+    let in_hd = lid < hd;
+    var qu = 0.0;
+    var qv = 0.0;
+    if (in_hd) {
+      qu = ra_qkv[q_base + h_off + lid];
+      qv = ra_qkv[q_base + 3u * p.ch + h_off + lid];
+    }
+    var m = -3.0e38;
+    var denom = 0.0;
+    var acc = 0.0;
+    for (var j0 = first_valid; j0 < t_virt; j0 += 8u) {
+      for (var k = 0u; k < 8u; k++) {
+        let j = j0 + k;
+        var d = 0.0;
+        if (j < t_virt && in_hd) {
+          d = qu * ra_key(j, t_cache, h_off + lid) + qv * ra_pos[p_base + j * p.ch + lid];
+        }
+        row[k * 128u + lid] = d;
+      }
+      workgroupBarrier();
+      let rb = (lid >> 4u) * 128u + (lid & 15u) * 8u;
+      red[lid] = ((row[rb] + row[rb + 1u]) + (row[rb + 2u] + row[rb + 3u]))
+        + ((row[rb + 4u] + row[rb + 5u]) + (row[rb + 6u] + row[rb + 7u]));
+      workgroupBarrier();
+      if (lid < 8u) {
+        let sb = lid * 16u;
+        var s = 0.0;
+        for (var i = 0u; i < 16u; i++) {
+          s += red[sb + i];
+        }
+        red[128u + lid] = s * ls;
+      }
+      workgroupBarrier();
+      let n_k = min(8u, t_virt - j0);
+      var nm = m;
+      for (var k = 0u; k < n_k; k++) {
+        nm = max(nm, red[128u + k]);
+      }
+      let alpha = select(0.0, exp2(m - nm), denom > 0.0);
+      m = nm;
+      denom *= alpha;
+      if (in_hd) {
+        acc *= alpha;
+      }
+      for (var k = 0u; k < n_k; k++) {
+        let beta = exp2(red[128u + k] - nm);
+        denom += beta;
+        if (in_hd) {
+          acc += beta * ra_val(j0 + k, t_cache, h_off + lid);
+        }
+      }
+    }
+    if (in_hd && denom > 0.0) {
+      ra_o[qi * p.ch + h_off + lid] = acc / denom;
+    }
+    return;
+  }
+
+  // Fallback for head_dim > 128 (up to 512): stage q+u and q+v in row[] and reduce per key.
+  for (var c = lid; c < hd; c += 128u) {
     row[c] = ra_qkv[q_base + h_off + c];
     row[hd + c] = ra_qkv[q_base + 3u * p.ch + h_off + c];
   }
   workgroupBarrier();
-
   var m = -3.0e38;
   var denom = 0.0;
-  var acc = 0.0;
-  for (var j = 0u; j < t_virt; j++) {
+  var acc0 = 0.0;
+  var acc1 = 0.0;
+  for (var j = first_valid; j < t_virt; j++) {
     var dot = 0.0;
-    let valid = j >= first_valid;
-    if (valid) {
-      let pr = (p.t - 1u - qi + j) * p.ch + h_off;
-      for (var c = lid; c < hd; c += 256u) {
-        var kv = 0.0;
-        if (j < t_cache) {
-          kv = ra_kc[j * p.ch + h_off + c];
-        } else {
-          kv = ra_qkv[(j - t_cache) * 4u * p.ch + p.ch + h_off + c];
-        }
-        dot += row[c] * kv + row[hd + c] * ra_pos[pr + c];
-      }
+    let pr = p_base + j * p.ch;
+    for (var c = lid; c < hd; c += 128u) {
+      dot += row[c] * ra_key(j, t_cache, h_off + c) + row[hd + c] * ra_pos[pr + c];
     }
-    let score = reduce(dot, lid, false) * p.scale;
-    if (valid) {
-      let nm = max(m, score);
-      let alpha = exp(m - nm);
-      let beta = exp(score - nm);
-      denom = denom * alpha + beta;
-      m = nm;
-      if (lid < hd) {
-        var vv = 0.0;
-        if (j < t_cache) {
-          vv = ra_vc[j * p.ch + h_off + lid];
-        } else {
-          vv = ra_qkv[(j - t_cache) * 4u * p.ch + 2u * p.ch + h_off + lid];
-        }
-        acc = acc * alpha + beta * vv;
+    red[lid] = dot;
+    workgroupBarrier();
+    for (var st = 64u; st > 0u; st >>= 1u) {
+      if (lid < st) {
+        red[lid] += red[lid + st];
       }
+      workgroupBarrier();
     }
+    let score = red[0] * ls;
+    let nm = max(m, score);
+    let alpha = select(0.0, exp2(m - nm), denom > 0.0);
+    let beta = exp2(score - nm);
+    denom = denom * alpha + beta;
+    m = nm;
+    if (lid < hd) {
+      acc0 = acc0 * alpha + beta * ra_val(j, t_cache, h_off + lid);
+    }
+    if (lid + 128u < hd) {
+      acc1 = acc1 * alpha + beta * ra_val(j, t_cache, h_off + lid + 128u);
+    }
+    workgroupBarrier();
   }
-  if (lid < hd && denom > 0.0) {
-    ra_o[qi * p.ch + h_off + lid] = acc / denom;
+  if (denom > 0.0) {
+    if (lid < hd) {
+      ra_o[qi * p.ch + h_off + lid] = acc0 / denom;
+    }
+    if (lid + 128u < hd) {
+      ra_o[qi * p.ch + h_off + lid + 128u] = acc1 / denom;
+    }
   }
 }
 
