@@ -2,10 +2,9 @@
 
 use super::super::kernel::{Kernel, SgPair};
 use super::super::tiers::{GemmWeight, MetalGemm, OverflowGuard};
-use super::super::{
-  Buffer, Channels, Epilogue, Linear, Pipeline, PortableGemm, StackedLinear, kernels,
-};
+use super::super::{Buffer, Channels, Epilogue, Linear, Pipeline, PortableGemm, StackedLinear};
 use super::{CopyColsArgs, Pass};
+use crate::gpu::kernels::gemm;
 
 /// Dispatch specification for a compact kernel that spills overflowing workgroups to an indirect
 /// exact fallback pass and resets the indirect args afterward.
@@ -16,7 +15,7 @@ pub(in crate::gpu) struct OverflowDispatch<'a> {
   pub(in crate::gpu) exact_bgl: &'a wgpu::BindGroupLayout,
   pub(in crate::gpu) buffers: [&'a Buffer; 5],
   pub(in crate::gpu) guard: &'a OverflowGuard,
-  pub(in crate::gpu) params: &'a kernels::GemmCompactParams,
+  pub(in crate::gpu) params: &'a gemm::GemmCompactParams,
   pub(in crate::gpu) grid: [usize; 3],
 }
 
@@ -51,7 +50,7 @@ impl Pass<'_> {
   pub fn gemm(&mut self, a: &Buffer, l: &Linear, c: &Buffer, m: usize, epilogue: Epilogue) {
     let gpu = self.gpu;
     let [mode, alpha_bits] = epilogue.params();
-    let params = kernels::GemmParams {
+    let params = gemm::GemmParams {
       m: m as u32,
       n: l.cols as u32,
       k: l.k as u32,
@@ -70,10 +69,10 @@ impl Pass<'_> {
         Some(MetalGemm::Tensor(t)) => {
           // The tensor GEMM reads a as f16 from device memory (k is a multiple of 32 by `linear`).
           let (h, n4) = (gpu.halves(m * l.k), m * l.k / 4);
-          let cast_bind = kernels::CastBind { a, h: &h };
-          let cast_params = kernels::CastParams { n4: n4 as u32 };
+          let cast_bind = gemm::CastBind { a, h: &h };
+          let cast_params = gemm::CastParams { n4: n4 as u32 };
           let cast_grid = [n4.div_ceil(256).min(65535) as u32, 1, 1];
-          self.dispatch_typed_shared::<kernels::Cast>(
+          self.dispatch_typed_shared::<gemm::Cast>(
             &t.cast,
             &t.cast_abi.bgl,
             &cast_bind,
@@ -81,8 +80,8 @@ impl Pass<'_> {
             cast_grid,
           );
           let grid = [(l.n / 64) as u32, m.div_ceil(128) as u32, 1];
-          let bind = kernels::GemmBind { a4: &h, norm_w4: &l.bias, c, w2: weight, scales };
-          return self.dispatch_typed_shared::<kernels::Gemm>(
+          let bind = gemm::GemmBind { a4: &h, norm_w4: &l.bias, c, w2: weight, scales };
+          return self.dispatch_typed_shared::<gemm::Gemm>(
             t.gemm.get(ty),
             &gpu.gemm_abi.bgl,
             &bind,
@@ -93,9 +92,9 @@ impl Pass<'_> {
         Some(MetalGemm::Simd(k)) => {
           // `gemm_simd.metal` exports only F32, F16 and Q8_0: others fall through below.
           if let Some(pipe) = k.get(ty) {
-            let bind = kernels::GemmBind { a4: a, norm_w4: &l.bias, c, w2: weight, scales };
+            let bind = gemm::GemmBind { a4: a, norm_w4: &l.bias, c, w2: weight, scales };
             let grid = [m.div_ceil(32) as u32, (l.n / 64) as u32, 1];
-            return self.dispatch_typed_shared::<kernels::Gemm>(
+            return self.dispatch_typed_shared::<gemm::Gemm>(
               pipe,
               &gpu.gemm_abi.bgl,
               &bind,
@@ -106,9 +105,9 @@ impl Pass<'_> {
         }
         None => {}
       }
-      let bind = kernels::GemmBind { a4: a, norm_w4: &l.bias, c, w2: weight, scales };
+      let bind = gemm::GemmBind { a4: a, norm_w4: &l.bias, c, w2: weight, scales };
       if let Some((k, grid)) = gpu.fast_gemm(l, m) {
-        return self.dispatch_typed_shared::<kernels::Gemm>(
+        return self.dispatch_typed_shared::<gemm::Gemm>(
           k,
           &gpu.gemm_abi.bgl,
           &bind,
@@ -144,25 +143,20 @@ impl Pass<'_> {
             let grid = grid.map(|v| v as u32);
             match ty {
               GemmWeight::Q8_0 => {
-                let qb = kernels::GemmF16Q8Bind {
-                  a4: a,
-                  bias: &l.bias,
-                  c,
-                  w2: weight,
-                  scales_u32: scales,
-                };
+                let qb =
+                  gemm::GemmF16Q8Bind { a4: a, bias: &l.bias, c, w2: weight, scales_u32: scales };
                 return self
-                  .dispatch_typed_shared::<kernels::GemmF16Q8>(pipe, bgl, &qb, &compact, grid);
+                  .dispatch_typed_shared::<gemm::GemmF16Q8>(pipe, bgl, &qb, &compact, grid);
               }
               GemmWeight::F16 => {
-                let fb = kernels::GemmF16F16Bind { a4: a, bias: &l.bias, c, wf16: weight };
+                let fb = gemm::GemmF16F16Bind { a4: a, bias: &l.bias, c, wf16: weight };
                 return self
-                  .dispatch_typed_shared::<kernels::GemmF16F16>(pipe, bgl, &fb, &compact, grid);
+                  .dispatch_typed_shared::<gemm::GemmF16F16>(pipe, bgl, &fb, &compact, grid);
               }
               GemmWeight::F32 => {
-                let fb = kernels::GemmF16F32Bind { a4: a, bias: &l.bias, c, wf32: weight };
+                let fb = gemm::GemmF16F32Bind { a4: a, bias: &l.bias, c, wf32: weight };
                 return self
-                  .dispatch_typed_shared::<kernels::GemmF16F32>(pipe, bgl, &fb, &compact, grid);
+                  .dispatch_typed_shared::<gemm::GemmF16F32>(pipe, bgl, &fb, &compact, grid);
               }
               _ => unreachable!("F16Gemm only handles Q8_0/F16/F32"),
             }
@@ -170,7 +164,7 @@ impl Pass<'_> {
         }
         PortableGemm::F32(_) => {
           if let Some((pipe, bgl, grid)) = gpu.kernels.gemm.pick_pipe(gpu.compile_ctx(), l, m) {
-            return self.dispatch_typed_shared::<kernels::Gemm>(
+            return self.dispatch_typed_shared::<gemm::Gemm>(
               pipe,
               bgl,
               &bind,
@@ -181,9 +175,9 @@ impl Pass<'_> {
         }
       }
     }
-    let bind = kernels::GemmBind { a4: a, norm_w4: &l.bias, c, w2: weight, scales };
+    let bind = gemm::GemmBind { a4: a, norm_w4: &l.bias, c, w2: weight, scales };
     let (pipe, bgl, grid) = gpu.kernels.dispatch_wide(gpu.compile_ctx(), &gpu.gemm_abi, l, m);
-    self.dispatch_typed_shared::<kernels::Gemm>(pipe, bgl, &bind, &params, grid.map(|v| v as u32));
+    self.dispatch_typed_shared::<gemm::Gemm>(pipe, bgl, &bind, &params, grid.map(|v| v as u32));
   }
 
   /// Dispatches a compact kernel followed by an indirect exact fallback and indirect-args reset.
@@ -218,7 +212,7 @@ impl Pass<'_> {
   /// `c[offset..]` = `epilogue(a·Wᵀ + b)` for one row `a`, W not rounded to f16.
   pub fn gemv(&mut self, a: &Buffer, l: &Linear, c: &Buffer, epilogue: Epilogue, offset: usize) {
     let [mode, alpha_bits] = epilogue.params();
-    let params = kernels::GemmParams {
+    let params = gemm::GemmParams {
       m: 1,
       n: l.cols as u32,
       k: l.k as u32,
@@ -228,7 +222,7 @@ impl Pass<'_> {
       offset: offset as u32,
       src_k: l.src_k as u32,
     };
-    let bind = kernels::GemmBind {
+    let bind = gemm::GemmBind {
       a4: a,
       norm_w4: &l.bias,
       c,
@@ -241,14 +235,14 @@ impl Pass<'_> {
     let on_reject = |r| self.gpu.record_lazy_rejected(r);
     let (k, grid) =
       if kind.is_kquant() && l.k.is_multiple_of(256) && l.cols.is_multiple_of(32) && l.src_k == 0 {
-        let kq = kernels::KQuant::from_weight(kind);
+        let kq = gemm::KQuant::from_weight(kind);
         (dec.gemvs.get_pair(ctx, &dec.gemvs.kquant, kq, on_reject), [l.cols as u32 / 32, 1, 1])
       } else if l.cols <= 8192 && l.k >= 512 {
         (dec.gemvs.get_pair(ctx, &dec.gemvs.wide, kind, on_reject), [l.cols as u32, 1, 1])
       } else {
         (dec.gemvs.get_pair(ctx, &dec.gemvs.plain, kind, on_reject), [l.cols as u32 / 8, 1, 1])
       };
-    self.dispatch_typed_shared::<kernels::Gemm>(k, &dec.gemvs.abi.bgl, &bind, &params, grid);
+    self.dispatch_typed_shared::<gemm::Gemm>(k, &dec.gemvs.abi.bgl, &bind, &params, grid);
   }
 
   /// `Pass::gemm` for a [`StackedLinear`], copying parts through `out.scratch` only when mixed
@@ -369,13 +363,13 @@ impl Pass<'_> {
   /// wide grids across `wg.y` above 65,535 workgroups.
   fn dispatch_gemv_batch<P, S>(
     &mut self,
-    bind: &kernels::GemmBind<'_>,
+    bind: &gemm::GemmBind<'_>,
     l: &Linear,
     args: GemvBatchArgs,
-    select: impl FnOnce(&kernels::GemvKernels) -> &SgPair<P, S>,
+    select: impl FnOnce(&gemm::GemvKernels) -> &SgPair<P, S>,
   ) where
-    P: Kernel<Abi = kernels::Gemm, Axis = (GemmWeight, kernels::BatchCap)>,
-    S: Kernel<Abi = kernels::Gemm, Axis = (GemmWeight, kernels::BatchCap)>,
+    P: Kernel<Abi = gemm::Gemm, Axis = (GemmWeight, gemm::BatchCap)>,
+    S: Kernel<Abi = gemm::Gemm, Axis = (GemmWeight, gemm::BatchCap)>,
   {
     let dec = self.gpu.decoder();
     let pair = select(&dec.gemvs);
@@ -386,10 +380,10 @@ impl Pass<'_> {
       let k = dec.gemvs.get_pair(
         self.gpu.compile_ctx(),
         pair,
-        (l.weight.kind(), kernels::BatchCap::for_rows(take)),
+        (l.weight.kind(), gemm::BatchCap::for_rows(take)),
         |r| self.gpu.record_lazy_rejected(r),
       );
-      let params = kernels::GemmParams {
+      let params = gemm::GemmParams {
         m: take as u32,
         n: args.out_n as u32,
         k: l.k as u32,
@@ -399,13 +393,7 @@ impl Pass<'_> {
         offset: r0 as u32,
         src_k: l.src_k as u32,
       };
-      self.dispatch_typed_shared::<kernels::Gemm>(
-        k,
-        &dec.gemvs.abi.bgl,
-        bind,
-        &params,
-        [gx, gy, 1],
-      );
+      self.dispatch_typed_shared::<gemm::Gemm>(k, &dec.gemvs.abi.bgl, bind, &params, [gx, gy, 1]);
     }
   }
 
@@ -422,7 +410,7 @@ impl Pass<'_> {
     assert_eq!(l.dual, 0, "gemv_batch does not yet write dual-bias outputs");
     assert_eq!(l.src_k, 0, "gemv_batch does not support padded src_k");
     let [mode, alpha_bits] = epilogue.params();
-    let bind = kernels::GemmBind {
+    let bind = gemm::GemmBind {
       a4: a,
       norm_w4: &l.bias,
       c,
@@ -453,7 +441,7 @@ impl Pass<'_> {
     let GemvRmsArgs { eps, swiglu } = args;
     assert_eq!(l.dual, 0, "gemv_batch_rms does not support dual-bias outputs");
     assert_eq!(l.src_k, 0, "gemv_batch_rms does not support padded src_k");
-    let bind = kernels::GemmBind {
+    let bind = gemm::GemmBind {
       a4: x,
       norm_w4: &n.w,
       c,
@@ -488,7 +476,7 @@ impl Pass<'_> {
     args: GemvRmsArgs,
   ) {
     let GemvRmsArgs { eps, swiglu } = args;
-    let params = kernels::GemmParams {
+    let params = gemm::GemmParams {
       m: 1,
       n: l.cols as u32,
       k: l.k as u32,
@@ -498,7 +486,7 @@ impl Pass<'_> {
       offset: offset as u32,
       src_k: l.src_k as u32,
     };
-    let bind = kernels::GemmBind {
+    let bind = gemm::GemmBind {
       a4: x,
       norm_w4: &n.w,
       c,
@@ -519,6 +507,6 @@ impl Pass<'_> {
         [l.cols as u32, 1, 1],
       )
     };
-    self.dispatch_typed_shared::<kernels::Gemm>(k, &dec.gemvs.abi.bgl, &bind, &params, grid);
+    self.dispatch_typed_shared::<gemm::Gemm>(k, &dec.gemvs.abi.bgl, &bind, &params, grid);
   }
 }

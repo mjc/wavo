@@ -2,10 +2,11 @@
 
 use super::super::{ATTEND_KEYS, Buffer, Gpu, kernels};
 use super::{HeadNormMode, Pass};
+use crate::gpu::kernels::qwen3_batch;
 
-fn qwen3_batch(gpu: &Gpu) -> &kernels::Qwen3Batch {
+fn qwen3_batch(gpu: &Gpu) -> &qwen3_batch::Qwen3Batch {
   gpu.kernels.qwen3_batch.get_or_init(|| {
-    kernels::Qwen3Batch::new(&gpu.device, gpu.use_subgroup(kernels::RED8_MIN_SUBGROUP))
+    qwen3_batch::Qwen3Batch::new(&gpu.device, gpu.use_subgroup(kernels::RED8_MIN_SUBGROUP))
   })
 }
 
@@ -108,9 +109,9 @@ impl Pass<'_> {
       HeadNormMode::RopeThenNorm { .. } => (0, 1),
       HeadNormMode::NormOnly { .. } | HeadNormMode::NormThenRope { .. } => (0, 0),
     };
-    let rope_spec = kernels::Q3bRopeSpec::new(rope_dim, no_norm, rope_first)
+    let rope_spec = qwen3_batch::Q3bRopeSpec::new(rope_dim, no_norm, rope_first)
       .expect("q3b_qkv_norm_pack rope spec overflow");
-    let params = kernels::Q3bQkvParams {
+    let params = qwen3_batch::Q3bQkvParams {
       heads: heads as u32,
       kv_heads: kv_heads as u32,
       hd: hd as u32,
@@ -127,7 +128,7 @@ impl Pass<'_> {
         self.run_pair_grid(
           &k.qkv_norm_pack,
           k.sg,
-          &kernels::Q3bQkvBind {
+          &qwen3_batch::Q3bQkvBind {
             qnp_x: qkv,
             qnp_w: w,
             qnp_rope: rope,
@@ -146,7 +147,7 @@ impl Pass<'_> {
         self.run_pair_grid(
           &k.qkv_norm_pack_q8,
           k.sg,
-          &kernels::Q3bQkvQ8Bind {
+          &qwen3_batch::Q3bQkvQ8Bind {
             qnp_x: qkv,
             qnp_w: w,
             qnp_rope: rope,
@@ -184,8 +185,9 @@ impl Pass<'_> {
     let group = heads / kv_heads;
     let tpw = attend_tpw(max_n, args.batch * kv_heads);
     let part_keys = tpw * ATTEND_KEYS;
-    let heads_tpw = kernels::Q3bHeadsTpw::new(heads, tpw).expect("q3b_attend heads/tpw overflow");
-    let params = kernels::Q3bAttendParams {
+    let heads_tpw =
+      qwen3_batch::Q3bHeadsTpw::new(heads, tpw).expect("q3b_attend heads/tpw overflow");
+    let params = qwen3_batch::Q3bAttendParams {
       max_n: max_n as u32,
       hd: hd as u32,
       scale: 1.0 / (hd as f32).sqrt(),
@@ -202,7 +204,13 @@ impl Pass<'_> {
         self.run_pair_grid(
           &k.attend,
           k.sg,
-          &kernels::Q3bAttendBind { at_q: q, at_kv: data, at_part: part, at_o: o, at_pos: pos_buf },
+          &qwen3_batch::Q3bAttendBind {
+            at_q: q,
+            at_kv: data,
+            at_part: part,
+            at_o: o,
+            at_pos: pos_buf,
+          },
           &params,
           grid,
         );
@@ -211,7 +219,7 @@ impl Pass<'_> {
         self.run_pair_grid(
           &k.attend_q8,
           k.sg,
-          &kernels::Q3bAttendQ8Bind {
+          &qwen3_batch::Q3bAttendQ8Bind {
             at_q: q,
             at_kv: data,
             at_part: part,
@@ -229,7 +237,7 @@ impl Pass<'_> {
       self.run_pair_grid(
         &k.combine,
         k.sg,
-        &kernels::Q3bCombineBind { cb_part: part, cb_o: o },
+        &qwen3_batch::Q3bCombineBind { cb_part: part, cb_o: o },
         &params,
         [heads, args.batch, 1],
       );
@@ -253,8 +261,8 @@ impl Pass<'_> {
     self.run_pair_grid(
       &k.pack_q8_at,
       k.sg,
-      &kernels::Q3bPackQ8Bind { pq8_x: qkv, pq8_kv: kv, pq8_sc: scales },
-      &kernels::Q3bPackQ8Params {
+      &qwen3_batch::Q3bPackQ8Bind { pq8_x: qkv, pq8_kv: kv, pq8_sc: scales },
+      &qwen3_batch::Q3bPackQ8Params {
         rows: args.rows as u32,
         kv_heads: kv_heads as u32,
         hd: hd as u32,

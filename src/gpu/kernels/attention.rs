@@ -1,47 +1,46 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
 //! Attention kernel interfaces, shared fragments, LDS constants, and `Op<I>` tier chains.
-
 use super::{FLASH_SG_TILE, HALF_PACK4, LANE_REDUCE8, PV_OUT, STORE_FP};
 use crate::gpu::KernelId;
-use crate::gpu::kernel::{Candidate, Caps, Facts, Frag, Op, interface, kernels};
+use crate::gpu::kernel::{Candidate, Caps, Facts, Frag, Op, Source, interface, kernels, section};
 use crate::gpu::tiers::F16_COMPACT_LDS;
 
 /// Cooperative 8×8 F32 matrix aliases shared by `flash_coop8` and `attention_fast`.
 pub(super) static COOP8_F32_ALIASES: Frag = Frag {
-  src: concat!(
+  src: Source::inline(concat!(
     "alias AM = coop_mat8x8<f32, A>;\n",
     "alias BM = coop_mat8x8<f32, B>;\n",
     "alias CM = coop_mat8x8<f32, C>;",
-  ),
+  )),
   uses: &[],
 };
 
 /// Shared `fp`/`fx` probability tile and workgroup-memory online softmax for portable flash and
 /// relative attention.
 pub(super) static ONLINE_SOFTMAX_FX: Frag =
-  Frag { src: include_str!("online_softmax_fx.wgsl"), uses: &[] };
+  Frag { src: section!("kernels/attention", "online_softmax_fx"), uses: &[] };
 
 /// Shared fixed-32-key P×V accumulator over a selected `pv_load_v` value loader.
 pub(in crate::gpu) static PV_ACC32: Frag =
-  Frag { src: include_str!("pv_acc32.wgsl"), uses: &[&PV_OUT] };
+  Frag { src: section!("kernels/attention", "pv_acc32"), uses: &[&PV_OUT] };
 
 /// Value loader over f16-packed `fk` (`flash_sg`, `flash_causal`).
 pub(super) static PV_V_FK_32: Frag = Frag {
-  src: "fn pv_load_v(i: u32) -> vec4<f32> { return unpack4(fk[i]); }",
+  src: Source::inline("fn pv_load_v(i: u32) -> vec4<f32> { return unpack4(fk[i]); }"),
   uses: &[&HALF_PACK4, &FLASH_SG_TILE],
 };
 
 /// Value loader over f32 `fk` (`flash_portable`).
 pub(super) static PV_V_FK_F32: Frag =
-  Frag { src: "fn pv_load_v(i: u32) -> vec4<f32> { return fk[i]; }", uses: &[] };
+  Frag { src: Source::inline("fn pv_load_v(i: u32) -> vec4<f32> { return fk[i]; }"), uses: &[] };
 
 /// Value loader over f32 `rq` (`relative_portable`).
 pub(super) static PV_V_RQ: Frag =
-  Frag { src: "fn pv_load_v(i: u32) -> vec4<f32> { return rq[i]; }", uses: &[] };
+  Frag { src: Source::inline("fn pv_load_v(i: u32) -> vec4<f32> { return rq[i]; }"), uses: &[] };
 
 /// Value loader over f16-packed `rr2` (`relative_f16`).
 pub(super) static PV_V_RR2: Frag = Frag {
-  src: "fn pv_load_v(i: u32) -> vec4<f32> { return unpack4(rr2[i]); }",
+  src: Source::inline("fn pv_load_v(i: u32) -> vec4<f32> { return unpack4(rr2[i]); }"),
   uses: &[&HALF_PACK4, &LANE_REDUCE8, &STORE_FP],
 };
 
@@ -62,41 +61,6 @@ pub(in crate::gpu) const FLASH_COOP8_LDS: u32 = 2048 * 4 + 384 * 4 + 512 * 4;
 pub(in crate::gpu) const FLASH_F16_LDS: u32 = (2 * 64 * 36) * 2 + (64 * 36) * 4 + 128 * 4;
 /// Workgroup storage of 8×8 coop `attention_fast` (`sc` 5184 B + `acc` 8 KiB).
 pub(in crate::gpu) const ATTENTION_FAST_LDS: u32 = 1296 * 4 + 2048 * 4;
-
-interface! {
-  /// Portable attention score matrix `s[heads][t][t] = scale * q·k (+ relative pos term)`.
-  pub(in crate::gpu) Scores,
-  ScoresParams {
-    t: u32,
-    ch: u32,
-    head_dim: u32,
-    scale: f32,
-    stride: u32,
-    relative: u32,
-  },
-  ScoresBind {
-    sc_qk: read f32,
-    sc_pos: read f32,
-    sc_s: read_write f32,
-  },
-}
-
-interface! {
-  /// Portable attention value multiply `o[t][ch] = s·v`.
-  pub(in crate::gpu) Values,
-  ValuesParams {
-    t: u32,
-    ch: u32,
-    head_dim: u32,
-    v_stride: u32,
-    v_offset: u32,
-  },
-  ValuesBind {
-    va_s: read f32,
-    va_v: read f32,
-    va_o: read_write f32,
-  },
-}
 
 interface! {
   /// `vec4<f32>` flash attention (`flash_portable` and `flash_sg`).
@@ -129,17 +93,6 @@ interface! {
 }
 
 interface! {
-  /// 8×8 cooperative-matrix f32 flash attention (`flash_coop8`).
-  pub(in crate::gpu) FlashCoop8,
-  params: FlashVec4,
-  FlashCoop8Bind {
-    qk: read f32,
-    v: read f32,
-    o: read_write f32,
-  },
-}
-
-interface! {
   /// `vec4<f32>` relative flash attention (`relative_portable` and `relative_16k`).
   pub(in crate::gpu) RelativeVec4,
   params: FlashVec4,
@@ -147,30 +100,6 @@ interface! {
     rl_qk: read vec4<f32>,
     rl_pos: read vec4<f32>,
     rl_o: read_write vec4<f32>,
-  },
-}
-
-interface! {
-  /// 4-binding `vec4<f32>` subgroup relative attention (`relative_f16`).
-  pub(in crate::gpu) RelativeF16,
-  params: FlashVec4,
-  RelativeF16Bind {
-    rl_qk: read vec4<f32>,
-    rl_v: read vec4<f32>,
-    rl_pos: read vec4<f32>,
-    rl_o: read_write vec4<f32>,
-  },
-}
-
-interface! {
-  /// 4-binding scalar `f32` 8×8 cooperative relative attention (`attention_fast`).
-  pub(in crate::gpu) AttentionFast,
-  params: FlashVec4,
-  AttentionFastBind {
-    att_qk: read f32,
-    att_v: read f32,
-    att_pos: read f32,
-    att_o: read_write f32,
   },
 }
 
@@ -272,99 +201,154 @@ fn attention_fast_takes(p: &FlashParams) -> bool {
 }
 
 kernels! {
-  /// Portable attention scores (`scale * q·k`, optional relative-position term).
+  /// Portable attention score matrix `s[heads][t][t] = scale * q·k (+ relative pos term)`.
   ScoresKernel = "scores": Scores {
-    body: "scores.wgsl",
+    params: ScoresParams {
+      t: u32,
+      ch: u32,
+      head_dim: u32,
+      scale: f32,
+      stride: u32,
+      relative: u32,
+    },
+    binds: ScoresBind {
+      sc_qk: read f32,
+      sc_pos: read f32,
+      sc_s: read_write f32,
+    },
+    body: section!("kernels/attention", "scores"),
     uses: [],
     needs: Caps::PORTABLE,
     wg: 256,
     axis: (),
     grid: |p| [p.t.div_ceil(16), p.t.div_ceil(16), p.ch / p.head_dim],
   }
-  /// Portable attention value multiply (`s·v`).
+
+  /// Portable attention value multiply `o[t][ch] = s·v`.
   ValuesKernel = "values": Values {
-    body: "values.wgsl",
+    params: ValuesParams {
+      t: u32,
+      ch: u32,
+      head_dim: u32,
+      v_stride: u32,
+      v_offset: u32,
+    },
+    binds: ValuesBind {
+      va_s: read f32,
+      va_v: read f32,
+      va_o: read_write f32,
+    },
+    body: section!("kernels/attention", "values"),
     uses: [],
     needs: Caps::PORTABLE,
     wg: 256,
     axis: (),
     grid: |p| [p.t.div_ceil(16), p.ch / p.head_dim, 1],
   }
+
   /// Portable fused flash attention (`head_dim <= 64`, multiple of 4).
   FlashPortableKernel = "flash_portable": FlashVec4 {
-    body: "flash_portable.wgsl",
+    body: section!("kernels/attention", "flash_portable"),
     uses: [ONLINE_SOFTMAX_FX, STORE_FP, PV_V_FK_F32, PV_ACC32],
     needs: Caps::PORTABLE,
     wg: 128,
     axis: (),
     grid: |p| [p.t.div_ceil(32), p.ch / p.head_dim, 1],
   }
+
   /// Portable fused relative attention (`head_dim <= 128`, multiple of 4).
   RelativePortableKernel = "relative_portable": RelativeVec4 {
-    body: "relative_portable.wgsl",
+    body: section!("kernels/attention", "relative_portable"),
     uses: [ONLINE_SOFTMAX_FX, STORE_FP, PV_V_RQ, PV_ACC32],
     needs: Caps::PORTABLE,
     wg: 128,
     axis: (),
     grid: |p| [p.t.div_ceil(32), p.ch / p.head_dim, 1],
   }
+
   /// Compact f16 relative attention for `< 24 KiB` workgroup storage (2 KiB LDS).
   Relative16kKernel = "relative_16k": RelativeVec4 {
-    body: "relative_16k.wgsl",
+    body: section!("kernels/attention", "relative_16k"),
     uses: [],
     needs: Caps::F16,
     wg: 128,
     axis: (),
     grid: |p| [p.t.div_ceil(16), p.ch / p.head_dim, 1],
   }
+
   /// Subgroup f16-packed flash attention (`head_dim <= 64`, multiple of 4).
   FlashSgKernel = "flash_sg": FlashVec4 {
-    body: "flash_sg.wgsl",
+    body: section!("kernels/attention", "flash_sg"),
     uses: [HALF_PACK4, LANE_REDUCE8, FLASH_SG_TILE, STORE_FP, PV_V_FK_32, PV_ACC32],
     needs: Caps::SUBGROUP,
     wg: 128,
     axis: (),
     grid: |p| [p.t.div_ceil(32), p.ch / p.head_dim, 1],
   }
-  /// Subgroup f16-packed relative attention (`head_dim <= 128`, multiple of 4).
+
+  /// 4-binding `vec4<f32>` subgroup relative attention (`relative_f16`).
   RelativeF16Kernel = "relative_f16": RelativeF16 {
-    body: "relative_f16.wgsl",
+    params: FlashVec4,
+    binds: RelativeF16Bind {
+      rl_qk: read vec4<f32>,
+      rl_v: read vec4<f32>,
+      rl_pos: read vec4<f32>,
+      rl_o: read_write vec4<f32>,
+    },
+    body: section!("kernels/attention", "relative_f16"),
     uses: [HALF_PACK4, LANE_REDUCE8, STORE_FP, PV_V_RR2, PV_ACC32],
     needs: Caps::SUBGROUP,
     wg: 128,
     axis: (),
     grid: |p| [p.t.div_ceil(32), p.ch / p.head_dim, 1],
   }
-  /// 8×8 F32 cooperative-matrix flash attention (Apple GPUs).
+
+  /// 8×8 cooperative-matrix f32 flash attention (`flash_coop8`).
   FlashCoop8Kernel = "flash_coop8": FlashCoop8 {
-    body: "flash_coop8.wgsl",
+    params: FlashVec4,
+    binds: FlashCoop8Bind {
+      qk: read f32,
+      v: read f32,
+      o: read_write f32,
+    },
+    body: section!("kernels/attention_coop", "flash_coop8"),
     uses: [COOP8_F32_ALIASES],
     needs: Caps::SUBGROUP.or(Caps::COOP),
     wg: 128,
     axis: (),
     grid: |p| [p.t.div_ceil(64), p.ch / p.head_dim, p.head_dim.div_ceil(64)],
   }
+
   /// 16×16 F16 cooperative-matrix flash attention (Wave32).
   FlashF16W32Kernel = "flash_f16_w32": FlashF16 {
-    body: "flash_f16.wgsl",
+    body: section!("kernels/attention_coop", "flash_f16"),
     uses: [],
     needs: Caps::F16.or(Caps::SUBGROUP).or(Caps::COOP),
     wg: 128,
     axis: (),
     grid: |p| [p.t.div_ceil(64), p.ch / p.head_dim, p.head_dim.div_ceil(64)],
   }
+
   /// 16×16 F16 cooperative-matrix flash attention (Wave64).
   FlashF16W64Kernel = "flash_f16_w64": FlashF16 {
-    body: "flash_f16.wgsl",
+    body: section!("kernels/attention_coop", "flash_f16"),
     uses: [],
     needs: Caps::F16.or(Caps::SUBGROUP).or(Caps::COOP),
     wg: 256,
     axis: (),
     grid: |p| [p.t.div_ceil(64), p.ch / p.head_dim, p.head_dim.div_ceil(64)],
   }
-  /// 8×8 F32 cooperative-matrix relative attention (Apple GPUs).
+
+  /// 4-binding scalar `f32` 8×8 cooperative relative attention (`attention_fast`).
   AttentionFastKernel = "attention_fast": AttentionFast {
-    body: "attention_fast.wgsl",
+    params: FlashVec4,
+    binds: AttentionFastBind {
+      att_qk: read f32,
+      att_v: read f32,
+      att_pos: read f32,
+      att_o: read_write f32,
+    },
+    body: section!("kernels/attention_coop", "attention_fast"),
     uses: [COOP8_F32_ALIASES],
     needs: Caps::SUBGROUP.or(Caps::COOP),
     wg: 32,

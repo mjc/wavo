@@ -2,6 +2,7 @@
 
 use super::super::{ATTEND_KEYS, Buffer, attend_len, kernels};
 use super::Pass;
+use crate::gpu::kernels::{Shape, attention, decode};
 
 /// What multi-head attention reads besides `qk`.
 pub(crate) enum AttentionInput<'a> {
@@ -75,7 +76,7 @@ impl Pass<'_> {
     let scale_f32 = 1.0 / (hd as f32).sqrt();
     let k = self.gpu.decoder();
     if rows >= 16
-      && let Some(shape) = kernels::Shape::new(heads, group, hd)
+      && let Some(shape) = Shape::new(heads, group, hd)
       && let Some(fc) = &k.flash_causal
       && self.run_op(
         fc,
@@ -99,7 +100,7 @@ impl Pass<'_> {
       let r = per.min(rows - first);
       // The group's last row reads the keys up to its own position.
       let keys = n + first + r - rows;
-      let params = kernels::DecodeAttendParams {
+      let params = decode::DecodeAttendParams {
         n: keys as u32,
         dim: hd as u32,
         scale: scale_f32,
@@ -112,7 +113,7 @@ impl Pass<'_> {
       self.run_pair_grid(
         &dec.attend,
         dec.sg,
-        &kernels::DecodeAttendBind { at_q: q, at_kv: kv, at_part: part, at_o: o },
+        &decode::DecodeAttendBind { at_q: q, at_kv: kv, at_part: part, at_o: o },
         &params,
         [keys.div_ceil(ATTEND_KEYS), heads, r],
       );
@@ -121,7 +122,7 @@ impl Pass<'_> {
         self.run_pair_grid(
           &dec.combine,
           dec.sg,
-          &kernels::DecodeCombineBind { cb_part: part, cb_o: o },
+          &decode::DecodeCombineBind { cb_part: part, cb_o: o },
           &params,
           [heads, r, 1],
         );
@@ -146,7 +147,7 @@ impl Pass<'_> {
     let [n, cols] = args.cache;
     let [heads, hd, group] = args.heads;
     let dec = &self.gpu.decoder().decode;
-    let params = kernels::DecodeAttendParams {
+    let params = decode::DecodeAttendParams {
       n: n as u32,
       dim: hd as u32,
       scale: 1.0 / (hd as f32).sqrt(),
@@ -159,7 +160,7 @@ impl Pass<'_> {
     self.run_pair_grid(
       &dec.attend,
       dec.sg,
-      &kernels::DecodeAttendBind { at_q: q, at_kv: kv, at_part: part, at_o: o },
+      &decode::DecodeAttendBind { at_q: q, at_kv: kv, at_part: part, at_o: o },
       &params,
       [n.div_ceil(ATTEND_KEYS), heads, 1],
     );
@@ -167,7 +168,7 @@ impl Pass<'_> {
       self.run_pair_grid(
         &dec.combine,
         dec.sg,
-        &kernels::DecodeCombineBind { cb_part: part, cb_o: o },
+        &decode::DecodeCombineBind { cb_part: part, cb_o: o },
         &params,
         [heads, 1, 1],
       );
@@ -201,7 +202,7 @@ impl Pass<'_> {
     };
     let is_rel = relative == 1;
     let scale = 1.0 / (head_dim as f32).sqrt();
-    let flash_params = kernels::FlashParams {
+    let flash_params = attention::FlashParams {
       t: t as u32,
       ch,
       head_dim: head_dim as u32,
@@ -228,7 +229,7 @@ impl Pass<'_> {
         && self.run_lazy_op(
           op,
           &facts,
-          &kernels::RelativeVec4Bind { rl_qk: qk, rl_pos: pos, rl_o: o },
+          &attention::RelativeVec4Bind { rl_qk: qk, rl_pos: pos, rl_o: o },
           &flash_params,
         )
       {
@@ -237,7 +238,7 @@ impl Pass<'_> {
     } else if self.run_lazy_op(
       &k.flash,
       &facts,
-      &kernels::FlashVec4Bind { fl_qk: qk, fl_v: v, fl_o: o },
+      &attention::FlashVec4Bind { fl_qk: qk, fl_v: v, fl_o: o },
       &flash_params,
     ) {
       return;
@@ -255,8 +256,8 @@ impl Pass<'_> {
     };
     self.run_op_slot(
       &k.scores,
-      &kernels::ScoresBind { sc_qk: qk, sc_pos: pos, sc_s: s },
-      &kernels::ScoresParams {
+      &attention::ScoresBind { sc_qk: qk, sc_pos: pos, sc_s: s },
+      &attention::ScoresParams {
         t: t as u32,
         ch,
         head_dim: head_dim as u32,
@@ -272,8 +273,8 @@ impl Pass<'_> {
     );
     self.run_op_slot(
       &k.values,
-      &kernels::ValuesBind { va_s: s, va_v: v, va_o: o },
-      &kernels::ValuesParams { t: t as u32, ch, head_dim: head_dim as u32, v_stride, v_offset },
+      &attention::ValuesBind { va_s: s, va_v: v, va_o: o },
+      &attention::ValuesParams { t: t as u32, ch, head_dim: head_dim as u32, v_stride, v_offset },
     );
   }
 
@@ -304,7 +305,7 @@ impl Pass<'_> {
     head_dim: usize,
   ) {
     let ch = (heads * head_dim) as u32;
-    let params = kernels::FlashParams {
+    let params = attention::FlashParams {
       t: t as u32,
       ch,
       head_dim: head_dim as u32,

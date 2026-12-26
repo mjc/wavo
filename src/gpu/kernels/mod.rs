@@ -1,126 +1,23 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
 //! Declarative GPU kernel interfaces, shared fragments, and `ALL` inventory aggregation.
-
 use super::KernelId;
 use super::kernel::{
   Abi, Candidate, Caps, Facts, Frag, Op, OpSlot, SgPair, interface, kernels, packed,
 };
+use crate::gpu::kernel::{Source, bundle, section};
 
-mod attention;
-mod cohere;
-mod decode;
-mod gemm;
-mod gemma3;
-mod gemma4;
+pub(super) mod attention;
+pub(super) mod cohere;
+pub(super) mod decode;
+pub(super) mod gemm;
+pub(super) mod gemma3;
+pub(super) mod gemma4;
 #[cfg(test)]
-mod ops_test;
-mod qwen35;
-mod qwen3_batch;
-mod tiger;
-mod zap;
-
-pub(super) use attention::{
-  ATTENTION_FAST, AttentionFast, AttentionFastBind, FLASH_COOP8, FLASH_F16, FLASH_F16_W32,
-  FLASH_F16_W64, FLASH_PORTABLE, FLASH_SG, FlashCoop8, FlashCoop8Bind, FlashF16, FlashF16Bind,
-  FlashParams, FlashVec4, FlashVec4Bind, RELATIVE_F16, RELATIVE_PORTABLE, RelativeF16,
-  RelativeF16Bind, RelativeVec4, RelativeVec4Bind, ScoresBind, ScoresKernel, ScoresParams,
-  ValuesBind, ValuesKernel, ValuesParams, probe_flash_params,
-};
-#[cfg(test)]
-pub(super) use attention::{
-  ATTENTION_FAST_LDS, AttentionFastKernel, FLASH_COOP8_LDS, FLASH_F16_LDS, FLASH_LDS, FLASH_SG_LDS,
-  FlashCoop8Kernel, FlashF16W32Kernel, FlashF16W64Kernel, FlashPortableKernel, FlashSgKernel,
-  PV_ACC32, RELATIVE_16K_LDS, RELATIVE_F16_LDS, RELATIVE_LDS, Relative16kKernel, RelativeF16Kernel,
-  RelativePortableKernel,
-};
-pub(super) use cohere::{
-  Cohere, CohereHeadNormBind, CohereHeadNormParams, CohereQkvNormPackBind, CohereQkvNormPackParams,
-  CohereSwigluRowsBind, CohereSwigluRowsParams,
-};
-#[cfg(test)]
-pub(super) use cohere::{CohereHeadNormSgKernel, CohereQkvNormPackSgKernel};
-pub(super) use decode::{
-  Decode, DecodeAttendBind, DecodeAttendParams, DecodeCombineBind, DecodePackBind, DecodePackParams,
-};
-#[cfg(test)]
-pub(super) use decode::{DecodeAttendSgKernel, DecodeCombineSgKernel};
-pub(super) use gemm::{
-  BatchCap, Cast, CastBind, CastParams, CompactReset, CompactResetKernel, Embed, EmbedBind,
-  F16Rows, Gemm, GemmBind, GemmCompactParams, GemmF16CompactF16Kernel, GemmF16CompactF32Kernel,
-  GemmF16CompactQ8Kernel, GemmF16Exact, GemmF16ExactF16Kernel, GemmF16ExactF32,
-  GemmF16ExactF32Kernel, GemmF16ExactQ8Kernel, GemmF16F16, GemmF16F16Bind, GemmF16F16Kernel,
-  GemmF16F32, GemmF16F32Bind, GemmF16F32Kernel, GemmF16Ovf, GemmF16OvfF32, GemmF16Q8,
-  GemmF16Q8Bind, GemmF16Q8Kernel, GemmKernels, GemmParams, GemmTile, GemmWideKernel, GemvKernels,
-  KQuant, fast_gemm_constants, fast_gemm_def, gemm_simd_source, gemm_tensor_source,
-};
-#[cfg(test)]
-pub(super) use gemm::{
-  GEMM_EPILOGUE, GEMM_GROUP_SUM, GEMM_GROUP_SUM_SG, GEMM_SUM64, GEMM_SUM64_SG,
-  GemmFastM8PackedKernel, GemmKernel,
-};
-pub(super) use gemma3::{
-  G3AttendBind, G3AttendParams, G3CombineBind, G3GegluBind, G3GegluParams, G3KvPackBind,
-  G3KvPackParams, G3RmsAddBind, G3RmsAddParams, G3ScaleBind, G3ScaleParams, Gemma3,
-};
-pub(super) use gemma4::{
-  G4AttendBind, G4AttendParams, G4AttendPosBind, G4GeluMulBind, G4GeluMulParams,
-  G4HeadNormRowsBind, G4HeadNormRowsParams, G4PackBind, G4PackParams, G4PackRowsBind, G4PleBind,
-  G4PleParams, G4RmsAddScaleBind, G4RmsAddScaleParams, Gemma4,
-};
-#[cfg(test)]
-pub(super) use gemma4::{
-  G4AttendRowsPosSgKernel, G4AttendRowsSgKernel, G4HeadNormRowsSgKernel, G4RmsAddScaleSgKernel,
-};
-#[cfg(test)]
-pub(super) use ops_test::{
-  AddInplaceBind, ArgmaxRowsBind, ArgmaxRowsParams, CausalConv2dBind, CausalConv2dParams,
-  CausalConvGluP1Bind, CausalConvGluP2Bind, CausalConvGluParams, Fddt4Bind, FddtBind, FddtParams,
-  OpsTest, RelAttnStreamBind, RelAttnStreamParams, RelAttnStreamSg, RelAttnStreamSgBind,
-  RelAttnStreamSgKernel, ScaleRowsBind, ShiftKvCacheBind, ShiftKvCacheParams,
-};
-pub(super) use qwen3_batch::{
-  Q3bAttendBind, Q3bAttendParams, Q3bAttendQ8Bind, Q3bCombineBind, Q3bHeadsTpw, Q3bPackQ8Bind,
-  Q3bPackQ8Params, Q3bQkvBind, Q3bQkvParams, Q3bQkvQ8Bind, Q3bRopeSpec, Qwen3Batch,
-};
-#[cfg(test)]
-pub(super) use qwen3_batch::{
-  Q3bAttendQ8SgKernel, Q3bAttendSgKernel, Q3bCombineSgKernel, Q3bPackQ8AtSgKernel,
-  Q3bQkvNormPackQ8SgKernel, Q3bQkvNormPackSgKernel,
-};
-pub(super) use qwen35::{
-  Q35ArgmaxBMergeBind, Q35ArgmaxBMergeParams, Q35ArgmaxBPartBind, Q35ArgmaxBPartParams,
-  Q35AttendBBind, Q35AttendBParams, Q35AttendBind, Q35AttendParams, Q35AttnPrepBBind,
-  Q35AttnPrepBParams, Q35AttnPrepBind, Q35AttnPrepParams, Q35BaLayout, Q35CombineBBind,
-  Q35CombineBind, Q35ConvBBind, Q35ConvBParams, Q35ConvBind, Q35ConvParams, Q35CopyU32Bind,
-  Q35CopyU32Params, Q35GdnPrepBind, Q35GdnPrepParams, Q35GdnRecurBBind, Q35GdnRecurBParams,
-  Q35GdnRecurBind, Q35GdnRecurParams, Q35HeadCounts, Q35HeadLane, Q35HeadRope, Q35IncPosBind,
-  Q35IncPosParams, Q35NormGatedBind, Q35NormGatedParams, Q35RowsReset, Qwen35,
-};
-#[cfg(test)]
-pub(super) use qwen35::{
-  Q35AttendGatedBSgKernel, Q35AttendGatedSgKernel, Q35AttnPrepBSgKernel, Q35AttnPrepSgKernel,
-  Q35CombineGatedBSgKernel, Q35CombineGatedSgKernel, Q35GdnPrepSgKernel, Q35GdnRecurBSgKernel,
-  Q35GdnRecurSgKernel, Q35NormGatedSgKernel,
-};
-pub(super) use tiger::{
-  Tiger, TigerAddPackResBind, TigerAddPackResParams, TigerAvgPool5HBind, TigerAvgPool5HParams,
-  TigerAvgPoolAddHBind, TigerAvgPoolAddHParams, TigerConcatTransposeBind,
-  TigerConcatTransposeParams, TigerDwConvBind, TigerDwConvFlags, TigerDwConvHBind,
-  TigerDwConvParams, TigerDwImsF32Bind, TigerDwImsHBind, TigerDwImsParams, TigerDwPairBind,
-  TigerDwPairHBind, TigerDwPairParams, TigerGlobLnBind, TigerGlobLnParams, TigerGlobLnToHBind,
-  TigerLnAddResInplaceBind, TigerLnAddResPackBind, TigerLnAddResTransposeBind,
-  TigerLnAddResTransposeParams, TigerLnResParams, TigerOutProjPostBind, TigerOutProjPostParams,
-  TigerQkvPostBind, TigerQkvPostParams, TigerScatterCtxBind, TigerScatterCtxParams,
-  TigerScatterFlag, TigerSoftmaxRowsBind, TigerSoftmaxRowsParams,
-};
-pub(super) use zap::{
-  Im2col2dFlags, Zap, ZapColMeanBind, ZapColMeanParams, ZapConvBind, ZapConvParams, ZapDw2dBind,
-  ZapDw2dParams, ZapGateBind, ZapGateParams, ZapIm2col2dBind, ZapIm2col2dParams, ZapMixNormBind,
-  ZapMixNormParams, ZapRmsNormBind, ZapRmsNormParams, ZapRmsNormRowBind, ZapRopePairsBind,
-  ZapRopePairsParams, ZapScale2Bind, ZapScale2Params, ZapZeroBind, ZapZeroParams,
-};
-#[cfg(test)]
-pub(super) use zap::{ZapMixNormSgKernel, ZapRmsNormRowSgKernel, ZapRmsNormSgKernel};
+pub(super) mod ops_test;
+pub(super) mod qwen35;
+pub(super) mod qwen3_batch;
+pub(super) mod tiger;
+pub(super) mod zap;
 
 /// Minimum subgroup width required by `GEMM_SUM64_SG` and `MAX64_SG`, whose `red8` workgroup
 /// array holds at most `64 / 8 = 8` subgroup partials.
@@ -142,43 +39,45 @@ struct PvOut {
   b1: vec4<f32>,
 }";
 
-pub(super) static HALF: Frag = Frag { src: include_str!("../wgsl/half.wgsl"), uses: &[] };
-pub(super) static HALF_PACK4: Frag =
-  Frag { src: include_str!("../wgsl/half_pack4.wgsl"), uses: &[] };
+pub(super) static HALF: Frag = Frag { src: section!("wgsl/common", "half"), uses: &[] };
+pub(super) static HALF_PACK4: Frag = Frag { src: section!("wgsl/common", "half_pack4"), uses: &[] };
 pub(super) static LANE_REDUCE8: Frag =
-  Frag { src: include_str!("../wgsl/lane_reduce8.wgsl"), uses: &[] };
+  Frag { src: section!("wgsl/common", "lane_reduce8"), uses: &[] };
 pub(super) static FLASH_SG_TILE: Frag =
-  Frag { src: include_str!("../wgsl/flash_sg_tile.wgsl"), uses: &[&HALF_PACK4] };
-pub(super) static STORE_FP: Frag = Frag { src: STORE_FP_SRC, uses: &[] };
-pub(super) static PV_OUT: Frag = Frag { src: PV_OUT_STRUCT_SRC, uses: &[] };
-pub(super) static REDUCE_WG: Frag = Frag { src: include_str!("reduce_wg.wgsl"), uses: &[] };
-pub(super) static REDUCE_WG_SG: Frag = Frag { src: include_str!("reduce_wg_sg.wgsl"), uses: &[] };
+  Frag { src: section!("wgsl/common", "flash_sg_tile"), uses: &[&HALF_PACK4] };
+pub(super) static STORE_FP: Frag = Frag { src: Source::inline(STORE_FP_SRC), uses: &[] };
+pub(super) static PV_OUT: Frag = Frag { src: Source::inline(PV_OUT_STRUCT_SRC), uses: &[] };
+pub(super) static REDUCE_WG: Frag = Frag { src: section!("wgsl/common", "reduce_wg"), uses: &[] };
+pub(super) static REDUCE_WG_SG: Frag =
+  Frag { src: section!("wgsl/common", "reduce_wg_sg"), uses: &[] };
 pub(super) static COMBINE_WEIGHTS: Frag =
-  Frag { src: include_str!("combine_weights.wgsl"), uses: &[] };
+  Frag { src: section!("wgsl/common", "combine_weights"), uses: &[] };
 pub(super) static MAX64: Frag =
-  Frag { src: include_str!("max64.wgsl"), uses: &[&gemm::GEMM_RED256] };
+  Frag { src: section!("wgsl/common", "max64"), uses: &[&gemm::GEMM_RED256] };
 pub(super) static MAX64_SG: Frag =
-  Frag { src: include_str!("max64_sg.wgsl"), uses: &[&gemm::RED8] };
-pub(super) static ATTEND_KEYS_CONST: Frag = Frag { src: "const KEYS: u32 = 256u;", uses: &[] };
-pub(super) static KV_DOT_K: Frag = Frag { src: include_str!("kv_dot_k.wgsl"), uses: &[] };
-pub(super) static KV_DOT_K_T: Frag = Frag { src: include_str!("kv_dot_k_t.wgsl"), uses: &[] };
-pub(super) static KV_V_ACC: Frag = Frag { src: include_str!("kv_v_acc.wgsl"), uses: &[] };
-pub(super) static LANE_PHYS: Frag = Frag { src: include_str!("lane_phys.wgsl"), uses: &[] };
-pub(super) static ROW1024: Frag = Frag { src: "var<workgroup> row: array<f32, 1024>;", uses: &[] };
+  Frag { src: section!("wgsl/common", "max64_sg"), uses: &[&gemm::RED8] };
+pub(super) static ATTEND_KEYS_CONST: Frag =
+  Frag { src: Source::inline("const KEYS: u32 = 256u;"), uses: &[] };
+pub(super) static KV_DOT_K: Frag = Frag { src: section!("wgsl/common", "kv_dot_k"), uses: &[] };
+pub(super) static KV_DOT_K_T: Frag = Frag { src: section!("wgsl/common", "kv_dot_k_t"), uses: &[] };
+pub(super) static KV_V_ACC: Frag = Frag { src: section!("wgsl/common", "kv_v_acc"), uses: &[] };
+pub(super) static LANE_PHYS: Frag = Frag { src: section!("wgsl/common", "lane_phys"), uses: &[] };
+pub(super) static ROW1024: Frag =
+  Frag { src: Source::inline("var<workgroup> row: array<f32, 1024>;"), uses: &[] };
 pub(super) static ACTIVATIONS: Frag =
-  Frag { src: include_str!("../wgsl/activations.wgsl"), uses: &[] };
-pub(super) static ROPE: Frag = Frag { src: include_str!("../wgsl/rope.wgsl"), uses: &[] };
-pub(super) static ARGMAX: Frag = Frag { src: include_str!("../wgsl/argmax.wgsl"), uses: &[] };
+  Frag { src: section!("wgsl/common", "activations"), uses: &[] };
+pub(super) static ROPE: Frag = Frag { src: section!("wgsl/common", "rope"), uses: &[] };
+pub(super) static ARGMAX: Frag = Frag { src: section!("wgsl/common", "argmax"), uses: &[] };
 pub(super) static ARGMAX_SCAN: Frag =
-  Frag { src: include_str!("../wgsl/argmax_scan.wgsl"), uses: &[&ARGMAX] };
+  Frag { src: section!("wgsl/common", "argmax_scan"), uses: &[&ARGMAX] };
 pub(super) static NORMALIZED: Frag =
-  Frag { src: include_str!("../wgsl/norm_helper.wgsl"), uses: &[] };
+  Frag { src: section!("wgsl/common", "norm_helper"), uses: &[] };
 pub(super) static CONV_GLU_ACC: Frag =
-  Frag { src: include_str!("../wgsl/conv_glu_helper.wgsl"), uses: &[] };
+  Frag { src: section!("wgsl/common", "conv_glu_helper"), uses: &[] };
 pub(super) static HALF_DIM: Frag =
-  Frag { src: "fn half(n: u32) -> u32 { return (n - 1u) / 2u + 1u; }", uses: &[] };
+  Frag { src: Source::inline("fn half(n: u32) -> u32 { return (n - 1u) / 2u + 1u; }"), uses: &[] };
 pub(super) static PV_ACC: Frag = Frag {
-  src: include_str!("pv_acc.wgsl"),
+  src: section!("wgsl/common", "pv_acc"),
   uses: &[&PV_OUT, &HALF_PACK4, &FLASH_SG_TILE, &attention::PV_V_FK_32],
 };
 
@@ -187,32 +86,6 @@ packed!(pub(super) Shape("shape") = SHAPE {
   group: 16..24,
   hd: 24..32,
 });
-
-interface! {
-  /// Causal grouped-query attention over `decode.wgsl`'s F16 KV cache.
-  pub(super) FlashCausal,
-  FlashCausalParams {
-    rows: u32,
-    pos: u32,
-    cols: u32,
-    stride: u32,
-    shape: Shape,
-    scale: f32,
-    kv_off: u32,
-  },
-  FlashCausalBind {
-    q: read f32,
-    kv: read u32,
-    o: read_write f32,
-  },
-}
-
-interface! {
-  /// Row-wise in-place softmax over attention scores `[heads][t][t]`.
-  pub(super) Softmax,
-  SoftmaxParams { t: u32, heads: u32 },
-  SoftmaxBind { s: read_write f32 },
-}
 
 interface! {
   /// LayerNorm (`eps` in `scale`) over `[t][ch]`, optionally writing NEOX-rotated `norm_yr`.
@@ -226,13 +99,6 @@ interface! {
     rope: read f32,
     norm_yr: read_write f32,
   },
-}
-
-interface! {
-  /// 1D conv `im2col` over `[t][ch]` padded to a multiple of 32 columns.
-  pub(super) Im2col,
-  Im2colParams { t: u32, ch: u32, kernel: u32, stride: u32, pad: u32 },
-  Im2colBind { col_x: read f32, col_y: read_write f32 },
 }
 
 interface! {
@@ -250,112 +116,53 @@ interface! {
 }
 
 interface! {
-  /// Rotary embedding in place over `[rows][ch]` (`heads` = rotated heads, typically `2 * q_heads`).
-  pub(super) Rotary,
-  RotaryParams { rows: u32, ch: u32, head_dim: u32, rot: u32, neox: u32, heads: u32, pos: u32 },
-  RotaryBind { rp_table: read f32, rp_x: read_write f32 },
-}
-
-interface! {
-  /// Single-group GroupNorm in place over `[t][ch]`.
-  pub(super) GroupNorm,
-  GroupNormParams { t: u32, ch: u32, eps: f32 },
-  GroupNormBind { gn_x: read_write f32, gn_w: read f32, gn_b: read f32 },
-}
-
-interface! {
-  /// In-place SwiGLU over `[x | gate]` of width `2 * ch`.
-  pub(super) Swiglu,
-  SwigluParams { ch: u32 },
-  SwigluBind { sw_h: read_write f32 },
-}
-
-interface! {
-  /// In-place ReLU over `n` elements.
-  pub(super) Relu,
-  ReluParams { n: u32 },
-  ReluBind { rl_x: read_write f32 },
-}
-
-interface! {
   /// Single-pass and stage-1 parallel argmax over `am_x[offset..offset + t]`.
   pub(super) Argmax,
   ArgmaxParams { t: u32, out_idx: u32, offset: u32 },
   ArgmaxBind { am_x: read f32, am_out: read_write u32 },
 }
 
-interface! {
-  /// Stage-2 merge of 64 `(max_value_bits, lowest_index)` argmax pairs.
-  pub(super) ArgmaxMerge,
-  ArgmaxMergeParams { out_idx: u32 },
-  ArgmaxMergeBind { amm_part: read u32, am_out: read_write u32 },
-}
-
-interface! {
-  /// Writes submission completion mark `call` into `mk_marks[slot]` after `mk_after`.
-  pub(super) Mark,
-  MarkParams { slot: u32, call: u32 },
-  MarkBind { mk_after: read f32, mk_marks: read_write u32 },
-}
-
-interface! {
-  /// Strided 2D column copy from `cc_src` into `cc_dst`.
-  pub(super) CopyCols,
-  CopyColsParams { rows: u32, cols: u32, src_stride: u32, dst_stride: u32, dst_off: u32 },
-  CopyColsBind { cc_src: read f32, cc_dst: read_write f32 },
-}
-
-interface! {
-  /// Depthwise 3×3 stride-2 padding-1 conv + bias over a `[t][f][ch]` chunk buffer.
-  pub(super) Depthwise,
-  DepthwiseParams { t: u32, f: u32, ch: u32, t0: u32, rows: u32 },
-  DepthwiseBind { x: read f32, w: read f32, b: read f32, y: read_write f32 },
-}
-
-interface! {
-  /// Fused first 3×3 stride-2 conv (+ ReLU/SiLU) and depthwise 3×3 stride-2 conv + bias.
-  pub(super) FirstDepthwise,
-  FirstDepthwiseParams { t: u32, f: u32, ch: u32, t0: u32, rows: u32, silu: u32 },
-  FirstDepthwiseBind {
-    x: read f32,
-    w: read f32,
-    b: read f32,
-    y: read_write f32,
-    w0: read f32,
-    b0: read f32,
-  },
-}
-
-interface! {
-  /// Transposes `[t][f][ch]` to `[t][ch * f]` starting at output row `t0`.
-  pub(super) Flatten,
-  FlattenParams { t: u32, f: u32, ch: u32, t0: u32 },
-  FlattenBind { fl_x: read f32, fl_y: read_write f32 },
-}
-
 kernels! {
   @emit OPS_ALL;
-  /// Tiled subgroup causal GQA flash attention (32×32 tiles, 8 KiB LDS, `head_dim <= 128`).
+  /// Causal grouped-query attention over `decode.wgsl`'s F16 KV cache.
   FlashCausalKernel = "flash_causal": FlashCausal {
-    body: "flash_causal.wgsl",
+    params: FlashCausalParams {
+      rows: u32,
+      pos: u32,
+      cols: u32,
+      stride: u32,
+      shape: Shape,
+      scale: f32,
+      kv_off: u32,
+    },
+    binds: FlashCausalBind {
+      q: read f32,
+      kv: read u32,
+      o: read_write f32,
+    },
+    body: section!("kernels/ops", "flash_causal"),
     uses: [HALF, HALF_PACK4, LANE_REDUCE8, FLASH_SG_TILE, STORE_FP, PV_ACC, SHAPE],
     needs: Caps::SUBGROUP,
     wg: 128,
     axis: (),
     grid: |p| [p.rows.div_ceil(32), p.shape.heads(), 1],
   }
-  /// Portable row-wise softmax with shared-memory reduction.
+
+  /// Row-wise in-place softmax over attention scores `[heads][t][t]`.
   SoftmaxKernel = "softmax": Softmax {
-    body: "softmax.wgsl",
+    params: SoftmaxParams { t: u32, heads: u32 },
+    binds: SoftmaxBind { s: read_write f32 },
+    body: section!("kernels/ops", "softmax"),
     uses: [REDUCE_WG],
     needs: Caps::PORTABLE,
     wg: 256,
     axis: (),
     grid: |p| [p.t, p.heads, 1],
   }
+
   /// Row-wise LayerNorm with optional fused NEOX rotary output.
   pair LayerNormKernel = "layer_norm" / LayerNormSgKernel = "layer_norm_sg": LayerNorm {
-    body: "layer_norm.wgsl",
+    body: section!("kernels/ops", "layer_norm"),
     uses: [ROW1024, NORMALIZED, ROPE],
     portable: [REDUCE_WG],
     subgroup: [REDUCE_WG_SG],
@@ -363,18 +170,22 @@ kernels! {
     axis: (),
     grid: |p| [p.t, 1, 1],
   }
-  /// Fast 4-row-per-workgroup subgroup LayerNorm (`layer_norm_fast.wgsl`).
+
+  /// Fast 4-row-per-workgroup subgroup LayerNorm.
   LayerNormFastKernel = "layer_norm_fast": LayerNorm {
-    body: "layer_norm_fast.wgsl",
+    body: section!("kernels/ops", "layer_norm_fast"),
     uses: [NORMALIZED, ROPE],
     needs: Caps::SUBGROUP,
     wg: 128,
     axis: (),
     grid: |p| [p.t.div_ceil(4), 1, 1],
   }
-  /// Portable 1D conv `im2col` padded to 32-column multiples.
+
+  /// 1D conv `im2col` over `[t][ch]` padded to a multiple of 32 columns.
   Im2colKernel = "im2col": Im2col {
-    body: "im2col.wgsl",
+    params: Im2colParams { t: u32, ch: u32, kernel: u32, stride: u32, pad: u32 },
+    binds: Im2colBind { col_x: read f32, col_y: read_write f32 },
+    body: section!("kernels/spatial", "im2col"),
     uses: [],
     needs: Caps::PORTABLE,
     wg: 256,
@@ -385,9 +196,10 @@ kernels! {
       [width.div_ceil(256), rows, 1]
     },
   }
+
   /// Conformer conv module (GLU + depthwise + LayerNorm/affine + SiLU).
   pair ConvGluKernel = "conv_glu" / ConvGluSgKernel = "conv_glu_sg": ConvGlu {
-    body: "conv_glu.wgsl",
+    body: section!("kernels/spatial", "conv_glu"),
     uses: [ROW1024, ACTIVATIONS, CONV_GLU_ACC],
     portable: [REDUCE_WG],
     subgroup: [REDUCE_WG_SG],
@@ -395,108 +207,145 @@ kernels! {
     axis: (),
     grid: |p| [p.t, 1, 1],
   }
-  /// Fast 4-frame-per-workgroup subgroup Conformer conv module (`conv_glu_fast.wgsl`).
+
+  /// Fast 4-frame-per-workgroup subgroup Conformer conv module.
   ConvGluFastKernel = "conv_glu_fast": ConvGlu {
-    body: "conv_glu_fast.wgsl",
+    body: section!("kernels/spatial", "conv_glu_fast"),
     uses: [ACTIVATIONS, CONV_GLU_ACC],
     needs: Caps::SUBGROUP,
     wg: 128,
     axis: (),
     grid: |p| [p.t.div_ceil(4), 1, 1],
   }
-  /// Portable in-place GPT-J / GPT-NeoX rotary embedding.
+
+  /// Rotary embedding in place over `[rows][ch]` (`heads` = rotated heads, typically `2 * q_heads`).
   RotaryKernel = "rotary": Rotary {
-    body: "rotary.wgsl",
+    params: RotaryParams { rows: u32, ch: u32, head_dim: u32, rot: u32, neox: u32, heads: u32, pos: u32 },
+    binds: RotaryBind { rp_table: read f32, rp_x: read_write f32 },
+    body: section!("kernels/ops", "rotary"),
     uses: [ROPE],
     needs: Caps::PORTABLE,
     wg: 256,
     axis: (),
     grid: |p| [(p.heads * (p.rot / 2)).div_ceil(256), p.rows, 1],
   }
-  /// Portable single-group GroupNorm.
+
+  /// Single-group GroupNorm in place over `[t][ch]`.
   GroupNormKernel = "group_norm": GroupNorm {
-    body: "group_norm.wgsl",
+    params: GroupNormParams { t: u32, ch: u32, eps: f32 },
+    binds: GroupNormBind { gn_x: read_write f32, gn_w: read f32, gn_b: read f32 },
+    body: section!("kernels/ops", "group_norm"),
     uses: [REDUCE_WG],
     needs: Caps::PORTABLE,
     wg: 256,
     axis: (),
     grid: |_| [1, 1, 1],
   }
-  /// Portable in-place SwiGLU.
+
+  /// In-place SwiGLU over `[x | gate]` of width `2 * ch`.
   SwigluKernel = "swiglu": Swiglu {
-    body: "swiglu.wgsl",
+    params: SwigluParams { ch: u32 },
+    binds: SwigluBind { sw_h: read_write f32 },
+    body: section!("kernels/ops", "swiglu"),
     uses: [ACTIVATIONS],
     needs: Caps::PORTABLE,
     wg: 256,
     axis: (),
     grid: |p| [p.ch.div_ceil(256), 1, 1],
   }
-  /// Portable in-place ReLU.
+
+  /// In-place ReLU over `n` elements.
   ReluKernel = "relu": Relu {
-    body: "relu.wgsl",
+    params: ReluParams { n: u32 },
+    binds: ReluBind { rl_x: read_write f32 },
+    body: section!("kernels/ops", "relu"),
     uses: [],
     needs: Caps::PORTABLE,
     wg: 256,
     axis: (),
     grid: |p| [p.n.div_ceil(256), 1, 1],
   }
+
   /// Portable single-pass argmax with lowest-index tie-breaking.
   ArgmaxKernel = "argmax": Argmax {
-    body: "argmax.wgsl",
+    body: section!("kernels/ops", "argmax"),
     uses: [REDUCE_WG],
     needs: Caps::PORTABLE,
     wg: 256,
     axis: (),
     grid: |_| [1, 1, 1],
   }
+
   /// Portable stage-1 parallel argmax (64 workgroups).
   ArgmaxPartKernel = "argmax_part": Argmax {
-    body: "argmax_part.wgsl",
+    body: section!("kernels/ops", "argmax_part"),
     uses: [ARGMAX, ARGMAX_SCAN],
     needs: Caps::PORTABLE,
     wg: 256,
     axis: (),
     grid: |_| [64, 1, 1],
   }
-  /// Portable stage-2 argmax merge over 64 partial pairs.
+
+  /// Stage-2 merge of 64 `(max_value_bits, lowest_index)` argmax pairs.
   ArgmaxMergeKernel = "argmax_merge": ArgmaxMerge {
-    body: "argmax_merge.wgsl",
+    params: ArgmaxMergeParams { out_idx: u32 },
+    binds: ArgmaxMergeBind { amm_part: read u32, am_out: read_write u32 },
+    body: section!("kernels/ops", "argmax_merge"),
     uses: [ARGMAX],
     needs: Caps::PORTABLE,
     wg: 64,
     axis: (),
     grid: |_| [1, 1, 1],
   }
-  /// Portable submission completion marker.
+
+  /// Writes submission completion mark `call` into `mk_marks[slot]` after `mk_after`.
   MarkKernel = "mark": Mark {
-    body: "mark.wgsl",
+    params: MarkParams { slot: u32, call: u32 },
+    binds: MarkBind { mk_after: read f32, mk_marks: read_write u32 },
+    body: section!("kernels/ops", "mark"),
     uses: [],
     needs: Caps::PORTABLE,
     wg: 1,
     axis: (),
     grid: |_| [1, 1, 1],
   }
-  /// Portable strided 2D column copy.
+
+  /// Strided 2D column copy from `cc_src` into `cc_dst`.
   CopyColsKernel = "copy_cols": CopyCols {
-    body: "copy_cols.wgsl",
+    params: CopyColsParams { rows: u32, cols: u32, src_stride: u32, dst_stride: u32, dst_off: u32 },
+    binds: CopyColsBind { cc_src: read f32, cc_dst: read_write f32 },
+    body: section!("kernels/ops", "copy_cols"),
     uses: [],
     needs: Caps::PORTABLE,
     wg: 256,
     axis: (),
     grid: |p| [p.cols.div_ceil(256), p.rows, 1],
   }
-  /// Portable depthwise 3×3 stride-2 padding-1 conv + bias.
+
+  /// Depthwise 3×3 stride-2 padding-1 conv + bias over a `[t][f][ch]` chunk buffer.
   DepthwiseKernel = "depthwise": Depthwise {
-    body: "depthwise.wgsl",
+    params: DepthwiseParams { t: u32, f: u32, ch: u32, t0: u32, rows: u32 },
+    binds: DepthwiseBind { x: read f32, w: read f32, b: read f32, y: read_write f32 },
+    body: section!("kernels/spatial", "depthwise"),
     uses: [HALF_DIM],
     needs: Caps::PORTABLE,
     wg: 256,
     axis: (),
     grid: |p| [p.f.saturating_sub(1) / 2 + 1, p.rows, 1],
   }
-  /// Portable fused first 3×3 stride-2 conv (+ ReLU/SiLU) and depthwise 3×3 conv + bias.
+
+  /// Fused first 3×3 stride-2 conv (+ ReLU/SiLU) and depthwise 3×3 stride-2 conv + bias.
   FirstDepthwiseKernel = "first_depthwise": FirstDepthwise {
-    body: "first_depthwise.wgsl",
+    params: FirstDepthwiseParams { t: u32, f: u32, ch: u32, t0: u32, rows: u32, silu: u32 },
+    binds: FirstDepthwiseBind {
+      x: read f32,
+      w: read f32,
+      b: read f32,
+      y: read_write f32,
+      w0: read f32,
+      b0: read f32,
+    },
+    body: section!("kernels/spatial", "first_depthwise"),
     uses: [HALF_DIM, ACTIVATIONS],
     needs: Caps::PORTABLE,
     wg: 256,
@@ -506,9 +355,12 @@ kernels! {
       [f1.saturating_sub(1) / 2 + 1, p.rows, 1]
     },
   }
-  /// Portable `[t][f][ch]` to `[t][ch * f]` transpose.
+
+  /// Transposes `[t][f][ch]` to `[t][ch * f]` starting at output row `t0`.
   FlattenKernel = "flatten": Flatten {
-    body: "flatten.wgsl",
+    params: FlattenParams { t: u32, f: u32, ch: u32, t0: u32 },
+    binds: FlattenBind { fl_x: read f32, fl_y: read_write f32 },
+    body: section!("kernels/spatial", "flatten"),
     uses: [],
     needs: Caps::PORTABLE,
     wg: 256,
@@ -559,47 +411,25 @@ pub(super) const ALL: &[&crate::gpu::kernel::Def] = concat_defs!(
   ops_test::ALL,
 );
 
-/// Shared explicit layouts and lazy pipeline caches for `ops` and `spatial` kernels.
-pub(super) struct OpsKernels {
-  pub(super) layer_norm: SgPair<LayerNormKernel, LayerNormSgKernel>,
-  pub(super) im2col: OpSlot<Im2colKernel>,
-  pub(super) conv_glu: SgPair<ConvGluKernel, ConvGluSgKernel>,
-  pub(super) rotary: OpSlot<RotaryKernel>,
-  pub(super) group_norm: OpSlot<GroupNormKernel>,
-  pub(super) swiglu: OpSlot<SwigluKernel>,
-  pub(super) relu: OpSlot<ReluKernel>,
-  pub(super) argmax: OpSlot<ArgmaxKernel>,
-  pub(super) argmax_part: OpSlot<ArgmaxPartKernel>,
-  pub(super) argmax_merge: OpSlot<ArgmaxMergeKernel>,
-  pub(super) mark: OpSlot<MarkKernel>,
-  pub(super) copy_cols: OpSlot<CopyColsKernel>,
-  pub(super) depthwise: OpSlot<DepthwiseKernel>,
-  pub(super) first_depthwise: OpSlot<FirstDepthwiseKernel>,
-  pub(super) flatten: OpSlot<FlattenKernel>,
-}
-
-impl OpsKernels {
-  /// Allocates explicit layouts without compiling shaders; every pipeline compiles lazily on first
-  /// use (or when probed at load for subgroup variants).
-  pub(super) fn new(device: &wgpu::Device) -> Self {
-    let argmax_abi = Abi::new(device);
-    Self {
-      layer_norm: SgPair::new(device),
-      im2col: OpSlot::new(device),
-      conv_glu: SgPair::new(device),
-      rotary: OpSlot::new(device),
-      group_norm: OpSlot::new(device),
-      swiglu: OpSlot::new(device),
-      relu: OpSlot::new(device),
-      argmax: OpSlot::with_abi(argmax_abi.clone()),
-      argmax_part: OpSlot::with_abi(argmax_abi),
-      argmax_merge: OpSlot::new(device),
-      mark: OpSlot::new(device),
-      copy_cols: OpSlot::new(device),
-      depthwise: OpSlot::new(device),
-      first_depthwise: OpSlot::new(device),
-      flatten: OpSlot::new(device),
-    }
+bundle! {
+  /// Shared explicit layouts and lazy pipeline caches for `ops` and `spatial` kernels.
+  OpsKernels(device;) {
+    @let argmax_abi = Abi::new(device);
+    layer_norm: SgPair<LayerNormKernel, LayerNormSgKernel>,
+    im2col: OpSlot<Im2colKernel>,
+    conv_glu: SgPair<ConvGluKernel, ConvGluSgKernel>,
+    rotary: OpSlot<RotaryKernel>,
+    group_norm: OpSlot<GroupNormKernel>,
+    swiglu: OpSlot<SwigluKernel>,
+    relu: OpSlot<ReluKernel>,
+    argmax: OpSlot<ArgmaxKernel> = OpSlot::with_abi(argmax_abi.clone()),
+    argmax_part: OpSlot<ArgmaxPartKernel> = OpSlot::with_abi(argmax_abi),
+    argmax_merge: OpSlot<ArgmaxMergeKernel>,
+    mark: OpSlot<MarkKernel>,
+    copy_cols: OpSlot<CopyColsKernel>,
+    depthwise: OpSlot<DepthwiseKernel>,
+    first_depthwise: OpSlot<FirstDepthwiseKernel>,
+    flatten: OpSlot<FlattenKernel>,
   }
 }
 
@@ -628,3 +458,7 @@ pub(super) static FLASH_CAUSAL: Op<FlashCausal> = Op(&[Candidate::of::<FlashCaus
   flash_causal_fits,
   flash_causal_takes,
 )]);
+
+/// Shares the portable convolution layout and checks the Matrix8 subgroup layout at first use.
+pub(super) static CONV_GLU_FAST: Op<ConvGlu> =
+  Op(&[Candidate::of::<ConvGluFastKernel>(Some(KernelId::ConvGluFast), |_| Ok(()), |_| true)]);

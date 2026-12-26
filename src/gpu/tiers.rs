@@ -5,37 +5,47 @@ use std::sync::atomic::{AtomicU16, Ordering};
 
 pub(super) use super::formats::GemmWeight;
 use super::kernel::{
-  Abi, ActiveOp, Binding, CompileCtx, Def, Facts, Interface, Kernel, LazyOp, OpSlot, Rejection,
+  Abi, ActiveOp, Binding, CompileCtx, Facts, Interface, Kernel, LazyOp, Op, OpSlot, Rejection,
   Slots, compile_def_cached,
 };
-#[cfg(test)]
-use super::kernels::OpsTest;
-use super::kernels::{
-  self, AttentionFast, Cohere, CompactReset, CompactResetKernel, Decode, F16Rows, FlashCausal,
-  FlashCoop8, FlashF16, FlashParams, FlashVec4, Gemm, GemmF16CompactF16Kernel,
+use super::kernels::attention::{
+  self, AttentionFast, FlashCoop8, FlashF16, FlashParams, FlashVec4, RelativeF16, RelativeVec4,
+  ScoresKernel, ValuesKernel,
+};
+use super::kernels::cohere::Cohere;
+use super::kernels::decode::Decode;
+use super::kernels::gemm::{
+  CompactReset, CompactResetKernel, F16Rows, Gemm, GemmF16CompactF16Kernel,
   GemmF16CompactF32Kernel, GemmF16CompactQ8Kernel, GemmF16Exact, GemmF16ExactF16Kernel,
   GemmF16ExactF32, GemmF16ExactF32Kernel, GemmF16ExactQ8Kernel, GemmF16F16, GemmF16F16Kernel,
   GemmF16F32, GemmF16F32Kernel, GemmF16Ovf, GemmF16OvfF32, GemmF16Q8, GemmF16Q8Kernel, GemmKernels,
-  GemmTile, GemmWideKernel, Gemma3, Gemma4, GemvKernels, OpsKernels, Qwen3Batch, Qwen35,
-  RelativeF16, RelativeVec4, ScoresKernel, SoftmaxKernel, Tiger, ValuesKernel, Zap,
-  fast_gemm_constants, fast_gemm_def,
+  GemmTile, GemmWideKernel, GemvKernels, fast_gemm_constants, fast_gemm_def,
 };
+use super::kernels::gemma3::Gemma3;
+use super::kernels::gemma4::Gemma4;
+#[cfg(test)]
+use super::kernels::ops_test::OpsTest;
+use super::kernels::qwen3_batch::Qwen3Batch;
+use super::kernels::qwen35::Qwen35;
+use super::kernels::tiger::Tiger;
+use super::kernels::zap::Zap;
+use super::kernels::{self, FlashCausal, OpsKernels, SoftmaxKernel};
 #[cfg(test)]
 use super::pipeline;
 use super::{
-  Buffer, KernelId, KernelRejection, Linear, Pipeline, RejectionReason, WEIGHT_TYPES,
-  module_labeled, pipeline_with_layout,
+  Buffer, KernelId, KernelRejection, Linear, Pipeline, RejectionReason, SubgroupLayout,
+  WEIGHT_TYPES, module_labeled, pipeline_with_layout,
 };
 use crate::Result;
 
-/// Valid `gemm.wgsl` / `gemm_cpu.wgsl` tile geometries (`cols × rows`).
+/// Valid `gemm.wgsl` / `gemm_cpu` tile geometries (`cols × rows`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PortableTile {
   /// 128 × 64 (`gemm.wgsl`, `ROWS = 64`).
   Rows64,
   /// 128 × 32 (`gemm.wgsl`, `ROWS = 32`), used as the 16×16 tier's small-GEMM fallback.
   Rows32,
-  /// 64 × 64 (`gemm_cpu.wgsl`, `gemm64`), used on CPU adapters.
+  /// 64 × 64 (`gemm_cpu`, `gemm64`), used on CPU adapters.
   Cpu,
 }
 
@@ -62,25 +72,25 @@ impl PortableTile {
 /// Which portable GEMM shader and tile geometry `Portable::new` compiles.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PortableGemmMode {
-  /// `gemm.wgsl` (or `gemm_cpu.wgsl` for [`PortableTile::Cpu`]).
+  /// `gemm.wgsl` (or `gemm_cpu` for [`PortableTile::Cpu`]).
   F32(PortableTile),
   /// `gemm_f16.wgsl` (64 × 64 and 64 × 32 tiles) on non-cooperative GPUs with `SHADER_F16`.
   F16,
 }
 
-/// Portable GEMM pipelines: `gemm_tile.wgsl` / `gemm_cpu.wgsl` (`F32`), `gemm_f16_*.wgsl`
-/// (`F16`), or compact `gemm_f16_16k_*.wgsl` with indirect exact fallback (`F16Compact`), each
+/// Portable GEMM pipelines: `gemm_tile` / `gemm_cpu` (`F32`), `gemm_f16_*`
+/// (`F16`), or compact `gemm_f16_16k_*` with indirect exact fallback (`F16Compact`), each
 /// compiled lazily per weight type via [`Slots`].
 pub(super) enum PortableGemm {
-  /// `gemm_tile.wgsl` or `gemm_cpu.wgsl`, sharing `Abi<Gemm>`.
+  /// `gemm_tile` or `gemm_cpu`, sharing `Abi<Gemm>`.
   F32(GemmKernels),
-  /// `gemm_f16_{f32,f16,q8}.wgsl` (64-column tiles, 4 bindings for F32/F16 and 5 for Q8_0).
+  /// `gemm_f16_{f32,f16,q8}` (64-column tiles, 4 bindings for F32/F16 and 5 for Q8_0).
   F16(F16Gemm),
-  /// Compact `gemm_f16_16k_{f32,f16,q8}.wgsl` (64×64) with separate indirect exact overflow module.
+  /// Compact `gemm_f16_16k_{f32,f16,q8}` (64×64) with separate indirect exact overflow module.
   F16Compact(F16CompactGemm),
 }
 
-/// Non-compact `gemm_f16_*.wgsl` lazy caches and explicit layouts.
+/// Non-compact `gemm_f16_*` lazy caches and explicit layouts.
 pub(super) struct F16Gemm {
   pub(super) f32_abi: Abi<GemmF16F32>,
   pub(super) f16_abi: Abi<GemmF16F16>,
@@ -90,7 +100,7 @@ pub(super) struct F16Gemm {
   pub(super) q8: Slots<GemmF16Q8Kernel>,
 }
 
-/// Compact `gemm_f16_16k_*.wgsl` lazy caches and exact overflow fallback.
+/// Compact `gemm_f16_16k_*` lazy caches and exact overflow fallback.
 pub(super) struct F16CompactGemm {
   pub(super) ovf_abi: Abi<GemmF16Ovf>,
   pub(super) ovf_f32_abi: Abi<GemmF16OvfF32>,
@@ -100,7 +110,7 @@ pub(super) struct F16CompactGemm {
   pub(super) exact: CompactExact,
 }
 
-/// Separate exact F32 fallback pipelines for compact `gemm_f16_16k_*.wgsl`.
+/// Separate exact F32 fallback pipelines for compact `gemm_f16_16k_*`.
 pub(super) struct CompactExact {
   pub(super) abi: Abi<GemmF16Exact>,
   pub(super) f32_abi: Abi<GemmF16ExactF32>,
@@ -331,10 +341,10 @@ pub(super) struct Portable {
   pub(super) scores: OpSlot<ScoresKernel>,
   pub(super) softmax: OpSlot<SoftmaxKernel>,
   pub(super) values: OpSlot<ValuesKernel>,
-  /// Compiled on first use in tests only: test-only `kernels::OpsTest` kernels.
+  /// Compiled on first use in tests only: test-only `kernels::ops_test::OpsTest` kernels.
   #[cfg(test)]
   ops_test: OnceLock<OpsTest>,
-  /// Exponent-preserving `gemm_tile.wgsl` (`staging_f32.wgsl`), compiled lazily on first use by
+  /// Exponent-preserving `gemm_tile` (`staging_f32`), compiled lazily on first use by
   /// a [`Linear`] whose weights are not guaranteed to fit binary16. Shares `Gpu::gemm_abi`.
   pub(super) gemm_wide: Slots<GemmWideKernel>,
   /// Compiled on first use: only encoder–decoder models need them.
@@ -359,7 +369,7 @@ pub(super) struct Portable {
 /// (`576` activation quads + `1024` weight quads, 16 bytes each).
 const WIDE_FULL_LDS: u32 = (576 + 1024) * 16;
 
-/// Adapters below this workgroup storage limit run compact 2 KiB `gemm_f16_16k.wgsl` (64×64 only).
+/// Adapters below this workgroup storage limit run compact 2 KiB `gemm_f16_16k` (64×64 only).
 pub(super) const F16_COMPACT_LDS: u32 = 24 * 1024;
 
 /// Tile geometry `(cols, rows)` for `gemm_wide` given the adapter's workgroup storage limit.
@@ -408,7 +418,7 @@ impl Portable {
     PortableGemm::F32(GemmKernels::new(gemm_abi.clone(), tile))
   }
 
-  /// Selects the exponent-preserving GEMM (`staging_f32.wgsl`) for weights that may exceed
+  /// Selects the exponent-preserving GEMM (`staging_f32`) for weights that may exceed
   /// binary16, returning its pipeline, shared bind-group layout, and dispatch grid.
   pub(super) fn dispatch_wide<'a>(
     &'a self,
@@ -420,7 +430,7 @@ impl Portable {
     let ty = l.weight.kind();
     let max_lds = ctx.device.limits().max_compute_workgroup_storage_size;
     let (abi, slots, tile) = match &self.gemm {
-      // `gemm_cpu.wgsl` already stages weights in F32 (`wt64: array<f32, 2112>`).
+      // `gemm_cpu` already stages weights in F32 (`wt64: array<f32, 2112>`).
       PortableGemm::F32(g) if g.tile == PortableTile::Cpu => {
         let (cols, rows) = PortableTile::Cpu.dims();
         let pipe = Self::get_f32_pipe(ctx, g, ty);
@@ -463,9 +473,9 @@ impl Portable {
       },
       PortableGemmMode::F32(tile) => Self::compile_f32_gemm(gemm_abi, tile),
     };
-    let flash = LazyOp::new(&kernels::FLASH_PORTABLE);
+    let flash = LazyOp::new(&attention::FLASH_PORTABLE);
     let relative = (max_lds >= F16_COMPACT_LDS || gemm.is_compact())
-      .then(|| LazyOp::new(&kernels::RELATIVE_PORTABLE));
+      .then(|| LazyOp::new(&attention::RELATIVE_PORTABLE));
     let scores = OpSlot::new(device);
     let softmax = OpSlot::new(device);
     let values = OpSlot::new(device);
@@ -506,7 +516,7 @@ impl Portable {
     head_dim: usize,
     relative: bool,
   ) -> bool {
-    let probe = kernels::probe_flash_params(head_dim);
+    let probe = attention::probe_flash_params(head_dim);
     if relative {
       self.relative.as_ref().is_some_and(|op| op.supports(facts, &probe))
     } else {
@@ -589,7 +599,7 @@ impl FastGemm {
     // Naga 30 lacks width-changing `bitcast<vec2<f16>>(u32)`, so F16 weights use a second typed
     // view (`wf16`) at @binding(3) instead of round-tripping through `unpack2x16float`. WGSL
     // forbids one entry point from statically referencing both bindings at the same slot, so
-    // compile a separate module selecting `fast_stage_f16.wgsl` rather than duplicating `fn main`.
+    // compile a separate module selecting `fast_stage_f16` rather than duplicating `fn main`.
     let slot = match ty {
       GemmWeight::F16 => &self.f16_module,
       _ => &self.packed_module,
@@ -649,20 +659,141 @@ impl FastGemm {
   }
 }
 
-/// Active fast non-relative attention op backed directly by its `Op<I>` chain and shared `Abi<I>`.
-pub(super) enum FastAttention {
-  Subgroup(ActiveOp<FlashVec4>),
-  Matrix8(ActiveOp<FlashCoop8>),
-  Matrix16(ActiveOp<FlashF16>),
+/// A single fast implementation with a once-only layout check. Flash pipelines join the
+/// startup submission. Other pipelines compile and probe on the first supported dispatch.
+pub(super) struct ProbedOp<I: Interface> {
+  op: LazyOp<I>,
+  kernel: KernelId,
+  expected: Option<SubgroupLayout>,
+  accepted: OnceLock<bool>,
 }
 
-impl FastAttention {
-  pub(super) fn supports(&self, head_dim: usize) -> bool {
-    let probe = kernels::probe_flash_params(head_dim);
+impl<I: Interface> ProbedOp<I> {
+  pub(super) fn new(
+    op: &'static Op<I>,
+    kernel: KernelId,
+    expected: Option<SubgroupLayout>,
+  ) -> Self {
+    assert_eq!(op.0.len(), 1, "one probe per pipeline");
+    Self { op: LazyOp::new(op), kernel, expected, accepted: OnceLock::new() }
+  }
+
+  /// Precompile for the batched startup submission without a second pipeline cache.
+  pub(super) fn prepare(
+    op: &'static Op<I>,
+    ctx: CompileCtx<'_>,
+    facts: &Facts,
+    expected: Option<SubgroupLayout>,
+  ) -> std::result::Result<Self, Rejection> {
+    let mut tier = Self::new(op, op.0[0].id.expect("tracked probe"), expected);
+    tier.op.prepare(ctx, facts)?;
+    Ok(tier)
+  }
+
+  fn supports(&self, facts: &Facts, params: &I::Params) -> bool {
+    self.accepted.get() != Some(&false) && self.op.supports(facts, params)
+  }
+
+  #[cfg(test)]
+  pub(super) fn runtime_state(&self, kernel: &str) -> Option<super::kernel::TierOutcome> {
+    use super::kernel::TierOutcome;
+    self.op.is_compiled(kernel).then(|| {
+      if self.accepted.get() == Some(&true) { TierOutcome::Selected } else { TierOutcome::Compiled }
+    })
+  }
+
+  /// Record a failed readback or layout exactly once, even on concurrent first dispatches.
+  fn accept(
+    &self,
+    read: impl FnOnce() -> CompileResult<SubgroupLayout>,
+    reject: impl FnOnce(KernelRejection),
+  ) -> bool {
+    *self.accepted.get_or_init(|| {
+      let result = read().and_then(|got| {
+        let expected = self.expected;
+        let valid = match expected {
+          Some(layout) => got == layout,
+          None => super::Gpu::subgroup_aligned(got),
+        };
+        if valid { Ok(()) } else { Err(RejectionReason::ProbeLayout { got, expected }) }
+      });
+      if let Err(reason) = result {
+        reject(KernelRejection::new(self.kernel, reason));
+        return false;
+      }
+      true
+    })
+  }
+
+  pub(super) fn pick(
+    &self,
+    gpu: &super::Gpu,
+    params: &I::Params,
+  ) -> Option<(&Pipeline, &wgpu::BindGroupLayout, [u32; 3])> {
+    if let Some(&accepted) = self.accepted.get() {
+      return if accepted { self.op.pick_prepared(params) } else { None };
+    }
+    let target =
+      self.op.pick(gpu.compile_ctx(), &gpu.op_facts(), params, |r| gpu.record_lazy_rejected(r))?;
+    self
+      .accept(
+        || {
+          let spec = ProbeSpec::of_interface::<I>(Some((target.0, target.1)));
+          let got = gpu.run_probes_raw(&[spec])?;
+          #[cfg(test)]
+          if gpu.accept_noop_probes {
+            return Ok(self.expected.unwrap_or(SubgroupLayout::new(32.0, 4.0)));
+          }
+          match got.as_slice() {
+            &[actual] => Ok(actual),
+            _ => {
+              Err(RejectionReason::DeviceError(format!("unexpected readback length {}", got.len())))
+            }
+          }
+        },
+        |r| gpu.record_lazy_rejected(r),
+      )
+      .then_some(target)
+  }
+
+  pub(super) fn dispatch(
+    &self,
+    pass: &mut super::Pass<'_>,
+    bind: &I::Bind<'_>,
+    params: &I::Params,
+  ) -> bool {
+    let Some((pipe, bgl, grid)) = self.pick(pass.gpu(), params) else { return false };
+    pass.dispatch_typed_shared::<I>(pipe, bgl, bind, params, grid);
+    true
+  }
+}
+
+impl ProbedOp<kernels::ConvGlu> {
+  pub(super) fn conv_glu(abi: &Abi<kernels::ConvGlu>) -> Self {
+    let mut op = Self::new(
+      &kernels::CONV_GLU_FAST,
+      KernelId::ConvGluFast,
+      Some(SubgroupLayout::new(32.0, 4.0)),
+    );
+    op.op.share_abi(abi);
+    op
+  }
+}
+
+/// Only the binding types differ between flash implementations.
+pub(super) enum Flash {
+  Subgroup(ProbedOp<FlashVec4>),
+  Matrix8(ProbedOp<FlashCoop8>),
+  Matrix16(ProbedOp<FlashF16>),
+}
+
+impl Flash {
+  pub(super) fn supports(&self, facts: &Facts, head_dim: usize) -> bool {
+    let p = attention::probe_flash_params(head_dim);
     match self {
-      Self::Subgroup(op) => op.supports(&probe),
-      Self::Matrix8(op) => op.supports(&probe),
-      Self::Matrix16(op) => op.supports(&probe),
+      Self::Subgroup(op) => op.supports(facts, &p),
+      Self::Matrix8(op) => op.supports(facts, &p),
+      Self::Matrix16(op) => op.supports(facts, &p),
     }
   }
 
@@ -672,23 +803,32 @@ impl FastAttention {
 
   #[cfg(test)]
   pub(super) fn packs_f16(&self) -> bool {
-    matches!(self, Self::Matrix16(_) | Self::Subgroup(_))
+    !matches!(self, Self::Matrix8(_))
   }
 
   #[cfg(test)]
-  pub(super) fn has_compiled(&self, kernel: &str) -> bool {
+  pub(super) fn runtime_state(&self, kernel: &str) -> Option<super::kernel::TierOutcome> {
     match self {
-      Self::Subgroup(op) => op.has_compiled(kernel),
-      Self::Matrix8(op) => op.has_compiled(kernel),
-      Self::Matrix16(op) => op.has_compiled(kernel),
+      Self::Subgroup(op) => op.runtime_state(kernel),
+      Self::Matrix8(op) => op.runtime_state(kernel),
+      Self::Matrix16(op) => op.runtime_state(kernel),
     }
   }
 
   pub(super) fn probe_target(&self) -> (&Pipeline, &wgpu::BindGroupLayout) {
     match self {
-      Self::Subgroup(op) => op.probe_target(),
-      Self::Matrix8(op) => op.probe_target(),
-      Self::Matrix16(op) => op.probe_target(),
+      Self::Subgroup(op) => op.op.probe_target(),
+      Self::Matrix8(op) => op.op.probe_target(),
+      Self::Matrix16(op) => op.op.probe_target(),
+    }
+  }
+
+  pub(super) fn accept(&self, got: SubgroupLayout, rejected: &mut Vec<KernelRejection>) -> bool {
+    let reject = |r| rejected.push(r);
+    match self {
+      Self::Subgroup(op) => op.accept(|| Ok(got), reject),
+      Self::Matrix8(op) => op.accept(|| Ok(got), reject),
+      Self::Matrix16(op) => op.accept(|| Ok(got), reject),
     }
   }
 
@@ -702,10 +842,10 @@ impl FastAttention {
   ) -> bool {
     match self {
       Self::Subgroup(op) => {
-        pass.run_op(op, &kernels::FlashVec4Bind { fl_qk: qk, fl_v: v, fl_o: o }, params)
+        op.dispatch(pass, &attention::FlashVec4Bind { fl_qk: qk, fl_v: v, fl_o: o }, params)
       }
-      Self::Matrix8(op) => pass.run_op(op, &kernels::FlashCoop8Bind { qk, v, o }, params),
-      Self::Matrix16(op) => pass.run_op(op, &kernels::FlashF16Bind { qk, v, o }, params),
+      Self::Matrix8(op) => op.dispatch(pass, &attention::FlashCoop8Bind { qk, v, o }, params),
+      Self::Matrix16(op) => op.dispatch(pass, &attention::FlashF16Bind { qk, v, o }, params),
     }
   }
 
@@ -720,121 +860,56 @@ impl FastAttention {
     let Self::Subgroup(op) = self else {
       panic!("attention_batched requires Subgroup flash");
     };
-    let (selected, [gx, gy, _]) =
-      op.pick(params).expect("attention_batched head_dim unsupported by flash_sg");
+    let (pipe, bgl, [gx, gy, _]) =
+      op.pick(pass.gpu(), params).expect("attention_batched head_dim unsupported by flash_sg");
     pass.dispatch_typed_shared::<FlashVec4>(
-      &selected.pipeline,
-      &op.abi.bgl,
-      &kernels::FlashVec4Bind { fl_qk: qk, fl_v: qk, fl_o: o },
+      pipe,
+      bgl,
+      &attention::FlashVec4Bind { fl_qk: qk, fl_v: qk, fl_o: o },
       params,
       [gx, gy, chunks],
     );
   }
 }
 
-/// Lazily compiled and subgroup-probed `conv_glu_fast` pipeline (Apple M8 `[32, 4]`).
-pub(super) struct LazyConvGlu {
-  pipe: OnceLock<Option<Pipeline>>,
+/// Both subgroup and Matrix16 use the packed F16 interface, with distinct probe IDs.
+pub(super) enum Relative {
+  F16(ProbedOp<RelativeF16>),
+  Matrix8(ProbedOp<AttentionFast>),
 }
 
-impl LazyConvGlu {
-  pub(super) fn new() -> Self {
-    Self { pipe: OnceLock::new() }
+impl Relative {
+  pub(super) fn f16(id: KernelId) -> Self {
+    Self::F16(ProbedOp::new(&attention::RELATIVE_F16, id, None))
   }
 
-  pub(super) fn get(&self, gpu: &super::Gpu) -> Option<&Pipeline> {
-    self
-      .pipe
-      .get_or_init(|| {
-        let abi = &gpu.kernels.ops.conv_glu.abi;
-        let pipe = gpu.keep_lazy(
-          KernelId::ConvGluFast,
-          compile_def_cached(
-            gpu.compile_ctx(),
-            &abi.layout,
-            kernels::ConvGluFastKernel::DEF,
-            &OnceLock::new(),
-            0,
-          ),
-        )?;
-        let expected = super::SubgroupLayout::new(32.0, 4.0);
-        let spec = ProbeSpec::of_interface::<kernels::ConvGlu>(Some((&pipe, &abi.bgl)));
-        let got = match gpu.run_probes_raw(&[spec]) {
-          Ok(got) => got,
-          Err(reason) => {
-            gpu.record_lazy_rejected(KernelRejection::new(KernelId::ConvGluFast, reason));
-            return None;
-          }
-        };
-        #[cfg(test)]
-        if gpu.accept_noop_probes {
-          return Some(pipe);
-        }
-        if got.as_slice() != [expected] {
-          let reason = match got.as_slice() {
-            &[actual] => RejectionReason::ProbeLayout { got: actual, expected: Some(expected) },
-            _ => RejectionReason::DeviceError(format!("unexpected readback length {}", got.len())),
-          };
-          gpu.record_lazy_rejected(KernelRejection::new(KernelId::ConvGluFast, reason));
-          return None;
-        }
-        Some(pipe)
-      })
-      .as_ref()
-  }
-}
-
-/// Active fast relative attention op backed by a [`LazyOp`] and a once-only subgroup probe so
-/// models without relative attention never compile or probe these shaders at load.
-pub(super) enum FastRelative {
-  Subgroup { op: LazyOp<RelativeF16>, probed: OnceLock<bool> },
-  Matrix8 { op: LazyOp<AttentionFast>, probed: OnceLock<bool> },
-  Matrix16 { op: LazyOp<RelativeF16>, probed: OnceLock<bool> },
-}
-
-impl FastRelative {
-  pub(super) fn new_subgroup() -> Self {
-    Self::Subgroup { op: LazyOp::new(&kernels::RELATIVE_F16), probed: OnceLock::new() }
-  }
-
-  pub(super) fn new_matrix8() -> Self {
-    Self::Matrix8 { op: LazyOp::new(&kernels::ATTENTION_FAST), probed: OnceLock::new() }
-  }
-
-  pub(super) fn new_matrix16() -> Self {
-    Self::Matrix16 { op: LazyOp::new(&kernels::RELATIVE_F16), probed: OnceLock::new() }
+  pub(super) fn matrix8() -> Self {
+    Self::Matrix8(ProbedOp::new(
+      &attention::ATTENTION_FAST,
+      KernelId::RelativeFast,
+      Some(SubgroupLayout::new(32.0, 1.0)),
+    ))
   }
 
   pub(super) fn supports(&self, facts: &Facts, head_dim: usize) -> bool {
-    let probe = kernels::probe_flash_params(head_dim);
+    let p = attention::probe_flash_params(head_dim);
     match self {
-      Self::Subgroup { op, probed } | Self::Matrix16 { op, probed } => {
-        probed.get() != Some(&false) && op.supports(facts, &probe)
-      }
-      Self::Matrix8 { op, probed } => probed.get() != Some(&false) && op.supports(facts, &probe),
+      Self::F16(op) => op.supports(facts, &p),
+      Self::Matrix8(op) => op.supports(facts, &p),
     }
   }
 
   #[cfg(test)]
   pub(super) fn packs_f16(&self) -> bool {
-    matches!(self, Self::Matrix16 { .. } | Self::Subgroup { .. })
+    matches!(self, Self::F16(_))
   }
 
   #[cfg(test)]
   pub(super) fn runtime_state(&self, kernel: &str) -> Option<super::kernel::TierOutcome> {
-    let (compiled, probed) = match self {
-      Self::Subgroup { op, probed } | Self::Matrix16 { op, probed } => {
-        (op.is_compiled(kernel), probed.get().copied())
-      }
-      Self::Matrix8 { op, probed } => (op.is_compiled(kernel), probed.get().copied()),
-    };
-    if !compiled {
-      return None;
+    match self {
+      Self::F16(op) => op.runtime_state(kernel),
+      Self::Matrix8(op) => op.runtime_state(kernel),
     }
-    Some(match probed {
-      Some(true) => super::kernel::TierOutcome::Selected,
-      _ => super::kernel::TierOutcome::Compiled,
-    })
   }
 
   pub(super) fn dispatch(
@@ -846,119 +921,18 @@ impl FastRelative {
     o: &Buffer,
     params: &FlashParams,
   ) -> bool {
-    let gpu = pass.gpu();
-    let facts = gpu.op_facts();
-    let ctx = gpu.compile_ctx();
-    let check_probe =
-      |probed: &OnceLock<bool>, spec: ProbeSpec<'_>, kernel: KernelId, exact: Option<[f32; 2]>| {
-        *probed.get_or_init(|| {
-          let got = match gpu.run_probes_raw(&[spec]) {
-            Ok(got) => got,
-            Err(reason) => {
-              gpu.record_lazy_rejected(KernelRejection::new(kernel, reason));
-              return false;
-            }
-          };
-          #[cfg(test)]
-          if gpu.accept_noop_probes {
-            return true;
-          }
-          let &[actual] = got.as_slice() else {
-            gpu.record_lazy_rejected(KernelRejection::new(
-              kernel,
-              RejectionReason::DeviceError(format!("unexpected readback length {}", got.len())),
-            ));
-            return false;
-          };
-          match exact {
-            Some([w, c]) => {
-              let expected = super::SubgroupLayout::new(w, c);
-              if actual != expected {
-                gpu.record_lazy_rejected(KernelRejection::new(
-                  kernel,
-                  RejectionReason::ProbeLayout { got: actual, expected: Some(expected) },
-                ));
-                return false;
-              }
-              true
-            }
-            None => {
-              if !super::Gpu::subgroup_aligned(actual) {
-                gpu.record_lazy_rejected(KernelRejection::new(
-                  kernel,
-                  RejectionReason::ProbeLayout { got: actual, expected: None },
-                ));
-                return false;
-              }
-              true
-            }
-          }
-        })
-      };
-    let (pipe, bgl, grid, is_m8) = match self {
-      Self::Subgroup { op, probed } => {
-        if probed.get() == Some(&false) {
-          return false;
-        }
-        let Some((pipe, bgl, grid)) = op.pick(ctx, &facts, params, |r| gpu.record_lazy_rejected(r))
-        else {
-          return false;
-        };
-        if !check_probe(
-          probed,
-          ProbeSpec::of_interface::<kernels::RelativeF16>(Some((pipe, bgl))),
-          KernelId::RelativeF16,
-          None,
-        ) {
-          return false;
-        }
-        (pipe, bgl, grid, false)
-      }
-      Self::Matrix16 { op, probed } => {
-        if probed.get() == Some(&false) {
-          return false;
-        }
-        let Some((pipe, bgl, grid)) = op.pick(ctx, &facts, params, |r| gpu.record_lazy_rejected(r))
-        else {
-          return false;
-        };
-        if !check_probe(
-          probed,
-          ProbeSpec::of_interface::<kernels::RelativeF16>(Some((pipe, bgl))),
-          KernelId::RelativeFast,
-          None,
-        ) {
-          return false;
-        }
-        (pipe, bgl, grid, false)
-      }
-      Self::Matrix8 { op, probed } => {
-        if probed.get() == Some(&false) {
-          return false;
-        }
-        let Some((pipe, bgl, grid)) = op.pick(ctx, &facts, params, |r| gpu.record_lazy_rejected(r))
-        else {
-          return false;
-        };
-        if !check_probe(
-          probed,
-          ProbeSpec::of_interface::<kernels::AttentionFast>(Some((pipe, bgl))),
-          KernelId::RelativeFast,
-          Some([32.0, 1.0]),
-        ) {
-          return false;
-        }
-        (pipe, bgl, grid, true)
-      }
-    };
-    if is_m8 {
-      let bind = kernels::AttentionFastBind { att_qk: qk, att_v: v, att_pos: pos, att_o: o };
-      pass.dispatch_typed_shared::<kernels::AttentionFast>(pipe, bgl, &bind, params, grid);
-    } else {
-      let bind = kernels::RelativeF16Bind { rl_qk: qk, rl_v: v, rl_pos: pos, rl_o: o };
-      pass.dispatch_typed_shared::<kernels::RelativeF16>(pipe, bgl, &bind, params, grid);
+    match self {
+      Self::F16(op) => op.dispatch(
+        pass,
+        &attention::RelativeF16Bind { rl_qk: qk, rl_v: v, rl_pos: pos, rl_o: o },
+        params,
+      ),
+      Self::Matrix8(op) => op.dispatch(
+        pass,
+        &attention::AttentionFastBind { att_qk: qk, att_v: v, att_pos: pos, att_o: o },
+        params,
+      ),
     }
-    true
   }
 }
 
@@ -969,7 +943,7 @@ impl FastRelative {
 /// compile and probe lazily on first use.
 pub(super) struct FastPipelines {
   pub(super) layer_norm: Option<Pipeline>,
-  pub(super) attention: Option<FastAttention>,
+  pub(super) attention: Option<Flash>,
 }
 
 /// Cooperative-matrix tile edge length for fast kernels.
@@ -1093,17 +1067,20 @@ pub(super) fn try_compile<T>(device: &wgpu::Device, build: impl FnOnce() -> T) -
   if errors.is_empty() { Ok(out) } else { Err(RejectionReason::Compile(errors.join("; "))) }
 }
 
-fn first_op_rejection(skipped: Vec<(&'static Def, Rejection)>) -> RejectionReason {
-  match skipped.into_iter().next() {
-    Some((_, Rejection::Compile { reason, .. })) => reason,
-    Some((def, Rejection::DoesNotFit(why))) => {
-      RejectionReason::Compile(format!("{}: {why}", def.name))
+fn prepare_flash<I: Interface>(
+  op: &'static Op<I>,
+  ctx: CompileCtx<'_>,
+  facts: &Facts,
+  expected: SubgroupLayout,
+) -> CompileResult<ProbedOp<I>> {
+  let name = op.0[0].def.name;
+  ProbedOp::prepare(op, ctx, facts, Some(expected)).map_err(|r| match r {
+    Rejection::Compile { reason, .. } => reason,
+    Rejection::DoesNotFit(why) => RejectionReason::Compile(format!("{name}: {why}")),
+    Rejection::MissingCaps(caps) => {
+      RejectionReason::Compile(format!("{name}: missing caps ({})", caps.describe()))
     }
-    Some((def, Rejection::MissingCaps(caps))) => {
-      RejectionReason::Compile(format!("{}: missing caps ({})", def.name, caps.describe()))
-    }
-    None => RejectionReason::Compile("no matching candidate".into()),
-  }
+  })
 }
 
 /// Compiles the non-GEMM fast kernels for `tier` using shared `Abi`s and `Op<I>` chains; fast
@@ -1115,6 +1092,7 @@ pub(super) fn compile_fast(
   facts: &Facts,
   ops: &OpsKernels,
 ) -> CompileResult<FastPipelines> {
+  let expected = SubgroupLayout::new(f32::from(tier.wave()), 4.0);
   let (layer_norm, attention) = match tier {
     FastTier::Matrix8 => {
       let ln = compile_def_cached(
@@ -1124,19 +1102,15 @@ pub(super) fn compile_fast(
         &OnceLock::new(),
         0,
       )?;
-      let mut sk = Vec::new();
-      let flash =
-        kernels::FLASH_COOP8.choose(ctx, facts, &mut sk).ok_or_else(|| first_op_rejection(sk))?;
-      (Some(ln), Some(FastAttention::Matrix8(flash)))
+      let flash = prepare_flash(&attention::FLASH_COOP8, ctx, facts, expected)?;
+      (Some(ln), Some(Flash::Matrix8(flash)))
     }
     FastTier::Matrix16(m16) => {
-      let mut sk = Vec::new();
-      let flash = match m16 {
-        Matrix16::Wave32 => kernels::FLASH_F16_W32.choose(ctx, facts, &mut sk),
-        Matrix16::Wave64(_) => kernels::FLASH_F16_W64.choose(ctx, facts, &mut sk),
-      }
-      .ok_or_else(|| first_op_rejection(sk))?;
-      (None, Some(FastAttention::Matrix16(flash)))
+      let op = match m16 {
+        Matrix16::Wave32 => &attention::FLASH_F16_W32,
+        Matrix16::Wave64(_) => &attention::FLASH_F16_W64,
+      };
+      (None, Some(Flash::Matrix16(prepare_flash(op, ctx, facts, expected)?)))
     }
   };
   Ok(FastPipelines { layer_norm, attention })
@@ -1158,7 +1132,7 @@ pub(super) fn compile_pipeline(
 
 /// Kernels for one decoder token: `gemv` and `embed` per weight type, `attend`, `combine`, `pack`
 /// and, with the fast tier, a LayerNorm of one row. With the fast tier their reductions are
-/// subgroup.wgsl's.
+/// subgroup's.
 pub(super) struct Decoder {
   pub(super) layer_norm_sg: bool,
   pub(super) gemvs: GemvKernels,
@@ -1226,16 +1200,16 @@ pub(super) struct Fast {
   /// `MetalGemm::Tensor` passed its probe on Apple M5+.
   pub(super) gemm: Option<FastGemm>,
   pub(super) layer_norm: Option<Pipeline>,
-  pub(super) conv_glu: Option<LazyConvGlu>,
+  pub(super) conv_glu: Option<ProbedOp<kernels::ConvGlu>>,
   /// Active fast non-relative flash attention (`flash_coop8`, `flash_f16`, or `flash_sg`).
-  pub(super) attention: Option<FastAttention>,
+  pub(super) attention: Option<Flash>,
   /// Lazy fast relative flash attention (`attention_fast` or `relative_f16`).
-  pub(super) relative: Option<FastRelative>,
+  pub(super) relative: Option<Relative>,
   /// Metal passthrough GEMM (tensor or simdgroup) replacing the 8×8 cooperative one.
   pub(super) metal_gemm: Option<MetalGemm>,
   /// Subgroup `rel_attn_stream_sg` pipeline for `head_dim = 128` after its alignment probe.
   #[cfg(test)]
-  pub(super) rel_attn_stream: Option<(Abi<kernels::RelAttnStreamSg>, Pipeline)>,
+  pub(super) rel_attn_stream: Option<(Abi<kernels::ops_test::RelAttnStreamSg>, Pipeline)>,
   /// Subgroup-reduction `layer_norm` and LayerNorm-mode `conv_glu` (compiled into `Portable::ops`
   /// slots) on non-cooperative subgroup-capable GPUs (`subgroups[0] >= 32`).
   pub(super) layer_norm_sg: bool,
@@ -1259,7 +1233,7 @@ pub(super) enum MetalGemm {
 
 /// `gemm_tensor.metal`: `cast` and per weight type the GEMM.
 pub(super) struct TensorGemm {
-  pub(super) cast_abi: Abi<kernels::Cast>,
+  pub(super) cast_abi: Abi<kernels::gemm::Cast>,
   pub(super) cast: Pipeline,
   pub(super) gemm: ByWeight<Pipeline>,
 }

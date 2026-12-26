@@ -7,11 +7,12 @@ use half::f16;
 use super::device::{
   COOP, Driver, KernelChoice, PortableReason, Silicon, TensorSkip, Vendor, tensor_chip,
 };
+use super::linear::{Q8_MAX_F16_SCALE, q8_scale_abs};
 use super::pass::AttentionInput;
-use super::tiers::{Matrix16, PortableGemmMode, RowTiling};
+use super::tiers::{FastGemm, Matrix16, PortableGemmMode, PortableTile, RowTiling};
 use super::*;
 use crate::gguf::{
-  Gguf, q5k_block, quantize_q4_0, quantize_q4_1, quantize_q4_k, quantize_q5_0, quantize_q5_1,
+  Gguf, Type, q5k_block, quantize_q4_0, quantize_q4_1, quantize_q4_k, quantize_q5_0, quantize_q5_1,
 };
 
 /// The portable path, then the fast one (also portable where the adapter doesn't offer it).
@@ -388,7 +389,7 @@ fn f16_range_checks() {
   assert!(!q8_fits(f16::NEG_INFINITY));
   assert!(!q8_fits(f16::NAN));
 
-  let src = <kernels::GemmWideKernel as kernel::Kernel>::DEF.wgsl();
+  let src = <kernels::gemm::GemmWideKernel as kernel::Kernel>::DEF.wgsl();
   let code: String = src.lines().filter(|l| !l.trim_start().starts_with("//")).collect();
   assert!(code.contains("override AT: u32 = 576u;"));
   assert!(code.contains("var<workgroup> at: array<vec4<f32>, AT>;"));
@@ -400,7 +401,7 @@ fn f16_range_checks() {
   assert!(!code.contains("at16") && !code.contains("wt16"));
   assert!(!code.contains("(pack2x16float("));
 
-  let src16 = <kernels::GemmKernel as kernel::Kernel>::DEF.wgsl();
+  let src16 = <kernels::gemm::GemmKernel as kernel::Kernel>::DEF.wgsl();
   let code16: String = src16.lines().filter(|l| !l.trim_start().starts_with("//")).collect();
   assert!(code16.contains("var<workgroup> at16: array<vec2<u32>, AT>;"));
   assert!(code16.contains("var<workgroup> wt16: array<vec2<u32>, WT>;"));
@@ -625,7 +626,7 @@ fn wide_compact_tile_runs_f32_overflow_and_q5k() {
   let a = random(m * k, 1);
   let ab = up(gpu, &a);
   let bias = random(n, 2);
-  let src = <kernels::GemmWideKernel as kernel::Kernel>::DEF.wgsl();
+  let src = <kernels::gemm::GemmWideKernel as kernel::Kernel>::DEF.wgsl();
   let mod_f32 = module(&gpu.device, &src);
   let run_compact = |l: &Linear, ty: GemmWeight| {
     let constants =
@@ -641,7 +642,7 @@ fn wide_compact_tile_runs_f32_overflow_and_q5k() {
     );
     let weight = l.weight.buffer();
     let scales = l.weight.scales().unwrap_or(&l.bias);
-    let params = kernels::GemmParams {
+    let params = kernels::gemm::GemmParams {
       m: m as u32,
       n: l.cols as u32,
       k: l.k as u32,
@@ -653,8 +654,14 @@ fn wide_compact_tile_runs_f32_overflow_and_q5k() {
     };
     let grid = [l.n.div_ceil(64) as u32, m.div_ceil(32) as u32, 1];
     run(gpu, &vec![0.0; m * n], |p, out| {
-      let bind = kernels::GemmBind { a4: &ab, norm_w4: &l.bias, c: out, w2: weight, scales };
-      p.dispatch_typed_shared::<kernels::Gemm>(&pipe, &gpu.gemm_abi.bgl, &bind, &params, grid);
+      let bind = kernels::gemm::GemmBind { a4: &ab, norm_w4: &l.bias, c: out, w2: weight, scales };
+      p.dispatch_typed_shared::<kernels::gemm::Gemm>(
+        &pipe,
+        &gpu.gemm_abi.bgl,
+        &bind,
+        &params,
+        grid,
+      );
     })
   };
 
@@ -1610,7 +1617,11 @@ fn attention() {
           AttentionArgs { t, heads, head_dim: hd },
         )
       });
-      let wide = gpu.fast.attention.as_ref().is_some_and(|a| a.supports(hd) && a.packs_f16());
+      let wide = gpu
+        .fast
+        .attention
+        .as_ref()
+        .is_some_and(|a| a.supports(&gpu.op_facts(), hd) && a.packs_f16());
       assert_near(&got, &want, if wide { 1e-3 } else { 2e-5 });
     }
   }
@@ -2223,39 +2234,39 @@ fn kernel_plan_selection() {
 
 #[test]
 fn attention_tier_rules() {
-  let probe = |hd| kernels::probe_flash_params(hd);
-  assert!(!(kernels::FLASH_COOP8.0[0].takes)(&probe(0)));
-  assert!(!(kernels::FLASH_COOP8.0[0].takes)(&probe(16)));
-  assert!((kernels::FLASH_COOP8.0[0].takes)(&probe(32)));
-  assert!((kernels::FLASH_COOP8.0[0].takes)(&probe(48)));
-  assert!((kernels::FLASH_COOP8.0[0].takes)(&probe(96)));
-  assert!(!(kernels::FLASH_COOP8.0[0].takes)(&probe(80)));
-  assert!((kernels::ATTENTION_FAST.0[0].takes)(&probe(8)));
-  assert!(!(kernels::ATTENTION_FAST.0[0].takes)(&probe(12)));
-  assert!((kernels::ATTENTION_FAST.0[0].takes)(&probe(128)));
+  let probe = |hd| kernels::attention::probe_flash_params(hd);
+  assert!(!(kernels::attention::FLASH_COOP8.0[0].takes)(&probe(0)));
+  assert!(!(kernels::attention::FLASH_COOP8.0[0].takes)(&probe(16)));
+  assert!((kernels::attention::FLASH_COOP8.0[0].takes)(&probe(32)));
+  assert!((kernels::attention::FLASH_COOP8.0[0].takes)(&probe(48)));
+  assert!((kernels::attention::FLASH_COOP8.0[0].takes)(&probe(96)));
+  assert!(!(kernels::attention::FLASH_COOP8.0[0].takes)(&probe(80)));
+  assert!((kernels::attention::ATTENTION_FAST.0[0].takes)(&probe(8)));
+  assert!(!(kernels::attention::ATTENTION_FAST.0[0].takes)(&probe(12)));
+  assert!((kernels::attention::ATTENTION_FAST.0[0].takes)(&probe(128)));
 
-  for c in [&kernels::FLASH_F16_W32.0[0], &kernels::FLASH_F16_W64.0[0]] {
+  for c in [&kernels::attention::FLASH_F16_W32.0[0], &kernels::attention::FLASH_F16_W64.0[0]] {
     assert!(!(c.takes)(&probe(0)));
     assert!((c.takes)(&probe(4)));
     assert!((c.takes)(&probe(64)));
     assert!(!(c.takes)(&probe(80)));
   }
-  assert!(!(kernels::FLASH_SG.0[0].takes)(&probe(0)));
-  assert!((kernels::FLASH_SG.0[0].takes)(&probe(4)));
-  assert!((kernels::FLASH_SG.0[0].takes)(&probe(64)));
-  assert!(!(kernels::FLASH_SG.0[0].takes)(&probe(80)));
-  assert!(!(kernels::RELATIVE_F16.0[0].takes)(&probe(0)));
-  assert!((kernels::RELATIVE_F16.0[0].takes)(&probe(4)));
-  assert!((kernels::RELATIVE_F16.0[0].takes)(&probe(128)));
-  assert!(!(kernels::RELATIVE_F16.0[0].takes)(&probe(132)));
+  assert!(!(kernels::attention::FLASH_SG.0[0].takes)(&probe(0)));
+  assert!((kernels::attention::FLASH_SG.0[0].takes)(&probe(4)));
+  assert!((kernels::attention::FLASH_SG.0[0].takes)(&probe(64)));
+  assert!(!(kernels::attention::FLASH_SG.0[0].takes)(&probe(80)));
+  assert!(!(kernels::attention::RELATIVE_F16.0[0].takes)(&probe(0)));
+  assert!((kernels::attention::RELATIVE_F16.0[0].takes)(&probe(4)));
+  assert!((kernels::attention::RELATIVE_F16.0[0].takes)(&probe(128)));
+  assert!(!(kernels::attention::RELATIVE_F16.0[0].takes)(&probe(132)));
 
   let mut p65 = probe(64);
   p65.t = 65;
-  assert_eq!((kernels::FLASH_COOP8.0[0].grid)(&p65)[0], 2);
-  assert_eq!((kernels::ATTENTION_FAST.0[0].grid)(&p65)[0], 5);
-  assert_eq!((kernels::FLASH_F16_W32.0[0].grid)(&p65)[0], 2);
-  assert_eq!((kernels::RELATIVE_F16.0[0].grid)(&p65)[0], 3);
-  assert_eq!((kernels::FLASH_SG.0[0].grid)(&p65)[0], 3);
+  assert_eq!((kernels::attention::FLASH_COOP8.0[0].grid)(&p65)[0], 2);
+  assert_eq!((kernels::attention::ATTENTION_FAST.0[0].grid)(&p65)[0], 5);
+  assert_eq!((kernels::attention::FLASH_F16_W32.0[0].grid)(&p65)[0], 2);
+  assert_eq!((kernels::attention::RELATIVE_F16.0[0].grid)(&p65)[0], 3);
+  assert_eq!((kernels::attention::FLASH_SG.0[0].grid)(&p65)[0], 3);
 
   for ok in [[8.0, 16.0], [16.0, 8.0], [32.0, 4.0], [64.0, 2.0], [128.0, 1.0]] {
     assert!(Gpu::subgroup_aligned(SubgroupLayout::from(ok)));

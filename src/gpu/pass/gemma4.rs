@@ -2,12 +2,13 @@
 
 use super::super::{Buffer, Channels, G4_MAX_HEAD, Gpu, kernels};
 use super::Pass;
+use crate::gpu::kernels::gemma4;
 
-fn gemma4(gpu: &Gpu) -> &kernels::Gemma4 {
+fn gemma4(gpu: &Gpu) -> &gemma4::Gemma4 {
   gpu
     .kernels
     .gemma4
-    .get_or_init(|| kernels::Gemma4::new(&gpu.device, gpu.use_subgroup(kernels::RED8_MIN_SUBGROUP)))
+    .get_or_init(|| gemma4::Gemma4::new(&gpu.device, gpu.use_subgroup(kernels::RED8_MIN_SUBGROUP)))
 }
 
 /// Parameters for [`Pass::g4_rms_add_scale`].
@@ -54,8 +55,8 @@ impl Pass<'_> {
     let g = gemma4(self.gpu);
     self.run_op_slot_grid(
       &g.gelu_mul,
-      &kernels::G4GeluMulBind { g4_a: a, g4_b: b, g4_o: o },
-      &kernels::G4GeluMulParams { cols: n as u32, b_stride: stride as u32, b_off: off as u32 },
+      &gemma4::G4GeluMulBind { g4_a: a, g4_b: b, g4_o: o },
+      &gemma4::G4GeluMulParams { cols: n as u32, b_stride: stride as u32, b_off: off as u32 },
       [n.div_ceil(256), rows, 1],
     );
   }
@@ -72,8 +73,8 @@ impl Pass<'_> {
     let g = gemma4(self.gpu);
     self.run_op_slot(
       &g.ple,
-      &kernels::G4PleBind { g4_ctx: ctx, g4_tok: tok, g4_o: o },
-      &kernels::G4PleParams { n: n as u32, tok_scale, scale },
+      &gemma4::G4PleBind { g4_ctx: ctx, g4_tok: tok, g4_o: o },
+      &gemma4::G4PleParams { n: n as u32, tok_scale, scale },
     );
   }
 
@@ -91,8 +92,8 @@ impl Pass<'_> {
     self.run_pair_grid(
       &g.rms_add_scale,
       g.sg,
-      &kernels::G4RmsAddScaleBind { g4_out: out, g4_w: &n.w, g4_x: x, g4_dst: dst },
-      &kernels::G4RmsAddScaleParams { cols: args.cols as u32, scale: args.scale, eps: args.eps },
+      &gemma4::G4RmsAddScaleBind { g4_out: out, g4_w: &n.w, g4_x: x, g4_dst: dst },
+      &gemma4::G4RmsAddScaleParams { cols: args.cols as u32, scale: args.scale, eps: args.eps },
       [args.rows, 1, 1],
     );
   }
@@ -104,8 +105,8 @@ impl Pass<'_> {
     let g = gemma4(self.gpu);
     self.run_op_slot_grid(
       &g.pack,
-      &kernels::G4PackBind { g4_src: src, g4_dst: dst },
-      &kernels::G4PackParams { pairs: pairs as u32, src_stride: len as u32, dst_row: at as u32 },
+      &gemma4::G4PackBind { g4_src: src, g4_dst: dst },
+      &gemma4::G4PackParams { pairs: pairs as u32, src_stride: len as u32, dst_row: at as u32 },
       [pairs.div_ceil(256), rows, 1],
     );
   }
@@ -125,12 +126,8 @@ impl Pass<'_> {
     let g = gemma4(self.gpu);
     self.run_op_slot_grid(
       &g.pack_rows,
-      &kernels::G4PackRowsBind { g4_src: src, g4_dst: dst, g4_pos: pos },
-      &kernels::G4PackParams {
-        pairs: pairs as u32,
-        src_stride: len as u32,
-        dst_row: stride as u32,
-      },
+      &gemma4::G4PackRowsBind { g4_src: src, g4_dst: dst, g4_pos: pos },
+      &gemma4::G4PackParams { pairs: pairs as u32, src_stride: len as u32, dst_row: stride as u32 },
       [pairs.div_ceil(256), rows, 1],
     );
   }
@@ -151,8 +148,8 @@ impl Pass<'_> {
     self.run_pair_grid(
       &g.head_norm_rows,
       g.sg,
-      &kernels::G4HeadNormRowsBind { g4_x: x, g4_w: w, g4_table: table, g4_pos: pos },
-      &kernels::G4HeadNormRowsParams {
+      &gemma4::G4HeadNormRowsBind { g4_x: x, g4_w: w, g4_table: table, g4_pos: pos },
+      &gemma4::G4HeadNormRowsParams {
         stride: stride as u32,
         first: first as u32,
         hd: hd as u32,
@@ -195,8 +192,8 @@ impl Pass<'_> {
     self.run_pair_grid(
       &g.attend,
       g.sg,
-      &kernels::G4AttendBind { g4_q: q, g4_k: k, g4_v: v, g4_o: o },
-      &kernels::G4AttendParams {
+      &gemma4::G4AttendBind { g4_q: q, g4_k: k, g4_v: v, g4_o: o },
+      &gemma4::G4AttendParams {
         head_dim: hd as u32,
         heads: heads as u32,
         kv_heads: kv_heads as u32,
@@ -225,8 +222,8 @@ impl Pass<'_> {
     self.run_pair_grid(
       &g.attend_pos,
       g.sg,
-      &kernels::G4AttendPosBind { g4_q: q, g4_k: k, g4_v: v, g4_o: o, g4_pos: pos },
-      &kernels::G4AttendParams {
+      &gemma4::G4AttendPosBind { g4_q: q, g4_k: k, g4_v: v, g4_o: o, g4_pos: pos },
+      &gemma4::G4AttendParams {
         head_dim: hd as u32,
         heads: heads as u32,
         kv_heads: kv_heads as u32,
