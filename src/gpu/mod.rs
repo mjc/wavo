@@ -292,10 +292,254 @@ pub struct Device {
   /// which falls back to [`Kernels::Portable`] when the driver computes it wrong (other fast
   /// kernels fall back one by one).
   pub kernels: Kernels,
-  /// Fast kernel tiers or pipelines rejected at load (compile or probe failures), formatted as
-  /// `<name>: <reason>`. Empty from [`devices`](crate::devices), which creates no device and
-  /// compiles no shaders, and empty when every attempted kernel passed.
-  pub rejected: Vec<String>,
+  /// Fast kernel tiers or pipelines rejected at load (compile or probe failures). Empty from
+  /// [`devices`](crate::devices), which creates no device and compiles no shaders, and empty when
+  /// every attempted kernel passed.
+  pub rejected: Vec<KernelRejection>,
+}
+
+/// An IEEE 754 `f32` value captured from a GPU probe dispatch.
+///
+/// Equality and hashing compare the raw bit pattern ([`Self::to_bits`]), preserving `NaN`, `-0.0`,
+/// and non-finite driver output without violating [`Eq`] or [`Hash`].
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct ProbeFloat(u32);
+
+impl ProbeFloat {
+  /// Wraps `value` using its IEEE 754 bit representation.
+  pub const fn new(value: f32) -> Self {
+    Self(value.to_bits())
+  }
+
+  /// Returns the wrapped `f32` value.
+  pub const fn get(self) -> f32 {
+    f32::from_bits(self.0)
+  }
+
+  /// Returns the raw IEEE 754 bit pattern.
+  pub const fn to_bits(self) -> u32 {
+    self.0
+  }
+}
+
+impl From<f32> for ProbeFloat {
+  fn from(value: f32) -> Self {
+    Self::new(value)
+  }
+}
+
+impl From<ProbeFloat> for f32 {
+  fn from(value: ProbeFloat) -> Self {
+    value.get()
+  }
+}
+
+impl std::fmt::Debug for ProbeFloat {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    std::fmt::Debug::fmt(&self.get(), f)
+  }
+}
+
+impl std::fmt::Display for ProbeFloat {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    std::fmt::Display::fmt(&self.get(), f)
+  }
+}
+
+/// Subgroup layout `[subgroup_size, num_subgroups]` reported by a GPU probe dispatch.
+///
+/// Fields are stored as [`ProbeFloat`] so unexpected `NaN`, non-integer, or `-0.0` probe outputs
+/// are preserved while keeping [`Device`] total for [`Eq`] and [`Hash`].
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct SubgroupLayout {
+  /// Lanes per subgroup reported by the probe.
+  pub size: ProbeFloat,
+  /// Subgroups per workgroup reported by the probe.
+  pub count: ProbeFloat,
+}
+
+impl SubgroupLayout {
+  /// Creates a layout from `size` (lanes per subgroup) and `count` (subgroups per workgroup).
+  pub const fn new(size: f32, count: f32) -> Self {
+    Self { size: ProbeFloat::new(size), count: ProbeFloat::new(count) }
+  }
+}
+
+impl From<[f32; 2]> for SubgroupLayout {
+  fn from([size, count]: [f32; 2]) -> Self {
+    Self::new(size, count)
+  }
+}
+
+impl std::fmt::Debug for SubgroupLayout {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("SubgroupLayout")
+      .field("size", &self.size.get())
+      .field("count", &self.count.get())
+      .finish()
+  }
+}
+
+impl std::fmt::Display for SubgroupLayout {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    write!(f, "[{:?}, {:?}]", self.size.get(), self.count.get())
+  }
+}
+
+/// Identifier for a GPU kernel, fast tier, or probe group tracked in [`Device::rejected`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum KernelId {
+  /// Non-cooperative `gemm_f16.wgsl` kernel.
+  GemmF16,
+  /// Compact 16 KiB `gemm_f16_16k.wgsl` kernel with exact overflow fallback.
+  GemmF16Compact,
+  /// Compact 16 KiB `relative_16k.wgsl` attention kernel.
+  Relative16k,
+  /// Subgroup / packed-f16 `relative_f16.wgsl` attention kernel.
+  RelativeF16,
+  /// Non-cooperative subgroup `flash_sg.wgsl` attention kernel.
+  FlashSg,
+  /// 8×8 cooperative-matrix fast kernel bundle.
+  FastMatrix8,
+  /// 16×16 cooperative-matrix fast kernel bundle.
+  FastMatrix16,
+  /// Cooperative-matrix `gemm_fast.wgsl` kernel.
+  GemmFast,
+  /// Metal 4 tensor API `gemm_tensor.metal` kernel.
+  GemmTensor,
+  /// Metal simdgroup `gemm_simd.metal` kernel.
+  GemmSimd,
+  /// Cooperative-matrix `layer_norm` fast kernel.
+  LayerNormFast,
+  /// Cooperative-matrix `conv_glu` fast kernel.
+  ConvGluFast,
+  /// Cooperative-matrix `flash` attention fast kernel.
+  FlashFast,
+  /// Cooperative-matrix relative attention fast kernel.
+  RelativeFast,
+  /// Subgroup-reduction `ops` shader module.
+  OpsSg,
+  /// Subgroup-reduction `layer_norm` kernel.
+  LayerNormSg,
+  /// Subgroup-reduction LayerNorm-mode `conv_glu` kernel.
+  ConvGluLnSg,
+  /// Lazy subgroup `flash_causal` decoder attention kernel.
+  FlashCausal,
+  /// Lazy subgroup `layer_norm` decoder kernel.
+  DecoderLayerNormSg,
+  /// Combined non-cooperative probe submission.
+  NonCoopProbe,
+  /// Combined cooperative fast-kernel probe submission.
+  FastProbe,
+}
+
+impl std::fmt::Display for KernelId {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    let name = match self {
+      Self::GemmF16 => "gemm_f16",
+      Self::GemmF16Compact => "gemm_f16_compact",
+      Self::Relative16k => "relative_16k",
+      Self::RelativeF16 => "relative_f16",
+      Self::FlashSg => "flash_sg",
+      Self::FastMatrix8 => "fast(matrix8)",
+      Self::FastMatrix16 => "fast(matrix16)",
+      Self::GemmFast => "gemm_fast",
+      Self::GemmTensor => "gemm_tensor",
+      Self::GemmSimd => "gemm_simd",
+      Self::LayerNormFast => "layer_norm_fast",
+      Self::ConvGluFast => "conv_glu_fast",
+      Self::FlashFast => "flash_fast",
+      Self::RelativeFast => "relative_fast",
+      Self::OpsSg => "ops_sg",
+      Self::LayerNormSg => "layer_norm_sg",
+      Self::ConvGluLnSg => "conv_glu_ln_sg",
+      Self::FlashCausal => "flash_causal",
+      Self::DecoderLayerNormSg => "decoder.layer_norm_sg",
+      Self::NonCoopProbe => "non_coop probe",
+      Self::FastProbe => "fast probe",
+    };
+    f.write_str(name)
+  }
+}
+
+/// Why a GPU kernel, fast tier, or probe was rejected at load or first use.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum RejectionReason {
+  /// Shader or pipeline compilation failed with the driver or validator message.
+  Compile(String),
+  /// A subgroup-layout probe reported an unexpected `[subgroup_size, num_subgroups]` pair.
+  ///
+  /// `expected` is `Some` when the kernel requires one exact layout and `None` when any
+  /// row-aligned layout with at least 8 lanes is accepted.
+  ProbeLayout {
+    /// Layout returned by the probe dispatch.
+    got: SubgroupLayout,
+    /// Required layout, or `None` for row-aligned subgroup checks.
+    expected: Option<SubgroupLayout>,
+  },
+  /// A two-element numeric probe returned unexpected output values (for example `gemm_f16`'s
+  /// binary16 overflow check expecting `[65536.0, 2.0]`).
+  ProbeValues {
+    /// Values returned by the probe dispatch.
+    got: [ProbeFloat; 2],
+    /// Values required by the probe.
+    expected: [ProbeFloat; 2],
+  },
+  /// A matrix-product probe produced output different from the expected result.
+  ProbeOutputMismatch,
+  /// Probe upload, submission, poll, map, or readback failed.
+  DeviceError(String),
+}
+
+impl std::fmt::Display for RejectionReason {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    match self {
+      Self::Compile(err) | Self::DeviceError(err) => f.write_str(err),
+      Self::ProbeLayout { got, expected: Some(expected) } => {
+        write!(f, "probe: got {got}, expected {expected}")
+      }
+      Self::ProbeLayout { got, expected: None } => {
+        write!(f, "probe: subgroup layout {got}")
+      }
+      Self::ProbeValues { got, expected } => {
+        write!(
+          f,
+          "probe: got [{:?}, {:?}], expected [{:?}, {:?}]",
+          got[0], got[1], expected[0], expected[1]
+        )
+      }
+      Self::ProbeOutputMismatch => f.write_str("probe output mismatch"),
+    }
+  }
+}
+
+/// A kernel, fast tier, or probe rejected during device initialization or lazy compilation.
+///
+/// `Display` formats as `<kernel>: <reason>`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct KernelRejection {
+  /// The rejected kernel, tier, or probe group.
+  pub kernel: KernelId,
+  /// Why it was rejected.
+  pub reason: RejectionReason,
+}
+
+impl KernelRejection {
+  /// Creates a rejection record for `kernel` and `reason`.
+  pub const fn new(kernel: KernelId, reason: RejectionReason) -> Self {
+    Self { kernel, reason }
+  }
+}
+
+impl std::fmt::Display for KernelRejection {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    write!(f, "{}: {}", self.kernel, self.reason)
+  }
 }
 
 /// The graphics API a [`Device`] is reached through.
@@ -510,7 +754,7 @@ pub struct Gpu {
   /// The first device-lost or uncaptured wgpu error, reported by the next call.
   failure: Arc<Mutex<Option<String>>>,
   /// Fast kernel compile errors from lazily initialized pipelines (such as `Gpu::decoder`).
-  lazy_rejected: Mutex<Vec<String>>,
+  lazy_rejected: Mutex<Vec<KernelRejection>>,
   /// The tensor GEMM's input as f16, grown to the largest so far (bind groups keep older ones).
   halves: ArenaSlot<Buffer>,
   /// Adapter's `[subgroup_min_size, subgroup_max_size]`.
@@ -805,19 +1049,19 @@ impl Gpu {
           KernelPlan::NonCoop { subgroup_attention: true, .. } => CompiledFast::Subgroup {
             relative: keep_or_reject(
               compile_pipeline(&device, &shader::relative_f16_source(), "relative"),
-              "relative_f16",
+              KernelId::RelativeF16,
               &mut rejected,
             ),
             flash: keep_or_reject(
               compile_pipeline(&device, &shader::flash_sg_source(), "flash"),
-              "flash_sg",
+              KernelId::FlashSg,
               &mut rejected,
             ),
           },
           KernelPlan::Matrix8(gemm) => {
             let fast = keep_or_reject(
               compile_fast(&device, FastTier::Matrix8),
-              "fast(matrix8)",
+              KernelId::FastMatrix8,
               &mut rejected,
             )
             .map(Box::new);
@@ -825,12 +1069,12 @@ impl Gpu {
               Metal8Gemm::Coop => None,
               Metal8Gemm::Tensor => keep_or_reject(
                 compile_tensor(&device).map(MetalGemm::Tensor),
-                "gemm_tensor",
+                KernelId::GemmTensor,
                 &mut rejected,
               ),
               Metal8Gemm::Simd => keep_or_reject(
                 compile_simd(&device).map(MetalGemm::Simd),
-                "gemm_simd",
+                KernelId::GemmSimd,
                 &mut rejected,
               ),
             };
@@ -840,7 +1084,7 @@ impl Gpu {
             tier: FastTier::Matrix16(m16),
             fast: keep_or_reject(
               compile_fast(&device, FastTier::Matrix16(m16)),
-              "fast(matrix16)",
+              KernelId::FastMatrix16,
               &mut rejected,
             )
             .map(Box::new),
@@ -903,10 +1147,11 @@ impl Gpu {
         }
         gpu.fast.metal_gemm = metal_gemm;
         if gpu.fast.metal_gemm.is_some()
-          && let Err(err) = gpu.probe_msl()
+          && let Err(reason) = gpu.probe_msl()
         {
-          let label = if gpu.fast.has_tensor() { "gemm_tensor" } else { "gemm_simd" };
-          rejected.push(format!("{label}: {err}"));
+          let kernel =
+            if gpu.fast.has_tensor() { KernelId::GemmTensor } else { KernelId::GemmSimd };
+          rejected.push(KernelRejection::new(kernel, reason));
           gpu.fast.metal_gemm = None;
         }
       }
@@ -916,18 +1161,18 @@ impl Gpu {
       && (gpu.fast.attention.is_some() || gpu.fast.relative.is_some())
       && let Some(ops_sg) = keep_or_reject(
         try_compile(&gpu.device, || Self::ops_sg_module(&gpu.device)),
-        "ops_sg",
+        KernelId::OpsSg,
         &mut rejected,
       )
     {
       gpu.fast.layer_norm_sg = keep_or_reject(
         try_compile(&gpu.device, || pipeline(&gpu.device, &ops_sg, "layer_norm", &[])),
-        "layer_norm_sg",
+        KernelId::LayerNormSg,
         &mut rejected,
       );
       gpu.fast.conv_glu_ln_sg = keep_or_reject(
         try_compile(&gpu.device, || pipeline(&gpu.device, &ops_sg, "conv_glu", &[])),
-        "conv_glu_ln_sg",
+        KernelId::ConvGluLnSg,
         &mut rejected,
       );
     }
@@ -970,7 +1215,7 @@ impl Gpu {
   }
 
   /// Submits `encoder`, maps `read`, waits for completion, and returns its contents as `[f32; 2]`
-  /// pairs, or an error string on a device, poll, map, or readback error.
+  /// pairs, or a [`RejectionReason::DeviceError`] on a device, poll, map, or readback error.
   fn submit_read(
     &self,
     encoder: wgpu::CommandEncoder,
@@ -981,23 +1226,25 @@ impl Gpu {
     read.slice(..).map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
     let _unmap = MappedGuard(read);
     if let Err(e) = self.device.poll(wgpu::PollType::wait_indefinitely()) {
-      return Err(format!("device poll failed: {e}"));
+      return Err(RejectionReason::DeviceError(format!("device poll failed: {e}")));
     }
     if let Err(e) = rx.recv().unwrap() {
-      return Err(format!("readback map failed: {e}"));
+      return Err(RejectionReason::DeviceError(format!("readback map failed: {e}")));
     }
     if let Some(err) = self.failure.lock().unwrap_or_else(PoisonError::into_inner).take() {
-      return Err(err);
+      return Err(RejectionReason::DeviceError(err));
     }
-    let range =
-      read.slice(..).get_mapped_range().map_err(|e| format!("mapped range failed: {e}"))?;
+    let range = read
+      .slice(..)
+      .get_mapped_range()
+      .map_err(|e| RejectionReason::DeviceError(format!("mapped range failed: {e}")))?;
     Ok(bytemuck::cast_slice::<u8, [f32; 2]>(&range).to_vec())
   }
 
-  /// Dispatches each present probe in one submission with zeroed params and reads back
-  /// `[subgroup_size, num_subgroups]` per entry. Returns an error string on a device or readback
-  /// error.
-  fn run_probes_raw(&self, probes: &[ProbeSpec<'_>]) -> CompileResult<Vec<[f32; 2]>> {
+  /// Dispatches each present probe in one submission with zeroed params and reads back a
+  /// [`SubgroupLayout`] per entry. Returns [`RejectionReason::DeviceError`] on a device or
+  /// readback error.
+  fn run_probes_raw(&self, probes: &[ProbeSpec<'_>]) -> CompileResult<Vec<SubgroupLayout>> {
     let read = self.readback(2 * probes.len());
     let mut groups = Groups::new();
     let mut p = Pass::new(self, &mut groups, 0);
@@ -1015,13 +1262,18 @@ impl Gpu {
     for (i, out) in outs.iter().enumerate() {
       encoder.copy_buffer_to_buffer(out, 0, &read, 8 * i as u64, 8);
     }
-    self.submit_read(encoder, &read)
+    Ok(self.submit_read(encoder, &read)?.into_iter().map(SubgroupLayout::from).collect())
   }
 
   /// Whether a 128-thread subgroup attention probe reported a row-aligned layout of >= 8 lanes.
-  fn subgroup_aligned(got: [f32; 2]) -> bool {
-    const VALID_LAYOUTS: [[f32; 2]; 5] =
-      [[8.0, 16.0], [16.0, 8.0], [32.0, 4.0], [64.0, 2.0], [128.0, 1.0]];
+  fn subgroup_aligned(got: SubgroupLayout) -> bool {
+    const VALID_LAYOUTS: [SubgroupLayout; 5] = [
+      SubgroupLayout::new(8.0, 16.0),
+      SubgroupLayout::new(16.0, 8.0),
+      SubgroupLayout::new(32.0, 4.0),
+      SubgroupLayout::new(64.0, 2.0),
+      SubgroupLayout::new(128.0, 1.0),
+    ];
     VALID_LAYOUTS.contains(&got)
   }
 
@@ -1033,7 +1285,7 @@ impl Gpu {
     &self,
     relative: Option<Pipeline>,
     flash: Option<Pipeline>,
-    rejected: &mut Vec<String>,
+    rejected: &mut Vec<KernelRejection>,
   ) -> (bool, Option<Pipeline>, Option<Pipeline>) {
     let (f16_pipe, f16_exact) = match &self.kernels.gemm {
       PortableGemm::F16 { rows64, exact: Some(ex), .. } => (rows64.probe_pipe(), Some(ex)),
@@ -1062,7 +1314,10 @@ impl Gpu {
       w_data[0] = f32::from_bits(0x3c00);
       w_data[16] = f32::from_bits(0x4000 << 16);
       let (Ok(a), Ok(w)) = (self.upload(&a_data), self.upload(&w_data)) else {
-        rejected.push("non_coop probe: upload failed".into());
+        rejected.push(KernelRejection::new(
+          KernelId::NonCoopProbe,
+          RejectionReason::DeviceError("upload failed".into()),
+        ));
         return (false, None, None);
       };
       let bias = self.buffer(64);
@@ -1094,28 +1349,40 @@ impl Gpu {
     }
     let got = match self.submit_read(encoder, &read) {
       Ok(got) => got,
-      Err(err) => {
-        rejected.push(format!("non_coop probe: {err}"));
+      Err(reason) => {
+        rejected.push(KernelRejection::new(KernelId::NonCoopProbe, reason));
         return (false, None, None);
       }
     };
     let [rel, fl, f16] = *got.as_slice() else {
-      rejected.push(format!("non_coop probe: unexpected readback length {}", got.len()));
+      rejected.push(KernelRejection::new(
+        KernelId::NonCoopProbe,
+        RejectionReason::DeviceError(format!("unexpected readback length {}", got.len())),
+      ));
       return (false, None, None);
     };
-    let f16_ok = f16_pipe.is_some() && f16 == [65536.0, 2.0];
+    let f16_expected = [65536.0, 2.0];
+    let f16_ok = f16_pipe.is_some() && f16 == f16_expected;
     if f16_pipe.is_some() && !f16_ok {
-      rejected.push(format!("gemm_f16 probe: got {f16:?}, expected [65536.0, 2.0]"));
+      let kernel = if f16_exact.is_some() { KernelId::GemmF16Compact } else { KernelId::GemmF16 };
+      rejected.push(KernelRejection::new(
+        kernel,
+        RejectionReason::ProbeValues {
+          got: f16.map(ProbeFloat::new),
+          expected: f16_expected.map(ProbeFloat::new),
+        },
+      ));
     }
-    let mut check_sg = |pipe: Option<Pipeline>, label: &str, got: [f32; 2]| {
+    let mut check_sg = |pipe: Option<Pipeline>, kernel: KernelId, got: SubgroupLayout| {
       let aligned = Self::subgroup_aligned(got);
       if pipe.is_some() && !aligned {
-        rejected.push(format!("{label} probe: subgroup layout {got:?}"));
+        rejected
+          .push(KernelRejection::new(kernel, RejectionReason::ProbeLayout { got, expected: None }));
       }
       pipe.filter(|_| aligned)
     };
-    let rel = check_sg(relative, "relative_f16", rel);
-    let fl = check_sg(flash, "flash_sg", fl);
+    let rel = check_sg(relative, KernelId::RelativeF16, SubgroupLayout::from(rel));
+    let fl = check_sg(flash, KernelId::FlashSg, SubgroupLayout::from(fl));
     (f16_ok, rel, fl)
   }
 
@@ -1125,7 +1392,7 @@ impl Gpu {
     &mut self,
     relative: Option<Pipeline>,
     flash: Option<Pipeline>,
-    rejected: &mut Vec<String>,
+    rejected: &mut Vec<KernelRejection>,
   ) {
     let has_f16 = matches!(self.kernels.gemm, PortableGemm::F16 { .. });
     if has_f16 || relative.is_some() || flash.is_some() {
@@ -1154,7 +1421,7 @@ impl Gpu {
       .collect();
     let (Ok(a), Ok(weight), Ok(bias)) = (self.upload(&a), self.upload(&w), self.upload(&[0.0; 64]))
     else {
-      return Err("probe upload failed".into());
+      return Err(RejectionReason::DeviceError("probe upload failed".into()));
     };
     let l = Linear {
       n,
@@ -1169,9 +1436,9 @@ impl Gpu {
     let (c, read) = (self.buffer(m * n), self.readback(m * n));
     let got = self
       .run(&mut Groups::new(), &c, &read, m * n, |p| p.gemm(&a, &l, &c, m, Epilogue::Bias))
-      .map_err(|e| format!("probe run failed: {e}"))?;
+      .map_err(|e| RejectionReason::DeviceError(format!("probe run failed: {e}")))?;
     let want = (0..m * n).map(|i| (i % n % 32 + i / n % 32) as f32);
-    if got.into_iter().eq(want) { Ok(()) } else { Err("probe output mismatch".into()) }
+    if got.into_iter().eq(want) { Ok(()) } else { Err(RejectionReason::ProbeOutputMismatch) }
   }
 
   /// A buffer of at least `len` f16s for the tensor GEMM's input.
@@ -1193,13 +1460,13 @@ impl Gpu {
     &self,
     tier: FastTier,
     compiled: FastPipelines,
-    rejected: &mut Vec<String>,
+    rejected: &mut Vec<KernelRejection>,
   ) -> Fast {
     let wave = f32::from(tier.wave());
     let FastPipelines { gemm, layer_norm, conv_glu, attention, relative, relative_error } =
       compiled;
-    if let Some(err) = relative_error {
-      rejected.push(format!("relative_f16: {err}"));
+    if let Some(reason) = relative_error {
+      rejected.push(KernelRejection::new(KernelId::RelativeF16, reason));
     }
     let mut specs: Vec<ProbeSpec<'_>> =
       gemm.short.each_ref().iter().map(|p| ProbeSpec::gemm(p)).collect();
@@ -1212,8 +1479,8 @@ impl Gpu {
     ]);
     let got = match self.run_probes_raw(&specs) {
       Ok(got) => got,
-      Err(err) => {
-        rejected.push(format!("fast probe: {err}"));
+      Err(reason) => {
+        rejected.push(KernelRejection::new(KernelId::FastProbe, reason));
         return Fast::default();
       }
     };
@@ -1222,27 +1489,37 @@ impl Gpu {
     let (short, rest) = got.split_at(types);
     let (tall, rest) = rest.split_at(types);
     let [ln, cg, attn, rel] = [rest[0], rest[1], rest[2], rest[3]];
-    let ok = |got, subgroups| got == [wave, subgroups];
-    if let Some(&bad) = short.iter().chain(tall).find(|&&g| !ok(g, 4.0)) {
-      rejected.push(format!("gemm_fast probe: got {bad:?}, expected [{wave}, 4.0]"));
+    let gemm_expected = SubgroupLayout::new(wave, 4.0);
+    if let Some(&bad) = short.iter().chain(tall).find(|&&g| g != gemm_expected) {
+      rejected.push(KernelRejection::new(
+        KernelId::GemmFast,
+        RejectionReason::ProbeLayout { got: bad, expected: Some(gemm_expected) },
+      ));
     }
-    let mut check = |present: bool, got: [f32; 2], label: &str, subgroups: f32| {
-      let passed = ok(got, subgroups);
+    let mut check = |present: bool, got: SubgroupLayout, kernel: KernelId, subgroups: f32| {
+      let expected = SubgroupLayout::new(wave, subgroups);
+      let passed = got == expected;
       if present && !passed {
-        rejected.push(format!("{label} probe: got {got:?}, expected [{wave}, {subgroups}]"));
+        rejected.push(KernelRejection::new(
+          kernel,
+          RejectionReason::ProbeLayout { got, expected: Some(expected) },
+        ));
       }
       passed
     };
-    let ln_ok = check(layer_norm.is_some(), ln, "layer_norm_fast", 4.0);
-    let cg_ok = check(conv_glu.is_some(), cg, "conv_glu_fast", 4.0);
-    let attn_ok = check(attention.is_some(), attn, "flash_fast", 4.0);
-    let gemm = short.iter().chain(tall).all(|&g| ok(g, 4.0)).then_some(gemm);
+    let ln_ok = check(layer_norm.is_some(), ln, KernelId::LayerNormFast, 4.0);
+    let cg_ok = check(conv_glu.is_some(), cg, KernelId::ConvGluFast, 4.0);
+    let attn_ok = check(attention.is_some(), attn, KernelId::FlashFast, 4.0);
+    let gemm = short.iter().chain(tall).all(|&g| g == gemm_expected).then_some(gemm);
     let rel_ok = match tier {
-      FastTier::Matrix8 => check(relative.is_some(), rel, "relative_fast", 1.0),
+      FastTier::Matrix8 => check(relative.is_some(), rel, KernelId::RelativeFast, 1.0),
       FastTier::Matrix16(_) => {
         let aligned = Self::subgroup_aligned(rel);
         if relative.is_some() && !aligned {
-          rejected.push(format!("relative_fast probe: subgroup layout {rel:?}"));
+          rejected.push(KernelRejection::new(
+            KernelId::RelativeFast,
+            RejectionReason::ProbeLayout { got: rel, expected: None },
+          ));
         }
         aligned
       }
@@ -1262,16 +1539,16 @@ impl Gpu {
     }
   }
 
-  fn keep_lazy<T>(&self, label: &str, result: CompileResult<T>) -> Option<T> {
+  fn keep_lazy<T>(&self, kernel: KernelId, result: CompileResult<T>) -> Option<T> {
     keep_or_reject(
       result,
-      label,
+      kernel,
       &mut self.lazy_rejected.lock().unwrap_or_else(PoisonError::into_inner),
     )
   }
 
   #[cfg(test)]
-  pub(super) fn rejected(&self) -> Vec<String> {
+  pub(super) fn rejected(&self) -> Vec<KernelRejection> {
     let mut all = self.info.rejected.clone();
     all.extend(self.lazy_rejected.lock().unwrap_or_else(PoisonError::into_inner).iter().cloned());
     all
@@ -1291,7 +1568,9 @@ impl Gpu {
     let [res] = *got.as_slice() else {
       return None;
     };
-    matches!(res, [32.0, 2.0] | [64.0, 1.0]).then_some(pipe)
+    const VALID: [SubgroupLayout; 2] =
+      [SubgroupLayout::new(32.0, 2.0), SubgroupLayout::new(64.0, 1.0)];
+    VALID.contains(&res).then_some(pipe)
   }
 
   /// An uninitialized storage buffer of `len` f32s.
@@ -1757,7 +2036,7 @@ impl Gpu {
         && (self.fast.attention.is_some() || self.fast.relative.is_some()))
       .then(|| {
         self.keep_lazy(
-          "flash_causal",
+          KernelId::FlashCausal,
           compile_pipeline(device, &shader::flash_causal_source(), "flash_causal"),
         )
       })
@@ -1765,7 +2044,7 @@ impl Gpu {
       let layer_norm = self.fast.layer_norm_sg.clone().or_else(|| {
         sg.then(|| {
           self.keep_lazy(
-            "decoder.layer_norm_sg",
+            KernelId::DecoderLayerNormSg,
             try_compile(device, || {
               let ops_sg = Self::ops_sg_module(device);
               pipeline(device, &ops_sg, "layer_norm", &[])
@@ -2092,7 +2371,7 @@ fn compile_tensor(device: &wgpu::Device) -> CompileResult<TensorGemm> {
   // One instantiation per weight type, generated from the registry.
   let source = shader::gemm_tensor_source(&GemmWeight::ALL);
   let (cast, gemm) = compile_msl(device, &source, true, &GemmWeight::ALL)?;
-  let cast = cast.ok_or_else(|| "missing cast pipeline".to_owned())?;
+  let cast = cast.ok_or_else(|| RejectionReason::Compile("missing cast pipeline".to_owned()))?;
   Ok(TensorGemm { cast, gemm })
 }
 

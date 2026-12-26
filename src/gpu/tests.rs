@@ -2213,10 +2213,10 @@ fn attention_tier_rules() {
   assert_eq!(AttentionTier::Subgroup.queries(true), 32);
 
   for ok in [[8.0, 16.0], [16.0, 8.0], [32.0, 4.0], [64.0, 2.0], [128.0, 1.0]] {
-    assert!(Gpu::subgroup_aligned(ok));
+    assert!(Gpu::subgroup_aligned(SubgroupLayout::from(ok)));
   }
   for bad in [[0.0, 4.0], [4.0, 32.0], [32.0, 2.0], [64.0, 4.0]] {
-    assert!(!Gpu::subgroup_aligned(bad));
+    assert!(!Gpu::subgroup_aligned(SubgroupLayout::from(bad)));
   }
 }
 

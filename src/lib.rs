@@ -354,7 +354,10 @@ use error::bail;
 pub use error::{Error, Result};
 #[doc(hidden)]
 pub use gguf::{ModelHeader, model_header};
-pub use gpu::{Api, Device, DeviceKind, Kernels};
+pub use gpu::{
+  Api, Device, DeviceKind, KernelId, KernelRejection, Kernels, ProbeFloat, RejectionReason,
+  SubgroupLayout,
+};
 #[doc(hidden)]
 pub use meta::{
   Arch, FamilyMeta, LanguageHint, ModelRole, Timing, by_arch as arch_meta, by_family as family_meta,

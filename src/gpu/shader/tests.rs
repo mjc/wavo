@@ -11,7 +11,9 @@ use crate::gpu::tiers::{
   FastTier, Matrix16, Portable, PortableGemm, PortableTile, RowTiling, compile_fast,
   compile_pipeline, try_compile, wide_tile,
 };
-use crate::gpu::{GemmWeight, Gpu, compile_simd, compile_tensor, module, pipeline};
+use crate::gpu::{
+  GemmWeight, Gpu, KernelId, RejectionReason, compile_simd, compile_tensor, module, pipeline,
+};
 
 fn top_level_fns(src: &str) -> Vec<&str> {
   let mut names = Vec::new();
@@ -553,7 +555,10 @@ pub(crate) fn noop_tier_plans_construct_cleanly() {
     let _ = gpu.kernels.ops_test(&gpu.device);
     assert_no_failure(profile.name, &gpu);
     assert!(
-      !gpu.rejected().iter().any(|r| r.starts_with("flash_causal:") || r.starts_with("decoder.")),
+      !gpu
+        .rejected()
+        .iter()
+        .any(|r| matches!(r.kernel, KernelId::FlashCausal | KernelId::DecoderLayerNormSg)),
       "{}: unexpected lazy decoder rejection: {:?}",
       profile.name,
       gpu.rejected()
@@ -598,9 +603,16 @@ pub(crate) fn noop_tier_plans_construct_cleanly() {
             let err = compile_simd(&gpu.device)
               .err()
               .unwrap_or_else(|| panic!("{}: noop unexpectedly accepted MSL", profile.name));
-            assert!(!err.is_empty(), "{}: empty compile_simd error", profile.name);
             assert!(
-              gpu.info().rejected.iter().any(|r| r.starts_with("gemm_simd: ") && r.len() > 11),
+              matches!(&err, RejectionReason::Compile(msg) if !msg.is_empty()),
+              "{}: unexpected compile_simd error: {err:?}",
+              profile.name
+            );
+            assert!(
+              gpu.info().rejected.iter().any(|r| {
+                r.kernel == KernelId::GemmSimd
+                  && matches!(&r.reason, RejectionReason::Compile(msg) if !msg.is_empty())
+              }),
               "{}: missing gemm_simd rejection in {:?}",
               profile.name,
               gpu.info().rejected
@@ -610,9 +622,16 @@ pub(crate) fn noop_tier_plans_construct_cleanly() {
             let err = compile_tensor(&gpu.device)
               .err()
               .unwrap_or_else(|| panic!("{}: noop unexpectedly accepted MSL", profile.name));
-            assert!(!err.is_empty(), "{}: empty compile_tensor error", profile.name);
             assert!(
-              gpu.info().rejected.iter().any(|r| r.starts_with("gemm_tensor: ") && r.len() > 13),
+              matches!(&err, RejectionReason::Compile(msg) if !msg.is_empty()),
+              "{}: unexpected compile_tensor error: {err:?}",
+              profile.name
+            );
+            assert!(
+              gpu.info().rejected.iter().any(|r| {
+                r.kernel == KernelId::GemmTensor
+                  && matches!(&r.reason, RejectionReason::Compile(msg) if !msg.is_empty())
+              }),
               "{}: missing gemm_tensor rejection in {:?}",
               profile.name,
               gpu.info().rejected
@@ -654,14 +673,17 @@ pub(crate) fn noop_tier_plans_construct_cleanly() {
   )
   .expect_err("broken WGSL must fail inside try_compile");
   assert!(
-    shader_err.contains("u32") || shader_err.contains("bool"),
-    "expected WGSL type error text, got: {shader_err}"
+    matches!(&shader_err, RejectionReason::Compile(msg) if msg.contains("u32") || msg.contains("bool")),
+    "expected WGSL type error text, got: {shader_err:?}"
   );
 
   let ops_sg = module(&gpu.device, &ops_source(Reduction::Subgroup));
   let pipe_err = try_compile(&gpu.device, || pipeline(&gpu.device, &ops_sg, "missing_entry", &[]))
     .expect_err("missing entry point must fail inside try_compile");
-  assert!(pipe_err.contains("missing_entry"), "expected entry-point error text, got: {pipe_err}");
+  assert!(
+    matches!(&pipe_err, RejectionReason::Compile(msg) if msg.contains("missing_entry")),
+    "expected entry-point error text, got: {pipe_err:?}"
+  );
   assert_no_failure("try_compile error preservation", &gpu);
 }
 
