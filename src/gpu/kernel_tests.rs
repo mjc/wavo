@@ -1125,7 +1125,7 @@ fn assert_no_failure(label: &str, gpu: &Gpu) {
 }
 
 fn check_lazy_gemm(
-  device: &wgpu::Device,
+  ctx: crate::gpu::kernel::CompileCtx<'_>,
   layout: &wgpu::PipelineLayout,
   tier: FastTier,
   name: &str,
@@ -1134,10 +1134,11 @@ fn check_lazy_gemm(
   assert_eq!(fg.compiled_count(), 0, "{name}: FastGemm must start empty");
   for (idx, ty) in GemmWeight::ALL.into_iter().enumerate() {
     let init = || {
-      let shader =
-        fg.module_for(device, ty, |label, err| panic!("{name}: {label} failed: {err}")).unwrap();
+      let shader = fg
+        .module_for(ctx.device, ty, |label, err| panic!("{name}: {label} failed: {err}"))
+        .unwrap();
       Some(
-        fg.compile_pair(device, layout, shader, ty, None)
+        fg.compile_pair(ctx, layout, shader, ty)
           .unwrap_or_else(|e| panic!("{name}: gemm_fast({ty:?}) failed: {e}")),
       )
     };
@@ -1369,7 +1370,7 @@ pub(crate) fn noop_tier_plans_construct_cleanly() {
     let _ = gpu.decoder();
     let _ = gpu.kernels.ops_test(&gpu.device);
     assert!(
-      gpu.kernels.softmax.get(&gpu.device, ()).is_ok(),
+      gpu.kernels.softmax.get(gpu.compile_ctx(), ()).is_ok(),
       "{}: softmax slot missing",
       profile.name
     );
@@ -1388,7 +1389,7 @@ pub(crate) fn noop_tier_plans_construct_cleanly() {
     match plan {
       KernelPlan::NonCoop { f16_gemm, subgroup_attention } => {
         if f16_gemm {
-          let f16 = Portable::compile_f16_gemm(&gpu.device, None)
+          let f16 = Portable::compile_f16_gemm(gpu.compile_ctx())
             .unwrap_or_else(|e| panic!("{}: compile_f16_gemm failed: {e}", profile.name));
           assert_eq!(f16.is_compact(), profile.compact_lds, "{}: compact mismatch", profile.name);
         }
@@ -1415,47 +1416,48 @@ pub(crate) fn noop_tier_plans_construct_cleanly() {
         }
         if subgroup_attention {
           let op_facts = gpu.op_facts();
+          let ctx = gpu.compile_ctx();
           let mut sk = Vec::new();
           assert!(
-            crate::gpu::kernels::RELATIVE_F16.choose(&gpu.device, &op_facts, &mut sk).is_some(),
+            crate::gpu::kernels::RELATIVE_F16.choose(ctx, &op_facts, &mut sk).is_some(),
             "{}: relative_f16 failed: {sk:?}",
             profile.name
           );
           sk.clear();
           assert!(
-            crate::gpu::kernels::FLASH_SG.choose(&gpu.device, &op_facts, &mut sk).is_some(),
+            crate::gpu::kernels::FLASH_SG.choose(ctx, &op_facts, &mut sk).is_some(),
             "{}: flash_sg failed: {sk:?}",
             profile.name
           );
           let mut skipped = Vec::new();
-          let fc = crate::gpu::kernels::FLASH_CAUSAL.choose(&gpu.device, &op_facts, &mut skipped);
+          let fc = crate::gpu::kernels::FLASH_CAUSAL.choose(ctx, &op_facts, &mut skipped);
           assert!(fc.is_some(), "{}: flash_causal rejected: {skipped:?}", profile.name);
         }
       }
       KernelPlan::Matrix8(gemm) => {
         let op_facts = gpu.op_facts();
-        compile_fast(&gpu.device, FastTier::Matrix8, &op_facts, &gpu.kernels.ops, None)
+        let ctx = gpu.compile_ctx();
+        compile_fast(ctx, FastTier::Matrix8, &op_facts, &gpu.kernels.ops)
           .unwrap_or_else(|e| panic!("{}: Matrix8 compile_fast failed: {e}", profile.name));
         let mut sk = Vec::new();
         assert!(
-          crate::gpu::kernels::ATTENTION_FAST.choose(&gpu.device, &op_facts, &mut sk).is_some(),
+          crate::gpu::kernels::ATTENTION_FAST.choose(ctx, &op_facts, &mut sk).is_some(),
           "{}: attention_fast failed: {sk:?}",
           profile.name
         );
         assert!(
           crate::gpu::kernel::compile_def_cached(
-            &gpu.device,
+            ctx,
             &gpu.kernels.ops.conv_glu.abi.layout,
             <crate::gpu::kernels::ConvGluFastKernel as crate::gpu::kernel::Kernel>::DEF,
             &std::sync::OnceLock::new(),
             0,
-            None,
           )
           .is_ok(),
           "{}: conv_glu_fast failed",
           profile.name
         );
-        check_lazy_gemm(&gpu.device, &gpu.gemm_abi.layout, FastTier::Matrix8, profile.name);
+        check_lazy_gemm(ctx, &gpu.gemm_abi.layout, FastTier::Matrix8, profile.name);
         match gemm {
           Metal8Gemm::Coop => {}
           // `wgpu-core` rejects `create_shader_module_passthrough` on `Backend::Noop` with
@@ -1503,15 +1505,16 @@ pub(crate) fn noop_tier_plans_construct_cleanly() {
       }
       KernelPlan::Matrix16(m16) => {
         let op_facts = gpu.op_facts();
-        compile_fast(&gpu.device, FastTier::Matrix16(m16), &op_facts, &gpu.kernels.ops, None)
+        let ctx = gpu.compile_ctx();
+        compile_fast(ctx, FastTier::Matrix16(m16), &op_facts, &gpu.kernels.ops)
           .unwrap_or_else(|e| panic!("{}: Matrix16 compile_fast failed: {e}", profile.name));
         let mut sk = Vec::new();
         assert!(
-          crate::gpu::kernels::RELATIVE_F16.choose(&gpu.device, &op_facts, &mut sk).is_some(),
+          crate::gpu::kernels::RELATIVE_F16.choose(ctx, &op_facts, &mut sk).is_some(),
           "{}: relative_f16 failed: {sk:?}",
           profile.name
         );
-        check_lazy_gemm(&gpu.device, &gpu.gemm_abi.layout, FastTier::Matrix16(m16), profile.name);
+        check_lazy_gemm(ctx, &gpu.gemm_abi.layout, FastTier::Matrix16(m16), profile.name);
       }
       KernelPlan::Portable(_) => {}
     }
@@ -2254,8 +2257,9 @@ pub(crate) fn kernel_op_tiers_and_slots_on_noop() {
   };
 
   // Tier-chain compile error preserves `KernelRejection`, then falls back to the portable tier.
+  let ctx = gpu.compile_ctx();
   let mut skipped = Vec::new();
-  let active = SOFTMAX_TIERS.choose(&gpu.device, &sg32, &mut skipped).expect("fallback kept");
+  let active = SOFTMAX_TIERS.choose(ctx, &sg32, &mut skipped).expect("fallback kept");
   assert_eq!(skipped.len(), 1);
   assert_eq!(skipped[0].0.name, "broken_softmax");
   let kr = skipped[0].1.kernel_rejection().expect("tracked compile error yields KernelRejection");
@@ -2266,11 +2270,10 @@ pub(crate) fn kernel_op_tiers_and_slots_on_noop() {
   // sibling.
   let sg_pair = crate::gpu::kernel::SgPair::<SoftmaxKernel, BrokenKernel>::new(&gpu.device);
   let mut sg_rejections = Vec::new();
-  let p_first =
-    sg_pair.resolve(&gpu.device, true, (), |r| sg_rejections.push(r)).expect("fallback");
+  let p_first = sg_pair.resolve(ctx, true, (), |r| sg_rejections.push(r)).expect("fallback");
   let p_second =
-    sg_pair.resolve(&gpu.device, true, (), |r| sg_rejections.push(r)).expect("cached fallback");
-  let p_port = sg_pair.portable.get(&gpu.device, &sg_pair.abi.layout, ()).expect("portable");
+    sg_pair.resolve(ctx, true, (), |r| sg_rejections.push(r)).expect("cached fallback");
+  let p_port = sg_pair.portable.get(ctx, &sg_pair.abi.layout, ()).expect("portable");
   assert!(std::ptr::eq(p_first, p_port));
   assert!(std::ptr::eq(p_second, p_port));
   assert_eq!(sg_rejections.len(), 1, "subgroup rejection must be recorded once");
@@ -2288,7 +2291,7 @@ pub(crate) fn kernel_op_tiers_and_slots_on_noop() {
   // `DoesNotFit` and `MissingCaps` stay distinct typed rejections without polluting
   // `KernelRejection`.
   let mut skipped_sg8 = Vec::new();
-  assert!(FLASH_CAUSAL.choose(&gpu.device, &sg8, &mut skipped_sg8).is_some());
+  assert!(FLASH_CAUSAL.choose(ctx, &sg8, &mut skipped_sg8).is_some());
   assert!(skipped_sg8.is_empty(), "8-lane aligned subgroups fit flash_causal");
 
   let mut skipped_sg4 = Vec::new();
@@ -2300,7 +2303,7 @@ pub(crate) fn kernel_op_tiers_and_slots_on_noop() {
     max_lds: 32768,
     probed_wave: None,
   };
-  assert!(FLASH_CAUSAL.choose(&gpu.device, &sg4, &mut skipped_sg4).is_none());
+  assert!(FLASH_CAUSAL.choose(ctx, &sg4, &mut skipped_sg4).is_none());
   assert!(matches!(skipped_sg4.as_slice(), [(_, Rejection::DoesNotFit(_))]));
   assert!(skipped_sg4[0].1.kernel_rejection().is_none());
 
@@ -2309,19 +2312,19 @@ pub(crate) fn kernel_op_tiers_and_slots_on_noop() {
   let sg4_probed = Facts { probed_wave: Some(32), ..sg4 };
   assert_eq!(sg4.effective_min_subgroup(), 4);
   assert_eq!(sg4_probed.effective_min_subgroup(), 32);
-  assert!(FLASH_CAUSAL.choose(&gpu.device, &sg4_probed, &mut skipped_sg4_probed).is_some());
+  assert!(FLASH_CAUSAL.choose(ctx, &sg4_probed, &mut skipped_sg4_probed).is_some());
   assert!(skipped_sg4_probed.is_empty());
 
   let mut skipped_port = Vec::new();
-  assert!(FLASH_CAUSAL.choose(&gpu.device, &portable, &mut skipped_port).is_none());
+  assert!(FLASH_CAUSAL.choose(ctx, &portable, &mut skipped_port).is_none());
   assert!(matches!(skipped_port.as_slice(), [(_, Rejection::MissingCaps(Caps::SUBGROUP))]));
   assert!(skipped_port[0].1.kernel_rejection().is_none());
 
   // Lazy `Slots<K>` caches failures without leaking uncaptured errors.
   let broken_abi = Abi::<Softmax>::new(&gpu.device);
   let broken_slots = Slots::<BrokenKernel>::new();
-  let err1 = broken_slots.get(&gpu.device, &broken_abi.layout, ()).expect_err("broken fails");
-  let err2 = broken_slots.get(&gpu.device, &broken_abi.layout, ()).expect_err("cached failure");
+  let err1 = broken_slots.get(ctx, &broken_abi.layout, ()).expect_err("broken fails");
+  let err2 = broken_slots.get(ctx, &broken_abi.layout, ()).expect_err("cached failure");
   assert_eq!(err1, err2);
   assert!(matches!(err1, RejectionReason::Compile(msg) if !msg.is_empty()));
   let report = gpu.tier_report();
@@ -2359,7 +2362,7 @@ pub(crate) fn kernel_op_tiers_and_slots_on_noop() {
   // Typed `Pass::run_op` and `Pass::run_typed` execute cleanly on noop.
   let (q, kv, o, s) = (gpu.buffer(4096), gpu.buffer(4096), gpu.buffer(4096), gpu.buffer(4096));
   let mut fc_skipped = Vec::new();
-  let fc = FLASH_CAUSAL.choose(&gpu.device, &sg32, &mut fc_skipped).expect("flash_causal compiles");
+  let fc = FLASH_CAUSAL.choose(ctx, &sg32, &mut fc_skipped).expect("flash_causal compiles");
   assert!(fc_skipped.is_empty());
   let mut groups = crate::gpu::Groups::new();
   let mut pass = Pass::new(&gpu, &mut groups, 1);
@@ -2439,8 +2442,8 @@ pub(crate) fn kernel_op_tiers_and_slots_on_noop() {
   );
   pass.flatten(&q, (&y, 0), 4, 4, 8);
   pass.mark(&y);
-  assert!(ops.layer_norm.subgroup.get(&gpu.device, &ops.layer_norm.abi.layout, ()).is_ok());
-  assert!(ops.conv_glu.subgroup.get(&gpu.device, &ops.conv_glu.abi.layout, ()).is_ok());
+  assert!(ops.layer_norm.subgroup.get(ctx, &ops.layer_norm.abi.layout, ()).is_ok());
+  assert!(ops.conv_glu.subgroup.get(ctx, &ops.conv_glu.abi.layout, ()).is_ok());
 
   // Attention Op<I> tier-chain `fits` / `takes` selection on wgpu/noop.
   use crate::gpu::kernels::{
@@ -2474,20 +2477,20 @@ pub(crate) fn kernel_op_tiers_and_slots_on_noop() {
   };
 
   // Portable flash: fits on 32 KiB, rejected on 16 KiB; accepts hd <= 64 divisible by 4.
-  let fp = FLASH_PORTABLE.choose(&gpu.device, &port_32k, &mut sk).expect("flash_portable kept");
+  let fp = FLASH_PORTABLE.choose(ctx, &port_32k, &mut sk).expect("flash_portable kept");
   assert!(sk.is_empty());
   assert!(fp.pick(&probe_flash_params(64)).is_some());
   assert!(fp.pick(&probe_flash_params(68)).is_none());
   assert!(fp.pick(&probe_flash_params(0)).is_none());
   assert!(fp.pick(&probe_flash_params(6)).is_none());
   sk.clear();
-  assert!(FLASH_PORTABLE.choose(&gpu.device, &f16_16k, &mut sk).is_none());
+  assert!(FLASH_PORTABLE.choose(ctx, &f16_16k, &mut sk).is_none());
   assert!(matches!(sk.as_slice(), [(_, Rejection::DoesNotFit(_))]));
 
   // Portable relative: picks `relative_portable` on 32 KiB (q_tile 32), `relative_16k` on 16 KiB
   // f16 (q_tile 16), and rejects both on 1 KiB.
   sk.clear();
-  let rp = RELATIVE_PORTABLE.choose(&gpu.device, &port_32k, &mut sk).expect("relative_portable");
+  let rp = RELATIVE_PORTABLE.choose(ctx, &port_32k, &mut sk).expect("relative_portable");
   let (_, grid_32) = rp.pick(&probe_flash_params(128)).expect("hd=128 accepted");
   assert_eq!(grid_32, [1, 1, 1]);
   let mut p65 = probe_flash_params(64);
@@ -2496,12 +2499,12 @@ pub(crate) fn kernel_op_tiers_and_slots_on_noop() {
   assert!(rp.pick(&probe_flash_params(132)).is_none());
 
   sk.clear();
-  let r16 = RELATIVE_PORTABLE.choose(&gpu.device, &f16_16k, &mut sk).expect("relative_16k");
+  let r16 = RELATIVE_PORTABLE.choose(ctx, &f16_16k, &mut sk).expect("relative_16k");
   assert_eq!(r16.pick(&p65).unwrap().1[0], 5, "relative_16k tiles by 16 queries");
   assert!(matches!(sk.as_slice(), [(_, Rejection::DoesNotFit(_))]));
 
   sk.clear();
-  assert!(RELATIVE_PORTABLE.choose(&gpu.device, &f16_1k, &mut sk).is_none());
+  assert!(RELATIVE_PORTABLE.choose(ctx, &f16_1k, &mut sk).is_none());
   assert_eq!(sk.len(), 2);
 
   // Subgroup flash/relative reject < 8-lane unprobed subgroups and < LDS floor, but accept
@@ -2516,33 +2519,33 @@ pub(crate) fn kernel_op_tiers_and_slots_on_noop() {
   };
   let sg4_attn_probed = Facts { probed_wave: Some(32), ..sg4_attn };
   sk.clear();
-  assert!(FLASH_SG.choose(&gpu.device, &sg4_attn, &mut sk).is_none());
+  assert!(FLASH_SG.choose(ctx, &sg4_attn, &mut sk).is_none());
   assert!(matches!(sk.as_slice(), [(_, Rejection::DoesNotFit(_))]));
   sk.clear();
-  assert!(FLASH_SG.choose(&gpu.device, &sg4_attn_probed, &mut sk).is_some());
+  assert!(FLASH_SG.choose(ctx, &sg4_attn_probed, &mut sk).is_some());
   sk.clear();
-  assert!(RELATIVE_F16.choose(&gpu.device, &sg4_attn, &mut sk).is_none());
+  assert!(RELATIVE_F16.choose(ctx, &sg4_attn, &mut sk).is_none());
   assert!(matches!(sk.as_slice(), [(_, Rejection::DoesNotFit(_))]));
   sk.clear();
-  assert!(RELATIVE_F16.choose(&gpu.device, &sg4_attn_probed, &mut sk).is_some());
+  assert!(RELATIVE_F16.choose(ctx, &sg4_attn_probed, &mut sk).is_some());
   sk.clear();
-  let fsg = FLASH_SG.choose(&gpu.device, &sg32, &mut sk).expect("flash_sg compiles");
+  let fsg = FLASH_SG.choose(ctx, &sg32, &mut sk).expect("flash_sg compiles");
   assert!(fsg.pick(&probe_flash_params(64)).is_some());
   assert!(fsg.pick(&probe_flash_params(68)).is_none());
   sk.clear();
-  let rf16 = RELATIVE_F16.choose(&gpu.device, &sg32, &mut sk).expect("relative_f16 compiles");
+  let rf16 = RELATIVE_F16.choose(ctx, &sg32, &mut sk).expect("relative_f16 compiles");
   assert!(rf16.pick(&probe_flash_params(128)).is_some());
   assert!(rf16.pick(&probe_flash_params(132)).is_none());
 
   // Coop tier chains reject missing COOP/F16 cleanly.
   sk.clear();
-  assert!(FLASH_COOP8.choose(&gpu.device, &sg32, &mut sk).is_none());
+  assert!(FLASH_COOP8.choose(ctx, &sg32, &mut sk).is_none());
   assert!(matches!(sk.as_slice(), [(_, Rejection::MissingCaps(_))]));
   sk.clear();
-  assert!(FLASH_F16.choose(&gpu.device, &sg32, &mut sk).is_none());
+  assert!(FLASH_F16.choose(ctx, &sg32, &mut sk).is_none());
   assert!(sk.iter().all(|(_, r)| matches!(r, Rejection::MissingCaps(_))));
   sk.clear();
-  assert!(ATTENTION_FAST.choose(&gpu.device, &sg32, &mut sk).is_none());
+  assert!(ATTENTION_FAST.choose(ctx, &sg32, &mut sk).is_none());
   assert!(matches!(sk.as_slice(), [(_, Rejection::MissingCaps(_))]));
 
   // Coop tier chains compile and filter head_dim on a coop-capable noop adapter.
@@ -2561,6 +2564,7 @@ pub(crate) fn kernel_op_tiers_and_slots_on_noop() {
       ..Default::default()
     }))
     .expect("noop coop device");
+  let coop_ctx = crate::gpu::kernel::CompileCtx::new(&coop_device, None);
   let coop_facts = Facts {
     backend: Backend::Metal,
     caps: Caps::SUBGROUP.or(Caps::COOP).or(Caps::F16),
@@ -2571,24 +2575,24 @@ pub(crate) fn kernel_op_tiers_and_slots_on_noop() {
   };
   let coop_vulkan = Facts { backend: Backend::Vulkan, ..coop_facts };
   sk.clear();
-  let fc8 = FLASH_COOP8.choose(&coop_device, &coop_facts, &mut sk).expect("flash_coop8 compiles");
+  let fc8 = FLASH_COOP8.choose(coop_ctx, &coop_facts, &mut sk).expect("flash_coop8 compiles");
   assert!(fc8.pick(&probe_flash_params(32)).is_some());
   assert!(fc8.pick(&probe_flash_params(40)).is_some());
   assert!(fc8.pick(&probe_flash_params(96)).is_some());
   assert!(fc8.pick(&probe_flash_params(28)).is_none());
   assert!(fc8.pick(&probe_flash_params(68)).is_none());
   sk.clear();
-  let ff16 = FLASH_F16.choose(&coop_device, &coop_facts, &mut sk).expect("flash_f16 compiles");
+  let ff16 = FLASH_F16.choose(coop_ctx, &coop_facts, &mut sk).expect("flash_f16 compiles");
   assert!(ff16.pick(&probe_flash_params(64)).is_some());
   assert!(ff16.pick(&probe_flash_params(68)).is_none());
   sk.clear();
-  assert!(ATTENTION_FAST.choose(&coop_device, &coop_vulkan, &mut sk).is_none());
+  assert!(ATTENTION_FAST.choose(coop_ctx, &coop_vulkan, &mut sk).is_none());
   assert!(
     matches!(sk.as_slice(), [(_, Rejection::DoesNotFit("attention_fast is Metal-only"))]),
     "attention_fast must reject non-Metal backends: {sk:?}"
   );
   sk.clear();
-  let af = ATTENTION_FAST.choose(&coop_device, &coop_facts, &mut sk).expect("attention_fast");
+  let af = ATTENTION_FAST.choose(coop_ctx, &coop_facts, &mut sk).expect("attention_fast");
   assert!(af.pick(&probe_flash_params(128)).is_some());
   assert!(af.pick(&probe_flash_params(4)).is_none());
   assert!(af.pick(&probe_flash_params(136)).is_none());
@@ -2622,35 +2626,35 @@ pub(crate) fn kernel_op_tiers_and_slots_on_noop() {
   let dec = gpu.decoder();
   assert_eq!(gpu.decoder_pipeline_count(), 0, "GemvKernels must start empty");
   let noop_rej = |r| panic!("unexpected subgroup rejection on noop: {r:?}");
-  let p1 = dec.gemvs.get_pair(&gpu.device, &dec.gemvs.plain, GemmWeight::Q8_0, noop_rej)
+  let p1 = dec.gemvs.get_pair(ctx, &dec.gemvs.plain, GemmWeight::Q8_0, noop_rej)
     as *const crate::gpu::Pipeline;
   assert_eq!(gpu.decoder_pipeline_count(), 1);
-  let p2 = dec.gemvs.get_pair(&gpu.device, &dec.gemvs.plain, GemmWeight::Q8_0, noop_rej)
+  let p2 = dec.gemvs.get_pair(ctx, &dec.gemvs.plain, GemmWeight::Q8_0, noop_rej)
     as *const crate::gpu::Pipeline;
   assert_eq!(p1, p2);
   assert_eq!(gpu.decoder_pipeline_count(), 1);
   let _ = dec.gemvs.get_pair(
-    &gpu.device,
+    ctx,
     &dec.gemvs.b8,
     (GemmWeight::Q8_0, crate::gpu::kernels::BatchCap::M2),
     noop_rej,
   );
   assert_eq!(gpu.decoder_pipeline_count(), 2);
   let _ = dec.gemvs.get_pair(
-    &gpu.device,
+    ctx,
     &dec.gemvs.b8,
     (GemmWeight::Q8_0, crate::gpu::kernels::BatchCap::M2),
     noop_rej,
   );
   assert_eq!(gpu.decoder_pipeline_count(), 2);
   let _ = dec.gemvs.get_pair(
-    &gpu.device,
+    ctx,
     &dec.gemvs.b8,
     (GemmWeight::Q8_0, crate::gpu::kernels::BatchCap::M4),
     noop_rej,
   );
   assert_eq!(gpu.decoder_pipeline_count(), 3);
-  let _ = dec.gemvs.embed.get(&gpu.device, GemmWeight::Q8_0).expect("embed compiles");
+  let _ = dec.gemvs.embed.get(ctx, GemmWeight::Q8_0).expect("embed compiles");
   assert_eq!(gpu.decoder_pipeline_count(), 4);
 
   // Lazy model families stay uninitialized until first dispatch and execute cleanly on noop.
@@ -3012,7 +3016,7 @@ pub(crate) fn kernel_op_tiers_and_slots_on_noop() {
   pass.tiger_ln_add_res_pack(&q, &y, &tg_w, &tg_b, &o, tg_ln);
   assert!(gpu.kernels.tiger.get().is_some());
 
-  drop(pass.into_encoder());
+  drop(pass.into_encoder().finish());
   assert_no_failure("kernel_op_tiers_and_slots_on_noop", &gpu);
 
   // Real fast & F16/compact dispatches through `Pass` + `wgpu-core` validation on `Backend::Noop`
@@ -3071,7 +3075,7 @@ pub(crate) fn kernel_op_tiers_and_slots_on_noop() {
       &o,
       crate::gpu::pass::AttentionArgs { t: 64, heads: 2, head_dim: 64 },
     );
-    drop(p.into_encoder());
+    drop(p.into_encoder().finish());
     assert_no_failure(label, g);
   };
 
@@ -3113,7 +3117,7 @@ pub(crate) fn kernel_op_tiers_and_slots_on_noop() {
     let mut gs = crate::gpu::Groups::new();
     let mut p = Pass::new(&g, &mut gs, 2);
     p.gemm(&x, &ovf, &o, 64, crate::gpu::Epilogue::Bias);
-    drop(p.into_encoder());
+    drop(p.into_encoder().finish());
     let wide_tile = crate::gpu::kernels::GemmTile::from_dims(128, 64);
     assert!(
       g.kernels.gemm_wide.is_cached((GemmWeight::F32, wide_tile)),
@@ -3148,9 +3152,9 @@ pub(crate) fn kernel_op_tiers_and_slots_on_noop() {
     assert!(!g.kernels.portable_flash_supports(&op_facts, 64, false));
     assert!(g.kernels.portable_flash_supports(&op_facts, 64, true));
     // Bug B: both compact F32 pipelines must compile AND be selected (not silently demoted).
-    assert!(gc.get_or_init(&g.device, GemmWeight::F32).is_some(), "compact F32 must compile");
+    assert!(gc.get_or_init(g.compile_ctx(), GemmWeight::F32).is_some(), "compact F32 must compile");
     assert!(
-      gc.exact.get_or_init(&g.device, GemmWeight::F32).is_some(),
+      gc.exact.get_or_init(g.compile_ctx(), GemmWeight::F32).is_some(),
       "compact exact F32 must compile"
     );
     assert!(gc.f32.is_cached(()));
@@ -3167,7 +3171,7 @@ pub(crate) fn kernel_op_tiers_and_slots_on_noop() {
     let mut gs = crate::gpu::Groups::new();
     let dummy = g.buffer(64);
     let bgl = &g.kernels.softmax.abi.bgl;
-    for _ in 0..2047 {
+    for _ in 0..2046 {
       let buf = g.buffer(64);
       let bg = g.device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: None,
@@ -3179,7 +3183,7 @@ pub(crate) fn kernel_op_tiers_and_slots_on_noop() {
     let lin_f32 = mk_linear(&g, GemmWeight::F32);
     let mut p = Pass::new(&g, &mut gs, 2);
     p.gemm(&dummy, &lin_f32, &g.buffer(16384), 64, crate::gpu::Epilogue::Bias);
-    drop(p.into_encoder());
+    drop(p.into_encoder().finish());
     assert_no_failure("noop compact rollover", &g);
 
     // Bug A: if lazy flash fails after `scores_len` returned `1`, `Pass::attention` must grow
@@ -3200,7 +3204,7 @@ pub(crate) fn kernel_op_tiers_and_slots_on_noop() {
       &o_fb,
       crate::gpu::pass::AttentionArgs { t: 8, heads: 2, head_dim: 64 },
     );
-    drop(p_fb.into_encoder());
+    drop(p_fb.into_encoder().finish());
     assert_eq!(
       g_fb.scores_fallback_bytes(),
       (2 * 8 * 8 * 4) as u64,
@@ -3216,7 +3220,7 @@ pub(crate) fn kernel_op_tiers_and_slots_on_noop() {
       &o_fb,
       crate::gpu::pass::AttentionArgs { t: 16, heads: 2, head_dim: 64 },
     );
-    drop(p_fb2.into_encoder());
+    drop(p_fb2.into_encoder().finish());
     assert_eq!(g_fb.scores_fallback_bytes(), (2 * 16 * 16 * 4) as u64);
     assert_no_failure("noop split attention lazy fallback", &g_fb);
   }
@@ -3250,7 +3254,7 @@ pub(crate) fn kernel_op_tiers_and_slots_on_noop() {
     let mut gs = crate::gpu::Groups::new();
     let mut p = Pass::new(&g, &mut gs, 2);
     p.gemm(&g.buffer(16384), &ovf, &g.buffer(16384), 64, crate::gpu::Epilogue::Bias);
-    drop(p.into_encoder());
+    drop(p.into_encoder().finish());
     let crate::gpu::PortableGemm::F32(ref gk) = g.kernels.gemm else {
       panic!("Matrix8 fallback should be PortableGemm::F32");
     };
@@ -3289,7 +3293,7 @@ pub(crate) fn kernel_op_tiers_and_slots_on_noop() {
     let mut gs = crate::gpu::Groups::new();
     let mut p = Pass::new(&g, &mut gs, 2);
     p.gemm(&g.buffer(16384), &ovf, &g.buffer(16384), 64, crate::gpu::Epilogue::Bias);
-    drop(p.into_encoder());
+    drop(p.into_encoder().finish());
     let crate::gpu::PortableGemm::F32(ref gk) = g.kernels.gemm else {
       panic!("{name}: fallback should be PortableGemm::F32");
     };

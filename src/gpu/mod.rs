@@ -1059,16 +1059,15 @@ impl Gpu {
     device.on_uncaptured_error(Arc::new(move |e| fail(&f, e.to_string())));
     let f = failure.clone();
     device.set_device_lost_callback(move |_, message| fail(&f, format!("device lost: {message}")));
-    let pipeline_cache = cache_dir.as_deref().and_then(|dir| {
-      let src_hash = cache::fnv1a_64(
-        format!("{}:{}", env!("CARGO_PKG_VERSION"), cache::SCHEMA_VERSION).as_bytes(),
-      );
-      cache::PipelineCacheHandle::open(&device, adapter_info, src_hash, Some(dir))
-    });
-    let pipe_cache = pipeline_cache.as_ref().map(cache::PipelineCacheHandle::get);
+    let pipeline_cache = cache_dir
+      .as_deref()
+      .and_then(|dir| cache::PipelineCacheHandle::open(&device, adapter_info, Some(dir)));
+    let compile_ctx = kernel::CompileCtx::new(
+      &device,
+      pipeline_cache.as_ref().map(cache::PipelineCacheHandle::get),
+    );
     let gemm_abi = kernel::Abi::<kernels::Gemm>::new(&device);
-    let (kernels, mut rejected) =
-      Portable::new(&device, &gemm_abi, plan.portable_gemm_mode(), pipe_cache)?;
+    let (kernels, mut rejected) = Portable::new(compile_ctx, &gemm_abi, plan.portable_gemm_mode())?;
     let op_facts = kernel::Facts::from_device(adapter_info.backend, &device, facts.subgroups, None);
 
     let compiled = match plan {
@@ -1077,9 +1076,8 @@ impl Gpu {
       }
       KernelPlan::NonCoop { subgroup_attention: true, .. } => {
         let mut fl_sk = Vec::new();
-        let flash = kernels::FLASH_SG
-          .choose_cached(&device, &op_facts, pipe_cache, &mut fl_sk)
-          .map(FastAttention::Subgroup);
+        let flash =
+          kernels::FLASH_SG.choose(compile_ctx, &op_facts, &mut fl_sk).map(FastAttention::Subgroup);
         if flash.is_none() {
           for (_, r) in fl_sk {
             if let Some(kr) = r.kernel_rejection() {
@@ -1091,7 +1089,7 @@ impl Gpu {
       }
       KernelPlan::Matrix8(gemm) => {
         let fast = keep_or_reject(
-          compile_fast(&device, FastTier::Matrix8, &op_facts, &kernels.ops, pipe_cache),
+          compile_fast(compile_ctx, FastTier::Matrix8, &op_facts, &kernels.ops),
           KernelId::FastMatrix8,
           &mut rejected,
         )
@@ -1099,12 +1097,12 @@ impl Gpu {
         let metal_gemm = match gemm {
           Metal8Gemm::Coop => None,
           Metal8Gemm::Tensor => keep_or_reject(
-            compile_tensor(&device, &gemm_abi, pipe_cache).map(MetalGemm::Tensor),
+            compile_tensor(&device, &gemm_abi, compile_ctx.cache).map(MetalGemm::Tensor),
             KernelId::GemmTensor,
             &mut rejected,
           ),
           Metal8Gemm::Simd => keep_or_reject(
-            compile_simd(&device, &gemm_abi, pipe_cache).map(MetalGemm::Simd),
+            compile_simd(&device, &gemm_abi, compile_ctx.cache).map(MetalGemm::Simd),
             KernelId::GemmSimd,
             &mut rejected,
           ),
@@ -1114,7 +1112,7 @@ impl Gpu {
       KernelPlan::Matrix16(m16) => CompiledFast::Coop {
         tier: FastTier::Matrix16(m16),
         fast: keep_or_reject(
-          compile_fast(&device, FastTier::Matrix16(m16), &op_facts, &kernels.ops, pipe_cache),
+          compile_fast(compile_ctx, FastTier::Matrix16(m16), &op_facts, &kernels.ops),
           KernelId::FastMatrix16,
           &mut rejected,
         )
@@ -1136,7 +1134,7 @@ impl Gpu {
     let marks = buffer(MARKS * 4, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
     let marks_read = buffer(MARKS * 4, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
     let argmax_part = buffer(64 * 2 * 4, wgpu::BufferUsages::STORAGE);
-    let compact_ovf = kernels.gemm.is_compact().then(|| OverflowGuard::new(&device, pipe_cache));
+    let compact_ovf = kernels.gemm.is_compact().then(|| OverflowGuard::new(compile_ctx));
     let vram_bytes = detect_vram_bytes(&adapter.get_info());
     let mut gpu = Self {
       info,
@@ -1195,7 +1193,7 @@ impl Gpu {
       && gpu.fast.attention.is_some()
     {
       match gpu.kernels.ops.layer_norm.subgroup.get(
-        &gpu.device,
+        gpu.compile_ctx(),
         &gpu.kernels.ops.layer_norm.abi.layout,
         (),
       ) {
@@ -1203,7 +1201,7 @@ impl Gpu {
         Err(reason) => rejected.push(KernelRejection::new(KernelId::LayerNormSg, reason.clone())),
       }
       match gpu.kernels.ops.conv_glu.subgroup.get(
-        &gpu.device,
+        gpu.compile_ctx(),
         &gpu.kernels.ops.conv_glu.abi.layout,
         (),
       ) {
@@ -1325,8 +1323,8 @@ impl Gpu {
     rejected: &mut Vec<KernelRejection>,
   ) -> (bool, Option<FastAttention>, Option<u32>) {
     let (f16_pipe, f16_exact) = match &self.kernels.gemm {
-      PortableGemm::F16Compact(g) => (g.probe_pipe(&self.device), Some(&g.exact)),
-      PortableGemm::F16(g) => (g.probe_pipe(&self.device), None),
+      PortableGemm::F16Compact(g) => (g.probe_pipe(self.compile_ctx()), Some(&g.exact)),
+      PortableGemm::F16(g) => (g.probe_pipe(self.compile_ctx()), None),
       PortableGemm::F32(_) => (None, None),
     };
     let read = self.readback(4);
@@ -1364,7 +1362,7 @@ impl Gpu {
         kernels::GemmCompactParams { m: 1, n: 64, k: 32, mode: 0, alpha: 0.0, dual: 0 };
       if let (PortableGemm::F16Compact(g), Some(ex), Some(guard)) =
         (&self.kernels.gemm, f16_exact, &self.compact_ovf)
-        && let Some(ex_pipe) = ex.probe_pipe(&self.device)
+        && let Some(ex_pipe) = ex.probe_pipe(self.compile_ctx())
       {
         p.run_guarded(pass::OverflowDispatch {
           main: pipe,
@@ -1661,6 +1659,10 @@ impl Gpu {
     self.facts
   }
 
+  fn compile_ctx(&self) -> kernel::CompileCtx<'_> {
+    kernel::CompileCtx::new(&self.device, self.pipeline_cache_ref())
+  }
+
   fn pipeline_cache_ref(&self) -> Option<&wgpu::PipelineCache> {
     self.pipeline_cache.as_ref().map(cache::PipelineCacheHandle::get)
   }
@@ -1698,7 +1700,7 @@ impl Gpu {
     if pending.is_empty() {
       return;
     }
-    let cache = self.pipeline_cache_ref();
+    let ctx = self.compile_ctx();
     let compile_one = |ty: GemmWeight| {
       let mut mod_err = None;
       let Some(shader) = g.module_for(&self.device, ty, |k, r| {
@@ -1706,7 +1708,7 @@ impl Gpu {
       }) else {
         return (ty, None, mod_err);
       };
-      match g.compile_pair(&self.device, &self.gemm_abi.layout, shader, ty, cache) {
+      match g.compile_pair(ctx, &self.gemm_abi.layout, shader, ty) {
         Ok(pair) => (ty, Some(pair), None),
         Err(reason) => (ty, None, Some(KernelRejection::new(KernelId::GemmFast, reason))),
       }
@@ -1802,7 +1804,7 @@ impl Gpu {
       })?;
       let pair = self.keep_lazy(
         KernelId::GemmFast,
-        g.compile_pair(&self.device, &self.gemm_abi.layout, shader, ty, self.pipeline_cache_ref()),
+        g.compile_pair(self.compile_ctx(), &self.gemm_abi.layout, shader, ty),
       )?;
       let mut rejected = Vec::new();
       let probed = self.probe_gemm_pair(g.tier, pair, &mut rejected);
@@ -1912,12 +1914,11 @@ impl Gpu {
   fn probe_rel_attn_stream(&self) -> Option<(kernel::Abi<kernels::RelAttnStreamSg>, Pipeline)> {
     let abi = kernel::Abi::<kernels::RelAttnStreamSg>::new(&self.device);
     let pipe = kernel::compile_def_cached(
-      &self.device,
+      self.compile_ctx(),
       &abi.layout,
       <kernels::RelAttnStreamSgKernel as kernel::Kernel>::DEF,
       &std::sync::OnceLock::new(),
       0,
-      None,
     )
     .ok()?;
     let spec = ProbeSpec::of_interface::<kernels::RelAttnStreamSg>(Some((&pipe, &abi.bgl)));
@@ -2382,12 +2383,13 @@ impl Gpu {
   fn decoder(&self) -> &Decoder {
     self.kernels.decoder.get_or_init(|| {
       let device = &self.device;
+      let ctx = self.compile_ctx();
       let sg = self.use_subgroup(32);
       let flash_causal = (self.fast.attention.is_some() || self.fast.relative.is_some())
         .then(|| {
           let facts = self.op_facts();
           let mut skipped = Vec::new();
-          let op = kernels::FLASH_CAUSAL.choose(device, &facts, &mut skipped);
+          let op = kernels::FLASH_CAUSAL.choose(ctx, &facts, &mut skipped);
           for (_, reason) in skipped {
             if let Some(rejection) = reason.kernel_rejection() {
               self.record_lazy_rejected(rejection);
@@ -2399,7 +2401,7 @@ impl Gpu {
       let layer_norm_sg = self.fast.layer_norm_sg
         || (sg
           && match self.kernels.ops.layer_norm.subgroup.get(
-            device,
+            ctx,
             &self.kernels.ops.layer_norm.abi.layout,
             (),
           ) {

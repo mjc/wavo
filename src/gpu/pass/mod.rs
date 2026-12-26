@@ -280,7 +280,7 @@ impl<'a> Pass<'a> {
     params: &<K::Abi as Interface>::Params,
   ) {
     let pipe = op
-      .get(&self.gpu.device, ())
+      .get(self.gpu.compile_ctx(), ())
       .unwrap_or_else(|e| panic!("portable {} failed: {e}", K::DEF.name));
     self.dispatch_typed_shared::<K::Abi>(pipe, &op.abi.bgl, bind, params, K::grid(params));
   }
@@ -294,7 +294,7 @@ impl<'a> Pass<'a> {
     grid: [usize; 3],
   ) {
     let pipe = op
-      .get(&self.gpu.device, ())
+      .get(self.gpu.compile_ctx(), ())
       .unwrap_or_else(|e| panic!("portable {} failed: {e}", K::DEF.name));
     self.dispatch_typed_shared::<K::Abi>(pipe, &op.abi.bgl, bind, params, grid.map(|v| v as u32));
   }
@@ -311,7 +311,7 @@ impl<'a> Pass<'a> {
     P: Kernel<Axis = ()>,
     S: Kernel<Abi = P::Abi, Axis = ()>,
   {
-    let pipe = pair.get_or_panic(&self.gpu.device, use_sg, (), |r| {
+    let pipe = pair.get_or_panic(self.gpu.compile_ctx(), use_sg, (), |r| {
       self.gpu.record_lazy_rejected(r);
     });
     self.dispatch_typed_shared::<P::Abi>(pipe, &pair.abi.bgl, bind, params, P::grid(params));
@@ -331,7 +331,7 @@ impl<'a> Pass<'a> {
     P: Kernel<Axis = ()>,
     S: Kernel<Abi = P::Abi, Axis = ()>,
   {
-    let pipe = pair.get_or_panic(&self.gpu.device, use_sg, (), |r| {
+    let pipe = pair.get_or_panic(self.gpu.compile_ctx(), use_sg, (), |r| {
       self.gpu.record_lazy_rejected(r);
     });
     self.dispatch_typed_shared::<P::Abi>(pipe, &pair.abi.bgl, bind, params, grid.map(|v| v as u32));
@@ -363,9 +363,7 @@ impl<'a> Pass<'a> {
   ) -> bool {
     let gpu = self.gpu;
     let Some((pipe, bgl, grid)) =
-      op.pick(&gpu.device, facts, gpu.pipeline_cache_ref(), params, |r| {
-        gpu.record_lazy_rejected(r)
-      })
+      op.pick(gpu.compile_ctx(), facts, params, |r| gpu.record_lazy_rejected(r))
     else {
       return false;
     };
@@ -603,7 +601,7 @@ impl<'a> Pass<'a> {
     let k = dec
       .gemvs
       .embed
-      .get(&self.gpu.device, l.weight.kind())
+      .get(self.gpu.compile_ctx(), l.weight.kind())
       .unwrap_or_else(|e| panic!("embed failed: {e}"));
     self.dispatch_typed_shared::<kernels::Embed>(
       k,
