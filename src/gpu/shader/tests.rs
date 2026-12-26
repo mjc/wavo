@@ -9,9 +9,9 @@ use super::*;
 use crate::gpu::device::{AdapterFacts, COOP, Driver, KernelPlan, Metal8Gemm, Silicon, Vendor};
 use crate::gpu::tiers::{
   FastTier, Matrix16, Portable, PortableGemm, PortableTile, RowTiling, compile_fast,
-  compile_pipeline, wide_tile,
+  compile_pipeline, try_compile, wide_tile,
 };
-use crate::gpu::{GemmWeight, Gpu, compile_simd, compile_tensor, module};
+use crate::gpu::{GemmWeight, Gpu, compile_simd, compile_tensor, module, pipeline};
 
 fn top_level_fns(src: &str) -> Vec<&str> {
   let mut names = Vec::new();
@@ -550,13 +550,19 @@ pub(crate) fn noop_tier_plans_construct_cleanly() {
     // Lazy decoder module and explicit GemvCache bind-group layout.
     let _ = gpu.decoder();
     assert_no_failure(profile.name, &gpu);
+    assert!(
+      !gpu.rejected().iter().any(|r| r.starts_with("flash_causal:") || r.starts_with("decoder.")),
+      "{}: unexpected lazy decoder rejection: {:?}",
+      profile.name,
+      gpu.rejected()
+    );
 
     // Re-check fast / compact compilation directly so silent `try_compile` fallbacks cannot hide.
     match plan {
       KernelPlan::NonCoop { f16_gemm, subgroup_attention } => {
         if f16_gemm {
           let f16 = Portable::compile_f16_gemm(&gpu.device)
-            .unwrap_or_else(|| panic!("{}: compile_f16_gemm failed", profile.name));
+            .unwrap_or_else(|e| panic!("{}: compile_f16_gemm failed: {e}", profile.name));
           let is_compact = matches!(f16, PortableGemm::F16 { exact: Some(_), .. });
           assert_eq!(is_compact, profile.compact_lds, "{}: compact mismatch", profile.name);
         }
@@ -570,61 +576,91 @@ pub(crate) fn noop_tier_plans_construct_cleanly() {
           let _ = module(&gpu.device, &gemm_source(WtStaging::F32, Reduction::Portable, false));
         }
         if subgroup_attention {
-          assert!(
-            compile_pipeline(&gpu.device, &relative_f16_source(), "relative").is_some(),
-            "{}: relative_f16 failed",
-            profile.name
-          );
-          assert!(
-            compile_pipeline(&gpu.device, &flash_sg_source(), "flash").is_some(),
-            "{}: flash_sg failed",
-            profile.name
-          );
-          assert!(
-            compile_pipeline(&gpu.device, &flash_causal_source(), "flash_causal").is_some(),
-            "{}: flash_causal failed",
-            profile.name
-          );
+          compile_pipeline(&gpu.device, &relative_f16_source(), "relative")
+            .unwrap_or_else(|e| panic!("{}: relative_f16 failed: {e}", profile.name));
+          compile_pipeline(&gpu.device, &flash_sg_source(), "flash")
+            .unwrap_or_else(|e| panic!("{}: flash_sg failed: {e}", profile.name));
+          compile_pipeline(&gpu.device, &flash_causal_source(), "flash_causal")
+            .unwrap_or_else(|e| panic!("{}: flash_causal failed: {e}", profile.name));
         }
       }
       KernelPlan::Matrix8(gemm) => {
-        assert!(
-          compile_fast(&gpu.device, FastTier::Matrix8).is_some(),
-          "{}: Matrix8 compile_fast failed",
-          profile.name
-        );
+        compile_fast(&gpu.device, FastTier::Matrix8)
+          .unwrap_or_else(|e| panic!("{}: Matrix8 compile_fast failed: {e}", profile.name));
         match gemm {
           Metal8Gemm::Coop => {}
           // `wgpu-core` rejects `create_shader_module_passthrough` on `Backend::Noop` with
-          // `NotCompiledForBackend`; `compile_simd`/`compile_tensor` must fail cleanly without
-          // panicking or leaking an uncaptured error.
+          // `NotCompiledForBackend`; `compile_simd`/`compile_tensor` must fail cleanly with error
+          // text recorded on `Device::rejected` without panicking or leaking an uncaptured error.
           Metal8Gemm::Simd => {
+            let err = compile_simd(&gpu.device)
+              .err()
+              .unwrap_or_else(|| panic!("{}: noop unexpectedly accepted MSL", profile.name));
+            assert!(!err.is_empty(), "{}: empty compile_simd error", profile.name);
             assert!(
-              compile_simd(&gpu.device).is_none(),
-              "{}: noop unexpectedly accepted MSL",
-              profile.name
+              gpu.info().rejected.iter().any(|r| r.starts_with("gemm_simd: ") && r.len() > 11),
+              "{}: missing gemm_simd rejection in {:?}",
+              profile.name,
+              gpu.info().rejected
             );
           }
           Metal8Gemm::Tensor => {
+            let err = compile_tensor(&gpu.device)
+              .err()
+              .unwrap_or_else(|| panic!("{}: noop unexpectedly accepted MSL", profile.name));
+            assert!(!err.is_empty(), "{}: empty compile_tensor error", profile.name);
             assert!(
-              compile_tensor(&gpu.device).is_none(),
-              "{}: noop unexpectedly accepted MSL",
-              profile.name
+              gpu.info().rejected.iter().any(|r| r.starts_with("gemm_tensor: ") && r.len() > 13),
+              "{}: missing gemm_tensor rejection in {:?}",
+              profile.name,
+              gpu.info().rejected
             );
           }
         }
       }
       KernelPlan::Matrix16(m16) => {
+        let fast = compile_fast(&gpu.device, FastTier::Matrix16(m16))
+          .unwrap_or_else(|e| panic!("{}: Matrix16 compile_fast failed: {e}", profile.name));
         assert!(
-          compile_fast(&gpu.device, FastTier::Matrix16(m16)).is_some(),
-          "{}: Matrix16 compile_fast failed",
-          profile.name
+          fast.relative_error.is_none(),
+          "{}: relative_f16 failed: {:?}",
+          profile.name,
+          fast.relative_error
         );
       }
       KernelPlan::Portable(_) => {}
     }
     assert_no_failure(profile.name, &gpu);
   }
+
+  // `try_compile` preserves wgpu error text for both module validation and pipeline creation.
+  let adapter = noop_adapter(
+    Features::IMMEDIATES | Features::SUBGROUP,
+    noop_limits(32768, 16),
+    DeviceType::IntegratedGpu,
+    [32, 32],
+  );
+  let info = wgpu::AdapterInfo::new(DeviceType::IntegratedGpu, Backend::Vulkan);
+  let facts = AdapterFacts::from_adapter(&adapter, &info);
+  let plan = KernelPlan::NonCoop { f16_gemm: false, subgroup_attention: true };
+  let gpu = Gpu::from_plan(&adapter, &info, &facts, plan).expect("noop subgroup device");
+
+  let shader_err = compile_pipeline(
+    &gpu.device,
+    "@compute @workgroup_size(1) fn broken() { let x: u32 = true; }",
+    "broken",
+  )
+  .expect_err("broken WGSL must fail inside try_compile");
+  assert!(
+    shader_err.contains("u32") || shader_err.contains("bool"),
+    "expected WGSL type error text, got: {shader_err}"
+  );
+
+  let ops_sg = module(&gpu.device, &ops_source(Reduction::Subgroup));
+  let pipe_err = try_compile(&gpu.device, || pipeline(&gpu.device, &ops_sg, "missing_entry", &[]))
+    .expect_err("missing entry point must fail inside try_compile");
+  assert!(pipe_err.contains("missing_entry"), "expected entry-point error text, got: {pipe_err}");
+  assert_no_failure("try_compile error preservation", &gpu);
 }
 
 pub(crate) fn gemm_and_gemm_fast_bodies_share_no_duplicate_helpers() {

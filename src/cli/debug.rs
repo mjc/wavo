@@ -115,6 +115,7 @@ fn adapters(w: &mut impl Write, devices: &[Device]) -> Result<()> {
     if let Some(a) = raw.iter().position(same).map(|i| raw.remove(i)) {
       rows.extend(facts(&a));
     }
+    rows.extend(rejected_rows(&d.rejected));
 
     for (key, value) in rows {
       writeln!(w, "  {key:<16} {value}")?;
@@ -148,6 +149,12 @@ fn facts(a: &wgpu::Adapter) -> Vec<(&'static str, String)> {
     ("buffer", format!("{}, storage binding {binding}", bytes(limits.max_buffer_size))),
     ("immediates", has(Features::IMMEDIATES, bytes(limits.max_immediate_size.into()))),
   ]
+}
+
+/// One `rejected` row per tier or pipeline rejection, collapsed onto a single line; empty when
+/// none occurred.
+fn rejected_rows(rejected: &[String]) -> impl Iterator<Item = (&'static str, String)> + '_ {
+  rejected.iter().map(|r| ("rejected", r.split_whitespace().collect::<Vec<_>>().join(" ")))
 }
 
 /// `8x8x8 f16>f32, ...`: M×N×K, the type of A and B, then of C.
@@ -444,5 +451,22 @@ mod tests {
     let apple = vec![matrix(8, Scalar::F32), matrix(8, Scalar::F16)];
     assert_eq!(shapes(&apple), "8x8x8 f32>f32, 8x8x8 f16>f32");
     assert_eq!(shapes(&[]), "none");
+  }
+
+  #[test]
+  fn rejected_lines() {
+    assert_eq!(rejected_rows(&[]).count(), 0);
+    let rows: Vec<_> = rejected_rows(&[
+      "gemm_simd: backend rejected\n  passthrough shader".into(),
+      "relative_f16: subgroup layout [0.0, 0.0]".into(),
+    ])
+    .collect();
+    assert_eq!(
+      rows,
+      [
+        ("rejected", "gemm_simd: backend rejected passthrough shader".into()),
+        ("rejected", "relative_f16: subgroup layout [0.0, 0.0]".into()),
+      ]
+    );
   }
 }

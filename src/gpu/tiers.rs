@@ -338,7 +338,7 @@ pub(super) const fn wide_tile(tile: PortableTile, max_lds: u32) -> (u16, u16) {
 }
 
 impl Portable {
-  pub(super) fn compile_f16_gemm(device: &wgpu::Device) -> Option<PortableGemm> {
+  pub(super) fn compile_f16_gemm(device: &wgpu::Device) -> CompileResult<PortableGemm> {
     let compact = device.limits().max_compute_workgroup_storage_size < F16_COMPACT_LDS;
     try_compile(device, || {
       let src = if compact { shader::gemm_f16_compact_source() } else { shader::gemm_f16_source() };
@@ -439,20 +439,22 @@ impl Portable {
     )
   }
 
-  pub(super) fn new(device: &wgpu::Device, gemm_mode: PortableGemmMode) -> Self {
+  pub(super) fn new(device: &wgpu::Device, gemm_mode: PortableGemmMode) -> (Self, Vec<String>) {
     let max_lds = device.limits().max_compute_workgroup_storage_size;
     let ops = module(device, &shader::ops_source(Reduction::Portable));
     let attention = module(device, &shader::attention_source());
     let spatial = module(device, &shader::spatial_source());
+    let mut rejected = Vec::new();
     let (gemm_module, gemm) = match gemm_mode {
-      PortableGemmMode::F16 => {
-        if let Some(gemm) = Self::compile_f16_gemm(device) {
-          (None, gemm)
-        } else {
+      PortableGemmMode::F16 => match Self::compile_f16_gemm(device) {
+        Ok(gemm) => (None, gemm),
+        Err(err) => {
+          let label = if max_lds < F16_COMPACT_LDS { "gemm_f16_compact" } else { "gemm_f16" };
+          rejected.push(format!("{label}: {err}"));
           let (m, gemm) = Self::compile_f32_gemm(device, PortableTile::Rows64);
           (Some(m), gemm)
         }
-      }
+      },
       PortableGemmMode::F32(tile) => {
         let (m, gemm) = Self::compile_f32_gemm(device, tile);
         (Some(m), gemm)
@@ -463,67 +465,74 @@ impl Portable {
     } else if max_lds >= RELATIVE_16K_LDS
       && matches!(gemm, PortableGemm::F16 { exact: Some(_), .. })
     {
-      match compile_pipeline(device, &shader::relative_16k_source(), "relative") {
+      match keep_or_reject(
+        compile_pipeline(device, &shader::relative_16k_source(), "relative"),
+        "relative_16k",
+        &mut rejected,
+      ) {
         Some(p) => (Some(p), 16),
         None => (None, 32),
       }
     } else {
       (None, 32)
     };
-    Self {
-      gemm,
-      layer_norm: pipeline(device, &ops, "layer_norm", &[]),
-      im2col: pipeline(device, &ops, "im2col", &[]),
-      conv_glu: pipeline(device, &ops, "conv_glu", &[]),
-      flash: (max_lds >= FLASH_LDS).then(|| pipeline(device, &attention, "flash", &[])),
-      relative,
-      relative_queries,
-      scores: pipeline(device, &attention, "scores", &[]),
-      softmax: pipeline(device, &ops, "softmax", &[]),
-      values: pipeline(device, &attention, "values", &[]),
-      depthwise: pipeline(device, &spatial, "depthwise", &[]),
-      first_depthwise: pipeline(device, &spatial, "first_depthwise", &[]),
-      flatten: pipeline(device, &spatial, "flatten", &[]),
-      rope: pipeline(device, &ops, "rotary", &[]),
-      group_norm: pipeline(device, &ops, "group_norm", &[]),
-      swiglu: pipeline(device, &ops, "swiglu", &[]),
-      relu: pipeline(device, &ops, "relu", &[]),
-      argmax: pipeline(device, &ops, "argmax", &[]),
-      argmax_part: pipeline(device, &ops, "argmax_part", &[]),
-      argmax_merge: pipeline(device, &ops, "argmax_merge", &[]),
-      #[cfg(test)]
-      argmax_rows: pipeline(device, &ops, "argmax_rows", &[]),
-      mark: pipeline(device, &ops, "mark", &[]),
-      copy_cols: pipeline(device, &ops, "copy_cols", &[]),
-      #[cfg(test)]
-      fddt: pipeline(device, &ops, "fddt", &[]),
-      #[cfg(test)]
-      fddt4: pipeline(device, &ops, "fddt4", &[]),
-      #[cfg(test)]
-      add_inplace: pipeline(device, &ops, "add_inplace", &[]),
-      #[cfg(test)]
-      causal_conv2d: pipeline(device, &ops, "causal_conv2d", &[]),
-      #[cfg(test)]
-      scale_rows: pipeline(device, &ops, "scale_rows", &[]),
-      #[cfg(test)]
-      causal_conv_glu_p1: pipeline(device, &ops, "causal_conv_glu_p1", &[]),
-      #[cfg(test)]
-      causal_conv_glu_p2: pipeline(device, &ops, "causal_conv_glu_p2", &[]),
-      #[cfg(test)]
-      rel_attn_stream: pipeline(device, &ops, "rel_attn_stream", &[]),
-      #[cfg(test)]
-      shift_kv_cache: pipeline(device, &ops, "shift_kv_cache", &[]),
-      gemm_module,
-      gemm_wide: OnceLock::new(),
-      decoder: OnceLock::new(),
-      zap: OnceLock::new(),
-      cohere: OnceLock::new(),
-      qwen35: OnceLock::new(),
-      gemma3: OnceLock::new(),
-      qwen3_batch: OnceLock::new(),
-      gemma4: OnceLock::new(),
-      tiger: OnceLock::new(),
-    }
+    (
+      Self {
+        gemm,
+        layer_norm: pipeline(device, &ops, "layer_norm", &[]),
+        im2col: pipeline(device, &ops, "im2col", &[]),
+        conv_glu: pipeline(device, &ops, "conv_glu", &[]),
+        flash: (max_lds >= FLASH_LDS).then(|| pipeline(device, &attention, "flash", &[])),
+        relative,
+        relative_queries,
+        scores: pipeline(device, &attention, "scores", &[]),
+        softmax: pipeline(device, &ops, "softmax", &[]),
+        values: pipeline(device, &attention, "values", &[]),
+        depthwise: pipeline(device, &spatial, "depthwise", &[]),
+        first_depthwise: pipeline(device, &spatial, "first_depthwise", &[]),
+        flatten: pipeline(device, &spatial, "flatten", &[]),
+        rope: pipeline(device, &ops, "rotary", &[]),
+        group_norm: pipeline(device, &ops, "group_norm", &[]),
+        swiglu: pipeline(device, &ops, "swiglu", &[]),
+        relu: pipeline(device, &ops, "relu", &[]),
+        argmax: pipeline(device, &ops, "argmax", &[]),
+        argmax_part: pipeline(device, &ops, "argmax_part", &[]),
+        argmax_merge: pipeline(device, &ops, "argmax_merge", &[]),
+        #[cfg(test)]
+        argmax_rows: pipeline(device, &ops, "argmax_rows", &[]),
+        mark: pipeline(device, &ops, "mark", &[]),
+        copy_cols: pipeline(device, &ops, "copy_cols", &[]),
+        #[cfg(test)]
+        fddt: pipeline(device, &ops, "fddt", &[]),
+        #[cfg(test)]
+        fddt4: pipeline(device, &ops, "fddt4", &[]),
+        #[cfg(test)]
+        add_inplace: pipeline(device, &ops, "add_inplace", &[]),
+        #[cfg(test)]
+        causal_conv2d: pipeline(device, &ops, "causal_conv2d", &[]),
+        #[cfg(test)]
+        scale_rows: pipeline(device, &ops, "scale_rows", &[]),
+        #[cfg(test)]
+        causal_conv_glu_p1: pipeline(device, &ops, "causal_conv_glu_p1", &[]),
+        #[cfg(test)]
+        causal_conv_glu_p2: pipeline(device, &ops, "causal_conv_glu_p2", &[]),
+        #[cfg(test)]
+        rel_attn_stream: pipeline(device, &ops, "rel_attn_stream", &[]),
+        #[cfg(test)]
+        shift_kv_cache: pipeline(device, &ops, "shift_kv_cache", &[]),
+        gemm_module,
+        gemm_wide: OnceLock::new(),
+        decoder: OnceLock::new(),
+        zap: OnceLock::new(),
+        cohere: OnceLock::new(),
+        qwen35: OnceLock::new(),
+        gemma3: OnceLock::new(),
+        qwen3_batch: OnceLock::new(),
+        gemma4: OnceLock::new(),
+        tiger: OnceLock::new(),
+      },
+      rejected,
+    )
   }
 
   /// The flash kernel for heads of `head_dim`, when this adapter's workgroup memory holds it.
@@ -554,6 +563,7 @@ pub(super) struct FastPipelines {
   pub(super) conv_glu: Option<Pipeline>,
   pub(super) attention: Option<Pipeline>,
   pub(super) relative: Option<Pipeline>,
+  pub(super) relative_error: Option<String>,
 }
 
 /// Cooperative-matrix tile edge length for fast kernels.
@@ -689,19 +699,47 @@ impl FastTier {
   }
 }
 
-/// Runs `build` inside wgpu's per-thread internal and validation error scopes; returns `None` if
-/// any error fired.
-pub(super) fn try_compile<T>(device: &wgpu::Device, build: impl FnOnce() -> T) -> Option<T> {
+/// Result of compiling or probing a GPU kernel/tier, carrying joined error text on failure.
+pub(super) type CompileResult<T> = std::result::Result<T, String>;
+
+/// Keeps `Ok(value)` or pushes `"<label>: <err>"` onto `rejected` and returns `None`.
+pub(super) fn keep_or_reject<T>(
+  result: CompileResult<T>,
+  label: &str,
+  rejected: &mut Vec<String>,
+) -> Option<T> {
+  match result {
+    Ok(v) => Some(v),
+    Err(err) => {
+      rejected.push(format!("{label}: {err}"));
+      None
+    }
+  }
+}
+
+/// Runs `build` inside wgpu's per-thread internal and validation error scopes; returns the joined
+/// error text if any error fired.
+pub(super) fn try_compile<T>(device: &wgpu::Device, build: impl FnOnce() -> T) -> CompileResult<T> {
   // Error scopes are per thread and pop in LIFO order.
   let scopes = [wgpu::ErrorFilter::Internal, wgpu::ErrorFilter::Validation]
     .map(|f| device.push_error_scope(f));
   let out = build();
-  let errors = scopes.into_iter().rev().filter_map(|s| pollster::block_on(s.pop())).count();
-  (errors == 0).then_some(out)
+  let errors: Vec<String> = scopes
+    .into_iter()
+    .rev()
+    .filter_map(|s| pollster::block_on(s.pop()))
+    .map(|e| {
+      let msg = e.to_string();
+      let trimmed = msg.trim();
+      if trimmed.is_empty() { format!("{e:?}") } else { trimmed.to_owned() }
+    })
+    .collect();
+  if errors.is_empty() { Ok(out) } else { Err(errors.join("; ")) }
 }
 
-/// Compiles the fast kernels for `tier`; `None` if the core cooperative kernels fail.
-pub(super) fn compile_fast(device: &wgpu::Device, tier: FastTier) -> Option<FastPipelines> {
+/// Compiles the fast kernels for `tier`; returns the error text if the core cooperative kernels
+/// fail.
+pub(super) fn compile_fast(device: &wgpu::Device, tier: FastTier) -> CompileResult<FastPipelines> {
   let mut fast = try_compile(device, || {
     let size = tier.matrix_size();
     let f = size.dim();
@@ -742,22 +780,25 @@ pub(super) fn compile_fast(device: &wgpu::Device, tier: FastTier) -> Option<Fast
         (None, None, Some(pipeline(device, &flash, "flash", &[])), None)
       }
     };
-    FastPipelines { gemm, layer_norm, conv_glu, attention, relative }
+    FastPipelines { gemm, layer_norm, conv_glu, attention, relative, relative_error: None }
   })?;
   if matches!(tier, FastTier::Matrix16(_)) {
     // Isolated error scope so a `relative_f16` failure never disables `gemm_fast` / `flash_f16`.
-    fast.relative = compile_pipeline(device, &shader::relative_f16_source(), "relative");
+    match compile_pipeline(device, &shader::relative_f16_source(), "relative") {
+      Ok(pipe) => fast.relative = Some(pipe),
+      Err(err) => fast.relative_error = Some(err),
+    }
   }
-  Some(fast)
+  Ok(fast)
 }
 
-/// Compiles a single WGSL entry point inside error scopes; `None` if validation or compilation
-/// fails.
+/// Compiles a single WGSL entry point inside error scopes; returns the error text if validation
+/// or compilation fails.
 pub(super) fn compile_pipeline(
   device: &wgpu::Device,
   source: &str,
   entry: &str,
-) -> Option<Pipeline> {
+) -> CompileResult<Pipeline> {
   try_compile(device, || {
     let shader = module(device, source);
     pipeline(device, &shader, entry, &[])
