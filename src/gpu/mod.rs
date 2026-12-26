@@ -292,6 +292,10 @@ pub struct Device {
   /// which falls back to [`Kernels::Portable`] when the driver computes it wrong (other fast
   /// kernels fall back one by one).
   pub kernels: Kernels,
+  /// Fast kernel tiers or pipelines rejected at load (compile or probe failures), formatted as
+  /// `<name>: <reason>`. Empty from [`devices`](crate::devices), which creates no device and
+  /// compiles no shaders, and empty when every attempted kernel passed.
+  pub rejected: Vec<String>,
 }
 
 /// The graphics API a [`Device`] is reached through.
@@ -426,7 +430,7 @@ impl Device {
     };
     let driver = [info.driver.trim(), info.driver_info.trim()];
     let driver = driver.into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
-    Self { name: info.name.clone(), api, kind, driver, kernels }
+    Self { name: info.name.clone(), api, kind, driver, kernels, rejected: Vec::new() }
   }
 }
 
@@ -505,6 +509,8 @@ pub struct Gpu {
   busy: Mutex<()>,
   /// The first device-lost or uncaptured wgpu error, reported by the next call.
   failure: Arc<Mutex<Option<String>>>,
+  /// Fast kernel compile errors from lazily initialized pipelines (such as `Gpu::decoder`).
+  lazy_rejected: Mutex<Vec<String>>,
   /// The tensor GEMM's input as f16, grown to the largest so far (bind groups keep older ones).
   halves: ArenaSlot<Buffer>,
   /// Adapter's `[subgroup_min_size, subgroup_max_size]`.
@@ -564,9 +570,9 @@ fn armed_weights() -> Option<Arc<Mutex<Vec<WeightBytes>>>> {
 
 mod tiers;
 use tiers::{
-  AttentionTier, ByWeight, Decoder, Fast, FastPipelines, FastTier, GemmWeight, MatrixSize,
-  MetalGemm, OverflowGuard, Portable, PortableGemm, PortableTile, ProbeSpec, TensorGemm,
-  compile_fast, compile_pipeline, try_compile,
+  AttentionTier, ByWeight, CompileResult, Decoder, Fast, FastPipelines, FastTier, GemmWeight,
+  MatrixSize, MetalGemm, OverflowGuard, Portable, PortableGemm, PortableTile, ProbeSpec,
+  TensorGemm, compile_fast, compile_pipeline, keep_or_reject, try_compile,
 };
 
 /// Uploaded weights of a [`Linear`] layer, pairing packed data with its required block scales.
@@ -789,32 +795,63 @@ impl Gpu {
     device.set_device_lost_callback(move |_, message| fail(&f, format!("device lost: {message}")));
 
     // The fast kernels compile on a second thread meanwhile.
-    let (kernels, compiled) = std::thread::scope(|s| {
-      let compiled = s.spawn(|| match plan {
-        KernelPlan::Portable(_) | KernelPlan::NonCoop { subgroup_attention: false, .. } => {
-          CompiledFast::None
-        }
-        KernelPlan::NonCoop { subgroup_attention: true, .. } => CompiledFast::Subgroup {
-          relative: compile_pipeline(&device, &shader::relative_f16_source(), "relative"),
-          flash: compile_pipeline(&device, &shader::flash_sg_source(), "flash"),
-        },
-        KernelPlan::Matrix8(gemm) => CompiledFast::Coop {
-          tier: FastTier::Matrix8,
-          fast: compile_fast(&device, FastTier::Matrix8).map(Box::new),
-          metal_gemm: match gemm {
-            Metal8Gemm::Coop => None,
-            Metal8Gemm::Tensor => compile_tensor(&device).map(MetalGemm::Tensor),
-            Metal8Gemm::Simd => compile_simd(&device).map(MetalGemm::Simd),
+    let ((kernels, mut rejected), (compiled, mut fast_rejected)) = std::thread::scope(|s| {
+      let compiled = s.spawn(|| {
+        let mut rejected = Vec::new();
+        let compiled = match plan {
+          KernelPlan::Portable(_) | KernelPlan::NonCoop { subgroup_attention: false, .. } => {
+            CompiledFast::None
+          }
+          KernelPlan::NonCoop { subgroup_attention: true, .. } => CompiledFast::Subgroup {
+            relative: keep_or_reject(
+              compile_pipeline(&device, &shader::relative_f16_source(), "relative"),
+              "relative_f16",
+              &mut rejected,
+            ),
+            flash: keep_or_reject(
+              compile_pipeline(&device, &shader::flash_sg_source(), "flash"),
+              "flash_sg",
+              &mut rejected,
+            ),
           },
-        },
-        KernelPlan::Matrix16(m16) => CompiledFast::Coop {
-          tier: FastTier::Matrix16(m16),
-          fast: compile_fast(&device, FastTier::Matrix16(m16)).map(Box::new),
-          metal_gemm: None,
-        },
+          KernelPlan::Matrix8(gemm) => {
+            let fast = keep_or_reject(
+              compile_fast(&device, FastTier::Matrix8),
+              "fast(matrix8)",
+              &mut rejected,
+            )
+            .map(Box::new);
+            let metal_gemm = match gemm {
+              Metal8Gemm::Coop => None,
+              Metal8Gemm::Tensor => keep_or_reject(
+                compile_tensor(&device).map(MetalGemm::Tensor),
+                "gemm_tensor",
+                &mut rejected,
+              ),
+              Metal8Gemm::Simd => keep_or_reject(
+                compile_simd(&device).map(MetalGemm::Simd),
+                "gemm_simd",
+                &mut rejected,
+              ),
+            };
+            CompiledFast::Coop { tier: FastTier::Matrix8, fast, metal_gemm }
+          }
+          KernelPlan::Matrix16(m16) => CompiledFast::Coop {
+            tier: FastTier::Matrix16(m16),
+            fast: keep_or_reject(
+              compile_fast(&device, FastTier::Matrix16(m16)),
+              "fast(matrix16)",
+              &mut rejected,
+            )
+            .map(Box::new),
+            metal_gemm: None,
+          },
+        };
+        (compiled, rejected)
       });
       (Portable::new(&device, plan.portable_gemm_mode()), compiled.join().unwrap())
     });
+    rejected.append(&mut fast_rejected);
     let weights = wgpu::BufferUsages::STORAGE
       | if mappable { wgpu::BufferUsages::MAP_WRITE } else { wgpu::BufferUsages::COPY_DST };
     let buffer = |size, usage| {
@@ -848,6 +885,7 @@ impl Gpu {
       pending: AtomicU64::new(0),
       busy: Mutex::new(()),
       failure,
+      lazy_rejected: Mutex::new(Vec::new()),
       halves: ArenaSlot::new(),
       subgroups: facts.subgroups,
       vram_bytes,
@@ -855,14 +893,20 @@ impl Gpu {
       packed: armed_weights(),
     };
     match compiled {
-      CompiledFast::None => gpu.probe_non_coop_fast(None, None),
-      CompiledFast::Subgroup { relative, flash } => gpu.probe_non_coop_fast(relative, flash),
+      CompiledFast::None => gpu.probe_non_coop_fast(None, None, &mut rejected),
+      CompiledFast::Subgroup { relative, flash } => {
+        gpu.probe_non_coop_fast(relative, flash, &mut rejected)
+      }
       CompiledFast::Coop { tier, fast, metal_gemm } => {
         if let Some(fast) = fast {
-          gpu.fast = gpu.probe(tier, *fast);
+          gpu.fast = gpu.probe_into(tier, *fast, &mut rejected);
         }
         gpu.fast.metal_gemm = metal_gemm;
-        if gpu.fast.metal_gemm.is_some() && !gpu.probe_msl() {
+        if gpu.fast.metal_gemm.is_some()
+          && let Err(err) = gpu.probe_msl()
+        {
+          let label = if gpu.fast.has_tensor() { "gemm_tensor" } else { "gemm_simd" };
+          rejected.push(format!("{label}: {err}"));
           gpu.fast.metal_gemm = None;
         }
       }
@@ -870,10 +914,22 @@ impl Gpu {
     if matches!(plan, KernelPlan::NonCoop { subgroup_attention: true, .. })
       && facts.subgroups[0] >= 32
       && (gpu.fast.attention.is_some() || gpu.fast.relative.is_some())
-      && let Some(ops_sg) = try_compile(&gpu.device, || Self::ops_sg_module(&gpu.device))
+      && let Some(ops_sg) = keep_or_reject(
+        try_compile(&gpu.device, || Self::ops_sg_module(&gpu.device)),
+        "ops_sg",
+        &mut rejected,
+      )
     {
-      gpu.fast.layer_norm_sg = Some(pipeline(&gpu.device, &ops_sg, "layer_norm", &[]));
-      gpu.fast.conv_glu_ln_sg = Some(pipeline(&gpu.device, &ops_sg, "conv_glu", &[]));
+      gpu.fast.layer_norm_sg = keep_or_reject(
+        try_compile(&gpu.device, || pipeline(&gpu.device, &ops_sg, "layer_norm", &[])),
+        "layer_norm_sg",
+        &mut rejected,
+      );
+      gpu.fast.conv_glu_ln_sg = keep_or_reject(
+        try_compile(&gpu.device, || pipeline(&gpu.device, &ops_sg, "conv_glu", &[])),
+        "conv_glu_ln_sg",
+        &mut rejected,
+      );
     }
     #[cfg(test)]
     if matches!(
@@ -887,6 +943,7 @@ impl Gpu {
       gpu.fast.rel_attn_stream = gpu.probe_rel_attn_stream();
     }
 
+    gpu.info.rejected = rejected;
     // The tensor GEMM runs even when the 8×8 one failed its probe.
     gpu.info.kernels = match gpu.fast.gemm.as_ref().map(|g| g.size) {
       _ if gpu.fast.has_tensor() => Kernels::Tensor,
@@ -913,22 +970,34 @@ impl Gpu {
   }
 
   /// Submits `encoder`, maps `read`, waits for completion, and returns its contents as `[f32; 2]`
-  /// pairs, or `None` on a device, poll, map, or readback error.
-  fn submit_read(&self, encoder: wgpu::CommandEncoder, read: &Buffer) -> Option<Vec<[f32; 2]>> {
+  /// pairs, or an error string on a device, poll, map, or readback error.
+  fn submit_read(
+    &self,
+    encoder: wgpu::CommandEncoder,
+    read: &Buffer,
+  ) -> CompileResult<Vec<[f32; 2]>> {
     self.queue.submit([encoder.finish()]);
     let (tx, rx) = mpsc::channel();
     read.slice(..).map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
     let _unmap = MappedGuard(read);
-    let mapped = self.device.poll(wgpu::PollType::wait_indefinitely()).is_ok()
-      && rx.recv().unwrap().is_ok()
-      && self.failure.lock().unwrap_or_else(PoisonError::into_inner).take().is_none();
-    let range = mapped.then(|| read.slice(..).get_mapped_range().ok()).flatten()?;
-    Some(bytemuck::cast_slice::<u8, [f32; 2]>(&range).to_vec())
+    if let Err(e) = self.device.poll(wgpu::PollType::wait_indefinitely()) {
+      return Err(format!("device poll failed: {e}"));
+    }
+    if let Err(e) = rx.recv().unwrap() {
+      return Err(format!("readback map failed: {e}"));
+    }
+    if let Some(err) = self.failure.lock().unwrap_or_else(PoisonError::into_inner).take() {
+      return Err(err);
+    }
+    let range =
+      read.slice(..).get_mapped_range().map_err(|e| format!("mapped range failed: {e}"))?;
+    Ok(bytemuck::cast_slice::<u8, [f32; 2]>(&range).to_vec())
   }
 
   /// Dispatches each present probe in one submission with zeroed params and reads back
-  /// `[subgroup_size, num_subgroups]` per entry. Returns `None` on a device or readback error.
-  fn run_probes_raw(&self, probes: &[ProbeSpec<'_>]) -> Option<Vec<[f32; 2]>> {
+  /// `[subgroup_size, num_subgroups]` per entry. Returns an error string on a device or readback
+  /// error.
+  fn run_probes_raw(&self, probes: &[ProbeSpec<'_>]) -> CompileResult<Vec<[f32; 2]>> {
     let read = self.readback(2 * probes.len());
     let mut groups = Groups::new();
     let mut p = Pass::new(self, &mut groups, 0);
@@ -964,6 +1033,7 @@ impl Gpu {
     &self,
     relative: Option<Pipeline>,
     flash: Option<Pipeline>,
+    rejected: &mut Vec<String>,
   ) -> (bool, Option<Pipeline>, Option<Pipeline>) {
     let (f16_pipe, f16_exact) = match &self.kernels.gemm {
       PortableGemm::F16 { rows64, exact: Some(ex), .. } => (rows64.probe_pipe(), Some(ex)),
@@ -992,6 +1062,7 @@ impl Gpu {
       w_data[0] = f32::from_bits(0x3c00);
       w_data[16] = f32::from_bits(0x4000 << 16);
       let (Ok(a), Ok(w)) = (self.upload(&a_data), self.upload(&w_data)) else {
+        rejected.push("non_coop probe: upload failed".into());
         return (false, None, None);
       };
       let bias = self.buffer(64);
@@ -1021,25 +1092,44 @@ impl Gpu {
     if let Some(c) = &f16_out {
       encoder.copy_buffer_to_buffer(c, 0, &read, 16, 8);
     }
-    let Some(got) = self.submit_read(encoder, &read) else {
-      return (false, None, None);
+    let got = match self.submit_read(encoder, &read) {
+      Ok(got) => got,
+      Err(err) => {
+        rejected.push(format!("non_coop probe: {err}"));
+        return (false, None, None);
+      }
     };
     let [rel, fl, f16] = *got.as_slice() else {
+      rejected.push(format!("non_coop probe: unexpected readback length {}", got.len()));
       return (false, None, None);
     };
-    (
-      f16_pipe.is_some() && f16 == [65536.0, 2.0],
-      relative.filter(|_| Self::subgroup_aligned(rel)),
-      flash.filter(|_| Self::subgroup_aligned(fl)),
-    )
+    let f16_ok = f16_pipe.is_some() && f16 == [65536.0, 2.0];
+    if f16_pipe.is_some() && !f16_ok {
+      rejected.push(format!("gemm_f16 probe: got {f16:?}, expected [65536.0, 2.0]"));
+    }
+    let mut check_sg = |pipe: Option<Pipeline>, label: &str, got: [f32; 2]| {
+      let aligned = Self::subgroup_aligned(got);
+      if pipe.is_some() && !aligned {
+        rejected.push(format!("{label} probe: subgroup layout {got:?}"));
+      }
+      pipe.filter(|_| aligned)
+    };
+    let rel = check_sg(relative, "relative_f16", rel);
+    let fl = check_sg(flash, "flash_sg", fl);
+    (f16_ok, rel, fl)
   }
 
   /// Keeps the non-cooperative F16 GEMM (falling back to the F32 one when it fails its probe)
   /// and the subgroup attention kernels that pass theirs.
-  fn probe_non_coop_fast(&mut self, relative: Option<Pipeline>, flash: Option<Pipeline>) {
+  fn probe_non_coop_fast(
+    &mut self,
+    relative: Option<Pipeline>,
+    flash: Option<Pipeline>,
+    rejected: &mut Vec<String>,
+  ) {
     let has_f16 = matches!(self.kernels.gemm, PortableGemm::F16 { .. });
     if has_f16 || relative.is_some() || flash.is_some() {
-      let (f16_ok, rel, fl) = self.probe_non_coop(relative, flash);
+      let (f16_ok, rel, fl) = self.probe_non_coop(relative, flash, rejected);
       if has_f16 && !f16_ok {
         let (m, g) = Portable::compile_f32_gemm(&self.device, PortableTile::Rows64);
         self.kernels.gemm_module = Some(m);
@@ -1053,7 +1143,7 @@ impl Gpu {
   /// Whether the Metal GEMM in use (tensor or simdgroup) computes a small product right, over
   /// tiles of rows the last of them partial: c[r][j] = j % 32 + r % 32, with a[r][x] = x + r % 32
   /// and W[j][x] = 1 where x = j % 32, else 0.
-  fn probe_msl(&self) -> bool {
+  fn probe_msl(&self) -> CompileResult<()> {
     let (m, k, n) = (130, 32, 64);
     let a: Vec<f32> = (0..m * k).map(|i| (i % k + i / k % 32) as f32).collect();
     // W as F16 pairs: 1.0 is 0x3c00.
@@ -1064,7 +1154,7 @@ impl Gpu {
       .collect();
     let (Ok(a), Ok(weight), Ok(bias)) = (self.upload(&a), self.upload(&w), self.upload(&[0.0; 64]))
     else {
-      return false;
+      return Err("probe upload failed".into());
     };
     let l = Linear {
       n,
@@ -1077,10 +1167,11 @@ impl Gpu {
       bias,
     };
     let (c, read) = (self.buffer(m * n), self.readback(m * n));
-    let got =
-      self.run(&mut Groups::new(), &c, &read, m * n, |p| p.gemm(&a, &l, &c, m, Epilogue::Bias));
+    let got = self
+      .run(&mut Groups::new(), &c, &read, m * n, |p| p.gemm(&a, &l, &c, m, Epilogue::Bias))
+      .map_err(|e| format!("probe run failed: {e}"))?;
     let want = (0..m * n).map(|i| (i % n % 32 + i / n % 32) as f32);
-    got.is_ok_and(|got| got.into_iter().eq(want))
+    if got.into_iter().eq(want) { Ok(()) } else { Err("probe output mismatch".into()) }
   }
 
   /// A buffer of at least `len` f16s for the tensor GEMM's input.
@@ -1093,9 +1184,23 @@ impl Gpu {
   /// Keeps each fast kernel whose probe reports its subgroup layout. With all params zero a
   /// kernel sees an empty problem and writes its layout, `subgroups` of `tier.wave()` lanes, to
   /// its output. The probes run in one submission; a device error turns them all off.
+  #[cfg(test)]
   fn probe(&self, tier: FastTier, compiled: FastPipelines) -> Fast {
+    self.probe_into(tier, compiled, &mut Vec::new())
+  }
+
+  fn probe_into(
+    &self,
+    tier: FastTier,
+    compiled: FastPipelines,
+    rejected: &mut Vec<String>,
+  ) -> Fast {
     let wave = f32::from(tier.wave());
-    let FastPipelines { gemm, layer_norm, conv_glu, attention, relative } = compiled;
+    let FastPipelines { gemm, layer_norm, conv_glu, attention, relative, relative_error } =
+      compiled;
+    if let Some(err) = relative_error {
+      rejected.push(format!("relative_f16: {err}"));
+    }
     let mut specs: Vec<ProbeSpec<'_>> =
       gemm.short.each_ref().iter().map(|p| ProbeSpec::gemm(p)).collect();
     specs.extend(gemm.tall.each_ref().iter().map(|p| ProbeSpec::gemm(p)));
@@ -1105,8 +1210,12 @@ impl Gpu {
       ProbeSpec::flash(attention.as_ref()),
       ProbeSpec::relative(relative.as_ref()),
     ]);
-    let Some(got) = self.run_probes_raw(&specs) else {
-      return Fast::default();
+    let got = match self.run_probes_raw(&specs) {
+      Ok(got) => got,
+      Err(err) => {
+        rejected.push(format!("fast probe: {err}"));
+        return Fast::default();
+      }
     };
     drop(specs);
     let types = GemmWeight::ALL.len();
@@ -1114,17 +1223,36 @@ impl Gpu {
     let (tall, rest) = rest.split_at(types);
     let [ln, cg, attn, rel] = [rest[0], rest[1], rest[2], rest[3]];
     let ok = |got, subgroups| got == [wave, subgroups];
+    if let Some(&bad) = short.iter().chain(tall).find(|&&g| !ok(g, 4.0)) {
+      rejected.push(format!("gemm_fast probe: got {bad:?}, expected [{wave}, 4.0]"));
+    }
+    let mut check = |present: bool, got: [f32; 2], label: &str, subgroups: f32| {
+      let passed = ok(got, subgroups);
+      if present && !passed {
+        rejected.push(format!("{label} probe: got {got:?}, expected [{wave}, {subgroups}]"));
+      }
+      passed
+    };
+    let ln_ok = check(layer_norm.is_some(), ln, "layer_norm_fast", 4.0);
+    let cg_ok = check(conv_glu.is_some(), cg, "conv_glu_fast", 4.0);
+    let attn_ok = check(attention.is_some(), attn, "flash_fast", 4.0);
     let gemm = short.iter().chain(tall).all(|&g| ok(g, 4.0)).then_some(gemm);
     let rel_ok = match tier {
-      FastTier::Matrix8 => ok(rel, 1.0),
-      FastTier::Matrix16(_) => Self::subgroup_aligned(rel),
+      FastTier::Matrix8 => check(relative.is_some(), rel, "relative_fast", 1.0),
+      FastTier::Matrix16(_) => {
+        let aligned = Self::subgroup_aligned(rel);
+        if relative.is_some() && !aligned {
+          rejected.push(format!("relative_fast probe: subgroup layout {rel:?}"));
+        }
+        aligned
+      }
     };
     let attn_tier = tier.matrix_size().attention_tier();
     Fast {
       gemm,
-      layer_norm: layer_norm.filter(|_| ok(ln, 4.0)),
-      conv_glu: conv_glu.filter(|_| ok(cg, 4.0)),
-      attention: attention.filter(|_| ok(attn, 4.0)).map(|k| (attn_tier, k)),
+      layer_norm: layer_norm.filter(|_| ln_ok),
+      conv_glu: conv_glu.filter(|_| cg_ok),
+      attention: attention.filter(|_| attn_ok).map(|k| (attn_tier, k)),
       relative: relative.filter(|_| rel_ok).map(|k| (attn_tier, k)),
       metal_gemm: None,
       #[cfg(test)]
@@ -1134,6 +1262,21 @@ impl Gpu {
     }
   }
 
+  fn keep_lazy<T>(&self, label: &str, result: CompileResult<T>) -> Option<T> {
+    keep_or_reject(
+      result,
+      label,
+      &mut self.lazy_rejected.lock().unwrap_or_else(PoisonError::into_inner),
+    )
+  }
+
+  #[cfg(test)]
+  pub(super) fn rejected(&self) -> Vec<String> {
+    let mut all = self.info.rejected.clone();
+    all.extend(self.lazy_rejected.lock().unwrap_or_else(PoisonError::into_inner).iter().cloned());
+    all
+  }
+
   fn ops_sg_module(device: &wgpu::Device) -> wgpu::ShaderModule {
     module(device, &shader::ops_source(Reduction::Subgroup))
   }
@@ -1141,9 +1284,10 @@ impl Gpu {
   #[cfg(test)]
   fn probe_rel_attn_stream(&self) -> Option<Pipeline> {
     let pipe =
-      compile_pipeline(&self.device, &shader::rel_attn_stream_sg_source(), "rel_attn_stream_sg")?;
+      compile_pipeline(&self.device, &shader::rel_attn_stream_sg_source(), "rel_attn_stream_sg")
+        .ok()?;
     let spec = ProbeSpec { pipeline: Some(&pipe), bindings: 5, output: 4, params: 8 };
-    let got = self.run_probes_raw(&[spec])?;
+    let got = self.run_probes_raw(&[spec]).ok()?;
     let [res] = *got.as_slice() else {
       return None;
     };
@@ -1611,12 +1755,25 @@ impl Gpu {
         && self.subgroups[0].is_multiple_of(8)
         && self.subgroups[1] <= 128
         && (self.fast.attention.is_some() || self.fast.relative.is_some()))
-      .then(|| compile_pipeline(device, &shader::flash_causal_source(), "flash_causal"))
+      .then(|| {
+        self.keep_lazy(
+          "flash_causal",
+          compile_pipeline(device, &shader::flash_causal_source(), "flash_causal"),
+        )
+      })
       .flatten();
-      let layer_norm =
-        self.fast.layer_norm_sg.clone().or_else(|| {
-          sg.then(|| pipeline(device, &Self::ops_sg_module(device), "layer_norm", &[]))
-        });
+      let layer_norm = self.fast.layer_norm_sg.clone().or_else(|| {
+        sg.then(|| {
+          self.keep_lazy(
+            "decoder.layer_norm_sg",
+            try_compile(device, || {
+              let ops_sg = Self::ops_sg_module(device);
+              pipeline(device, &ops_sg, "layer_norm", &[])
+            }),
+          )
+        })
+        .flatten()
+      });
       Decoder {
         layer_norm,
         gemvs: GemvCache::new(device, gemm_mod),
@@ -1930,30 +2087,32 @@ enum CompiledFast {
   Coop { tier: FastTier, fast: Option<Box<FastPipelines>>, metal_gemm: Option<MetalGemm> },
 }
 
-/// Compiles `gemm_tensor.metal` from source; `None` if it fails.
-fn compile_tensor(device: &wgpu::Device) -> Option<TensorGemm> {
+/// Compiles `gemm_tensor.metal` from source; returns the error text if it fails.
+fn compile_tensor(device: &wgpu::Device) -> CompileResult<TensorGemm> {
   // One instantiation per weight type, generated from the registry.
   let source = shader::gemm_tensor_source(&GemmWeight::ALL);
   let (cast, gemm) = compile_msl(device, &source, true, &GemmWeight::ALL)?;
-  Some(TensorGemm { cast: cast?, gemm })
+  let cast = cast.ok_or_else(|| "missing cast pipeline".to_owned())?;
+  Ok(TensorGemm { cast, gemm })
 }
 
 /// Weight types `gemm_simd.metal` instantiates: its F32, F16 and Q8_0 kernels. Other weight
 /// formats fall back to the portable GEMM.
 const SIMD_WEIGHTS: [GemmWeight; 3] = [GemmWeight::F32, GemmWeight::F16, GemmWeight::Q8_0];
 
-/// Compiles `gemm_simd.metal`'s three weight kernels; `None` if it fails.
-fn compile_simd(device: &wgpu::Device) -> Option<ByWeight<Pipeline>> {
+/// Compiles `gemm_simd.metal`'s three weight kernels; returns the error text if it fails.
+fn compile_simd(device: &wgpu::Device) -> CompileResult<ByWeight<Pipeline>> {
   compile_msl(device, &shader::gemm_simd_source(), false, &SIMD_WEIGHTS).map(|(_, gemm)| gemm)
 }
 
-/// Compiles `source`'s GEMMs for `weights` (and `cast`, if `cast`); `None` if it fails.
+/// Compiles `source`'s GEMMs for `weights` (and `cast`, if `cast`); returns the error text if it
+/// fails.
 fn compile_msl(
   device: &wgpu::Device,
   source: &str,
   cast: bool,
   weights: &[GemmWeight],
-) -> Option<(Option<Pipeline>, ByWeight<Pipeline>)> {
+) -> CompileResult<(Option<Pipeline>, ByWeight<Pipeline>)> {
   try_compile(device, || {
     let entry_points: Vec<_> = cast
       .then_some("cast")

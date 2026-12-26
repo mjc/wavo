@@ -63,6 +63,7 @@ pub fn device() -> &'static Device {
     kind: DeviceKind::NeuralEngine,
     driver: coreml::os_version(),
     kernels: Kernels::CoreMl,
+    rejected: Vec::new(),
   })
 }
 

@@ -105,6 +105,7 @@ pub fn device() -> &'static Device {
     kind: DeviceKind::Cpu,
     driver: format!("{}{}, {} threads", path(), vnni(), threads()),
     kernels: Kernels::Cpu,
+    rejected: Vec::new(),
   })
 }
 

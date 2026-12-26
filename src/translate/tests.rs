@@ -179,6 +179,7 @@ fn test_device(api: crate::gpu::Api) -> Device {
     kind: crate::gpu::DeviceKind::Cpu,
     driver: String::new(),
     kernels: crate::gpu::Kernels::Portable,
+    rejected: Vec::new(),
   }
 }
 
