@@ -1,7 +1,7 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
 //! Gemma 3 kernel interfaces and lazy pipeline slots (all portable).
 
-use super::{ACTIVATIONS, ATTEND_KEYS_CONST, HALF, KV_DOT_K, KV_V_ACC, REDUCE256};
+use super::{ACTIVATIONS, ATTEND_KEYS_CONST, HALF, KV_DOT_K, KV_V_ACC, REDUCE_WG};
 use crate::gpu::kernel::{Caps, OpSlot, interface, kernels};
 
 interface! {
@@ -120,7 +120,7 @@ kernels! {
   /// Portable Gemma 3 sliding-window GQA attention (`gemma3_attend.wgsl`).
   G3AttendKernel = "g3_attend": G3Attend {
     body: "gemma3_attend.wgsl",
-    uses: [ATTEND_KEYS_CONST, REDUCE256, KV_DOT_K, KV_V_ACC],
+    uses: [ATTEND_KEYS_CONST, REDUCE_WG, KV_DOT_K, KV_V_ACC],
     needs: Caps::PORTABLE,
     wg: 256,
     axis: (),
@@ -129,7 +129,7 @@ kernels! {
   /// Portable Gemma 3 split-attention combine (`gemma3_combine.wgsl`).
   G3CombineKernel = "g3_combine": G3Combine {
     body: "gemma3_combine.wgsl",
-    uses: [ATTEND_KEYS_CONST, REDUCE256],
+    uses: [ATTEND_KEYS_CONST, REDUCE_WG],
     needs: Caps::PORTABLE,
     wg: 256,
     axis: (),
@@ -138,7 +138,7 @@ kernels! {
   /// Portable Gemma 3 in-place RMSNorm residual add (`gemma3_rms_add.wgsl`).
   G3RmsAddKernel = "g3_rms_add": G3RmsAdd {
     body: "gemma3_rms_add.wgsl",
-    uses: [REDUCE256],
+    uses: [REDUCE_WG],
     needs: Caps::PORTABLE,
     wg: 256,
     axis: (),

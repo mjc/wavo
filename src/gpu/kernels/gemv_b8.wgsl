@@ -40,25 +40,10 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
       workgroupBarrier();
       let j = base + lane;
       if (j < nj) {
-        var w0a: vec4<f32>; var w0b: vec4<f32>;
-        var w1a: vec4<f32>; var w1b: vec4<f32>;
-        if (WTYPE == 2u) {
-          let i0 = r0_w2 + j;
-          let i1 = r1_w2 + j;
-          let sc0 = scale(i0 >> 2u);
-          let sc1 = scale(i1 >> 2u);
-          let wp0 = w2[i0];
-          let wp1 = w2[i1];
-          w0a = vec4<f32>(unpack4xI8(wp0.x)) * sc0;
-          w0b = vec4<f32>(unpack4xI8(wp0.y)) * sc0;
-          w1a = vec4<f32>(unpack4xI8(wp1.x)) * sc1;
-          w1b = vec4<f32>(unpack4xI8(wp1.y)) * sc1;
-        } else {
-          let ww0 = load_w8(r0w, j);
-          let ww1 = load_w8(r1w, j);
-          w0a = ww0.a; w0b = ww0.b;
-          w1a = ww1.a; w1b = ww1.b;
-        }
+        let ww0 = load_w8_fast(r0w, r0_w2, j);
+        let ww1 = load_w8_fast(r1w, r1_w2, j);
+        let w0a = ww0.a; let w0b = ww0.b;
+        let w1a = ww1.a; let w1b = ww1.b;
         let va0 = a_lds[lane]; let vb0 = a_lds[hi_off + lane];
         s0_0 += dot(w0a, va0) + dot(w0b, vb0);
         s1_0 += dot(w1a, va0) + dot(w1b, vb0);

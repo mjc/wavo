@@ -90,7 +90,7 @@ fn main(
       fk[e] = x;
     }
     workgroupBarrier();
-    let dv = pv_acc_fk(l.x, l.y);
+    let dv = pv_acc32(l.x, l.y);
     oa0 += dv.a0;
     ob0 += dv.b0;
     oa1 += dv.a1;

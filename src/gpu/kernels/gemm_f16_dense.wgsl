@@ -1,7 +1,7 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
-// Portable F16-staged F16 GEMM on non-cooperative GPUs with shader-f16.
+// Shared F16-staged dense (F16/F32) GEMM body parameterized by `load_w_f16` and `load_w_exact`.
 
-fn exact_row_f16(row: u32, n0: u32, tx: u32) -> vec4<f32> {
+fn exact_row(row: u32, n0: u32, tx: u32) -> vec4<f32> {
   if (row >= p.m) {
     return vec4<f32>(0.0);
   }
@@ -14,7 +14,7 @@ fn exact_row_f16(row: u32, n0: u32, tx: u32) -> vec4<f32> {
       let w_off = col * k4;
       var sum = 0.0;
       for (var q = 0u; q < k4; q++) {
-        sum += dot(half4(a4[a_off + q]), vec4<f32>(wf16[w_off + q]));
+        sum += dot(half4(a4[a_off + q]), load_w_exact(w_off + q));
       }
       out[ci] = sum;
     }
@@ -22,13 +22,13 @@ fn exact_row_f16(row: u32, n0: u32, tx: u32) -> vec4<f32> {
   return out;
 }
 
-fn exact_acc_f16(m0: u32, n0: u32, tx: u32, ty: u32) -> Acc {
+fn exact_acc(m0: u32, n0: u32, tx: u32, ty: u32) -> Acc {
   var acc: Acc;
-  acc.c0 = exact_row_f16(m0 + ty, n0, tx);
-  acc.c1 = exact_row_f16(m0 + ty + 16u, n0, tx);
+  acc.c0 = exact_row(m0 + ty, n0, tx);
+  acc.c1 = exact_row(m0 + ty + 16u, n0, tx);
   if (ROWS == 64u) {
-    acc.c2 = exact_row_f16(m0 + ty + 32u, n0, tx);
-    acc.c3 = exact_row_f16(m0 + ty + 48u, n0, tx);
+    acc.c2 = exact_row(m0 + ty + 32u, n0, tx);
+    acc.c3 = exact_row(m0 + ty + 48u, n0, tx);
   }
   return acc;
 }
@@ -54,7 +54,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
   let w_base = (n0 + col) * (p.k >> 2u) + (kw << 1u);
   let at_row = ty << 3u;
   stage_a(0u, ar, ak, load_a(r, a_row0, a_row1, 0u));
-  stage_w(0u, kw, col, wf16[w_base], wf16[w_base + 1u]);
+  stage_w(0u, kw, col, load_w_f16(w_base), load_w_f16(w_base + 1u));
   workgroupBarrier();
   var acc: Acc;
   let last_step = total_steps - 1u;
@@ -63,8 +63,8 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
     let nxt = cur ^ 512u;
     let a_off = (k_step + 1u) << 3u;
     let nav = load_a(r, a_row0, a_row1, a_off);
-    let nw0 = wf16[w_base + a_off];
-    let nw1 = wf16[w_base + a_off + 1u];
+    let nw0 = load_w_f16(w_base + a_off);
+    let nw1 = load_w_f16(w_base + a_off + 1u);
     acc = fma_tile(cur, at_row, tx, acc);
     stage_a(nxt, ar, ak, nav);
     stage_w(nxt, kw, col, nw0, nw1);
@@ -72,7 +72,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
   }
   acc = fma_tile((last_step & 1u) << 9u, at_row, tx, acc);
   if (acc_non_finite(acc)) {
-    acc = exact_acc_f16(m0, n0, tx, ty);
+    acc = exact_acc(m0, n0, tx, ty);
   }
   store_tile(m0, n0, tx, ty, acc);
 }

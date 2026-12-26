@@ -152,7 +152,7 @@ fn main(
     od1 *= sm.alpha.y;
     store_fp(l.x, l.y, sm.e0, sm.e1);
     stage_v(0u, j0, head4, lid);
-    let dv0 = pv_acc_rq(l.x, l.y);
+    let dv0 = pv_acc32(l.x, l.y);
     oa0 += dv0.a0;
     ob0 += dv0.b0;
     oa1 += dv0.a1;
@@ -160,7 +160,7 @@ fn main(
     workgroupBarrier();
     if (p.head_dim > 64u) {
       stage_v(1u, j0, head4, lid);
-      let dv1 = pv_acc_rq(l.x, l.y);
+      let dv1 = pv_acc32(l.x, l.y);
       oc0 += dv1.a0;
       od0 += dv1.b0;
       oc1 += dv1.a1;

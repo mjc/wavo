@@ -3,7 +3,7 @@
 //! builds compile none of them, while registering every entry in `kernels::ALL` for validation.
 
 use super::gemm::GEMM_RED256;
-use super::{ACTIVATIONS, ARGMAX, ARGMAX_SCAN, REDUCE256, ROW1024};
+use super::{ACTIVATIONS, ARGMAX, ARGMAX_SCAN, REDUCE_WG, ROW1024};
 use crate::gpu::kernel::{Caps, OpSlot, interface, kernels};
 
 interface! {
@@ -208,7 +208,7 @@ kernels! {
   /// Portable pass 2 of streaming causal Conformer conv module (`causal_conv_glu_p2.wgsl`).
   CausalConvGluP2Kernel = "causal_conv_glu_p2": CausalConvGluP2 {
     body: "causal_conv_glu_p2.wgsl",
-    uses: [REDUCE256, ACTIVATIONS],
+    uses: [REDUCE_WG, ACTIVATIONS],
     needs: Caps::PORTABLE,
     wg: 256,
     axis: (),

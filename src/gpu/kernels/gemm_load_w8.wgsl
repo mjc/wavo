@@ -108,3 +108,14 @@ fn load_w8(row: u32, j: u32) -> W8 {
     }
   }
 }
+
+// Loads 8 weights with a Q8_0 fast path using precomputed `row_w2 = row * (k / 8)`.
+fn load_w8_fast(row: u32, row_w2: u32, j: u32) -> W8 {
+  if (WTYPE == 2u) {
+    let i = row_w2 + j;
+    let sc = scale(i >> 2u);
+    let wp = w2[i];
+    return W8(vec4<f32>(unpack4xI8(wp.x)) * sc, vec4<f32>(unpack4xI8(wp.y)) * sc);
+  }
+  return load_w8(row, j);
+}

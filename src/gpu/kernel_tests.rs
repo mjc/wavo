@@ -1591,7 +1591,8 @@ pub(crate) fn metal_sources_share_helpers_without_duplicates() {
     assert_eq!(tensor.matches(&tag).count(), 1, "gemm_tensor missing {tag}");
     let decl = format!("constant constexpr int {} = {};", w.msl_const(), w as u8);
     assert_eq!(tensor.matches(&decl).count(), 1, "gemm_tensor missing `{decl}`");
-    assert_eq!(simd.matches(&decl).count(), 1, "gemm_simd missing `{decl}`");
+    let want_simd = usize::from(crate::gpu::SIMD_WEIGHTS.contains(&w));
+    assert_eq!(simd.matches(&decl).count(), want_simd, "gemm_simd `{decl}` count mismatch");
   }
   // Verify Metal WTYPE discriminants and epilogue mode cases match Rust/WGSL.
   for (w, id) in [
@@ -1616,9 +1617,9 @@ pub(crate) fn metal_sources_share_helpers_without_duplicates() {
   }
   for &(name, mode) in &crate::gpu::Epilogue::MSL_MODES {
     let decl = format!("constant constexpr uint {name} = {mode}u;");
-    assert_eq!(tensor.matches(&decl).count(), 1, "gemm_tensor missing `{decl}`");
-    assert_eq!(simd.matches(&decl).count(), 1, "gemm_simd missing `{decl}`");
     if mode != 0 {
+      assert_eq!(tensor.matches(&decl).count(), 1, "gemm_tensor missing `{decl}`");
+      assert_eq!(simd.matches(&decl).count(), 1, "gemm_simd missing `{decl}`");
       assert!(
         simd.contains(&format!("case {name}:")) && tensor.contains(&format!("case {name}:")),
         "Metal epilogue missing case {name}"
@@ -1627,22 +1628,24 @@ pub(crate) fn metal_sources_share_helpers_without_duplicates() {
         crate::gpu::kernels::GEMM_EPILOGUE.src.contains(&format!("case {mode}u:")),
         "WGSL epilogue missing case {mode}u"
       );
+    } else {
+      assert_eq!(tensor.matches(&decl).count(), 0, "gemm_tensor should not emit unused `{decl}`");
+      assert_eq!(simd.matches(&decl).count(), 0, "gemm_simd should not emit unused `{decl}`");
     }
   }
 }
 
 pub(crate) fn reductions_barrier_before_reusing_workgroup_memory() {
   use crate::gpu::kernels::{
-    GEMM_GROUP_SUM, GEMM_GROUP_SUM_SG, GEMM_SUM64, GEMM_SUM64_SG, MAX64, MAX64_SG, REDUCE128,
-    REDUCE128_SG, REDUCE256, REDUCE256_SG,
+    GEMM_GROUP_SUM, GEMM_GROUP_SUM_SG, GEMM_SUM64, GEMM_SUM64_SG, MAX64, MAX64_SG, REDUCE_WG,
+    REDUCE_WG_SG,
   };
   let subgroup_ops = ["subgroupAdd(", "subgroupMax(", "subgroupShuffleXor(", "subgroupShuffle("];
   for (label, src) in [
     ("gemm_group_sum", GEMM_GROUP_SUM.src),
     ("gemm_sum64", GEMM_SUM64.src),
     ("max64", MAX64.src),
-    ("reduce128", REDUCE128.src),
-    ("reduce256", REDUCE256.src),
+    ("reduce_wg", REDUCE_WG.src),
     ("q3b_max32", include_str!("kernels/q3b_max32.wgsl")),
     ("q3b_reduce256_pair", include_str!("kernels/q3b_reduce256_pair.wgsl")),
   ] {
@@ -1668,13 +1671,16 @@ pub(crate) fn reductions_barrier_before_reusing_workgroup_memory() {
     );
     assert!(src.contains("workgroupBarrier();\n  return t;"), "{label}:\n{src}");
   }
-  for (label, src, wg) in
-    [("reduce128_sg", REDUCE128_SG.src, 128), ("reduce256_sg", REDUCE256_SG.src, 256)]
-  {
-    let fast_return = format!("if (width >= {wg}u) {{\n    workgroupBarrier();\n    return r;");
-    assert!(src.contains(&fast_return), "{label} missing fast-path barrier:\n{src}");
-    assert!(src.contains("workgroupBarrier();\n  return t;"), "{label}:\n{src}");
-  }
+  assert!(
+    REDUCE_WG_SG.src.contains("if (width >= WG) {\n    workgroupBarrier();\n    return r;"),
+    "reduce_wg_sg missing fast-path barrier:\n{}",
+    REDUCE_WG_SG.src
+  );
+  assert!(
+    REDUCE_WG_SG.src.contains("workgroupBarrier();\n  return t;"),
+    "reduce_wg_sg:\n{}",
+    REDUCE_WG_SG.src
+  );
   let pair = include_str!("kernels/q3b_reduce256_pair_sg.wgsl");
   assert!(
     pair.contains("if (width >= 256u) {\n    workgroupBarrier();\n    return vec2(r0, r1);"),
@@ -1715,10 +1721,10 @@ pub(crate) fn kernel_frag_dedup_packed_and_interface() {
     FlashCoop8Kernel, FlashF16, FlashF16W32Kernel, FlashF16W64Kernel, FlashParams,
     FlashPortableKernel, FlashSgKernel, FlashVec4, FlattenParams, GroupNormParams, Im2colParams,
     LayerNorm, LayerNormFastKernel, LayerNormKernel, LayerNormParams, LayerNormSgKernel,
-    MarkParams, PV_ACC_FK_32, PV_ACC_FK_F32, PV_ACC_RQ, PV_ACC_RR2, RelAttnStreamParams,
-    RelAttnStreamSg, RelAttnStreamSgKernel, Relative16kKernel, RelativeF16, RelativeF16Kernel,
-    RelativePortableKernel, RelativeVec4, ReluParams, RotaryParams, ScoresParams, Shape,
-    ShiftKvCacheParams, SoftmaxParams, SwigluParams, ValuesParams,
+    MarkParams, PV_ACC32, RelAttnStreamParams, RelAttnStreamSg, RelAttnStreamSgKernel,
+    Relative16kKernel, RelativeF16, RelativeF16Kernel, RelativePortableKernel, RelativeVec4,
+    ReluParams, RotaryParams, ScoresParams, Shape, ShiftKvCacheParams, SoftmaxParams, SwigluParams,
+    ValuesParams,
   };
 
   // Diamond DAG: shared leaf `A` is referenced via both `B` and `C`, emitted once before both.
@@ -1839,14 +1845,7 @@ pub(crate) fn kernel_frag_dedup_packed_and_interface() {
     );
   }
 
-  for (label, frag) in [
-    ("PV_ACC_FK_32", &PV_ACC_FK_32),
-    ("PV_ACC_FK_F32", &PV_ACC_FK_F32),
-    ("PV_ACC_RQ", &PV_ACC_RQ),
-    ("PV_ACC_RR2", &PV_ACC_RR2),
-  ] {
-    assert_eq!(frag.src.matches("for (var j = 0u; j < 32u; j++)").count(), 1, "{label} loop");
-  }
+  assert_eq!(PV_ACC32.src.matches("for (var j = 0u; j < 32u; j++)").count(), 1, "PV_ACC32 loop");
 
   // Attention Frag DAG dedup: shared helpers appear once per module.
   for def in [
@@ -1869,9 +1868,8 @@ pub(crate) fn kernel_frag_dedup_packed_and_interface() {
       "fn sum_lanes(",
       "fn online_softmax_fx(",
       "fn online_softmax_exp2(",
-      "fn pv_acc_fk(",
-      "fn pv_acc_rq(",
-      "fn pv_acc_rr2(",
+      "fn pv_acc32(",
+      "fn pv_load_v(",
       "alias AM =",
     ] {
       assert!(src.matches(helper).count() <= 1, "{}: duplicated `{helper}`", def.name);
@@ -3418,19 +3416,6 @@ fn expected_binding_alias(kernel: &str, slot: u32) -> Option<BindingAliasExpecta
     // Native `wf16: vec4<f16>` (8 B) over `w2: vec2<u32>` (8 B).
     ("gemm_fast_m8_f16" | "gemm_fast_m16_w32_f16" | "gemm_fast_m16_w64_f16", 3) => {
       Some(BindingAliasExpectation { live_name: "wf16", live_elem: "vec4<f16>", unused_name: "w2" })
-    }
-    // `gemv_b8*` keeps `w2: vec2<u32>` (8 B) live while `GEMM_LOAD_W8` transitively pulls unused
-    // `w: u32` (Wave 4 removes `GEMM_BIND_W` from `GEMM_LOAD_W8`).
-    (
-      "gemv_b8"
-      | "gemv_b8_sg"
-      | "gemv_b8_rms"
-      | "gemv_b8_rms_sg"
-      | "gemv_b8_rms_swiglu"
-      | "gemv_b8_rms_swiglu_sg",
-      3,
-    ) => {
-      Some(BindingAliasExpectation { live_name: "w2", live_elem: "vec2<u32>", unused_name: "w" })
     }
     // Scalar `w: u32` (4 B) over `w2: vec2<u32>` (8 B).
     (

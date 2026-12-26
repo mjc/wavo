@@ -30,8 +30,8 @@ pub(super) use attention::{
 pub(super) use attention::{
   ATTENTION_FAST_LDS, AttentionFastKernel, FLASH_COOP8_LDS, FLASH_F16_LDS, FLASH_LDS, FLASH_SG_LDS,
   FlashCoop8Kernel, FlashF16W32Kernel, FlashF16W64Kernel, FlashPortableKernel, FlashSgKernel,
-  PV_ACC_FK_32, PV_ACC_FK_F32, PV_ACC_RQ, PV_ACC_RR2, RELATIVE_16K_LDS, RELATIVE_F16_LDS,
-  RELATIVE_LDS, Relative16kKernel, RelativeF16Kernel, RelativePortableKernel,
+  PV_ACC32, RELATIVE_16K_LDS, RELATIVE_F16_LDS, RELATIVE_LDS, Relative16kKernel, RelativeF16Kernel,
+  RelativePortableKernel,
 };
 pub(super) use cohere::{
   Cohere, CohereHeadNormBind, CohereHeadNormParams, CohereQkvNormPackBind, CohereQkvNormPackParams,
@@ -151,16 +151,14 @@ pub(super) static FLASH_SG_TILE: Frag =
   Frag { src: include_str!("../wgsl/flash_sg_tile.wgsl"), uses: &[&HALF_PACK4] };
 pub(super) static STORE_FP: Frag = Frag { src: STORE_FP_SRC, uses: &[] };
 pub(super) static PV_OUT: Frag = Frag { src: PV_OUT_STRUCT_SRC, uses: &[] };
-pub(super) static REDUCE256: Frag = Frag { src: include_str!("reduce256.wgsl"), uses: &[] };
-pub(super) static REDUCE256_SG: Frag = Frag { src: include_str!("reduce256_sg.wgsl"), uses: &[] };
-pub(super) static RED128: Frag = Frag { src: "var<workgroup> red: array<f32, 128>;", uses: &[] };
+pub(super) static REDUCE_WG: Frag = Frag { src: include_str!("reduce_wg.wgsl"), uses: &[] };
+pub(super) static REDUCE_WG_SG: Frag = Frag { src: include_str!("reduce_wg_sg.wgsl"), uses: &[] };
+pub(super) static COMBINE_WEIGHTS: Frag =
+  Frag { src: include_str!("combine_weights.wgsl"), uses: &[] };
 pub(super) static MAX64: Frag =
   Frag { src: include_str!("max64.wgsl"), uses: &[&gemm::GEMM_RED256] };
 pub(super) static MAX64_SG: Frag =
   Frag { src: include_str!("max64_sg.wgsl"), uses: &[&gemm::RED8] };
-pub(super) static REDUCE128: Frag = Frag { src: include_str!("reduce128.wgsl"), uses: &[&RED128] };
-pub(super) static REDUCE128_SG: Frag =
-  Frag { src: include_str!("reduce128_sg.wgsl"), uses: &[&RED128] };
 pub(super) static ATTEND_KEYS_CONST: Frag = Frag { src: "const KEYS: u32 = 256u;", uses: &[] };
 pub(super) static KV_DOT_K: Frag = Frag { src: include_str!("kv_dot_k.wgsl"), uses: &[] };
 pub(super) static KV_DOT_K_T: Frag = Frag { src: include_str!("kv_dot_k_t.wgsl"), uses: &[] };
@@ -179,8 +177,10 @@ pub(super) static CONV_GLU_ACC: Frag =
   Frag { src: include_str!("../wgsl/conv_glu_helper.wgsl"), uses: &[] };
 pub(super) static HALF_DIM: Frag =
   Frag { src: "fn half(n: u32) -> u32 { return (n - 1u) / 2u + 1u; }", uses: &[] };
-pub(super) static PV_ACC: Frag =
-  Frag { src: include_str!("pv_acc.wgsl"), uses: &[&PV_OUT, &HALF_PACK4, &FLASH_SG_TILE] };
+pub(super) static PV_ACC: Frag = Frag {
+  src: include_str!("pv_acc.wgsl"),
+  uses: &[&PV_OUT, &HALF_PACK4, &FLASH_SG_TILE, &attention::PV_V_FK_32],
+};
 
 packed!(pub(super) Shape("shape") = SHAPE {
   heads: 0..16,
@@ -347,7 +347,7 @@ kernels! {
   /// Portable row-wise softmax with shared-memory reduction.
   SoftmaxKernel = "softmax": Softmax {
     body: "softmax.wgsl",
-    uses: [REDUCE256],
+    uses: [REDUCE_WG],
     needs: Caps::PORTABLE,
     wg: 256,
     axis: (),
@@ -357,8 +357,8 @@ kernels! {
   pair LayerNormKernel = "layer_norm" / LayerNormSgKernel = "layer_norm_sg": LayerNorm {
     body: "layer_norm.wgsl",
     uses: [ROW1024, NORMALIZED, ROPE],
-    portable: [REDUCE256],
-    subgroup: [REDUCE256_SG],
+    portable: [REDUCE_WG],
+    subgroup: [REDUCE_WG_SG],
     wg: 256,
     axis: (),
     grid: |p| [p.t, 1, 1],
@@ -389,8 +389,8 @@ kernels! {
   pair ConvGluKernel = "conv_glu" / ConvGluSgKernel = "conv_glu_sg": ConvGlu {
     body: "conv_glu.wgsl",
     uses: [ROW1024, ACTIVATIONS, CONV_GLU_ACC],
-    portable: [REDUCE256],
-    subgroup: [REDUCE256_SG],
+    portable: [REDUCE_WG],
+    subgroup: [REDUCE_WG_SG],
     wg: 256,
     axis: (),
     grid: |p| [p.t, 1, 1],
@@ -416,7 +416,7 @@ kernels! {
   /// Portable single-group GroupNorm.
   GroupNormKernel = "group_norm": GroupNorm {
     body: "group_norm.wgsl",
-    uses: [REDUCE256],
+    uses: [REDUCE_WG],
     needs: Caps::PORTABLE,
     wg: 256,
     axis: (),
@@ -443,7 +443,7 @@ kernels! {
   /// Portable single-pass argmax with lowest-index tie-breaking.
   ArgmaxKernel = "argmax": Argmax {
     body: "argmax.wgsl",
-    uses: [REDUCE256],
+    uses: [REDUCE_WG],
     needs: Caps::PORTABLE,
     wg: 256,
     axis: (),
