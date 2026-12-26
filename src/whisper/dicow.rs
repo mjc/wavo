@@ -526,6 +526,8 @@ impl DiCoW {
     let mut chunk_buf = vec![0.0f32; window * mels];
     let mut active_indices = Vec::with_capacity(states.len());
     let mut window_text = Vec::new();
+    let mut text_ids = Vec::new();
+    let mut text_positions = Vec::new();
     loop {
       let mut min_seek = usize::MAX;
       for st in &mut states {
@@ -579,7 +581,7 @@ impl DiCoW {
         let prompt_len = if self.languages.is_empty() { 1 } else { 3 };
         let logits =
           if prompt_len > 1 { Self::steps(&mut a, &prompt[1..prompt_len], 1)? } else { sot };
-        let (generated, logprob) = search::decode_with_options(
+        let (mut generated, logprob) = search::decode_with_options(
           &self.ids,
           self.context,
           logits,
@@ -592,22 +594,24 @@ impl DiCoW {
           st.seek += frames;
           continue;
         }
-        let (segments, advance) = search::retrieve(&self.ids, &generated, frames);
-        for s in segments {
-          let pieces = text::pieces(|id| self.tok.bytes(id), &s.text);
-          if tokenizer::trim(&pieces.concat()).is_empty() {
-            continue;
-          }
-          let start_ms = (min_seek * 10 + s.start * 20) as u32;
-          let token = |(&id, piece): (&usize, String)| Token { id: id as u32, piece, start_ms };
-          st.tokens.extend(s.text.iter().zip(pieces).map(token));
+        let trimmed =
+          trim_repeat_loop(&mut generated, self.ids.eot, &mut text_ids, &mut text_positions);
+        let (mut segments, advance) = search::retrieve(&self.ids, &generated, frames);
+        let step = if trimmed || advance == 0 { frames } else { advance };
+        if (trimmed || advance == 0 || min_seek + step >= total)
+          && let Some(tail) = trailing_unclosed_segment(&self.ids, &generated)
+        {
+          segments.push(tail);
         }
-        window_text.clear();
-        window_text.extend(
-          generated.iter().filter(|&&id| id < self.ids.eot).flat_map(|&id| self.tok.bytes(id)),
+        collect_segments(
+          &self.tok,
+          &segments,
+          min_seek,
+          &mut st.text,
+          &mut st.tokens,
+          &mut window_text,
         );
-        append_window_bytes(&mut st.text, &window_text);
-        st.seek += if advance == 0 { frames } else { advance };
+        st.seek += step;
       }
     }
     let resolved_lang = language.or_else(|| states.iter().find_map(|s| s.language));
@@ -804,6 +808,77 @@ fn append_window_bytes(out: &mut Vec<u8>, chunk: &[u8]) {
     out.push(b' ');
   }
   out.extend_from_slice(trimmed);
+}
+
+/// Appends non-empty segments' decoded text (with normalized spacing between segments) and
+/// verbatim tokens to `text_out` and `tokens_out`, reusing `scratch` to avoid per-window byte
+/// buffers.
+fn collect_segments(
+  tok: &Tokenizer,
+  segments: &[search::Segment],
+  min_seek: usize,
+  text_out: &mut Vec<u8>,
+  tokens_out: &mut Vec<Token>,
+  scratch: &mut Vec<u8>,
+) {
+  for s in segments {
+    let pieces = text::pieces(|id| tok.bytes(id), &s.text);
+    if pieces.iter().all(|p| tokenizer::trim(p).is_empty()) {
+      continue;
+    }
+    scratch.clear();
+    for p in &pieces {
+      scratch.extend_from_slice(p.as_bytes());
+    }
+    append_window_bytes(text_out, scratch);
+    let start_ms = (min_seek * 10 + s.start * 20) as u32;
+    let token = |(&id, piece): (&usize, String)| Token { id: id as u32, piece, start_ms };
+    tokens_out.extend(s.text.iter().zip(pieces).map(token));
+  }
+}
+
+/// Returns the trailing unclosed segment after the last adjacent timestamp pair in `generated`,
+/// matching what [`search::retrieve`] omits when a window does not end in a closing timestamp.
+fn trailing_unclosed_segment(ids: &Ids, generated: &[usize]) -> Option<search::Segment> {
+  let n = generated.len();
+  let ts = |i: usize| generated[i] >= ids.begin;
+  let last_pair = (0..n.saturating_sub(1)).rev().find(|&i| ts(i) && ts(i + 1))?;
+  // A single closing timestamp at the end means `search::retrieve` already included this segment.
+  let single = n >= 2 && !ts(n - 2) && ts(n - 1);
+  if single {
+    return None;
+  }
+  let text: Vec<usize> =
+    generated[last_pair + 2..].iter().copied().filter(|&id| id < ids.eot).collect();
+  if text.is_empty() {
+    return None;
+  }
+  Some(search::Segment { start: generated[last_pair + 1] - ids.begin, text })
+}
+
+/// Trims a repeating tail of text tokens (ignoring timestamps and special tokens `>= eot`) in
+/// `generated`, reusing [`crate::qwen3`]'s repetition guard at [`crate::qwen3::TRIM`].
+/// Returns `true` if a repetition loop was trimmed.
+fn trim_repeat_loop(
+  generated: &mut Vec<usize>,
+  eot: usize,
+  text_ids: &mut Vec<usize>,
+  text_positions: &mut Vec<usize>,
+) -> bool {
+  text_ids.clear();
+  text_positions.clear();
+  for (i, &id) in generated.iter().enumerate() {
+    if id < eot {
+      text_ids.push(id);
+      text_positions.push(i);
+    }
+  }
+  let Some(block) = crate::qwen3::repeating(text_ids, crate::qwen3::TRIM) else {
+    return false;
+  };
+  let keep = crate::qwen3::trim(text_ids, block);
+  generated.truncate(text_positions[keep - 1] + 1);
+  true
 }
 
 fn window_mel_slice<'a>(
@@ -1247,6 +1322,133 @@ mod tests {
     append_window_bytes(&mut seq, b"   ");
     append_window_bytes(&mut seq, b" world  ");
     assert_eq!(seq, b"hello world");
+  }
+
+  #[test]
+  fn collect_segments_spaces_intra_window_segments_and_preserves_tokens() {
+    let tok = Tokenizer::from_tokens(&["oh", "Ġmy", "Ġyes", "ĠĠ", "helloĠ", "Ġworld"]).unwrap();
+    let segments = [
+      search::Segment { start: 0, text: vec![0, 1] },
+      search::Segment { start: 10, text: vec![3] },
+      search::Segment { start: 20, text: vec![0, 2] },
+      search::Segment { start: 30, text: vec![4] },
+      search::Segment { start: 40, text: vec![5] },
+    ];
+    let mut text_out = Vec::new();
+    let mut tokens_out = Vec::new();
+    let mut scratch = Vec::new();
+    collect_segments(&tok, &segments, 100, &mut text_out, &mut tokens_out, &mut scratch);
+    assert_eq!(String::from_utf8(text_out).unwrap(), "oh my oh yes hello world");
+    let got: Vec<(u32, &str, u32)> =
+      tokens_out.iter().map(|t| (t.id, t.piece.as_str(), t.start_ms)).collect();
+    assert_eq!(
+      got,
+      [
+        (0, "oh", 1000),
+        (1, " my", 1000),
+        (0, "oh", 1400),
+        (2, " yes", 1400),
+        (4, "hello ", 1600),
+        (5, " world", 1800),
+      ]
+    );
+  }
+
+  #[test]
+  fn trailing_unclosed_segment_handles_open_and_closed_tails() {
+    const T: usize = 13;
+    let ids =
+      Ids { eot: 10, no_timestamps: 12, begin: T, suppress: vec![], begin_suppress: vec![] };
+    assert_eq!(trailing_unclosed_segment(&ids, &[]), None);
+    assert_eq!(trailing_unclosed_segment(&ids, &[1, 2]), None);
+    assert_eq!(trailing_unclosed_segment(&ids, &[T, 1, 2, T + 3]), None);
+    assert_eq!(trailing_unclosed_segment(&ids, &[T, 1, T + 2, T + 2, 3, T + 5]), None);
+    assert_eq!(trailing_unclosed_segment(&ids, &[T, 1, T + 2, T + 2]), None);
+    assert_eq!(
+      trailing_unclosed_segment(&ids, &[T, 1, T + 2, T + 2, 3, 4]),
+      Some(search::Segment { start: 2, text: vec![3, 4] })
+    );
+    assert_eq!(
+      trailing_unclosed_segment(&ids, &[T, T, 5]),
+      Some(search::Segment { start: 0, text: vec![5] })
+    );
+  }
+
+  #[test]
+  fn trim_repeat_loop_trims_runaway_loops_and_keeps_short_repeats() {
+    const EOT: usize = 50;
+    const T: usize = 53;
+    let ids =
+      Ids { eot: EOT, no_timestamps: 52, begin: T, suppress: vec![], begin_suppress: vec![] };
+    let mut text_ids = Vec::new();
+    let mut text_positions = Vec::new();
+
+    // Empty and normal non-repeating sequences stay intact.
+    let mut empty = Vec::new();
+    assert!(!trim_repeat_loop(&mut empty, EOT, &mut text_ids, &mut text_positions));
+    let mut normal: Vec<usize> = [T].into_iter().chain(0..40).chain([T + 50]).collect();
+    let normal_want = normal.clone();
+    assert!(!trim_repeat_loop(&mut normal, EOT, &mut text_ids, &mut text_positions));
+    assert_eq!(normal, normal_want);
+
+    // 2x and 3x intentional short repeats stay intact.
+    for seq in [
+      vec![T, 1, 1, T + 2],
+      vec![T, 1, 1, 1, T + 2],
+      vec![T, 1, 2, 1, 2, T + 2],
+      vec![T, 1, 2, 1, 2, 1, 2, T + 2],
+      [T].into_iter().chain([1, 2, 3].repeat(3)).chain([T + 2]).collect(),
+    ] {
+      let mut g = seq.clone();
+      assert!(!trim_repeat_loop(&mut g, EOT, &mut text_ids, &mut text_positions), "{seq:?}");
+      assert_eq!(g, seq);
+    }
+
+    // 1-token loop: 31 copies stay, 32 copies trim to 1 copy.
+    let mut one_31 = vec![T];
+    one_31.extend([7; 31]);
+    assert!(!trim_repeat_loop(&mut one_31, EOT, &mut text_ids, &mut text_positions));
+    let mut one_32 = vec![T];
+    one_32.extend([7; 32]);
+    assert!(trim_repeat_loop(&mut one_32, EOT, &mut text_ids, &mut text_positions));
+    assert_eq!(one_32, [T, 7]);
+
+    // 2-token loop: 15 copies stay, 16 copies trim to 1 copy.
+    let mut two_15 = vec![T];
+    two_15.extend([10, 11].repeat(15));
+    assert!(!trim_repeat_loop(&mut two_15, EOT, &mut text_ids, &mut text_positions));
+    let mut two_16 = vec![T];
+    two_16.extend([10, 11].repeat(16));
+    assert!(trim_repeat_loop(&mut two_16, EOT, &mut text_ids, &mut text_positions));
+    assert_eq!(two_16, [T, 10, 11]);
+
+    // 3-token loop: 10 copies stay, 11 copies trim to 1 copy.
+    let mut three_10 = vec![T];
+    three_10.extend([1, 2, 3].repeat(10));
+    assert!(!trim_repeat_loop(&mut three_10, EOT, &mut text_ids, &mut text_positions));
+    let mut three_11 = vec![T, 9];
+    three_11.extend([1, 2, 3].repeat(11));
+    assert!(trim_repeat_loop(&mut three_11, EOT, &mut text_ids, &mut text_positions));
+    assert_eq!(three_11, [T, 9, 1, 2, 3]);
+
+    // Cross-segment loop with changing timestamps: trimmed to the first occurrence and
+    // end-to-end retrieval + spacing preserves both prefix and first looped phrase.
+    let mut xseg = vec![T, 0, 1];
+    for k in 1..=16 {
+      xseg.extend([T + k, T + k, 2, 3]);
+    }
+    assert!(trim_repeat_loop(&mut xseg, EOT, &mut text_ids, &mut text_positions));
+    assert_eq!(xseg, [T, 0, 1, T + 1, T + 1, 2, 3]);
+    let (mut segments, _advance) = search::retrieve(&ids, &xseg, 3000);
+    if let Some(tail) = trailing_unclosed_segment(&ids, &xseg) {
+      segments.push(tail);
+    }
+    let tok = Tokenizer::from_tokens(&["hi", "Ġthere", "oh", "Ġmy"]).unwrap();
+    let (mut text_out, mut tokens_out, mut scratch) = (Vec::new(), Vec::new(), Vec::new());
+    collect_segments(&tok, &segments, 0, &mut text_out, &mut tokens_out, &mut scratch);
+    assert_eq!(String::from_utf8(text_out).unwrap(), "hi there oh my");
+    assert_eq!(tokens_out.len(), 4);
+    assert_eq!(tokens_out[2].start_ms, 20);
   }
 
   #[test]
