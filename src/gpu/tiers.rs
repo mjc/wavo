@@ -247,6 +247,42 @@ impl PortableGemm {
   }
 }
 
+/// Test-only `ops_test.wgsl` kernels, compiled lazily on first test use instead of eagerly in
+/// [`Portable::new`].
+#[cfg(test)]
+pub(super) struct OpsTest {
+  pub(super) argmax_rows: Pipeline,
+  pub(super) fddt: Pipeline,
+  pub(super) fddt4: Pipeline,
+  pub(super) add_inplace: Pipeline,
+  pub(super) causal_conv2d: Pipeline,
+  pub(super) scale_rows: Pipeline,
+  pub(super) causal_conv_glu_p1: Pipeline,
+  pub(super) causal_conv_glu_p2: Pipeline,
+  pub(super) rel_attn_stream: Pipeline,
+  pub(super) shift_kv_cache: Pipeline,
+}
+
+#[cfg(test)]
+impl OpsTest {
+  fn compile(device: &wgpu::Device) -> Self {
+    let m = module(device, &shader::ops_test_source(Reduction::Portable));
+    let k = |entry: &str| pipeline(device, &m, entry, &[]);
+    Self {
+      argmax_rows: k("argmax_rows"),
+      fddt: k("fddt"),
+      fddt4: k("fddt4"),
+      add_inplace: k("add_inplace"),
+      causal_conv2d: k("causal_conv2d"),
+      scale_rows: k("scale_rows"),
+      causal_conv_glu_p1: k("causal_conv_glu_p1"),
+      causal_conv_glu_p2: k("causal_conv_glu_p2"),
+      rel_attn_stream: k("rel_attn_stream"),
+      shift_kv_cache: k("shift_kv_cache"),
+    }
+  }
+}
+
 /// The portable kernels, which every adapter runs; `Fast` replaces some of them.
 pub(super) struct Portable {
   pub(super) gemm: PortableGemm,
@@ -271,28 +307,11 @@ pub(super) struct Portable {
   pub(super) argmax: Pipeline,
   pub(super) argmax_part: Pipeline,
   pub(super) argmax_merge: Pipeline,
-  #[cfg(test)]
-  pub(super) argmax_rows: Pipeline,
   pub(super) mark: Pipeline,
   pub(super) copy_cols: Pipeline,
+  /// Compiled on first use in tests only: test-only `ops_test.wgsl` kernels.
   #[cfg(test)]
-  pub(super) fddt: Pipeline,
-  #[cfg(test)]
-  pub(super) fddt4: Pipeline,
-  #[cfg(test)]
-  pub(super) add_inplace: Pipeline,
-  #[cfg(test)]
-  pub(super) causal_conv2d: Pipeline,
-  #[cfg(test)]
-  pub(super) scale_rows: Pipeline,
-  #[cfg(test)]
-  pub(super) causal_conv_glu_p1: Pipeline,
-  #[cfg(test)]
-  pub(super) causal_conv_glu_p2: Pipeline,
-  #[cfg(test)]
-  pub(super) rel_attn_stream: Pipeline,
-  #[cfg(test)]
-  pub(super) shift_kv_cache: Pipeline,
+  ops_test: OnceLock<OpsTest>,
   /// Retained when `gemm.wgsl` was compiled eagerly; `None` on `PortableGemm::F16` so encoder-only
   /// models skip compiling `gemm.wgsl`.
   pub(super) gemm_module: Option<wgpu::ShaderModule>,
@@ -498,28 +517,10 @@ impl Portable {
         argmax: pipeline(device, &ops, "argmax", &[]),
         argmax_part: pipeline(device, &ops, "argmax_part", &[]),
         argmax_merge: pipeline(device, &ops, "argmax_merge", &[]),
-        #[cfg(test)]
-        argmax_rows: pipeline(device, &ops, "argmax_rows", &[]),
         mark: pipeline(device, &ops, "mark", &[]),
         copy_cols: pipeline(device, &ops, "copy_cols", &[]),
         #[cfg(test)]
-        fddt: pipeline(device, &ops, "fddt", &[]),
-        #[cfg(test)]
-        fddt4: pipeline(device, &ops, "fddt4", &[]),
-        #[cfg(test)]
-        add_inplace: pipeline(device, &ops, "add_inplace", &[]),
-        #[cfg(test)]
-        causal_conv2d: pipeline(device, &ops, "causal_conv2d", &[]),
-        #[cfg(test)]
-        scale_rows: pipeline(device, &ops, "scale_rows", &[]),
-        #[cfg(test)]
-        causal_conv_glu_p1: pipeline(device, &ops, "causal_conv_glu_p1", &[]),
-        #[cfg(test)]
-        causal_conv_glu_p2: pipeline(device, &ops, "causal_conv_glu_p2", &[]),
-        #[cfg(test)]
-        rel_attn_stream: pipeline(device, &ops, "rel_attn_stream", &[]),
-        #[cfg(test)]
-        shift_kv_cache: pipeline(device, &ops, "shift_kv_cache", &[]),
+        ops_test: OnceLock::new(),
         gemm_module,
         gemm_wide: OnceLock::new(),
         decoder: OnceLock::new(),
@@ -533,6 +534,11 @@ impl Portable {
       },
       rejected,
     )
+  }
+
+  #[cfg(test)]
+  pub(super) fn ops_test(&self, device: &wgpu::Device) -> &OpsTest {
+    self.ops_test.get_or_init(|| OpsTest::compile(device))
   }
 
   /// The flash kernel for heads of `head_dim`, when this adapter's workgroup memory holds it.

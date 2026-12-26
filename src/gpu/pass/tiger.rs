@@ -113,7 +113,7 @@ pub(crate) struct TigerConvDims {
   pub kernel: usize,
 }
 
-/// Parameters for [`Pass::tiger_dw_conv_norm_ims`].
+/// Parameters for [`Pass::tiger_dw_conv_norm_ims_h`].
 #[derive(Clone, Copy)]
 pub(crate) struct TigerImsArgs {
   pub other: usize,
@@ -123,7 +123,7 @@ pub(crate) struct TigerImsArgs {
   pub kernel: usize,
 }
 
-/// Parameters for [`Pass::tiger_avg_pool_add`].
+/// Parameters for [`Pass::tiger_avg_pool_add_h`].
 #[derive(Clone, Copy)]
 pub(crate) struct TigerAvgPoolArgs {
   pub other: usize,

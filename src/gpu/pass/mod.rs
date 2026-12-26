@@ -1202,7 +1202,8 @@ impl<'a> Pass<'a> {
       return;
     }
     let params = [n as u32, 0, 0, 0, 0, 0, stride as u32];
-    self.run(&self.gpu.kernels.argmax_rows, &[x, out], &params, [rows, 1, 1]);
+    let t = self.gpu.kernels.ops_test(&self.gpu.device);
+    self.run(&t.argmax_rows, &[x, out], &params, [rows, 1, 1]);
   }
 
   /// Diagonal FDDT in place over `x` `[t][ch]`, using `w` `[4][ch]`, `b` `[4][ch]`, and
@@ -1220,10 +1221,11 @@ impl<'a> Pass<'a> {
     if t == 0 || ch == 0 {
       return;
     }
+    let ops_test = self.gpu.kernels.ops_test(&self.gpu.device);
     let (pipe, grid) = if ch.is_multiple_of(4) {
-      (&self.gpu.kernels.fddt4, [(ch / 4).div_ceil(64), t.div_ceil(2), 1])
+      (&ops_test.fddt4, [(ch / 4).div_ceil(64), t.div_ceil(2), 1])
     } else {
-      (&self.gpu.kernels.fddt, [ch.div_ceil(256), t, 1])
+      (&ops_test.fddt, [ch.div_ceil(256), t, 1])
     };
     self.run(pipe, &[x, w, b, mask], &[t as u32, ch as u32], grid);
   }
@@ -1234,12 +1236,8 @@ impl<'a> Pass<'a> {
     if t == 0 || ch == 0 {
       return;
     }
-    self.run(
-      &self.gpu.kernels.add_inplace,
-      &[dst, src],
-      &[t as u32, ch as u32],
-      [ch.div_ceil(256), t, 1],
-    );
+    let ops_test = self.gpu.kernels.ops_test(&self.gpu.device);
+    self.run(&ops_test.add_inplace, &[dst, src], &[t as u32, ch as u32], [ch.div_ceil(256), t, 1]);
   }
 
   /// Causal 3×3 stride-2 Conv2D (left pad 2, right pad 1) over `[in_t][in_f][ch]` (or
@@ -1268,7 +1266,8 @@ impl<'a> Pass<'a> {
       out_t as u32,
       out_f as u32,
     ];
-    self.run(&self.gpu.kernels.causal_conv2d, &[x, &dw.w, &dw.b, y], &params, [out_f, out_t, 1]);
+    let ops_test = self.gpu.kernels.ops_test(&self.gpu.device);
+    self.run(&ops_test.causal_conv2d, &[x, &dw.w, &dw.b, y], &params, [out_f, out_t, 1]);
   }
 
   /// Scales each row of `x` `[t][ch]` by `mask[t]` into `y`.
@@ -1277,12 +1276,8 @@ impl<'a> Pass<'a> {
     if t == 0 || ch == 0 {
       return;
     }
-    self.run(
-      &self.gpu.kernels.scale_rows,
-      &[x, mask, y],
-      &[t as u32, ch as u32],
-      [ch.div_ceil(256), t, 1],
-    );
+    let ops_test = self.gpu.kernels.ops_test(&self.gpu.device);
+    self.run(&ops_test.scale_rows, &[x, mask, y], &[t as u32, ch as u32], [ch.div_ceil(256), t, 1]);
   }
 
   /// Streaming causal Conformer conv module (GLU -> causal depthwise 1D conv with prior cache ->
@@ -1301,13 +1296,14 @@ impl<'a> Pass<'a> {
       return;
     }
     let params = [t as u32, ch as u32, 0, 1e-5f32.to_bits(), kernel as u32];
+    let ops_test = self.gpu.kernels.ops_test(&self.gpu.device);
     self.run(
-      &self.gpu.kernels.causal_conv_glu_p1,
+      &ops_test.causal_conv_glu_p1,
       &[h, cache_in, dw, y, cache_out],
       &params,
       [ch.div_ceil(64), t, 1],
     );
-    self.run(&self.gpu.kernels.causal_conv_glu_p2, &[y, &norm.w, &norm.b], &params, [t, 1, 1]);
+    self.run(&ops_test.causal_conv_glu_p2, &[y, &norm.w, &norm.b], &params, [t, 1, 1]);
   }
 
   /// Streaming Transformer-XL relative-position attention over `[cache | new]` keys/values.
@@ -1342,8 +1338,9 @@ impl<'a> Pass<'a> {
       self.run(k, &[qkv, k_cache, v_cache, pos, out], &params, [t_q.div_ceil(2), heads, 1]);
       return;
     }
+    let ops_test = self.gpu.kernels.ops_test(&self.gpu.device);
     self.run(
-      &self.gpu.kernels.rel_attn_stream,
+      &ops_test.rel_attn_stream,
       &[qkv, k_cache, v_cache, pos, out],
       &params,
       [t_q, heads, 1],
@@ -1366,8 +1363,9 @@ impl<'a> Pass<'a> {
       return;
     }
     let params = [t_q as u32, ch as u32, 0, 0, 0, 0, t_cache as u32, 0];
+    let ops_test = self.gpu.kernels.ops_test(&self.gpu.device);
     self.run(
-      &self.gpu.kernels.shift_kv_cache,
+      &ops_test.shift_kv_cache,
       &[qkv, k_cache, v_cache, k_out, v_out],
       &params,
       [ch.div_ceil(256), t_cache, 1],

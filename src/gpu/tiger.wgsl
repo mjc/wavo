@@ -206,60 +206,13 @@ fn glob_ln_to_h(
   }
 }
 
-// Adaptive average pool 1D summing 5 pyramid levels into global_f [other, dst_len, c].
-// a: other_len, b: c, c: dst_len, d: len0, e: len1, f: len2, g: len3, h: len4.
-// Grid: (ceil(c / 256), dst_len, other_len).
-
-@group(0) @binding(0) var<storage, read> ap_s0: array<f32>;
-@group(0) @binding(1) var<storage, read> ap_s1: array<f32>;
-@group(0) @binding(2) var<storage, read> ap_s2: array<f32>;
-@group(0) @binding(3) var<storage, read> ap_s3: array<f32>;
-@group(0) @binding(4) var<storage, read> ap_s4: array<f32>;
-@group(0) @binding(5) var<storage, read_write> ap_out: array<f32>;
-
+// Adaptive average pool 1D source range for `pos` in [0, dst_len).
 fn avg_pool_bounds(pos: u32, src_len: u32, dst_len: u32) -> vec2<u32> {
   return vec2((pos * src_len) / dst_len, min(((pos + 1u) * src_len + dst_len - 1u) / dst_len, src_len));
 }
 
-@compute @workgroup_size(256)
-fn avg_pool5(
-  @builtin(workgroup_id) wg: vec3<u32>,
-  @builtin(local_invocation_index) lid: u32,
-) {
-  let ch = wg.x * 256u + lid;
-  let c = p.b;
-  if (ch >= c) {
-    return;
-  }
-  let o = wg.z;
-  let pos = wg.y;
-  let dst_len = p.c;
-  var acc = 0.0;
-
-  let r0 = avg_pool_bounds(pos, p.d, dst_len);
-  let inv0 = 1.0 / f32(max(r0.y - r0.x, 1u));
-  for (var i = r0.x; i < r0.y; i++) { acc += ap_s0[(o * p.d + i) * c + ch] * inv0; }
-
-  let r1 = avg_pool_bounds(pos, p.e, dst_len);
-  let inv1 = 1.0 / f32(max(r1.y - r1.x, 1u));
-  for (var i = r1.x; i < r1.y; i++) { acc += ap_s1[(o * p.e + i) * c + ch] * inv1; }
-
-  let r2 = avg_pool_bounds(pos, p.f, dst_len);
-  let inv2 = 1.0 / f32(max(r2.y - r2.x, 1u));
-  for (var i = r2.x; i < r2.y; i++) { acc += ap_s2[(o * p.f + i) * c + ch] * inv2; }
-
-  let r3 = avg_pool_bounds(pos, p.g, dst_len);
-  let inv3 = 1.0 / f32(max(r3.y - r3.x, 1u));
-  for (var i = r3.x; i < r3.y; i++) { acc += ap_s3[(o * p.g + i) * c + ch] * inv3; }
-
-  let r4 = avg_pool_bounds(pos, p.h, dst_len);
-  let inv4 = 1.0 / f32(max(r4.y - r4.x, 1u));
-  for (var i = r4.x; i < r4.y; i++) { acc += ap_s4[(o * p.h + i) * c + ch] * inv4; }
-
-  ap_out[(o * dst_len + pos) * c + ch] = acc;
-}
-
 // Adaptive average pool 1D summing 5 packed F16x2 pyramid levels into F32 global_f.
+// a: other_len, b: c, c: dst_len, d: len0, e: len1, f: len2, g: len3, h: len4.
 // Grid: (ceil((c / 2) / 128), dst_len, other_len).
 @group(0) @binding(0) var<storage, read> aph_s0: array<u32>;
 @group(0) @binding(1) var<storage, read> aph_s1: array<u32>;
@@ -305,36 +258,6 @@ fn avg_pool5_h(
   for (var i = r4.x; i < r4.y; i++) { acc += unpack2x16float(aph_s4[(o * p.h + i) * cp + hp]) * inv4; }
 
   aph_out[(o * dst_len + pos) * cp + hp] = acc;
-}
-
-// Generic adaptive average pool 1D add for depth != 5 (F32 source).
-@compute @workgroup_size(256)
-fn avg_pool_add(
-  @builtin(workgroup_id) wg: vec3<u32>,
-  @builtin(local_invocation_index) lid: u32,
-) {
-  let ch = wg.x * 256u + lid;
-  let c = p.b;
-  if (ch >= c) {
-    return;
-  }
-  let o = wg.z;
-  let pos = wg.y;
-  let dst_len = p.c;
-  let src_len = p.d;
-  let base = o * src_len * c;
-  let rng = avg_pool_bounds(pos, src_len, dst_len);
-  let inv = 1.0 / f32(max(rng.y - rng.x, 1u));
-  var acc = 0.0;
-  for (var i = rng.x; i < rng.y; i++) {
-    acc += ap_s0[base + i * c + ch] * inv;
-  }
-  let dst_idx = (o * dst_len + pos) * c + ch;
-  if (p.e != 0u) {
-    ap_out[dst_idx] = acc;
-  } else {
-    ap_out[dst_idx] += acc;
-  }
 }
 
 // Generic adaptive average pool 1D add for depth != 5 (packed F16x2 source -> F32 dst).

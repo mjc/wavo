@@ -15,13 +15,13 @@ mod models;
 pub(crate) mod tests;
 mod tiger;
 
-#[cfg(test)]
-pub(super) use attention::rel_attn_stream_sg_source;
 pub(super) use attention::{
   attention_fast_source, attention_source, flash_causal_source, flash_coop8_source,
   flash_f16_source, flash_sg_source, ops_fast_source, ops_source, relative_16k_source,
   relative_f16_source, spatial_source,
 };
+#[cfg(test)]
+pub(super) use attention::{ops_test_source, rel_attn_stream_sg_source};
 #[cfg(test)]
 use emit::{PortableGroupSum, ReduceOp, emit_group_sum, emit_reduce, emit_reduce256_pair};
 #[cfg(test)]
@@ -73,6 +73,7 @@ pub(super) const LANE_REDUCE8: &str = include_str!("../wgsl/lane_reduce8.wgsl");
 pub(super) const FLASH_SG_TILE: &str = include_str!("../wgsl/flash_sg_tile.wgsl");
 pub(super) const F16_GEMM_COMMON: &str = include_str!("../wgsl/f16_gemm_common.wgsl");
 pub(super) const GEMM_EPILOGUE: &str = include_str!("../wgsl/gemm_epilogue.wgsl");
+pub(super) const OPS_COMMON: &str = include_str!("../wgsl/ops_common.wgsl");
 pub(super) const OPS_NORM_CONV: &str = include_str!("../wgsl/ops_norm_conv.wgsl");
 pub(super) const STAGING_F16: &str = include_str!("../wgsl/staging_f16.wgsl");
 pub(super) const STAGING_F32: &str = include_str!("../wgsl/staging_f32.wgsl");

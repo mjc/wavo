@@ -261,6 +261,7 @@ pub(crate) fn assembled_shaders_validate_and_translate_all_backends() {
     for (name, src) in [
       ("decode", decode_source(red)),
       ("ops", ops_source(red)),
+      ("ops_test", ops_test_source(red)),
       ("zap", zap_source(red)),
       ("cohere", cohere_source(red)),
       ("qwen35", qwen35_source(red)),
@@ -547,8 +548,9 @@ pub(crate) fn noop_tier_plans_construct_cleanly() {
       .unwrap_or_else(|e| panic!("{}: Gpu::from_plan failed: {e}", profile.name));
     assert_no_failure(profile.name, &gpu);
 
-    // Lazy decoder module and explicit GemvCache bind-group layout.
+    // Lazy decoder module, lazy ops_test module, and explicit GemvCache bind-group layout.
     let _ = gpu.decoder();
+    let _ = gpu.kernels.ops_test(&gpu.device);
     assert_no_failure(profile.name, &gpu);
     assert!(
       !gpu.rejected().iter().any(|r| r.starts_with("flash_causal:") || r.starts_with("decoder.")),
@@ -721,6 +723,7 @@ pub(crate) fn portable_sources_contain_no_subgroup_ops_or_tanh() {
     ("spatial", spatial_source()),
     ("decode", decode_source(Reduction::Portable)),
     ("ops", ops_source(Reduction::Portable)),
+    ("ops_test", ops_test_source(Reduction::Portable)),
     ("zap", zap_source(Reduction::Portable)),
     ("cohere", cohere_source(Reduction::Portable)),
     ("gemma3", gemma3_source()),
@@ -759,8 +762,9 @@ pub(crate) fn portable_sources_contain_no_subgroup_ops_or_tanh() {
 
 pub(crate) fn pass3_shared_helpers_and_tiger_templates_are_wired() {
   let ops = ops_source(Reduction::Portable);
+  let ops_test = ops_test_source(Reduction::Portable);
   let q35 = qwen35_source(Reduction::Portable);
-  for (label, src) in [("ops", &ops), ("qwen35", &q35)] {
+  for (label, src) in [("ops", &ops), ("ops_test", &ops_test), ("qwen35", &q35)] {
     assert_eq!(src.matches("fn argmax_step(").count(), 1, "{label}: argmax_step");
     assert_eq!(src.matches("fn argmax_reduce256(").count(), 1, "{label}: argmax_reduce256");
     assert!(!src.contains("amb_v"), "{label}: stale amb_v declaration");
@@ -794,9 +798,6 @@ pub(crate) fn pass3_shared_helpers_and_tiger_templates_are_wired() {
     "fn dw_pass1_stats(",
     "fn dw_conv_norm(",
     "fn dw_conv_norm_pair(",
-    "fn dw_conv_norm_ims(",
-    "fn avg_pool5(",
-    "fn avg_pool_add(",
     "fn concat_transpose(",
     "fn add_pack_res(",
     "fn qkv_post_tiled(",
