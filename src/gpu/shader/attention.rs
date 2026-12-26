@@ -5,8 +5,8 @@ use super::emit::{
   PV_OUT_STRUCT, ReduceOp, STORE_FP, emit_attn_params, emit_ops_params, emit_pv_acc, emit_reduce,
 };
 use super::{
-  ACTIVATIONS, ARGMAX, FLASH_SG_TILE, HALF, HALF_PACK4, LANE_REDUCE8, OPS_NORM_CONV, ROPE,
-  Reduction, assemble,
+  ACTIVATIONS, ARGMAX, FLASH_SG_TILE, HALF, HALF_PACK4, LANE_REDUCE8, OPS_COMMON, OPS_NORM_CONV,
+  ROPE, Reduction, assemble,
 };
 
 const ATTENTION_BODY: &str = include_str!("../attention.wgsl");
@@ -21,6 +21,8 @@ const RELATIVE_F16_BODY: &str = include_str!("../relative_f16.wgsl");
 const RELATIVE_16K_BODY: &str = include_str!("../relative_16k.wgsl");
 const SPATIAL_BODY: &str = include_str!("../spatial.wgsl");
 const OPS_BODY: &str = include_str!("../ops.wgsl");
+#[cfg(test)]
+const OPS_TEST_BODY: &str = include_str!("../ops_test.wgsl");
 const OPS_FAST_BODY: &str = include_str!("../ops_fast.wgsl");
 
 const COOP8_F32_PRELUDE: &str = concat!(
@@ -113,7 +115,16 @@ pub(in crate::gpu) fn spatial_source() -> String {
 
 pub(in crate::gpu) fn ops_source(reduction: Reduction) -> String {
   let r256 = emit_reduce("reduce", 256, "red", ReduceOp::Dynamic, reduction);
-  assemble(&[], &[emit_ops_params(true), OPS_NORM_CONV, OPS_BODY, ACTIVATIONS, ARGMAX, ROPE, &r256])
+  assemble(
+    &[],
+    &[emit_ops_params(true), OPS_COMMON, OPS_NORM_CONV, OPS_BODY, ACTIVATIONS, ARGMAX, ROPE, &r256],
+  )
+}
+
+#[cfg(test)]
+pub(in crate::gpu) fn ops_test_source(reduction: Reduction) -> String {
+  let r256 = emit_reduce("reduce", 256, "red", ReduceOp::Dynamic, reduction);
+  assemble(&[], &[emit_ops_params(true), OPS_COMMON, OPS_TEST_BODY, ACTIVATIONS, ARGMAX, &r256])
 }
 
 pub(in crate::gpu) fn ops_fast_source() -> String {

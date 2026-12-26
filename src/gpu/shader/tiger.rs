@@ -426,21 +426,6 @@ fn emit_tiger_dw_kernels() -> String {
     false,
     "let idx = base + lo * c + ch; gp_gv[idx] = pack_f16x2(vec2(sigmoid_safe(vg * scale_g + bias_g), vv * scale_v + bias_v));",
   );
-  let ims_loop = emit_dw_loop(&DwLoopSpec {
-    pad: "      ",
-    in_buf: "dw_x",
-    w_buf: "dw_w",
-    w_off: "",
-    in_base: "l_base",
-    in_len: "loc_len",
-    out_len: "loc_len",
-    stride_expr: "c",
-    bias: None,
-    has_k1: true,
-    has_s2: false,
-    packed: false,
-    action: "let src_i = min((lo * glo_len) / loc_len, glo_len - 1u); let l_idx = l_base + lo * c + ch; let g_idx = g_base + src_i * c + ch; let gv = unpack2x16float(im_gv[g_idx]); im_out[l_idx] = (v * scale + bias) * gv.x + gv.y;",
-  });
   format!(
     "\
 // Depthwise Conv1d + optional GlobLN (skip_norm F32 path used by globalatt.dw).
@@ -591,56 +576,6 @@ fn dw_conv_norm_pair(
       let scale_v = mv.y * gp_p[vnw_off + ch];
       let bias_v = gp_p[vnb_off + ch] - mv.x * scale_v;
 {pair_pass2}    }}
-  }}
-}}
-
-@group(0) @binding(2) var<storage, read> im_nw: array<f32>;
-@group(0) @binding(3) var<storage, read> im_nb: array<f32>;
-@group(0) @binding(4) var<storage, read> im_gv: array<u32>;
-@group(0) @binding(5) var<storage, read_write> im_out: array<f32>;
-
-@compute @workgroup_size(256)
-fn dw_conv_norm_ims(
-  @builtin(workgroup_id) wg: vec3<u32>,
-  @builtin(local_invocation_index) lid: u32,
-) {{
-  let o = wg.y * 65535u + wg.x;
-  let valid = o < p.e;
-  let loc_len = p.a;
-  let glo_len = p.b;
-  let c = p.c;
-  let kernel = p.d;
-  let pad = kernel / 2u;
-  let l_base = o * loc_len * c;
-  let g_base = o * glo_len * c;
-  let inv_l = 1.0 / f32(max(loc_len, 1u));
-  let eps = bitcast<f32>(p.f);
-
-  var mv: vec2<f32>;
-  if (c == 256u) {{
-    var m_ch = 0.0; var v_ch = 0.0;
-    if (valid) {{
-      let s = dw_pass1_stats(l_base, loc_len, loc_len, c, lid, kernel, 1u, pad, 0.0);
-      m_ch = s.x + s.y * inv_l; v_ch = max(s.z - s.y * s.y * inv_l, 0.0);
-    }}
-    mv = moments256_eq(loc_len, m_ch, v_ch, eps, lid);
-  }} else {{
-    var t_acc = vec3(0.0);
-    if (valid) {{
-      for (var ch = lid; ch < c; ch += 256u) {{
-        let s = dw_pass1_stats(l_base, loc_len, loc_len, c, ch, kernel, 1u, pad, 0.0);
-        t_acc = chan_push_shifted(t_acc, s, loc_len, inv_l);
-      }}
-    }}
-    mv = moments256(t_acc.x, t_acc.y, t_acc.z, eps, lid);
-  }}
-  if (valid) {{
-    let mean = mv.x;
-    let rstd = mv.y;
-    for (var ch = lid; ch < c; ch += 256u) {{
-      let scale = rstd * im_nw[ch];
-      let bias = im_nb[ch] - mean * scale;
-{ims_loop}    }}
   }}
 }}
 "
