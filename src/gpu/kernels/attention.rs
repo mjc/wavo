@@ -1,6 +1,6 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
 //! Attention kernel interfaces, shared fragments, LDS constants, and `Op<I>` tier chains.
-use super::{FLASH_SG_TILE, HALF_PACK4, LANE_REDUCE8, PV_OUT, STORE_FP};
+use super::{FLASH_SG_TILE, HALF_PACK4, LANE_REDUCE8, PV_ACC_FK, STORE_FP};
 use crate::gpu::KernelId;
 use crate::gpu::kernel::{Candidate, Caps, Facts, Frag, Op, Source, interface, kernels, section};
 use crate::gpu::tiers::F16_COMPACT_LDS;
@@ -19,10 +19,6 @@ pub(super) static COOP8_F32_ALIASES: Frag = Frag {
 /// relative attention.
 pub(super) static ONLINE_SOFTMAX_FX: Frag =
   Frag { src: section!("kernels/attention", "online_softmax_fx"), uses: &[] };
-
-/// Shared fixed-32-key P×V accumulator over a selected `pv_load_v` value loader.
-pub(in crate::gpu) static PV_ACC32: Frag =
-  Frag { src: section!("kernels/attention", "pv_acc32"), uses: &[&PV_OUT] };
 
 /// Value loader over f16-packed `fk` (`flash_sg`, `flash_causal`).
 pub(super) static PV_V_FK_32: Frag = Frag {
@@ -249,7 +245,7 @@ kernels! {
   /// Portable fused flash attention (`head_dim <= 64`, multiple of 4).
   FlashPortableKernel = "flash_portable": FlashVec4 {
     body: section!("kernels/attention", "flash_portable"),
-    uses: [ONLINE_SOFTMAX_FX, STORE_FP, PV_V_FK_F32, PV_ACC32],
+    uses: [ONLINE_SOFTMAX_FX, STORE_FP, PV_V_FK_F32, PV_ACC_FK],
     needs: Caps::PORTABLE,
     wg: 128,
     axis: (),
@@ -259,7 +255,7 @@ kernels! {
   /// Portable fused relative attention (`head_dim <= 128`, multiple of 4).
   RelativePortableKernel = "relative_portable": RelativeVec4 {
     body: section!("kernels/attention", "relative_portable"),
-    uses: [ONLINE_SOFTMAX_FX, STORE_FP, PV_V_RQ, PV_ACC32],
+    uses: [ONLINE_SOFTMAX_FX, STORE_FP, PV_V_RQ, PV_ACC_FK],
     needs: Caps::PORTABLE,
     wg: 128,
     axis: (),
@@ -279,7 +275,7 @@ kernels! {
   /// Subgroup f16-packed flash attention (`head_dim <= 64`, multiple of 4).
   FlashSgKernel = "flash_sg": FlashVec4 {
     body: section!("kernels/attention", "flash_sg"),
-    uses: [HALF_PACK4, LANE_REDUCE8, FLASH_SG_TILE, STORE_FP, PV_V_FK_32, PV_ACC32],
+    uses: [HALF_PACK4, LANE_REDUCE8, FLASH_SG_TILE, STORE_FP, PV_V_FK_32, PV_ACC_FK],
     needs: Caps::SUBGROUP,
     wg: 128,
     axis: (),
@@ -296,7 +292,7 @@ kernels! {
       rl_o: read_write vec4<f32>,
     },
     body: section!("kernels/attention", "relative_f16"),
-    uses: [HALF_PACK4, LANE_REDUCE8, STORE_FP, PV_V_RR2, PV_ACC32],
+    uses: [HALF_PACK4, LANE_REDUCE8, STORE_FP, PV_V_RR2, PV_ACC_FK],
     needs: Caps::SUBGROUP,
     wg: 128,
     axis: (),

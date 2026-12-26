@@ -5,6 +5,7 @@
 
 alias DwVal = f32;
 const DW_ZERO: DwVal = 0.0;
+const DW_EQ_CH: u32 = 256u;
 const DW_LANES: u32 = 1u;
 fn dw_load_x(idx: u32) -> DwVal { return dw_x[idx]; }
 fn dw_collapse(anchor: DwVal, s1: DwVal, s2: DwVal, out_len: u32, inv_l: f32) -> vec2<f32> {
@@ -16,6 +17,7 @@ fn dw_collapse(anchor: DwVal, s1: DwVal, s2: DwVal, out_len: u32, inv_l: f32) ->
 
 alias DwVal = vec2<f32>;
 const DW_ZERO: DwVal = vec2(0.0);
+const DW_EQ_CH: u32 = 128u;
 const DW_LANES: u32 = 2u;
 fn dw_load_x(idx: u32) -> DwVal { return unpack2x16float(dw_x[idx]); }
 fn dw_collapse(anchor: DwVal, s1: DwVal, s2: DwVal, out_len: u32, inv_l: f32) -> vec2<f32> {
@@ -23,10 +25,32 @@ fn dw_collapse(anchor: DwVal, s1: DwVal, s2: DwVal, out_len: u32, inv_l: f32) ->
 }
 
 // @section tiger_dw_conv
-// Shared depthwise Conv1d passes (k=1, branchless k=5/s=1, k=5/s=2, generic) parameterized by
-// `tiger_dw_io_{f32,h}` and caller-supplied `DwOut` + `dw_store(lo, v, ctx)`.
+// Shared depthwise Conv1d stats/apply pass (k=1, branchless k=5/s=1, k=5/s=2, generic)
+// parameterized by `tiger_dw_io_{f32,h}` and caller-supplied `DwOut`, `dw_bias`, and `dw_store`.
 
-fn dw_conv_stats(
+struct DwAcc {
+  anchor: DwVal,
+  s1: DwVal,
+  s2: DwVal,
+}
+
+fn dw_emit(lo: u32, v: DwVal, acc_in: DwAcc, do_apply: bool, ctx: DwOut) -> DwAcc {
+  if (do_apply) {
+    dw_store(lo, v, ctx);
+    return acc_in;
+  }
+  var acc = acc_in;
+  if (lo == 0u) {
+    acc.anchor = v;
+  } else {
+    let d = v - acc.anchor;
+    acc.s1 += d;
+    acc.s2 += d * d;
+  }
+  return acc;
+}
+
+fn dw_conv_run(
   in_base: u32,
   in_len: u32,
   out_len: u32,
@@ -37,15 +61,14 @@ fn dw_conv_stats(
   pad: u32,
   bv: DwVal,
   inv_l: f32,
+  do_apply: bool,
+  ctx: DwOut,
 ) -> vec2<f32> {
-  var anchor = DW_ZERO;
-  var s1 = DW_ZERO;
-  var s2 = DW_ZERO;
+  var acc = DwAcc(DW_ZERO, DW_ZERO, DW_ZERO);
   if (kernel == 1u && stride == 1u) {
     let w0 = dw_w[ch];
     for (var lo = 0u; lo < out_len; lo++) {
-      let v = w0 * dw_load_x(in_base + lo * c + ch) + bv;
-      if (lo == 0u) { anchor = v; } else { let d = v - anchor; s1 += d; s2 += d * d; }
+      acc = dw_emit(lo, w0 * dw_load_x(in_base + lo * c + ch) + bv, acc, do_apply, ctx);
     }
   } else if (kernel == 5u && stride == 1u) {
     let w0 = dw_w[ch];
@@ -59,39 +82,28 @@ fn dw_conv_stats(
     if (in_len >= 5u) {
       var x3 = dw_load_x(in_base + c + ch);
       var x4 = dw_load_x(in_base + 2u * c + ch);
-      anchor = bv + w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3 + w4 * x4;
+      acc = dw_emit(0u, bv + w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3 + w4 * x4, acc, do_apply, ctx);
       x0 = x1; x1 = x2; x2 = x3; x3 = x4;
       x4 = dw_load_x(in_base + 3u * c + ch);
-      {
-        let v = bv + w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3 + w4 * x4;
-        let d = v - anchor; s1 += d; s2 += d * d;
-      }
+      acc = dw_emit(1u, bv + w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3 + w4 * x4, acc, do_apply, ctx);
       x0 = x1; x1 = x2; x2 = x3; x3 = x4;
       let mid_end = in_len - 2u;
       for (var lo = 2u; lo < mid_end; lo++) {
         x4 = dw_load_x(in_base + (lo + 2u) * c + ch);
-        let v = bv + w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3 + w4 * x4;
-        let d = v - anchor; s1 += d; s2 += d * d;
+        acc = dw_emit(lo, bv + w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3 + w4 * x4, acc, do_apply, ctx);
         x0 = x1; x1 = x2; x2 = x3; x3 = x4;
       }
       x4 = DW_ZERO;
-      {
-        let v = bv + w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3 + w4 * x4;
-        let d = v - anchor; s1 += d; s2 += d * d;
-      }
+      acc = dw_emit(mid_end, bv + w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3 + w4 * x4, acc, do_apply, ctx);
       x0 = x1; x1 = x2; x2 = x3; x3 = DW_ZERO;
-      {
-        let v = bv + w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3 + w4 * x4;
-        let d = v - anchor; s1 += d; s2 += d * d;
-      }
+      acc = dw_emit(mid_end + 1u, bv + w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3 + w4 * x4, acc, do_apply, ctx);
     } else {
       var x3 = DW_ZERO;
       if (in_len > 1u) { x3 = dw_load_x(in_base + c + ch); }
       for (var lo = 0u; lo < out_len; lo++) {
         var x4 = DW_ZERO;
         if (lo + 2u < in_len) { x4 = dw_load_x(in_base + (lo + 2u) * c + ch); }
-        let v = bv + w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3 + w4 * x4;
-        if (lo == 0u) { anchor = v; } else { let d = v - anchor; s1 += d; s2 += d * d; }
+        acc = dw_emit(lo, bv + w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3 + w4 * x4, acc, do_apply, ctx);
         x0 = x1; x1 = x2; x2 = x3; x3 = x4;
       }
     }
@@ -111,8 +123,7 @@ fn dw_conv_stats(
       var x4 = DW_ZERO;
       if (i3 < in_len) { x3 = dw_load_x(in_base + i3 * c + ch); }
       if (i4 < in_len) { x4 = dw_load_x(in_base + i4 * c + ch); }
-      let v = bv + w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3 + w4 * x4;
-      if (lo == 0u) { anchor = v; } else { let d = v - anchor; s1 += d; s2 += d * d; }
+      acc = dw_emit(lo, bv + w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3 + w4 * x4, acc, do_apply, ctx);
       x0 = x2; x1 = x3; x2 = x4;
     }
   } else {
@@ -125,98 +136,50 @@ fn dw_conv_stats(
           v += dw_w[kk * c + ch] * dw_load_x(in_base + u32(li) * c + ch);
         }
       }
-      if (lo == 0u) { anchor = v; } else { let d = v - anchor; s1 += d; s2 += d * d; }
+      acc = dw_emit(lo, v, acc, do_apply, ctx);
     }
   }
-  return dw_collapse(anchor, s1, s2, out_len, inv_l);
+  if (do_apply) {
+    return vec2(0.0);
+  }
+  return dw_collapse(acc.anchor, acc.s1, acc.s2, out_len, inv_l);
 }
 
-fn dw_conv_apply(
+fn dw_moments(
   in_base: u32,
   in_len: u32,
+  out_len: u32,
+  c: u32,
   kernel: u32,
   stride: u32,
   pad: u32,
-  bv: DwVal,
-  ctx: DwOut,
-) {
-  let c = ctx.c;
-  let ch = ctx.ch;
-  let out_len = ctx.out_len;
-  if (kernel == 1u && stride == 1u) {
-    let w0 = dw_w[ch];
-    for (var lo = 0u; lo < out_len; lo++) {
-      dw_store(lo, w0 * dw_load_x(in_base + lo * c + ch) + bv, ctx);
+  has_bias: bool,
+  inv_l: f32,
+  eps: f32,
+  valid: bool,
+  lid: u32,
+) -> vec2<f32> {
+  var dummy: DwOut;
+  var mv: vec2<f32>;
+  if (c == DW_EQ_CH) {
+    var mc = vec2(0.0);
+    if (valid) {
+      let bv = dw_bias(lid, has_bias);
+      mc = dw_conv_run(in_base, in_len, out_len, c, lid, kernel, stride, pad, bv, inv_l, false, dummy);
     }
-  } else if (kernel == 5u && stride == 1u) {
-    let w0 = dw_w[ch];
-    let w1 = dw_w[c + ch];
-    let w2 = dw_w[2u * c + ch];
-    let w3 = dw_w[3u * c + ch];
-    let w4 = dw_w[4u * c + ch];
-    var x0 = DW_ZERO;
-    var x1 = DW_ZERO;
-    var x2 = dw_load_x(in_base + ch);
-    if (in_len >= 5u) {
-      var x3 = dw_load_x(in_base + c + ch);
-      var x4 = dw_load_x(in_base + 2u * c + ch);
-      dw_store(0u, bv + w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3 + w4 * x4, ctx);
-      x0 = x1; x1 = x2; x2 = x3; x3 = x4;
-      x4 = dw_load_x(in_base + 3u * c + ch);
-      dw_store(1u, bv + w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3 + w4 * x4, ctx);
-      x0 = x1; x1 = x2; x2 = x3; x3 = x4;
-      let mid_end = in_len - 2u;
-      for (var lo = 2u; lo < mid_end; lo++) {
-        x4 = dw_load_x(in_base + (lo + 2u) * c + ch);
-        dw_store(lo, bv + w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3 + w4 * x4, ctx);
-        x0 = x1; x1 = x2; x2 = x3; x3 = x4;
-      }
-      x4 = DW_ZERO;
-      dw_store(mid_end, bv + w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3 + w4 * x4, ctx);
-      x0 = x1; x1 = x2; x2 = x3; x3 = DW_ZERO;
-      dw_store(mid_end + 1u, bv + w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3 + w4 * x4, ctx);
-    } else {
-      var x3 = DW_ZERO;
-      if (in_len > 1u) { x3 = dw_load_x(in_base + c + ch); }
-      for (var lo = 0u; lo < out_len; lo++) {
-        var x4 = DW_ZERO;
-        if (lo + 2u < in_len) { x4 = dw_load_x(in_base + (lo + 2u) * c + ch); }
-        dw_store(lo, bv + w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3 + w4 * x4, ctx);
-        x0 = x1; x1 = x2; x2 = x3; x3 = x4;
-      }
-    }
-  } else if (kernel == 5u && stride == 2u) {
-    let w0 = dw_w[ch];
-    let w1 = dw_w[c + ch];
-    let w2 = dw_w[2u * c + ch];
-    let w3 = dw_w[3u * c + ch];
-    let w4 = dw_w[4u * c + ch];
-    var x0 = DW_ZERO;
-    var x1 = DW_ZERO;
-    var x2 = dw_load_x(in_base + ch);
-    for (var lo = 0u; lo < out_len; lo++) {
-      let i3 = lo * 2u + 1u;
-      let i4 = lo * 2u + 2u;
-      var x3 = DW_ZERO;
-      var x4 = DW_ZERO;
-      if (i3 < in_len) { x3 = dw_load_x(in_base + i3 * c + ch); }
-      if (i4 < in_len) { x4 = dw_load_x(in_base + i4 * c + ch); }
-      dw_store(lo, bv + w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3 + w4 * x4, ctx);
-      x0 = x2; x1 = x3; x2 = x4;
-    }
+    mv = moments_eq(out_len, mc.x, mc.y, eps, lid);
   } else {
-    for (var lo = 0u; lo < out_len; lo++) {
-      var v = bv;
-      let base_i = i32(lo * stride) - i32(pad);
-      for (var kk = 0u; kk < kernel; kk++) {
-        let li = base_i + i32(kk);
-        if (li >= 0 && u32(li) < in_len) {
-          v += dw_w[kk * c + ch] * dw_load_x(in_base + u32(li) * c + ch);
-        }
+    var t_acc = vec3(0.0);
+    if (valid) {
+      for (var ch = lid; ch < c; ch += WG) {
+        let bv = dw_bias(ch, has_bias);
+        let mc = dw_conv_run(in_base, in_len, out_len, c, ch, kernel, stride, pad, bv, inv_l, false, dummy);
+        t_acc = chan_merge(t_acc, f32(DW_LANES * out_len), mc.x, mc.y);
       }
-      dw_store(lo, v, ctx);
     }
+    mv = moments(t_acc.x, t_acc.y, t_acc.z, eps, lid);
   }
+  return mv;
 }
 
 // @section tiger_dw_pair_io_f32
@@ -312,6 +275,10 @@ struct DwOut {
   do_sig: bool,
 }
 
+fn dw_bias(ch: u32, has_bias: bool) -> f32 {
+  return select(0.0, dw_b[ch], has_bias);
+}
+
 fn dw_store(lo: u32, v: f32, ctx: DwOut) {
   let idx = ctx.out_base + lo * ctx.c + ctx.ch;
   if (ctx.skip_norm) {
@@ -345,41 +312,23 @@ fn main(
   if (skip_norm) {
     if (valid) {
       for (var ch = lid; ch < c; ch += WG) {
-        let bv = select(0.0, dw_b[ch], has_bias);
+        let bv = dw_bias(ch, has_bias);
         let ctx = DwOut(out_base, out_len, c, ch, 1.0, 0.0, true, do_relu, false);
-        dw_conv_apply(in_base, in_len, kernel, stride, pad, bv, ctx);
+        _ = dw_conv_run(in_base, in_len, out_len, c, ch, kernel, stride, pad, bv, 0.0, true, ctx);
       }
     }
   } else {
     let inv_l = 1.0 / f32(max(out_len, 1u));
-    var mv: vec2<f32>;
-    if (c == 256u) {
-      var mc = vec2(0.0);
-      if (valid) {
-        let bv = select(0.0, dw_b[lid], has_bias);
-        mc = dw_conv_stats(in_base, in_len, out_len, c, lid, kernel, stride, pad, bv, inv_l);
-      }
-      mv = moments_eq(out_len, mc.x, mc.y, p.eps, lid);
-    } else {
-      var t_acc = vec3(0.0);
-      if (valid) {
-        for (var ch = lid; ch < c; ch += WG) {
-          let bv = select(0.0, dw_b[ch], has_bias);
-          let mc = dw_conv_stats(in_base, in_len, out_len, c, ch, kernel, stride, pad, bv, inv_l);
-          t_acc = chan_merge(t_acc, f32(DW_LANES * out_len), mc.x, mc.y);
-        }
-      }
-      mv = moments(t_acc.x, t_acc.y, t_acc.z, p.eps, lid);
-    }
+    let mv = dw_moments(in_base, in_len, out_len, c, kernel, stride, pad, has_bias, inv_l, p.eps, valid, lid);
     if (valid) {
       let mean = mv.x;
       let rstd = mv.y;
       for (var ch = lid; ch < c; ch += WG) {
-        let bv = select(0.0, dw_b[ch], has_bias);
+        let bv = dw_bias(ch, has_bias);
         let scale = rstd * dw_nw[ch];
         let bias = dw_nb[ch] - mean * scale;
         let ctx = DwOut(out_base, out_len, c, ch, scale, bias, false, false, do_sig);
-        dw_conv_apply(in_base, in_len, kernel, stride, pad, bv, ctx);
+        _ = dw_conv_run(in_base, in_len, out_len, c, ch, kernel, stride, pad, bv, inv_l, true, ctx);
       }
     }
   }
@@ -396,6 +345,10 @@ struct DwOut {
   scale: vec2<f32>,
   bias: vec2<f32>,
   do_sig: u32,
+}
+
+fn dw_bias(ch: u32, has_bias: bool) -> vec2<f32> {
+  return select(vec2(0.0), vec2(dw_b[ch * 2u], dw_b[ch * 2u + 1u]), has_bias);
 }
 
 fn dw_store(lo: u32, v: vec2<f32>, ctx: DwOut) {
@@ -421,35 +374,16 @@ fn main(
   let in_base = o * in_len * cp;
   let out_base = o * out_len * cp;
   let inv_l = 1.0 / f32(max(out_len, 1u));
-
-  var mv: vec2<f32>;
-  if (cp == 128u) {
-    var mc = vec2(0.0);
-    if (valid) {
-      let bv = select(vec2(0.0), vec2(dw_b[lid * 2u], dw_b[lid * 2u + 1u]), has_bias);
-      mc = dw_conv_stats(in_base, in_len, out_len, cp, lid, kernel, stride, pad, bv, inv_l);
-    }
-    mv = moments_eq(out_len, mc.x, mc.y, p.eps, lid);
-  } else {
-    var t_acc = vec3(0.0);
-    if (valid) {
-      for (var ch = lid; ch < cp; ch += WG) {
-        let bv = select(vec2(0.0), vec2(dw_b[ch * 2u], dw_b[ch * 2u + 1u]), has_bias);
-        let mc = dw_conv_stats(in_base, in_len, out_len, cp, ch, kernel, stride, pad, bv, inv_l);
-        t_acc = chan_merge(t_acc, f32(DW_LANES * out_len), mc.x, mc.y);
-      }
-    }
-    mv = moments(t_acc.x, t_acc.y, t_acc.z, p.eps, lid);
-  }
+  let mv = dw_moments(in_base, in_len, out_len, cp, kernel, stride, pad, has_bias, inv_l, p.eps, valid, lid);
   if (valid) {
     let mean = mv.x;
     let rstd = mv.y;
     for (var ch = lid; ch < cp; ch += WG) {
-      let bv = select(vec2(0.0), vec2(dw_b[ch * 2u], dw_b[ch * 2u + 1u]), has_bias);
+      let bv = dw_bias(ch, has_bias);
       let scale = rstd * dw_nw[ch];
       let bias = dw_nb[ch] - mean * scale;
       let ctx = DwOut(out_base, out_len, cp, ch, scale, bias, do_sig);
-      dw_conv_apply(in_base, in_len, kernel, stride, pad, bv, ctx);
+      _ = dw_conv_run(in_base, in_len, out_len, cp, ch, kernel, stride, pad, bv, inv_l, true, ctx);
     }
   }
 }
@@ -457,7 +391,47 @@ fn main(
 // @section tiger_dw_conv_norm_pair
 // Shared fused IMS gate + val depthwise conv parameterized by `tiger_dw_pair_io_{f32,h}.wgsl`.
 
-fn dw_pair_stats(
+struct PairAcc {
+  ag: PairVal,
+  sg1: PairVal,
+  sg2: PairVal,
+  av: PairVal,
+  sv1: PairVal,
+  sv2: PairVal,
+}
+
+fn pair_emit(
+  idx: u32,
+  lo: u32,
+  vg: PairVal,
+  vv: PairVal,
+  acc_in: PairAcc,
+  do_apply: bool,
+  scale_g: PairVal,
+  bias_g: PairVal,
+  scale_v: PairVal,
+  bias_v: PairVal,
+) -> PairAcc {
+  if (do_apply) {
+    pair_store(idx, vg, vv, scale_g, bias_g, scale_v, bias_v);
+    return acc_in;
+  }
+  var acc = acc_in;
+  if (lo == 0u) {
+    acc.ag = vg;
+    acc.av = vv;
+  } else {
+    let dg = vg - acc.ag;
+    acc.sg1 += dg;
+    acc.sg2 += dg * dg;
+    let dv = vv - acc.av;
+    acc.sv1 += dv;
+    acc.sv2 += dv * dv;
+  }
+  return acc;
+}
+
+fn dw_pair_run(
   base: u32,
   in_len: u32,
   c: u32,
@@ -467,135 +441,20 @@ fn dw_pair_stats(
   gw_off: u32,
   vw_off: u32,
   inv_l: f32,
-) -> vec4<f32> {
-  var ag = PAIR_ZERO; var sg1 = PAIR_ZERO; var sg2 = PAIR_ZERO;
-  var av = PAIR_ZERO; var sv1 = PAIR_ZERO; var sv2 = PAIR_ZERO;
-  if (kernel == 1u) {
-    let gw0 = pair_load_p(gw_off + ch);
-    let vw0 = pair_load_p(vw_off + ch);
-    for (var lo = 0u; lo < in_len; lo++) {
-      let x = pair_load_x(base + lo * c + ch);
-      let vg = gw0 * x;
-      let vv = vw0 * x;
-      if (lo == 0u) {
-        ag = vg; av = vv;
-      } else {
-        let dg = vg - ag; sg1 += dg; sg2 += dg * dg;
-        let dv = vv - av; sv1 += dv; sv2 += dv * dv;
-      }
-    }
-  } else if (kernel == 5u) {
-    let gw0 = pair_load_p(gw_off + ch);
-    let gw1 = pair_load_p(gw_off + c + ch);
-    let gw2 = pair_load_p(gw_off + 2u * c + ch);
-    let gw3 = pair_load_p(gw_off + 3u * c + ch);
-    let gw4 = pair_load_p(gw_off + 4u * c + ch);
-    let vw0 = pair_load_p(vw_off + ch);
-    let vw1 = pair_load_p(vw_off + c + ch);
-    let vw2 = pair_load_p(vw_off + 2u * c + ch);
-    let vw3 = pair_load_p(vw_off + 3u * c + ch);
-    let vw4 = pair_load_p(vw_off + 4u * c + ch);
-    var x0 = PAIR_ZERO;
-    var x1 = PAIR_ZERO;
-    var x2 = pair_load_x(base + ch);
-    if (in_len >= 5u) {
-      var x3 = pair_load_x(base + c + ch);
-      var x4 = pair_load_x(base + 2u * c + ch);
-      ag = gw0 * x0 + gw1 * x1 + gw2 * x2 + gw3 * x3 + gw4 * x4;
-      av = vw0 * x0 + vw1 * x1 + vw2 * x2 + vw3 * x3 + vw4 * x4;
-      x0 = x1; x1 = x2; x2 = x3; x3 = x4;
-      x4 = pair_load_x(base + 3u * c + ch);
-      {
-        let dg = (gw0 * x0 + gw1 * x1 + gw2 * x2 + gw3 * x3 + gw4 * x4) - ag;
-        let dv = (vw0 * x0 + vw1 * x1 + vw2 * x2 + vw3 * x3 + vw4 * x4) - av;
-        sg1 += dg; sg2 += dg * dg; sv1 += dv; sv2 += dv * dv;
-      }
-      x0 = x1; x1 = x2; x2 = x3; x3 = x4;
-      let mid_end = in_len - 2u;
-      for (var lo = 2u; lo < mid_end; lo++) {
-        x4 = pair_load_x(base + (lo + 2u) * c + ch);
-        let dg = (gw0 * x0 + gw1 * x1 + gw2 * x2 + gw3 * x3 + gw4 * x4) - ag;
-        let dv = (vw0 * x0 + vw1 * x1 + vw2 * x2 + vw3 * x3 + vw4 * x4) - av;
-        sg1 += dg; sg2 += dg * dg; sv1 += dv; sv2 += dv * dv;
-        x0 = x1; x1 = x2; x2 = x3; x3 = x4;
-      }
-      x4 = PAIR_ZERO;
-      {
-        let dg = (gw0 * x0 + gw1 * x1 + gw2 * x2 + gw3 * x3 + gw4 * x4) - ag;
-        let dv = (vw0 * x0 + vw1 * x1 + vw2 * x2 + vw3 * x3 + vw4 * x4) - av;
-        sg1 += dg; sg2 += dg * dg; sv1 += dv; sv2 += dv * dv;
-      }
-      x0 = x1; x1 = x2; x2 = x3; x3 = PAIR_ZERO;
-      {
-        let dg = (gw0 * x0 + gw1 * x1 + gw2 * x2 + gw3 * x3 + gw4 * x4) - ag;
-        let dv = (vw0 * x0 + vw1 * x1 + vw2 * x2 + vw3 * x3 + vw4 * x4) - av;
-        sg1 += dg; sg2 += dg * dg; sv1 += dv; sv2 += dv * dv;
-      }
-    } else {
-      var x3 = PAIR_ZERO;
-      if (in_len > 1u) {
-        x3 = pair_load_x(base + c + ch);
-      }
-      for (var lo = 0u; lo < in_len; lo++) {
-        var x4 = PAIR_ZERO;
-        if (lo + 2u < in_len) {
-          x4 = pair_load_x(base + (lo + 2u) * c + ch);
-        }
-        let vg = gw0 * x0 + gw1 * x1 + gw2 * x2 + gw3 * x3 + gw4 * x4;
-        let vv = vw0 * x0 + vw1 * x1 + vw2 * x2 + vw3 * x3 + vw4 * x4;
-        if (lo == 0u) {
-          ag = vg; av = vv;
-        } else {
-          let dg = vg - ag; sg1 += dg; sg2 += dg * dg;
-          let dv = vv - av; sv1 += dv; sv2 += dv * dv;
-        }
-        x0 = x1; x1 = x2; x2 = x3; x3 = x4;
-      }
-    }
-  } else {
-    for (var lo = 0u; lo < in_len; lo++) {
-      var vg = PAIR_ZERO;
-      var vv = PAIR_ZERO;
-      let base_i = i32(lo) - i32(pad);
-      for (var kk = 0u; kk < kernel; kk++) {
-        let li = base_i + i32(kk);
-        if (li >= 0 && u32(li) < in_len) {
-          let x = pair_load_x(base + u32(li) * c + ch);
-          vg += pair_load_p(gw_off + kk * c + ch) * x;
-          vv += pair_load_p(vw_off + kk * c + ch) * x;
-        }
-      }
-      if (lo == 0u) {
-        ag = vg; av = vv;
-      } else {
-        let dg = vg - ag; sg1 += dg; sg2 += dg * dg;
-        let dv = vv - av; sv1 += dv; sv2 += dv * dv;
-      }
-    }
-  }
-  return pair_collapse(ag, sg1, sg2, av, sv1, sv2, in_len, inv_l);
-}
-
-fn dw_pair_apply(
-  base: u32,
-  in_len: u32,
-  c: u32,
-  ch: u32,
-  kernel: u32,
-  pad: u32,
-  gw_off: u32,
-  vw_off: u32,
+  do_apply: bool,
   scale_g: PairVal,
   bias_g: PairVal,
   scale_v: PairVal,
   bias_v: PairVal,
-) {
+) -> vec4<f32> {
+  var acc = PairAcc(PAIR_ZERO, PAIR_ZERO, PAIR_ZERO, PAIR_ZERO, PAIR_ZERO, PAIR_ZERO);
   if (kernel == 1u) {
     let gw0 = pair_load_p(gw_off + ch);
     let vw0 = pair_load_p(vw_off + ch);
     for (var lo = 0u; lo < in_len; lo++) {
-      let x = pair_load_x(base + lo * c + ch);
-      pair_store(base + lo * c + ch, gw0 * x, vw0 * x, scale_g, bias_g, scale_v, bias_v);
+      let idx = base + lo * c + ch;
+      let x = pair_load_x(idx);
+      acc = pair_emit(idx, lo, gw0 * x, vw0 * x, acc, do_apply, scale_g, bias_g, scale_v, bias_v);
     }
   } else if (kernel == 5u) {
     let gw0 = pair_load_p(gw_off + ch);
@@ -614,23 +473,46 @@ fn dw_pair_apply(
     if (in_len >= 5u) {
       var x3 = pair_load_x(base + c + ch);
       var x4 = pair_load_x(base + 2u * c + ch);
-      pair_store(base + ch, gw0 * x0 + gw1 * x1 + gw2 * x2 + gw3 * x3 + gw4 * x4, vw0 * x0 + vw1 * x1 + vw2 * x2 + vw3 * x3 + vw4 * x4, scale_g, bias_g, scale_v, bias_v);
+      acc = pair_emit(
+        base + ch, 0u,
+        gw0 * x0 + gw1 * x1 + gw2 * x2 + gw3 * x3 + gw4 * x4,
+        vw0 * x0 + vw1 * x1 + vw2 * x2 + vw3 * x3 + vw4 * x4,
+        acc, do_apply, scale_g, bias_g, scale_v, bias_v,
+      );
       x0 = x1; x1 = x2; x2 = x3; x3 = x4;
       x4 = pair_load_x(base + 3u * c + ch);
-      pair_store(base + c + ch, gw0 * x0 + gw1 * x1 + gw2 * x2 + gw3 * x3 + gw4 * x4, vw0 * x0 + vw1 * x1 + vw2 * x2 + vw3 * x3 + vw4 * x4, scale_g, bias_g, scale_v, bias_v);
+      acc = pair_emit(
+        base + c + ch, 1u,
+        gw0 * x0 + gw1 * x1 + gw2 * x2 + gw3 * x3 + gw4 * x4,
+        vw0 * x0 + vw1 * x1 + vw2 * x2 + vw3 * x3 + vw4 * x4,
+        acc, do_apply, scale_g, bias_g, scale_v, bias_v,
+      );
       x0 = x1; x1 = x2; x2 = x3; x3 = x4;
       let mid_end = in_len - 2u;
       for (var lo = 2u; lo < mid_end; lo++) {
         x4 = pair_load_x(base + (lo + 2u) * c + ch);
-        let vg = gw0 * x0 + gw1 * x1 + gw2 * x2 + gw3 * x3 + gw4 * x4;
-        let vv = vw0 * x0 + vw1 * x1 + vw2 * x2 + vw3 * x3 + vw4 * x4;
-        pair_store(base + lo * c + ch, vg, vv, scale_g, bias_g, scale_v, bias_v);
+        acc = pair_emit(
+          base + lo * c + ch, lo,
+          gw0 * x0 + gw1 * x1 + gw2 * x2 + gw3 * x3 + gw4 * x4,
+          vw0 * x0 + vw1 * x1 + vw2 * x2 + vw3 * x3 + vw4 * x4,
+          acc, do_apply, scale_g, bias_g, scale_v, bias_v,
+        );
         x0 = x1; x1 = x2; x2 = x3; x3 = x4;
       }
       x4 = PAIR_ZERO;
-      pair_store(base + mid_end * c + ch, gw0 * x0 + gw1 * x1 + gw2 * x2 + gw3 * x3 + gw4 * x4, vw0 * x0 + vw1 * x1 + vw2 * x2 + vw3 * x3 + vw4 * x4, scale_g, bias_g, scale_v, bias_v);
+      acc = pair_emit(
+        base + mid_end * c + ch, mid_end,
+        gw0 * x0 + gw1 * x1 + gw2 * x2 + gw3 * x3 + gw4 * x4,
+        vw0 * x0 + vw1 * x1 + vw2 * x2 + vw3 * x3 + vw4 * x4,
+        acc, do_apply, scale_g, bias_g, scale_v, bias_v,
+      );
       x0 = x1; x1 = x2; x2 = x3; x3 = PAIR_ZERO;
-      pair_store(base + (mid_end + 1u) * c + ch, gw0 * x0 + gw1 * x1 + gw2 * x2 + gw3 * x3 + gw4 * x4, vw0 * x0 + vw1 * x1 + vw2 * x2 + vw3 * x3 + vw4 * x4, scale_g, bias_g, scale_v, bias_v);
+      acc = pair_emit(
+        base + (mid_end + 1u) * c + ch, mid_end + 1u,
+        gw0 * x0 + gw1 * x1 + gw2 * x2 + gw3 * x3 + gw4 * x4,
+        vw0 * x0 + vw1 * x1 + vw2 * x2 + vw3 * x3 + vw4 * x4,
+        acc, do_apply, scale_g, bias_g, scale_v, bias_v,
+      );
     } else {
       var x3 = PAIR_ZERO;
       if (in_len > 1u) {
@@ -641,9 +523,12 @@ fn dw_pair_apply(
         if (lo + 2u < in_len) {
           x4 = pair_load_x(base + (lo + 2u) * c + ch);
         }
-        let vg = gw0 * x0 + gw1 * x1 + gw2 * x2 + gw3 * x3 + gw4 * x4;
-        let vv = vw0 * x0 + vw1 * x1 + vw2 * x2 + vw3 * x3 + vw4 * x4;
-        pair_store(base + lo * c + ch, vg, vv, scale_g, bias_g, scale_v, bias_v);
+        acc = pair_emit(
+          base + lo * c + ch, lo,
+          gw0 * x0 + gw1 * x1 + gw2 * x2 + gw3 * x3 + gw4 * x4,
+          vw0 * x0 + vw1 * x1 + vw2 * x2 + vw3 * x3 + vw4 * x4,
+          acc, do_apply, scale_g, bias_g, scale_v, bias_v,
+        );
         x0 = x1; x1 = x2; x2 = x3; x3 = x4;
       }
     }
@@ -660,9 +545,13 @@ fn dw_pair_apply(
           vv += pair_load_p(vw_off + kk * c + ch) * x;
         }
       }
-      pair_store(base + lo * c + ch, vg, vv, scale_g, bias_g, scale_v, bias_v);
+      acc = pair_emit(base + lo * c + ch, lo, vg, vv, acc, do_apply, scale_g, bias_g, scale_v, bias_v);
     }
   }
+  if (do_apply) {
+    return vec4(0.0);
+  }
+  return pair_collapse(acc.ag, acc.sg1, acc.sg2, acc.av, acc.sv1, acc.sv2, in_len, inv_l);
 }
 
 @compute @workgroup_size(WG)
@@ -690,7 +579,7 @@ fn main(
   if (c == PAIR_EQ_CH) {
     var m4 = vec4(0.0);
     if (valid) {
-      m4 = dw_pair_stats(base, in_len, c, lid, kernel, pad, gw_off, vw_off, inv_l);
+      m4 = dw_pair_run(base, in_len, c, lid, kernel, pad, gw_off, vw_off, inv_l, false, PAIR_ZERO, PAIR_ZERO, PAIR_ZERO, PAIR_ZERO);
     }
     let res = moments_pair_eq(in_len, m4.x, m4.y, m4.z, m4.w, p.eps, lid);
     mg = res.xy;
@@ -700,7 +589,7 @@ fn main(
     var tv = vec3(0.0);
     if (valid) {
       for (var ch = lid; ch < c; ch += WG) {
-        let m4 = dw_pair_stats(base, in_len, c, ch, kernel, pad, gw_off, vw_off, inv_l);
+        let m4 = dw_pair_run(base, in_len, c, ch, kernel, pad, gw_off, vw_off, inv_l, false, PAIR_ZERO, PAIR_ZERO, PAIR_ZERO, PAIR_ZERO);
         tg = chan_merge(tg, f32(PAIR_LANES * in_len), m4.x, m4.y);
         tv = chan_merge(tv, f32(PAIR_LANES * in_len), m4.z, m4.w);
       }
@@ -714,7 +603,7 @@ fn main(
       let bias_g = pair_load_p(gnb_off + ch) - mg.x * scale_g;
       let scale_v = mv.y * pair_load_p(vnw_off + ch);
       let bias_v = pair_load_p(vnb_off + ch) - mv.x * scale_v;
-      dw_pair_apply(base, in_len, c, ch, kernel, pad, gw_off, vw_off, scale_g, bias_g, scale_v, bias_v);
+      _ = dw_pair_run(base, in_len, c, ch, kernel, pad, gw_off, vw_off, inv_l, true, scale_g, bias_g, scale_v, bias_v);
     }
   }
 }
@@ -731,6 +620,10 @@ struct DwOut {
   bias: vec2<f32>,
   glo_len: u32,
   g_base_h: u32,
+}
+
+fn dw_bias(_ch: u32, _has_bias: bool) -> vec2<f32> {
+  return vec2(0.0);
 }
 
 fn dw_store(lo: u32, v: vec2<f32>, ctx: DwOut) {
@@ -757,24 +650,7 @@ fn main(
   let l_base = o * loc_len * cp;
   let g_base_h = o * glo_len * cp;
   let inv_l = 1.0 / f32(max(loc_len, 1u));
-
-  var mv: vec2<f32>;
-  if (cp == 128u) {
-    var mc = vec2(0.0);
-    if (valid) {
-      mc = dw_conv_stats(l_base, loc_len, loc_len, cp, lid, kernel, 1u, pad, vec2(0.0), inv_l);
-    }
-    mv = moments_eq(loc_len, mc.x, mc.y, p.eps, lid);
-  } else {
-    var t_acc = vec3(0.0);
-    if (valid) {
-      for (var ch = lid; ch < cp; ch += WG) {
-        let mc = dw_conv_stats(l_base, loc_len, loc_len, cp, ch, kernel, 1u, pad, vec2(0.0), inv_l);
-        t_acc = chan_merge(t_acc, f32(DW_LANES * loc_len), mc.x, mc.y);
-      }
-    }
-    mv = moments(t_acc.x, t_acc.y, t_acc.z, p.eps, lid);
-  }
+  let mv = dw_moments(l_base, loc_len, loc_len, cp, kernel, 1u, pad, false, inv_l, p.eps, valid, lid);
   if (valid) {
     let mean = mv.x;
     let rstd = mv.y;
@@ -782,7 +658,7 @@ fn main(
       let scale = rstd * imh_nw[ch];
       let bias = imh_nb[ch] - mean * scale;
       let ctx = DwOut(l_base, loc_len, cp, ch, scale, bias, glo_len, g_base_h);
-      dw_conv_apply(l_base, loc_len, kernel, 1u, pad, vec2(0.0), ctx);
+      _ = dw_conv_run(l_base, loc_len, loc_len, cp, ch, kernel, 1u, pad, vec2(0.0), inv_l, true, ctx);
     }
   }
 }

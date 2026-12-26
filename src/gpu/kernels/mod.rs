@@ -19,6 +19,8 @@ pub(super) mod qwen3_batch;
 pub(super) mod tiger;
 pub(super) mod zap;
 
+use attention::PV_V_FK_32;
+
 /// Minimum subgroup width required by `GEMM_SUM64_SG` and `MAX64_SG`, whose `red8` workgroup
 /// array holds at most `64 / 8 = 8` subgroup partials.
 pub(in crate::gpu) const RED8_MIN_SUBGROUP: u32 = 8;
@@ -77,10 +79,8 @@ pub(super) static CONV_GLU_ACC: Frag =
   Frag { src: section!("wgsl/common", "conv_glu_helper"), uses: &[] };
 pub(super) static HALF_DIM: Frag =
   Frag { src: Source::inline("fn half(n: u32) -> u32 { return (n - 1u) / 2u + 1u; }"), uses: &[] };
-pub(super) static PV_ACC: Frag = Frag {
-  src: section!("wgsl/common", "pv_acc"),
-  uses: &[&PV_OUT, &HALF_PACK4, &FLASH_SG_TILE, &attention::PV_V_FK_32],
-};
+pub(in crate::gpu) static PV_ACC_FK: Frag =
+  Frag { src: section!("wgsl/common", "pv_acc"), uses: &[&PV_OUT] };
 
 packed!(pub(super) Shape("shape") = SHAPE {
   heads: 0..16,
@@ -142,7 +142,7 @@ kernels! {
       o: read_write f32,
     },
     body: section!("kernels/ops", "flash_causal"),
-    uses: [HALF, HALF_PACK4, LANE_REDUCE8, FLASH_SG_TILE, STORE_FP, PV_ACC, SHAPE],
+    uses: [HALF, HALF_PACK4, LANE_REDUCE8, FLASH_SG_TILE, STORE_FP, PV_V_FK_32, PV_ACC_FK, SHAPE],
     needs: Caps::SUBGROUP,
     wg: 128,
     axis: (),

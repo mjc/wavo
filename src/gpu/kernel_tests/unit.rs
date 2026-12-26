@@ -81,7 +81,7 @@ pub(crate) fn kernel_frag_dedup_packed_and_interface() {
   use crate::gpu::kernel::{Caps, Def, Frag, Interface, Kernel, Source, msl_params};
   use crate::gpu::kernels::attention::{
     AttentionFast, AttentionFastKernel, FlashCoop8, FlashCoop8Kernel, FlashF16, FlashF16W32Kernel,
-    FlashF16W64Kernel, FlashParams, FlashPortableKernel, FlashSgKernel, FlashVec4, PV_ACC32,
+    FlashF16W64Kernel, FlashParams, FlashPortableKernel, FlashSgKernel, FlashVec4,
     Relative16kKernel, RelativeF16, RelativeF16Kernel, RelativePortableKernel, RelativeVec4,
     ScoresParams, ValuesParams,
   };
@@ -218,9 +218,9 @@ pub(crate) fn kernel_frag_dedup_packed_and_interface() {
   }
 
   assert_eq!(
-    PV_ACC32.src.text.matches("for (var j = 0u; j < 32u; j++)").count(),
+    crate::gpu::kernels::PV_ACC_FK.src.text.matches("for (var j = 0u; j < n_keys; j++)").count(),
     1,
-    "PV_ACC32 loop"
+    "PV_ACC_FK loop"
   );
 
   // Attention Frag DAG dedup: shared helpers appear once per module.
@@ -244,7 +244,7 @@ pub(crate) fn kernel_frag_dedup_packed_and_interface() {
       "fn sum_lanes(",
       "fn online_softmax_fx(",
       "fn online_softmax_exp2(",
-      "fn pv_acc32(",
+      "fn pv_acc_fk(",
       "fn pv_load_v(",
       "alias AM =",
     ] {

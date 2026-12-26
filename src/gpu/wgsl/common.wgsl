@@ -465,7 +465,7 @@ fn conv_glu_acc(t: u32, i: u32, pad: u32) -> f32 {
 }
 
 // @section pv_acc
-// Dynamic-key P×V accumulator over a selected `pv_load_v(idx)` value loader.
+// P×V accumulator over `n_keys` keys and a selected `pv_load_v(idx)` value loader.
 
 fn pv_acc_fk(n_keys: u32, lx: u32, ly: u32) -> PvOut {
   var a0 = vec4(0.0);

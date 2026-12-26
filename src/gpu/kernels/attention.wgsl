@@ -55,26 +55,6 @@ fn online_softmax_fx(
   return OnlineSoftmax(top, alpha, e0, e1, next_sum);
 }
 
-// @section pv_acc32
-// Fixed-32-key P×V accumulator over a selected `pv_load_v(idx)` value loader.
-
-fn pv_acc32(lx: u32, ly: u32) -> PvOut {
-  var a0 = vec4(0.0);
-  var b0 = vec4(0.0);
-  var a1 = vec4(0.0);
-  var b1 = vec4(0.0);
-  for (var j = 0u; j < 32u; j++) {
-    let pj = fp[j * 16u + ly];
-    let va = pv_load_v(j * 16u + lx);
-    let vb = pv_load_v(j * 16u + 8u + lx);
-    a0 += pj.x * va;
-    b0 += pj.x * vb;
-    a1 += pj.y * va;
-    b1 += pj.y * vb;
-  }
-  return PvOut(a0, b0, a1, b1);
-}
-
 // @section scores
 // Portable multi-head attention scores: scale * q.k into s [heads][t][t]. For relative positions,
 // adds (q + v)_i.P[j - i + t + 15] before the scale, P being the projected positions [2t + 15][ch].
@@ -286,7 +266,7 @@ fn main(
       fk[e] = x;
     }
     workgroupBarrier();
-    let dv = pv_acc32(l.x, l.y);
+    let dv = pv_acc_fk(32u, l.x, l.y);
     oa0 += dv.a0;
     ob0 += dv.b0;
     oa1 += dv.a1;
@@ -469,7 +449,7 @@ fn main(
     od1 *= sm.alpha.y;
     store_fp(l.x, l.y, sm.e0, sm.e1);
     stage_v(0u, j0, head4, lid);
-    let dv0 = pv_acc32(l.x, l.y);
+    let dv0 = pv_acc_fk(32u, l.x, l.y);
     oa0 += dv0.a0;
     ob0 += dv0.b0;
     oa1 += dv0.a1;
@@ -477,7 +457,7 @@ fn main(
     workgroupBarrier();
     if (p.head_dim > 64u) {
       stage_v(1u, j0, head4, lid);
-      let dv1 = pv_acc32(l.x, l.y);
+      let dv1 = pv_acc_fk(32u, l.x, l.y);
       oc0 += dv1.a0;
       od0 += dv1.b0;
       oc1 += dv1.a1;
@@ -787,7 +767,7 @@ fn main(
       fk[e] = pack4(x);
     }
     workgroupBarrier();
-    let dv = pv_acc32(l.x, l.y);
+    let dv = pv_acc_fk(32u, l.x, l.y);
     oa0 += dv.a0;
     ob0 += dv.b0;
     oa1 += dv.a1;
@@ -1019,7 +999,7 @@ fn main(
     store_fp(l.x, l.y, sm.e0, sm.e1);
     workgroupBarrier();
     stage_v(0u, j0, head4, lid);
-    let dv0 = pv_acc32(l.x, l.y);
+    let dv0 = pv_acc_fk(32u, l.x, l.y);
     oa0 += dv0.a0;
     ob0 += dv0.b0;
     oa1 += dv0.a1;
@@ -1027,7 +1007,7 @@ fn main(
     if (p.head_dim > 64u) {
       workgroupBarrier();
       stage_v(1u, j0, head4, lid);
-      let dv1 = pv_acc32(l.x, l.y);
+      let dv1 = pv_acc_fk(32u, l.x, l.y);
       oc0 += dv1.a0;
       od0 += dv1.b0;
       oc1 += dv1.a1;
