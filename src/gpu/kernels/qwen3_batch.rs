@@ -4,8 +4,8 @@
 
 use super::gemm::{GEMM_RED256, GEMM_SUM64, GEMM_SUM64_SG};
 use super::{
-  ATTEND_KEYS_CONST, HALF, KV_DOT_K_T, KV_V_ACC, LANE_PHYS, RED128, REDUCE128, REDUCE128_SG,
-  REDUCE256, REDUCE256_SG, ROPE,
+  ATTEND_KEYS_CONST, COMBINE_WEIGHTS, HALF, KV_DOT_K_T, KV_V_ACC, LANE_PHYS, REDUCE_WG,
+  REDUCE_WG_SG, ROPE,
 };
 use crate::gpu::kernel::{Frag, SgPair, interface, kernels, packed};
 
@@ -17,10 +17,10 @@ pub(super) static Q3B_MAX32: Frag = Frag { src: include_str!("q3b_max32.wgsl"), 
 pub(super) static Q3B_MAX32_SG: Frag = Frag { src: include_str!("q3b_max32_sg.wgsl"), uses: &[] };
 /// Portable paired 256-thread dynamic reduction (`reduce256_pair`).
 pub(super) static Q3B_REDUCE256_PAIR: Frag =
-  Frag { src: include_str!("q3b_reduce256_pair.wgsl"), uses: &[&REDUCE256, &Q3B_RED2] };
+  Frag { src: include_str!("q3b_reduce256_pair.wgsl"), uses: &[&REDUCE_WG, &Q3B_RED2] };
 /// Subgroup paired 256-thread dynamic reduction (`reduce256_pair`).
 pub(super) static Q3B_REDUCE256_PAIR_SG: Frag =
-  Frag { src: include_str!("q3b_reduce256_pair_sg.wgsl"), uses: &[&REDUCE256_SG, &Q3B_RED2] };
+  Frag { src: include_str!("q3b_reduce256_pair_sg.wgsl"), uses: &[&REDUCE_WG_SG, &Q3B_RED2] };
 /// Shared workgroup score buffers (`att_s`, `s1`) for paired batched attention.
 pub(super) static Q3B_SCORES: Frag = Frag {
   src: "var<workgroup> att_s: array<f32, 256>;\nvar<workgroup> s1: array<f32, 256>;",
@@ -212,9 +212,9 @@ kernels! {
   /// Batched Qwen3/MOSS split-attention combine (`q3b_combine.wgsl`).
   pair Q3bCombineKernel = "q3b_combine" / Q3bCombineSgKernel = "q3b_combine_sg": Q3bCombine {
     body: "q3b_combine.wgsl",
-    uses: [Q3B_HEADS_TPW, ATTEND_KEYS_CONST, RED128],
-    portable: [REDUCE128],
-    subgroup: [REDUCE128_SG],
+    uses: [Q3B_HEADS_TPW, ATTEND_KEYS_CONST, COMBINE_WEIGHTS],
+    portable: [REDUCE_WG],
+    subgroup: [REDUCE_WG_SG],
     wg: 128,
     axis: (),
     grid: |_| [1, 1, 1],

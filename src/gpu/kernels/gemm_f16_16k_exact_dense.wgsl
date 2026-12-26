@@ -1,5 +1,5 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
-// Indirect exact F32 fallback for compact F16 GEMM.
+// Indirect exact F32 fallback for compact dense (F16/F32) GEMM parameterized by `load_w_exact`.
 
 @compute @workgroup_size(WG)
 fn main(
@@ -28,7 +28,7 @@ fn main(
           let w_off = col * k4;
           var sum = 0.0;
           for (var q = 0u; q < k4; q++) {
-            sum += dot(half4(a4[a_off + q]), unpack4(w2[w_off + q]));
+            sum += dot(half4(a4[a_off + q]), load_w_exact(w_off + q));
           }
           epilogue(row_off, col, sum);
         }

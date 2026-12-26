@@ -15,20 +15,12 @@ fn q5_word(x: u32) -> u32 {
   return word >> (bit & 7u);
 }
 
-fn codes4(g: u32) -> vec4<f32> {
-  return vec4(f32(g & 31u), f32((g >> 5u) & 31u), f32((g >> 10u) & 31u), f32((g >> 15u) & 31u));
-}
-
 fn q5_codes4(x: u32) -> vec4<f32> {
   return codes4(q5_word(x));
 }
 
 fn q5_4(x: u32) -> vec4<f32> {
   return (q5_codes4(x) - 16.0) * scale(x / 32u);
-}
-
-fn nibbles4(bits: u32) -> vec4<f32> {
-  return vec4(f32(bits & 15u), f32((bits >> 4u) & 15u), f32((bits >> 8u) & 15u), f32((bits >> 12u) & 15u));
 }
 
 fn q4_codes4(x: u32) -> vec4<f32> {
@@ -40,10 +32,6 @@ fn q4_codes4(x: u32) -> vec4<f32> {
 
 fn q4_4(x: u32) -> vec4<f32> {
   return (q4_codes4(x) - 8.0) * scale(x / 32u);
-}
-
-fn dm(block: u32) -> vec2<f32> {
-  return unpack2x16float(scales[block]);
 }
 
 fn q41_4(x: u32) -> vec4<f32> {

@@ -1,7 +1,7 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
 //! DBS-TIGER-DnR portable FXC-safe kernel interfaces, packed flags, and lazy pipeline slots.
 
-use super::REDUCE256;
+use super::REDUCE_WG;
 use super::gemm::{GEMM_RED256, GEMM_SUM64};
 use crate::gpu::kernel::{Abi, Caps, Frag, OpSlot, interface, kernels, packed};
 
@@ -36,6 +36,12 @@ pub(super) static TIGER_IMS_STORE_H: Frag = Frag {
 /// F32 store helper for `dw_conv_norm_ims_h_f32`.
 pub(super) static TIGER_IMS_STORE_F32: Frag =
   Frag { src: "fn ims_store(idx: u32, v: vec2<f32>) { imh_out[idx] = v; }", uses: &[] };
+/// F32 I/O and store helpers for `tiger_dw_conv_norm_pair.wgsl`.
+pub(super) static TIGER_PAIR_IO_F32: Frag =
+  Frag { src: include_str!("tiger_dw_pair_io_f32.wgsl"), uses: &[&TIGER_COMMON] };
+/// Packed F16x2 I/O and store helpers for `tiger_dw_conv_norm_pair.wgsl`.
+pub(super) static TIGER_PAIR_IO_H: Frag =
+  Frag { src: include_str!("tiger_dw_pair_io_h.wgsl"), uses: &[&TIGER_COMMON] };
 
 packed!(
   /// Packed `dw_conv_norm` / `dw_conv_norm_h` flags (`stride: 0..4`, `kernel: 4..8`,
@@ -469,7 +475,7 @@ kernels! {
   /// Portable Tiger row softmax (`tiger_softmax_rows.wgsl`).
   TigerSoftmaxRowsKernel = "tiger_softmax_rows": TigerSoftmaxRows {
     body: "tiger_softmax_rows.wgsl",
-    uses: [REDUCE256],
+    uses: [REDUCE_WG],
     needs: Caps::PORTABLE,
     wg: 256,
     axis: (),
@@ -505,16 +511,16 @@ kernels! {
   /// Portable Tiger F32 fused IMS gate+val depthwise conv (`tiger_dw_conv_norm_pair.wgsl`).
   TigerDwConvNormPairKernel = "tiger_dw_conv_norm_pair": TigerDwPair {
     body: "tiger_dw_conv_norm_pair.wgsl",
-    uses: [TIGER_MOMENTS_PAIR],
+    uses: [TIGER_MOMENTS_PAIR, TIGER_PAIR_IO_F32],
     needs: Caps::PORTABLE,
     wg: 256,
     axis: (),
     grid: |p| tiger_grid_2d(p.other_len),
   }
-  /// Portable Tiger packed F16x2 fused IMS gate+val depthwise conv (`tiger_dw_conv_norm_pair_h.wgsl`).
+  /// Portable Tiger packed F16x2 fused IMS gate+val depthwise conv (`tiger_dw_conv_norm_pair.wgsl`).
   TigerDwConvNormPairHKernel = "tiger_dw_conv_norm_pair_h": TigerDwPairH {
-    body: "tiger_dw_conv_norm_pair_h.wgsl",
-    uses: [TIGER_MOMENTS_PAIR],
+    body: "tiger_dw_conv_norm_pair.wgsl",
+    uses: [TIGER_MOMENTS_PAIR, TIGER_PAIR_IO_H],
     needs: Caps::PORTABLE,
     wg: 128,
     axis: (),

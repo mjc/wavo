@@ -4,8 +4,8 @@
 
 use super::gemm::{GEMM_GROUP_SUM, GEMM_GROUP_SUM_SG, GEMM_SUM64, GEMM_SUM64_SG};
 use super::{
-  ACTIVATIONS, ARGMAX, ATTEND_KEYS_CONST, HALF, KV_DOT_K_T, KV_V_ACC, LANE_PHYS, REDUCE256,
-  REDUCE256_SG, ROPE,
+  ACTIVATIONS, ARGMAX, ATTEND_KEYS_CONST, HALF, KV_DOT_K_T, KV_V_ACC, LANE_PHYS, REDUCE_WG,
+  REDUCE_WG_SG, ROPE,
 };
 use crate::gpu::kernel::{Caps, Frag, OpSlot, SgPair, interface, kernels, packed};
 
@@ -394,8 +394,8 @@ kernels! {
   pair Q35AttendGatedKernel = "q35_attend_gated" / Q35AttendGatedSgKernel = "q35_attend_gated_sg": Q35Attend {
     body: "q35_attend_gated.wgsl",
     uses: [Q35_ATTEND_IMPL],
-    portable: [REDUCE256],
-    subgroup: [REDUCE256_SG],
+    portable: [REDUCE_WG],
+    subgroup: [REDUCE_WG_SG],
     wg: 256,
     axis: (),
     grid: |p| [p.keys.div_ceil(256), 1, 1],
@@ -404,8 +404,8 @@ kernels! {
   pair Q35CombineGatedKernel = "q35_combine_gated" / Q35CombineGatedSgKernel = "q35_combine_gated_sg": Q35Combine {
     body: "q35_combine_gated.wgsl",
     uses: [Q35_COMBINE_GATED_ROW],
-    portable: [REDUCE256],
-    subgroup: [REDUCE256_SG],
+    portable: [REDUCE_WG],
+    subgroup: [REDUCE_WG_SG],
     wg: 256,
     axis: (),
     grid: |_| [1, 1, 1],
@@ -455,8 +455,8 @@ kernels! {
   pair Q35AttendGatedBKernel = "q35_attend_gated_b" / Q35AttendGatedBSgKernel = "q35_attend_gated_b_sg": Q35AttendB {
     body: "q35_attend_gated_b.wgsl",
     uses: [LANE_PHYS, Q35_ATTEND_IMPL],
-    portable: [REDUCE256],
-    subgroup: [REDUCE256_SG],
+    portable: [REDUCE_WG],
+    subgroup: [REDUCE_WG_SG],
     wg: 256,
     axis: (),
     grid: |p| [p.max_n.div_ceil(256), 1, 1],
@@ -465,8 +465,8 @@ kernels! {
   pair Q35CombineGatedBKernel = "q35_combine_gated_b" / Q35CombineGatedBSgKernel = "q35_combine_gated_b_sg": Q35CombineB {
     body: "q35_combine_gated_b.wgsl",
     uses: [Q35_COMBINE_GATED_ROW],
-    portable: [REDUCE256],
-    subgroup: [REDUCE256_SG],
+    portable: [REDUCE_WG],
+    subgroup: [REDUCE_WG_SG],
     wg: 256,
     axis: (),
     grid: |_| [1, 1, 1],

@@ -17,7 +17,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
   // The high plane of `a_lds` starts after all `M_MAX` low rows.
   let hi_off = 32u * M_MAX;
   let c_stride = p.n + p.dual;
-  var q0 = 0.0; var q1 = 0.0; var q2 = 0.0; var q3 = 0.0;
+  var q = vec4<f32>(0.0);
   var s0_0 = 0.0; var s0_1 = 0.0; var s0_2 = 0.0; var s0_3 = 0.0; var s0_4 = 0.0; var s0_5 = 0.0; var s0_6 = 0.0; var s0_7 = 0.0;
   var s1_0 = 0.0; var s1_1 = 0.0; var s1_2 = 0.0; var s1_3 = 0.0; var s1_4 = 0.0; var s1_5 = 0.0; var s1_6 = 0.0; var s1_7 = 0.0;
   let nj = p.k / 8u;
@@ -29,55 +29,14 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
   let plane = (l_col & 1u) * hi_off;
   for (var base = 0u; base < nj; base += 32u) {
     let tile_q = 2u * base;
-    let load_ok = (tile_q + l_col) < a_stride;
-    var nw = vec4<f32>(0.0);
-    if (load_ok) { nw = norm_w4[tile_q + l_col]; }
-    if (l_row < m && load_ok) {
-      let rr = l_row;
-      let xv = a4[(r0 + rr) * a_stride + tile_q + l_col];
-      q0 += dot(xv, xv);
-      a_lds[plane + rr * 32u + col_h] = xv * nw;
-    }
-    if (M_MAX > 2u && (2u + l_row) < m && load_ok) {
-      let rr = 2u + l_row;
-      let xv = a4[(r0 + rr) * a_stride + tile_q + l_col];
-      q1 += dot(xv, xv);
-      a_lds[plane + rr * 32u + col_h] = xv * nw;
-    }
-    if (M_MAX > 4u && (4u + l_row) < m && load_ok) {
-      let rr = 4u + l_row;
-      let xv = a4[(r0 + rr) * a_stride + tile_q + l_col];
-      q2 += dot(xv, xv);
-      a_lds[plane + rr * 32u + col_h] = xv * nw;
-    }
-    if (M_MAX > 6u && (6u + l_row) < m && load_ok) {
-      let rr = 6u + l_row;
-      let xv = a4[(r0 + rr) * a_stride + tile_q + l_col];
-      q3 += dot(xv, xv);
-      a_lds[plane + rr * 32u + col_h] = xv * nw;
-    }
+    q = rms_stage_tile(q, r0, m, a_stride, tile_q, l_row, l_col, col_h, plane);
     workgroupBarrier();
     let j = base + lane;
     if (j < nj) {
-      var w0a: vec4<f32>; var w0b: vec4<f32>;
-      var w1a: vec4<f32>; var w1b: vec4<f32>;
-      if (WTYPE == 2u) {
-        let i0 = r0_w2 + j;
-        let i1 = r1_w2 + j;
-        let sc0 = scale(i0 >> 2u);
-        let sc1 = scale(i1 >> 2u);
-        let wp0 = w2[i0];
-        let wp1 = w2[i1];
-        w0a = vec4<f32>(unpack4xI8(wp0.x)) * sc0;
-        w0b = vec4<f32>(unpack4xI8(wp0.y)) * sc0;
-        w1a = vec4<f32>(unpack4xI8(wp1.x)) * sc1;
-        w1b = vec4<f32>(unpack4xI8(wp1.y)) * sc1;
-      } else {
-        let ww0 = load_w8(r0w, j);
-        let ww1 = load_w8(r1w, j);
-        w0a = ww0.a; w0b = ww0.b;
-        w1a = ww1.a; w1b = ww1.b;
-      }
+      let ww0 = load_w8_fast(r0w, r0_w2, j);
+      let ww1 = load_w8_fast(r1w, r1_w2, j);
+      let w0a = ww0.a; let w0b = ww0.b;
+      let w1a = ww1.a; let w1b = ww1.b;
       let va0 = a_lds[lane]; let vb0 = a_lds[hi_off + lane];
       s0_0 += dot(w0a, va0) + dot(w0b, vb0);
       s1_0 += dot(w1a, va0) + dot(w1b, vb0);
@@ -119,27 +78,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
     }
     if (base + 32u < nj) { workgroupBarrier(); }
   }
-  let gq0 = group_sum(q0, lid);
-  if (lane == 0u) { q_red[grp] = gq0; }
-  if (M_MAX > 2u) {
-    let gq1 = group_sum(q1, lid);
-    if (lane == 0u) { q_red[1u * 4u + grp] = gq1; }
-  }
-  if (M_MAX > 4u) {
-    let gq2 = group_sum(q2, lid);
-    if (lane == 0u) { q_red[2u * 4u + grp] = gq2; }
-  }
-  if (M_MAX > 6u) {
-    let gq3 = group_sum(q3, lid);
-    if (lane == 0u) { q_red[3u * 4u + grp] = gq3; }
-  }
-  workgroupBarrier();
-  let inv_k = 1.0 / f32(p.k);
-  if (lid < M_MAX) {
-    let ss = q_red[lid * 2u] + q_red[lid * 2u + 1u];
-    q_red[16u + lid] = inverseSqrt(ss * inv_k + p.alpha);
-  }
-  workgroupBarrier();
+  rms_finish(q, lid, lane, grp);
   let iv = q_red[16u];
   let t0 = group_sum(s0_0, lid) * iv; let t1 = group_sum(s1_0, lid) * iv;
   if (lane == 0u) {

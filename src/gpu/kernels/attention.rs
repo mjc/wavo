@@ -21,96 +21,28 @@ pub(super) static COOP8_F32_ALIASES: Frag = Frag {
 pub(super) static ONLINE_SOFTMAX_FX: Frag =
   Frag { src: include_str!("online_softmax_fx.wgsl"), uses: &[] };
 
-/// Fixed-32-key P×V accumulator over f16-packed `fk` (`flash_sg`).
-pub(in crate::gpu) static PV_ACC_FK_32: Frag = Frag {
-  src: concat!(
-    "fn pv_acc_fk(lx: u32, ly: u32) -> PvOut {\n",
-    "  var a0 = vec4(0.0);\n",
-    "  var b0 = vec4(0.0);\n",
-    "  var a1 = vec4(0.0);\n",
-    "  var b1 = vec4(0.0);\n",
-    "  for (var j = 0u; j < 32u; j++) {\n",
-    "    let pj = fp[j * 16u + ly];\n",
-    "    let va = unpack4(fk[j * 16u + lx]);\n",
-    "    let vb = unpack4(fk[j * 16u + 8u + lx]);\n",
-    "    a0 += pj.x * va;\n",
-    "    b0 += pj.x * vb;\n",
-    "    a1 += pj.y * va;\n",
-    "    b1 += pj.y * vb;\n",
-    "  }\n",
-    "  return PvOut(a0, b0, a1, b1);\n",
-    "}\n",
-  ),
-  uses: &[&PV_OUT, &HALF_PACK4, &FLASH_SG_TILE],
+/// Shared fixed-32-key P×V accumulator over a selected `pv_load_v` value loader.
+pub(in crate::gpu) static PV_ACC32: Frag =
+  Frag { src: include_str!("pv_acc32.wgsl"), uses: &[&PV_OUT] };
+
+/// Value loader over f16-packed `fk` (`flash_sg`, `flash_causal`).
+pub(super) static PV_V_FK_32: Frag = Frag {
+  src: "fn pv_load_v(i: u32) -> vec4<f32> { return unpack4(fk[i]); }",
+  uses: &[&HALF_PACK4, &FLASH_SG_TILE],
 };
 
-/// Fixed-32-key P×V accumulator over f32 `fk` (`flash_portable`).
-pub(in crate::gpu) static PV_ACC_FK_F32: Frag = Frag {
-  src: concat!(
-    "fn pv_acc_fk(lx: u32, ly: u32) -> PvOut {\n",
-    "  var a0 = vec4(0.0);\n",
-    "  var b0 = vec4(0.0);\n",
-    "  var a1 = vec4(0.0);\n",
-    "  var b1 = vec4(0.0);\n",
-    "  for (var j = 0u; j < 32u; j++) {\n",
-    "    let pj = fp[j * 16u + ly];\n",
-    "    let va = fk[j * 16u + lx];\n",
-    "    let vb = fk[j * 16u + 8u + lx];\n",
-    "    a0 += pj.x * va;\n",
-    "    b0 += pj.x * vb;\n",
-    "    a1 += pj.y * va;\n",
-    "    b1 += pj.y * vb;\n",
-    "  }\n",
-    "  return PvOut(a0, b0, a1, b1);\n",
-    "}\n",
-  ),
-  uses: &[&PV_OUT],
-};
+/// Value loader over f32 `fk` (`flash_portable`).
+pub(super) static PV_V_FK_F32: Frag =
+  Frag { src: "fn pv_load_v(i: u32) -> vec4<f32> { return fk[i]; }", uses: &[] };
 
-/// Fixed-32-key P×V accumulator over f32 `rq` (`relative_portable`).
-pub(in crate::gpu) static PV_ACC_RQ: Frag = Frag {
-  src: concat!(
-    "fn pv_acc_rq(lx: u32, ly: u32) -> PvOut {\n",
-    "  var a0 = vec4(0.0);\n",
-    "  var b0 = vec4(0.0);\n",
-    "  var a1 = vec4(0.0);\n",
-    "  var b1 = vec4(0.0);\n",
-    "  for (var j = 0u; j < 32u; j++) {\n",
-    "    let pj = fp[j * 16u + ly];\n",
-    "    let va = rq[j * 16u + lx];\n",
-    "    let vb = rq[j * 16u + 8u + lx];\n",
-    "    a0 += pj.x * va;\n",
-    "    b0 += pj.x * vb;\n",
-    "    a1 += pj.y * va;\n",
-    "    b1 += pj.y * vb;\n",
-    "  }\n",
-    "  return PvOut(a0, b0, a1, b1);\n",
-    "}\n",
-  ),
-  uses: &[&PV_OUT],
-};
+/// Value loader over f32 `rq` (`relative_portable`).
+pub(super) static PV_V_RQ: Frag =
+  Frag { src: "fn pv_load_v(i: u32) -> vec4<f32> { return rq[i]; }", uses: &[] };
 
-/// Fixed-32-key P×V accumulator over f16-packed `rr2` (`relative_f16`).
-pub(in crate::gpu) static PV_ACC_RR2: Frag = Frag {
-  src: concat!(
-    "fn pv_acc_rr2(lx: u32, ly: u32) -> PvOut {\n",
-    "  var a0 = vec4(0.0);\n",
-    "  var b0 = vec4(0.0);\n",
-    "  var a1 = vec4(0.0);\n",
-    "  var b1 = vec4(0.0);\n",
-    "  for (var j = 0u; j < 32u; j++) {\n",
-    "    let pj = fp[j * 16u + ly];\n",
-    "    let va = unpack4(rr2[j * 16u + lx]);\n",
-    "    let vb = unpack4(rr2[j * 16u + 8u + lx]);\n",
-    "    a0 += pj.x * va;\n",
-    "    b0 += pj.x * vb;\n",
-    "    a1 += pj.y * va;\n",
-    "    b1 += pj.y * vb;\n",
-    "  }\n",
-    "  return PvOut(a0, b0, a1, b1);\n",
-    "}\n",
-  ),
-  uses: &[&PV_OUT, &HALF_PACK4, &LANE_REDUCE8, &STORE_FP],
+/// Value loader over f16-packed `rr2` (`relative_f16`).
+pub(super) static PV_V_RR2: Frag = Frag {
+  src: "fn pv_load_v(i: u32) -> vec4<f32> { return unpack4(rr2[i]); }",
+  uses: &[&HALF_PACK4, &LANE_REDUCE8, &STORE_FP],
 };
 
 /// Workgroup storage of portable `flash` (`fq` 8 KiB + `fk` 8 KiB + `fp` 4 KiB + `fx` 1 KiB).
@@ -361,7 +293,7 @@ kernels! {
   /// Portable fused flash attention (`head_dim <= 64`, multiple of 4).
   FlashPortableKernel = "flash_portable": FlashVec4 {
     body: "flash_portable.wgsl",
-    uses: [ONLINE_SOFTMAX_FX, STORE_FP, PV_ACC_FK_F32],
+    uses: [ONLINE_SOFTMAX_FX, STORE_FP, PV_V_FK_F32, PV_ACC32],
     needs: Caps::PORTABLE,
     wg: 128,
     axis: (),
@@ -370,7 +302,7 @@ kernels! {
   /// Portable fused relative attention (`head_dim <= 128`, multiple of 4).
   RelativePortableKernel = "relative_portable": RelativeVec4 {
     body: "relative_portable.wgsl",
-    uses: [ONLINE_SOFTMAX_FX, STORE_FP, PV_ACC_RQ],
+    uses: [ONLINE_SOFTMAX_FX, STORE_FP, PV_V_RQ, PV_ACC32],
     needs: Caps::PORTABLE,
     wg: 128,
     axis: (),
@@ -388,7 +320,7 @@ kernels! {
   /// Subgroup f16-packed flash attention (`head_dim <= 64`, multiple of 4).
   FlashSgKernel = "flash_sg": FlashVec4 {
     body: "flash_sg.wgsl",
-    uses: [HALF_PACK4, LANE_REDUCE8, FLASH_SG_TILE, STORE_FP, PV_ACC_FK_32],
+    uses: [HALF_PACK4, LANE_REDUCE8, FLASH_SG_TILE, STORE_FP, PV_V_FK_32, PV_ACC32],
     needs: Caps::SUBGROUP,
     wg: 128,
     axis: (),
@@ -397,7 +329,7 @@ kernels! {
   /// Subgroup f16-packed relative attention (`head_dim <= 128`, multiple of 4).
   RelativeF16Kernel = "relative_f16": RelativeF16 {
     body: "relative_f16.wgsl",
-    uses: [HALF_PACK4, LANE_REDUCE8, STORE_FP, PV_ACC_RR2],
+    uses: [HALF_PACK4, LANE_REDUCE8, STORE_FP, PV_V_RR2, PV_ACC32],
     needs: Caps::SUBGROUP,
     wg: 128,
     axis: (),

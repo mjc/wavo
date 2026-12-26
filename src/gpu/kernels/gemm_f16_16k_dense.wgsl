@@ -1,5 +1,5 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
-// Compact 16 KiB LDS F16-staged F16 GEMM (loads F16 pairs via vec2<u32> + unpack2x16float).
+// Compact 16 KiB LDS F16-staged dense (F16/F32) GEMM parameterized by `load_w_f16`.
 
 @compute @workgroup_size(WG)
 fn main(
@@ -35,7 +35,7 @@ fn main(
     }
     max_bits = max_abs_bits(av, max_bits);
     at[ar * 2u + ak] = vec4<f16>(av);
-    wt[ak * 64u + ar] = vec4<f16>(unpack4(w2[w_off + nk]));
+    wt[ak * 64u + ar] = load_w_f16(w_off + nk);
     workgroupBarrier();
     acc = mac_k8(tx, ty, acc);
     workgroupBarrier();

@@ -2,8 +2,7 @@
 //! Decoder attention, split-attention combine, and F16 KV cache packer interfaces and slots.
 
 use super::{
-  ATTEND_KEYS_CONST, HALF, KV_DOT_K_T, KV_V_ACC, RED128, REDUCE128, REDUCE128_SG, REDUCE256,
-  REDUCE256_SG,
+  ATTEND_KEYS_CONST, COMBINE_WEIGHTS, HALF, KV_DOT_K_T, KV_V_ACC, REDUCE_WG, REDUCE_WG_SG,
 };
 use crate::gpu::kernel::{Caps, OpSlot, SgPair, interface, kernels};
 
@@ -61,8 +60,8 @@ kernels! {
   pair DecodeAttendKernel = "decode_attend" / DecodeAttendSgKernel = "decode_attend_sg": DecodeAttend {
     body: "decode_attend.wgsl",
     uses: [ATTEND_KEYS_CONST, HALF, KV_DOT_K_T, KV_V_ACC],
-    portable: [REDUCE256],
-    subgroup: [REDUCE256_SG],
+    portable: [REDUCE_WG],
+    subgroup: [REDUCE_WG_SG],
     wg: 256,
     axis: (),
     grid: |p| [p.n.div_ceil(256), 1, 1],
@@ -70,9 +69,9 @@ kernels! {
   /// Decoder split-attention combine (`decode_combine.wgsl`).
   pair DecodeCombineKernel = "decode_combine" / DecodeCombineSgKernel = "decode_combine_sg": DecodeCombine {
     body: "decode_combine.wgsl",
-    uses: [ATTEND_KEYS_CONST, RED128],
-    portable: [REDUCE128],
-    subgroup: [REDUCE128_SG],
+    uses: [ATTEND_KEYS_CONST, COMBINE_WEIGHTS],
+    portable: [REDUCE_WG],
+    subgroup: [REDUCE_WG_SG],
     wg: 128,
     axis: (),
     grid: |_| [1, 1, 1],

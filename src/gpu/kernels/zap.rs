@@ -2,7 +2,7 @@
 //! GigaAM Zapformer kernel interfaces, packed flags, and lazy pipeline slots.
 
 use super::gemm::{GEMM_SUM64, GEMM_SUM64_SG};
-use super::{ACTIVATIONS, REDUCE256, REDUCE256_SG, ROPE};
+use super::{ACTIVATIONS, REDUCE_WG, REDUCE_WG_SG, ROPE};
 use crate::gpu::kernel::{Caps, OpSlot, SgPair, interface, kernels, packed};
 
 packed!(
@@ -206,8 +206,8 @@ kernels! {
   pair ZapRmsNormKernel = "zap_rms_norm" / ZapRmsNormSgKernel = "zap_rms_norm_sg": ZapRmsNorm {
     body: "zap_rms_norm.wgsl",
     uses: [],
-    portable: [REDUCE256],
-    subgroup: [REDUCE256_SG],
+    portable: [REDUCE_WG],
+    subgroup: [REDUCE_WG_SG],
     wg: 256,
     axis: (),
     grid: |_| [1, 1, 1],
@@ -226,8 +226,8 @@ kernels! {
   pair ZapMixNormKernel = "zap_mix_norm" / ZapMixNormSgKernel = "zap_mix_norm_sg": ZapMixNorm {
     body: "zap_mix_norm.wgsl",
     uses: [],
-    portable: [REDUCE256],
-    subgroup: [REDUCE256_SG],
+    portable: [REDUCE_WG],
+    subgroup: [REDUCE_WG_SG],
     wg: 256,
     axis: (),
     grid: |_| [1, 1, 1],
