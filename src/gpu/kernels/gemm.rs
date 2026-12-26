@@ -151,6 +151,10 @@ pub(in crate::gpu) static GEMM_SUM64: Frag =
   Frag { src: section!("kernels/gemm", "gemm_sum64"), uses: &[&GEMM_RED256] };
 pub(in crate::gpu) static GEMM_SUM64_SG: Frag =
   Frag { src: section!("kernels/gemm", "gemm_sum64_sg"), uses: &[&RED8] };
+pub(super) static WIDE_RMS_PLAIN: Frag =
+  Frag { src: Source::inline("const WIDE_SWIGLU: bool = false;"), uses: &[] };
+pub(super) static WIDE_RMS_SWIGLU: Frag =
+  Frag { src: Source::inline("const WIDE_SWIGLU: bool = true;"), uses: &[] };
 pub(super) static GEMV_B8_LDS: Frag = Frag {
   src: Source::inline(concat!(
     "override M_MAX: u32 = 8u;\n",
@@ -164,11 +168,21 @@ pub(super) static GEMV_B8_RMS: Frag = Frag {
   src: section!("kernels/gemv", "gemv_b8_rms_helpers"),
   uses: &[&GEMV_B8_LDS, &GEMV_B8_Q_RED],
 };
+pub(super) static GEMV_B8_IO_PLAIN: Frag =
+  Frag { src: section!("kernels/gemv", "gemv_b8_io_plain"), uses: &[&GEMV_B8_LDS] };
+pub(super) static GEMV_B8_IO_RMS: Frag =
+  Frag { src: section!("kernels/gemv", "gemv_b8_io_rms"), uses: &[&GEMV_B8_RMS] };
+pub(super) static GEMV_B8_IO_RMS_SWIGLU: Frag =
+  Frag { src: section!("kernels/gemv", "gemv_b8_io_rms_swiglu"), uses: &[&GEMV_B8_RMS] };
 
 pub(super) static F16_GEMM_HELPERS: Frag =
   Frag { src: section!("kernels/gemm_f16", "f16_gemm_helpers"), uses: &[&GEMM_EPILOGUE] };
 pub(super) static F16_Q8_HELPERS: Frag =
   Frag { src: section!("kernels/gemm_f16", "f16_q8_helpers"), uses: &[&F16_GEMM_HELPERS] };
+pub(super) static F16_GEMM_Q8_STATE: Frag =
+  Frag { src: section!("kernels/gemm_f16", "gemm_f16_q8_state"), uses: &[&F16_Q8_HELPERS] };
+pub(super) static F16_GEMM_DENSE_STATE: Frag =
+  Frag { src: section!("kernels/gemm_f16", "gemm_f16_dense_state"), uses: &[] };
 pub(super) static F16_GEMM_LOAD_F16: Frag = Frag {
   src: Source::inline(
     "fn load_w_f16(idx: u32) -> vec4<f16> { return wf16[idx]; }\nfn load_w_exact(idx: u32) -> vec4<f32> { return vec4<f32>(wf16[idx]); }",
@@ -191,12 +205,22 @@ pub(super) static F16_16K_LOAD_F32: Frag = Frag {
   src: Source::inline("fn load_w_f16(idx: u32) -> vec4<f16> { return vec4<f16>(wf32[idx]); }"),
   uses: &[],
 };
+pub(super) static F16_16K_EXACT_Q8: Frag = Frag {
+  src: Source::inline(
+    "fn exact_touch_scales() {}\nfn load_w_exact_at(col: u32, q: u32, _w_off: u32) -> vec4<f32> { return half4(q8_dequant_at(col, q)); }",
+  ),
+  uses: &[&F16_Q8_HELPERS],
+};
 pub(super) static F16_16K_EXACT_LOAD_F16: Frag = Frag {
-  src: Source::inline("fn load_w_exact(idx: u32) -> vec4<f32> { return unpack4(w2[idx]); }"),
+  src: Source::inline(
+    "fn exact_touch_scales() { let _unused = scales_u32[0]; }\nfn load_w_exact_at(_col: u32, q: u32, w_off: u32) -> vec4<f32> { return unpack4(w2[w_off + q]); }",
+  ),
   uses: &[&HALF_PACK4],
 };
 pub(super) static F16_16K_EXACT_LOAD_F32: Frag = Frag {
-  src: Source::inline("fn load_w_exact(idx: u32) -> vec4<f32> { return half4(wf32[idx]); }"),
+  src: Source::inline(
+    "fn exact_touch_scales() { let _unused = scales_u32[0]; }\nfn load_w_exact_at(_col: u32, q: u32, w_off: u32) -> vec4<f32> { return half4(wf32[w_off + q]); }",
+  ),
   uses: &[],
 };
 pub(super) static GEMM_F16_TILE: Frag =
@@ -634,7 +658,7 @@ kernels! {
   /// Fused RMSNorm + 64-thread GEMV.
   pair GemvWideRmsKernel = "gemv_wide_rms" / GemvWideRmsSgKernel = "gemv_wide_rms_sg": Gemm {
     body: section!("kernels/gemv", "gemv_wide_rms"),
-    uses: [GEMM_DOT8],
+    uses: [GEMM_DOT8, WIDE_RMS_PLAIN],
     portable: [GEMM_SUM64],
     subgroup: [GEMM_SUM64_SG],
     wg: 64,
@@ -644,8 +668,8 @@ kernels! {
 
   /// Fused RMSNorm + interleaved SwiGLU GEMV.
   pair GemvWideRmsSwiGluKernel = "gemv_wide_rms_swiglu" / GemvWideRmsSwiGluSgKernel = "gemv_wide_rms_swiglu_sg": Gemm {
-    body: section!("kernels/gemv", "gemv_wide_rms_swiglu"),
-    uses: [GEMM_DOT8],
+    body: section!("kernels/gemv", "gemv_wide_rms"),
+    uses: [GEMM_DOT8, WIDE_RMS_SWIGLU],
     portable: [GEMM_SUM64],
     subgroup: [GEMM_SUM64_SG],
     wg: 64,
@@ -656,7 +680,7 @@ kernels! {
   /// 8-row batched GEMV.
   pair GemvB8Kernel = "gemv_b8" / GemvB8SgKernel = "gemv_b8_sg": Gemm {
     body: section!("kernels/gemv", "gemv_b8"),
-    uses: [GEMM_BIND_BIAS, GEMM_LOAD_W8, GEMM_EPILOGUE, GEMV_B8_LDS],
+    uses: [GEMM_BIND_BIAS, GEMM_LOAD_W8, GEMM_EPILOGUE, GEMV_B8_IO_PLAIN],
     portable: [GEMM_GROUP_SUM],
     subgroup: [GEMM_GROUP_SUM_SG],
     wg: 128,
@@ -669,8 +693,8 @@ kernels! {
 
   /// 8-row batched RMSNorm+GEMV.
   pair GemvB8RmsKernel = "gemv_b8_rms" / GemvB8RmsSgKernel = "gemv_b8_rms_sg": Gemm {
-    body: section!("kernels/gemv", "gemv_b8_rms"),
-    uses: [GEMM_LOAD_W8, GEMV_B8_RMS],
+    body: section!("kernels/gemv", "gemv_b8"),
+    uses: [GEMM_LOAD_W8, GEMV_B8_IO_RMS],
     portable: [GEMM_GROUP_SUM],
     subgroup: [GEMM_GROUP_SUM_SG],
     wg: 128,
@@ -683,8 +707,8 @@ kernels! {
 
   /// 8-row batched RMSNorm+SwiGLU GEMV.
   pair GemvB8RmsSwiGluKernel = "gemv_b8_rms_swiglu" / GemvB8RmsSwiGluSgKernel = "gemv_b8_rms_swiglu_sg": Gemm {
-    body: section!("kernels/gemv", "gemv_b8_rms_swiglu"),
-    uses: [GEMM_LOAD_W8, GEMV_B8_RMS],
+    body: section!("kernels/gemv", "gemv_b8"),
+    uses: [GEMM_LOAD_W8, GEMV_B8_IO_RMS_SWIGLU],
     portable: [GEMM_GROUP_SUM],
     subgroup: [GEMM_GROUP_SUM_SG],
     wg: 128,
@@ -731,8 +755,8 @@ kernels! {
       w2: read vec2<u32>,
       scales_u32: read u32,
     },
-    body: section!("kernels/gemm_f16", "gemm_f16_q8"),
-    uses: [F16_Q8_HELPERS, GEMM_F16_TILE, HALF],
+    body: section!("kernels/gemm_f16", "gemm_f16"),
+    uses: [F16_GEMM_Q8_STATE, GEMM_F16_TILE, HALF],
     needs: Caps::F16,
     wg: 256,
     axis: F16Rows,
@@ -748,8 +772,8 @@ kernels! {
       c: read_write f32,
       wf16: read vec4<f16>,
     },
-    body: section!("kernels/gemm_f16", "gemm_f16_dense"),
-    uses: [F16_GEMM_HELPERS, GEMM_F16_TILE, HALF, F16_GEMM_LOAD_F16],
+    body: section!("kernels/gemm_f16", "gemm_f16"),
+    uses: [F16_GEMM_HELPERS, GEMM_F16_TILE, HALF, F16_GEMM_LOAD_F16, F16_GEMM_DENSE_STATE],
     needs: Caps::F16,
     wg: 256,
     axis: F16Rows,
@@ -765,8 +789,8 @@ kernels! {
       c: read_write f32,
       wf32: read vec4<f32>,
     },
-    body: section!("kernels/gemm_f16", "gemm_f16_dense"),
-    uses: [F16_GEMM_HELPERS, GEMM_F16_TILE, HALF, F16_GEMM_LOAD_F32],
+    body: section!("kernels/gemm_f16", "gemm_f16"),
+    uses: [F16_GEMM_HELPERS, GEMM_F16_TILE, HALF, F16_GEMM_LOAD_F32, F16_GEMM_DENSE_STATE],
     needs: Caps::F16,
     wg: 256,
     axis: F16Rows,
@@ -815,8 +839,8 @@ kernels! {
 
   /// Indirect exact F32 fallback for compact Q8_0 GEMM.
   GemmF16ExactQ8Kernel = "gemm_f16_16k_exact_q8": GemmF16Exact {
-    body: section!("kernels/gemm_compact", "gemm_f16_16k_exact_q8"),
-    uses: [F16_Q8_HELPERS, GEMM_F16_16K_EXACT_TILE, HALF],
+    body: section!("kernels/gemm_compact", "gemm_f16_16k_exact"),
+    uses: [F16_16K_EXACT_Q8, GEMM_F16_16K_EXACT_TILE, HALF],
     needs: Caps::PORTABLE,
     wg: 128,
     axis: (),
@@ -825,7 +849,7 @@ kernels! {
 
   /// Indirect exact F32 fallback for compact F16 GEMM.
   GemmF16ExactF16Kernel = "gemm_f16_16k_exact_f16": GemmF16Exact {
-    body: section!("kernels/gemm_compact", "gemm_f16_16k_exact_dense"),
+    body: section!("kernels/gemm_compact", "gemm_f16_16k_exact"),
     uses: [F16_GEMM_HELPERS, GEMM_F16_16K_EXACT_TILE, HALF, F16_16K_EXACT_LOAD_F16],
     needs: Caps::PORTABLE,
     wg: 128,
@@ -844,7 +868,7 @@ kernels! {
       scales_u32: read u32,
       ovf_bits: read_write atomic<u32>,
     },
-    body: section!("kernels/gemm_compact", "gemm_f16_16k_exact_dense"),
+    body: section!("kernels/gemm_compact", "gemm_f16_16k_exact"),
     uses: [F16_GEMM_HELPERS, GEMM_F16_16K_EXACT_TILE, HALF, F16_16K_EXACT_LOAD_F32],
     needs: Caps::PORTABLE,
     wg: 128,

@@ -1,6 +1,6 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
 //! Gemma 3 kernel interfaces and lazy pipeline slots (all portable).
-use super::{ACTIVATIONS, ATTEND_KEYS_CONST, HALF, KV_DOT_K, KV_V_ACC, REDUCE_WG};
+use super::{ACTIVATIONS, ATTEND_KEYS_CONST, COMBINE_WEIGHTS, GQA_ATTEND_BLOCK, HALF, REDUCE_WG};
 use crate::gpu::kernel::{Caps, OpSlot, bundle, kernels, section};
 
 kernels! {
@@ -77,7 +77,7 @@ kernels! {
       at_o: read_write f32,
     },
     body: section!("kernels/gemma3", "gemma3_attend"),
-    uses: [ATTEND_KEYS_CONST, REDUCE_WG, KV_DOT_K, KV_V_ACC],
+    uses: [ATTEND_KEYS_CONST, REDUCE_WG, GQA_ATTEND_BLOCK],
     needs: Caps::PORTABLE,
     wg: 256,
     axis: (),
@@ -92,7 +92,7 @@ kernels! {
       cb_o: read_write f32,
     },
     body: section!("kernels/gemma3", "gemma3_combine"),
-    uses: [ATTEND_KEYS_CONST, REDUCE_WG],
+    uses: [ATTEND_KEYS_CONST, REDUCE_WG, COMBINE_WEIGHTS],
     needs: Caps::PORTABLE,
     wg: 256,
     axis: (),

@@ -3,8 +3,8 @@
 //! and lazy pipeline slots.
 use super::gemm::{GEMM_RED256, GEMM_SUM64, GEMM_SUM64_SG};
 use super::{
-  ATTEND_KEYS_CONST, COMBINE_WEIGHTS, HALF, KV_DOT_K_T, KV_V_ACC, LANE_PHYS, REDUCE_WG,
-  REDUCE_WG_SG, ROPE,
+  ATTEND_KEYS_CONST, COMBINE_WEIGHTS, HALF, KV_DOT_K, KV_V_ACC, LANE_PHYS, REDUCE_WG, REDUCE_WG_SG,
+  ROPE,
 };
 use crate::gpu::kernel::{Frag, SgPair, Source, bundle, kernels, packed, section};
 
@@ -14,9 +14,14 @@ pub(super) static Q3B_RED2: Frag =
 /// Portable max reduction over each 32-thread half of a 64-thread workgroup (uses `red`).
 pub(in crate::gpu) static Q3B_MAX32: Frag =
   Frag { src: section!("kernels/qwen3_batch", "q3b_max32"), uses: &[] };
+/// Portable `max32` wrapper over `max32_fallback`.
+pub(super) static Q3B_MAX32_PORTABLE: Frag = Frag {
+  src: Source::inline("fn max32(v: f32, lid: u32) -> f32 { return max32_fallback(v, lid); }"),
+  uses: &[&Q3B_MAX32],
+};
 /// Subgroup max reduction over each 32-thread half of a 64-thread workgroup (uses `red`).
 pub(in crate::gpu) static Q3B_MAX32_SG: Frag =
-  Frag { src: section!("kernels/qwen3_batch", "q3b_max32_sg"), uses: &[] };
+  Frag { src: section!("kernels/qwen3_batch", "q3b_max32_sg"), uses: &[&Q3B_MAX32] };
 /// Portable paired 256-thread dynamic reduction (`reduce256_pair`).
 pub(in crate::gpu) static Q3B_REDUCE256_PAIR: Frag = Frag {
   src: section!("kernels/qwen3_batch", "q3b_reduce256_pair"),
@@ -46,6 +51,20 @@ pub(super) static Q3B_KV_DOT_K_PAIR: Frag =
 /// Paired 4-wide unrolled F16 V accumulation over `att_s`, `s1`, and `at_kv`.
 pub(super) static Q3B_KV_V_ACC_PAIR: Frag =
   Frag { src: section!("kernels/qwen3_batch", "q3b_kv_v_acc_pair"), uses: &[] };
+/// F16 KV cache pack hook for `q3b_qkv_norm_pack`.
+pub(super) static Q3B_QKV_PACK_F16: Frag =
+  Frag { src: section!("kernels/qwen3_batch", "q3b_qkv_pack_f16"), uses: &[&HALF] };
+/// Q8_0 KV cache pack hook for `q3b_qkv_norm_pack`.
+pub(super) static Q3B_QKV_PACK_Q8: Frag =
+  Frag { src: section!("kernels/qwen3_batch", "q3b_qkv_pack_q8"), uses: &[&Q3B_Q8_PACK] };
+/// F16 KV cache loader/store hooks for `q3b_attend`.
+pub(super) static Q3B_ATTEND_IO_F16: Frag = Frag {
+  src: section!("kernels/qwen3_batch", "q3b_attend_io_f16"),
+  uses: &[&HALF, &KV_DOT_K, &Q3B_KV_DOT_K_PAIR, &KV_V_ACC, &Q3B_KV_V_ACC_PAIR],
+};
+/// Q8_0 KV cache loader/store hooks for `q3b_attend`.
+pub(super) static Q3B_ATTEND_IO_Q8: Frag =
+  Frag { src: section!("kernels/qwen3_batch", "q3b_attend_io_q8"), uses: &[&HALF, &Q3B_SCORES] };
 
 packed!(
   /// Packed `(rope_dim: 0..30, no_norm: 30..31, rope_first: 31..32)` for `q3b_qkv_norm_pack*`.
@@ -85,7 +104,7 @@ kernels! {
       qnp_pos: read u32,
     },
     body: section!("kernels/qwen3_batch", "q3b_qkv_norm_pack"),
-    uses: [LANE_PHYS, Q3B_ROPE_SPEC, HALF, Q3B_NORM_ROPE],
+    uses: [LANE_PHYS, Q3B_ROPE_SPEC, Q3B_NORM_ROPE, Q3B_QKV_PACK_F16],
     portable: [GEMM_SUM64],
     subgroup: [GEMM_SUM64_SG],
     wg: 64,
@@ -104,9 +123,9 @@ kernels! {
       qnp_pos: read u32,
       qnp_sc: read_write u32,
     },
-    body: section!("kernels/qwen3_batch", "q3b_qkv_norm_pack_q8"),
-    uses: [LANE_PHYS, Q3B_ROPE_SPEC, Q3B_NORM_ROPE, Q3B_Q8_PACK],
-    portable: [GEMM_SUM64, Q3B_MAX32],
+    body: section!("kernels/qwen3_batch", "q3b_qkv_norm_pack"),
+    uses: [LANE_PHYS, Q3B_ROPE_SPEC, Q3B_NORM_ROPE, Q3B_QKV_PACK_Q8],
+    portable: [GEMM_SUM64, Q3B_MAX32_PORTABLE],
     subgroup: [GEMM_RED256, GEMM_SUM64_SG, Q3B_MAX32_SG],
     wg: 64,
     axis: (),
@@ -133,17 +152,7 @@ kernels! {
       at_pos: read u32,
     },
     body: section!("kernels/qwen3_batch", "q3b_attend"),
-    uses: [
-      LANE_PHYS,
-      Q3B_HEADS_TPW,
-      ATTEND_KEYS_CONST,
-      HALF,
-      Q3B_SCORES,
-      KV_DOT_K_T,
-      Q3B_KV_DOT_K_PAIR,
-      KV_V_ACC,
-      Q3B_KV_V_ACC_PAIR,
-    ],
+    uses: [LANE_PHYS, Q3B_HEADS_TPW, ATTEND_KEYS_CONST, Q3B_SCORES, Q3B_ATTEND_IO_F16],
     portable: [Q3B_REDUCE256_PAIR],
     subgroup: [Q3B_REDUCE256_PAIR_SG],
     wg: 256,
@@ -162,8 +171,8 @@ kernels! {
       at_pos: read u32,
       at_sc: read u32,
     },
-    body: section!("kernels/qwen3_batch", "q3b_attend_q8"),
-    uses: [LANE_PHYS, Q3B_HEADS_TPW, ATTEND_KEYS_CONST, HALF, Q3B_SCORES],
+    body: section!("kernels/qwen3_batch", "q3b_attend"),
+    uses: [LANE_PHYS, Q3B_HEADS_TPW, ATTEND_KEYS_CONST, Q3B_ATTEND_IO_Q8],
     portable: [Q3B_REDUCE256_PAIR],
     subgroup: [Q3B_REDUCE256_PAIR_SG],
     wg: 256,
@@ -206,7 +215,7 @@ kernels! {
     },
     body: section!("kernels/qwen3_batch", "q3b_pack_q8_at"),
     uses: [GEMM_RED256, Q3B_Q8_PACK],
-    portable: [Q3B_MAX32],
+    portable: [Q3B_MAX32_PORTABLE],
     subgroup: [Q3B_MAX32_SG],
     wg: 64,
     axis: (),

@@ -153,96 +153,74 @@ fn store_tile(m0: u32, n0: u32, tx: u32, ty: u32, acc: Acc) {
   }
 }
 
-// @section gemm_f16_q8
-// Portable F16-staged Q8_0 GEMM on non-cooperative GPUs with shader-f16.
+// @section gemm_f16_q8_state
+// Q8_0 weight prefetch, staging, and exact fallback hooks for `gemm_f16`.
 
-fn exact_row_q8(row: u32, n0: u32, tx: u32) -> vec4<f32> {
-  if (row >= p.m) {
-    return vec4<f32>(0.0);
-  }
-  let k4 = p.k >> 2u;
-  let a_off = row * k4;
-  var out = vec4<f32>(0.0);
-  for (var ci = 0u; ci < 4u; ci++) {
-    let col = n0 + tx + ci * 16u;
-    if (col < p.n) {
-      var sum = 0.0;
-      for (var q = 0u; q < k4; q++) {
-        sum += dot(half4(a4[a_off + q]), half4(q8_dequant_at(col, q)));
-      }
-      out[ci] = sum;
-    }
+struct WState {
+  w_base: u32,
+  s_base: u32,
+  sp_raw: u32,
+  nwb: vec2<u32>,
+  s_idx: u32,
+}
+
+fn w_init(n0: u32, col: u32, kw: u32) -> WState {
+  let w_base = (n0 + col) * (p.k >> 3u) + kw;
+  let s_base = (n0 + col) * (p.k >> 5u);
+  let wb0 = w2[w_base];
+  let sp_raw = scales_u32[s_base >> 1u];
+  return WState(w_base, s_base, sp_raw, wb0, s_base);
+}
+
+fn w_prefetch(st: WState, next_step: u32) -> WState {
+  var out = st;
+  out.nwb = w2[st.w_base + (next_step << 2u)];
+  let s_idx = st.s_base + next_step;
+  out.s_idx = s_idx;
+  if ((s_idx & 1u) == 0u) {
+    out.sp_raw = scales_u32[s_idx >> 1u];
   }
   return out;
 }
 
-fn exact_acc_q8(m0: u32, n0: u32, tx: u32, ty: u32) -> Acc {
-  var acc: Acc;
-  acc.c0 = exact_row_q8(m0 + ty, n0, tx);
-  acc.c1 = exact_row_q8(m0 + ty + 16u, n0, tx);
-  if (ROWS == 64u) {
-    acc.c2 = exact_row_q8(m0 + ty + 32u, n0, tx);
-    acc.c3 = exact_row_q8(m0 + ty + 48u, n0, tx);
-  }
-  return acc;
+fn w_stage(buf: u32, kw: u32, col: u32, st: WState) {
+  let s = scale_from_pair(st.sp_raw, st.s_idx);
+  stage_w(buf, kw, col, vec4<f16>(dequant_i8x4(st.nwb.x, s)), vec4<f16>(dequant_i8x4(st.nwb.y, s)));
 }
 
-@compute @workgroup_size(WG)
-fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
-  let total_steps = p.k >> 5u;
-  if (total_steps == 0u) {
-    return;
-  }
-  let origin = tile_origin(wg);
-  let n0 = origin.x;
-  let m0 = origin.y;
-  let tx = lid % 16u;
-  let ty = lid / 16u;
-  let ar = lid / 8u;
-  let ak = lid % 8u;
-  let r = m0 + ar;
-  let a_row0 = r * (p.k >> 2u) + ak;
-  let a_row1 = (r + 32u) * (p.k >> 2u) + ak;
-  let col = lid / 4u;
-  let kw = lid % 4u;
-  let w_base = (n0 + col) * (p.k >> 3u) + kw;
-  let s_base = (n0 + col) * (p.k >> 5u);
-  let at_row = ty << 3u;
-  // Prefetch step 0 into buffer 0 before the loop so each iteration runs one barrier.
-  stage_a(0u, ar, ak, load_a(r, a_row0, a_row1, 0u));
-  let wb0 = w2[w_base];
-  var sp_raw = scales_u32[s_base >> 1u];
-  let s0 = scale_from_pair(sp_raw, s_base);
-  stage_w(0u, kw, col, vec4<f16>(dequant_i8x4(wb0.x, s0)), vec4<f16>(dequant_i8x4(wb0.y, s0)));
-  workgroupBarrier();
-  var acc: Acc;
-  // Peel the final step so the loop skips both next_step guards and the trailing barrier.
-  let last_step = total_steps - 1u;
-  for (var k_step = 0u; k_step < last_step; k_step++) {
-    let cur = (k_step & 1u) << 9u;
-    let nxt = cur ^ 512u;
-    let next_step = k_step + 1u;
-    let nav = load_a(r, a_row0, a_row1, next_step << 3u);
-    let nwb = w2[w_base + (next_step << 2u)];
-    let s_idx = s_base + next_step;
-    if ((s_idx & 1u) == 0u) {
-      sp_raw = scales_u32[s_idx >> 1u];
-    }
-    acc = fma_tile(cur, at_row, tx, acc);
-    stage_a(nxt, ar, ak, nav);
-    let ns = scale_from_pair(sp_raw, s_idx);
-    stage_w(nxt, kw, col, vec4<f16>(dequant_i8x4(nwb.x, ns)), vec4<f16>(dequant_i8x4(nwb.y, ns)));
-    workgroupBarrier();
-  }
-  acc = fma_tile((last_step & 1u) << 9u, at_row, tx, acc);
-  if (acc_non_finite(acc)) {
-    acc = exact_acc_q8(m0, n0, tx, ty);
-  }
-  store_tile(m0, n0, tx, ty, acc);
+fn load_w_exact_at(col: u32, q: u32, _w_off: u32) -> vec4<f32> {
+  return half4(q8_dequant_at(col, q));
 }
 
-// @section gemm_f16_dense
-// Shared F16-staged dense (F16/F32) GEMM body parameterized by `load_w_f16` and `load_w_exact`.
+// @section gemm_f16_dense_state
+// Dense (F16/F32) weight prefetch, staging, and exact fallback hooks for `gemm_f16`.
+
+struct WState {
+  w_base: u32,
+  w0: vec4<f16>,
+  w1: vec4<f16>,
+}
+
+fn w_init(n0: u32, col: u32, kw: u32) -> WState {
+  let w_base = (n0 + col) * (p.k >> 2u) + (kw << 1u);
+  return WState(w_base, load_w_f16(w_base), load_w_f16(w_base + 1u));
+}
+
+fn w_prefetch(st: WState, next_step: u32) -> WState {
+  let off = next_step << 3u;
+  return WState(st.w_base, load_w_f16(st.w_base + off), load_w_f16(st.w_base + off + 1u));
+}
+
+fn w_stage(buf: u32, kw: u32, col: u32, st: WState) {
+  stage_w(buf, kw, col, st.w0, st.w1);
+}
+
+fn load_w_exact_at(_col: u32, q: u32, w_off: u32) -> vec4<f32> {
+  return load_w_exact(w_off + q);
+}
+
+// @section gemm_f16
+// Portable double-buffered F16-staged GEMM parameterized by `gemm_f16_{q8,dense}_state`.
 
 fn exact_row(row: u32, n0: u32, tx: u32) -> vec4<f32> {
   if (row >= p.m) {
@@ -257,7 +235,7 @@ fn exact_row(row: u32, n0: u32, tx: u32) -> vec4<f32> {
       let w_off = col * k4;
       var sum = 0.0;
       for (var q = 0u; q < k4; q++) {
-        sum += dot(half4(a4[a_off + q]), load_w_exact(w_off + q));
+        sum += dot(half4(a4[a_off + q]), load_w_exact_at(col, q, w_off));
       }
       out[ci] = sum;
     }
@@ -294,23 +272,24 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
   let a_row1 = (r + 32u) * (p.k >> 2u) + ak;
   let col = lid / 4u;
   let kw = lid % 4u;
-  let w_base = (n0 + col) * (p.k >> 2u) + (kw << 1u);
   let at_row = ty << 3u;
+  // Prefetch step 0 into buffer 0 before the loop so each iteration runs one barrier.
   stage_a(0u, ar, ak, load_a(r, a_row0, a_row1, 0u));
-  stage_w(0u, kw, col, load_w_f16(w_base), load_w_f16(w_base + 1u));
+  var wst = w_init(n0, col, kw);
+  w_stage(0u, kw, col, wst);
   workgroupBarrier();
   var acc: Acc;
+  // Peel the final step so the loop skips both next_step guards and the trailing barrier.
   let last_step = total_steps - 1u;
   for (var k_step = 0u; k_step < last_step; k_step++) {
     let cur = (k_step & 1u) << 9u;
     let nxt = cur ^ 512u;
-    let a_off = (k_step + 1u) << 3u;
-    let nav = load_a(r, a_row0, a_row1, a_off);
-    let nw0 = load_w_f16(w_base + a_off);
-    let nw1 = load_w_f16(w_base + a_off + 1u);
+    let next_step = k_step + 1u;
+    let nav = load_a(r, a_row0, a_row1, next_step << 3u);
+    wst = w_prefetch(wst, next_step);
     acc = fma_tile(cur, at_row, tx, acc);
     stage_a(nxt, ar, ak, nav);
-    stage_w(nxt, kw, col, nw0, nw1);
+    w_stage(nxt, kw, col, wst);
     workgroupBarrier();
   }
   acc = fma_tile((last_step & 1u) << 9u, at_row, tx, acc);

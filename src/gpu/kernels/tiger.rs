@@ -26,9 +26,27 @@ pub(super) static TIGER_LN_STATS: Frag = Frag {
   src: section!("kernels/tiger", "tiger_ln_stats"),
   uses: &[&TIGER_COMMON, &GEMM_RED256, &GEMM_SUM64],
 };
-/// Shared packed F16x2 depthwise Conv1d stats and apply passes.
-pub(super) static TIGER_DW_H_CONV: Frag =
-  Frag { src: section!("kernels/tiger_dw", "tiger_dw_h_conv"), uses: &[&TIGER_COMMON] };
+/// Shared 64-thread in-place LayerNorm4D residual loop.
+pub(super) static TIGER_LN_APPLY: Frag =
+  Frag { src: section!("kernels/tiger", "tiger_ln_apply"), uses: &[&TIGER_LN_STATS] };
+/// Shared 64-thread external-residual LayerNorm4D loop (`ln_res`).
+pub(super) static TIGER_LN_APPLY_RES: Frag =
+  Frag { src: section!("kernels/tiger", "tiger_ln_apply_res"), uses: &[&TIGER_LN_STATS] };
+/// In-place F32 I/O hooks for `tiger_glob_ln`.
+pub(super) static TIGER_GLN_IO_F32: Frag =
+  Frag { src: section!("kernels/tiger", "tiger_gln_io_f32"), uses: &[&TIGER_COMMON] };
+/// F32-to-packed-F16x2 I/O hooks for `tiger_glob_ln`.
+pub(super) static TIGER_GLN_IO_H: Frag =
+  Frag { src: section!("kernels/tiger", "tiger_gln_io_h"), uses: &[&TIGER_COMMON] };
+/// F32 depthwise Conv1d I/O hooks for `tiger_dw_conv`.
+pub(super) static TIGER_DW_IO_F32: Frag =
+  Frag { src: section!("kernels/tiger_dw", "tiger_dw_io_f32"), uses: &[&TIGER_COMMON] };
+/// Packed F16x2 depthwise Conv1d I/O hooks for `tiger_dw_conv`.
+pub(super) static TIGER_DW_IO_H: Frag =
+  Frag { src: section!("kernels/tiger_dw", "tiger_dw_io_h"), uses: &[&TIGER_COMMON] };
+/// Shared depthwise Conv1d stats and apply passes parameterized by `TIGER_DW_IO_*`.
+pub(super) static TIGER_DW_CONV: Frag =
+  Frag { src: section!("kernels/tiger_dw", "tiger_dw_conv"), uses: &[] };
 /// Packed F16x2 store helper for `dw_conv_norm_ims_h`.
 pub(super) static TIGER_IMS_STORE_H: Frag = Frag {
   src: Source::inline("fn ims_store(idx: u32, v: vec2<f32>) { imh_out[idx] = pack_f16x2(v); }"),
@@ -119,7 +137,7 @@ kernels! {
       gln_b: read f32,
     },
     body: section!("kernels/tiger", "tiger_glob_ln"),
-    uses: [TIGER_MOMENTS],
+    uses: [TIGER_MOMENTS, TIGER_GLN_IO_F32],
     needs: Caps::PORTABLE,
     wg: 256,
     axis: (),
@@ -135,8 +153,8 @@ kernels! {
       gh_b: read vec2<f32>,
       gh_out: read_write u32,
     },
-    body: section!("kernels/tiger", "tiger_glob_ln_to_h"),
-    uses: [TIGER_MOMENTS],
+    body: section!("kernels/tiger", "tiger_glob_ln"),
+    uses: [TIGER_MOMENTS, TIGER_GLN_IO_H],
     needs: Caps::PORTABLE,
     wg: 128,
     axis: (),
@@ -319,7 +337,7 @@ kernels! {
       dw_out: read_write f32,
     },
     body: section!("kernels/tiger_dw", "tiger_dw_conv_norm"),
-    uses: [TIGER_DW_CONV_FLAGS, TIGER_MOMENTS],
+    uses: [TIGER_DW_CONV_FLAGS, TIGER_MOMENTS, TIGER_DW_IO_F32, TIGER_DW_CONV],
     needs: Caps::PORTABLE,
     wg: 256,
     axis: (),
@@ -338,7 +356,7 @@ kernels! {
       dw_out: read_write u32,
     },
     body: section!("kernels/tiger_dw", "tiger_dw_conv_norm_h"),
-    uses: [TIGER_DW_CONV_FLAGS, TIGER_MOMENTS, TIGER_DW_H_CONV],
+    uses: [TIGER_DW_CONV_FLAGS, TIGER_MOMENTS, TIGER_DW_IO_H, TIGER_DW_CONV],
     needs: Caps::PORTABLE,
     wg: 128,
     axis: (),
@@ -402,7 +420,7 @@ kernels! {
       imh_out: read_write u32,
     },
     body: section!("kernels/tiger_dw", "tiger_dw_conv_norm_ims_h"),
-    uses: [TIGER_MOMENTS, TIGER_DW_H_CONV, TIGER_IMS_STORE_H],
+    uses: [TIGER_MOMENTS, TIGER_DW_IO_H, TIGER_DW_CONV, TIGER_IMS_STORE_H],
     needs: Caps::PORTABLE,
     wg: 128,
     axis: (),
@@ -421,7 +439,7 @@ kernels! {
       imh_out: read_write vec2<f32>,
     },
     body: section!("kernels/tiger_dw", "tiger_dw_conv_norm_ims_h"),
-    uses: [TIGER_MOMENTS, TIGER_DW_H_CONV, TIGER_IMS_STORE_F32],
+    uses: [TIGER_MOMENTS, TIGER_DW_IO_H, TIGER_DW_CONV, TIGER_IMS_STORE_F32],
     needs: Caps::PORTABLE,
     wg: 128,
     axis: (),
@@ -444,7 +462,7 @@ kernels! {
       ln_dst: read_write f32,
     },
     body: section!("kernels/tiger", "tiger_out_proj_post"),
-    uses: [TIGER_LN_STATS],
+    uses: [TIGER_LN_APPLY],
     needs: Caps::PORTABLE,
     wg: 64,
     axis: (),
@@ -467,7 +485,7 @@ kernels! {
       ln_dst: read_write f32,
     },
     body: section!("kernels/tiger", "tiger_ln_add_res_transpose"),
-    uses: [TIGER_LN_STATS],
+    uses: [TIGER_LN_APPLY_RES],
     needs: Caps::PORTABLE,
     wg: 64,
     axis: (),
@@ -488,7 +506,7 @@ kernels! {
       ln_dst: read_write f32,
     },
     body: section!("kernels/tiger", "tiger_ln_add_res_inplace"),
-    uses: [TIGER_LN_STATS],
+    uses: [TIGER_LN_APPLY],
     needs: Caps::PORTABLE,
     wg: 64,
     axis: (),
@@ -506,7 +524,7 @@ kernels! {
       ln_dst: read_write f32,
     },
     body: section!("kernels/tiger", "tiger_ln_add_res_pack"),
-    uses: [TIGER_LN_STATS],
+    uses: [TIGER_LN_APPLY_RES],
     needs: Caps::PORTABLE,
     wg: 64,
     axis: (),

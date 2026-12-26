@@ -1,60 +1,67 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
 
-// @section tiger_dw_h_conv
-// Shared packed F16x2 depthwise Conv1d passes (k=1, branchless k=5/s=1, k=5/s=2, generic).
-// Callers supply `dw_h_store(lo, v, ctx)` in their kernel body.
+// @section tiger_dw_io_f32
+// F32 depthwise Conv1d I/O hooks for `tiger_dw_conv`.
 
-struct DwHOut {
-  out_base: u32,
-  out_len: u32,
-  cp: u32,
-  ch: u32,
-  scale: vec2<f32>,
-  bias: vec2<f32>,
-  do_sig: u32,
-  glo_len: u32,
-  g_base_h: u32,
+alias DwVal = f32;
+const DW_ZERO: DwVal = 0.0;
+const DW_LANES: u32 = 1u;
+fn dw_load_x(idx: u32) -> DwVal { return dw_x[idx]; }
+fn dw_collapse(anchor: DwVal, s1: DwVal, s2: DwVal, out_len: u32, inv_l: f32) -> vec2<f32> {
+  return vec2(anchor + s1 * inv_l, max(s2 - s1 * s1 * inv_l, 0.0));
 }
 
-fn dw_h_stats(
+// @section tiger_dw_io_h
+// Packed F16x2 depthwise Conv1d I/O hooks for `tiger_dw_conv`.
+
+alias DwVal = vec2<f32>;
+const DW_ZERO: DwVal = vec2(0.0);
+const DW_LANES: u32 = 2u;
+fn dw_load_x(idx: u32) -> DwVal { return unpack2x16float(dw_x[idx]); }
+fn dw_collapse(anchor: DwVal, s1: DwVal, s2: DwVal, out_len: u32, inv_l: f32) -> vec2<f32> {
+  return collapse_vec2_moments(anchor, s1, s2, out_len, inv_l);
+}
+
+// @section tiger_dw_conv
+// Shared depthwise Conv1d passes (k=1, branchless k=5/s=1, k=5/s=2, generic) parameterized by
+// `tiger_dw_io_{f32,h}` and caller-supplied `DwOut` + `dw_store(lo, v, ctx)`.
+
+fn dw_conv_stats(
   in_base: u32,
   in_len: u32,
   out_len: u32,
-  cp: u32,
+  c: u32,
   ch: u32,
   kernel: u32,
   stride: u32,
   pad: u32,
-  bv: vec2<f32>,
+  bv: DwVal,
   inv_l: f32,
 ) -> vec2<f32> {
-  var anchor = vec2(0.0);
-  var s1 = vec2(0.0);
-  var s2 = vec2(0.0);
+  var anchor = DW_ZERO;
+  var s1 = DW_ZERO;
+  var s2 = DW_ZERO;
   if (kernel == 1u && stride == 1u) {
     let w0 = dw_w[ch];
     for (var lo = 0u; lo < out_len; lo++) {
-      let v = w0 * unpack2x16float(dw_x[in_base + lo * cp + ch]) + bv;
+      let v = w0 * dw_load_x(in_base + lo * c + ch) + bv;
       if (lo == 0u) { anchor = v; } else { let d = v - anchor; s1 += d; s2 += d * d; }
     }
   } else if (kernel == 5u && stride == 1u) {
     let w0 = dw_w[ch];
-    let w1 = dw_w[cp + ch];
-    let w2 = dw_w[2u * cp + ch];
-    let w3 = dw_w[3u * cp + ch];
-    let w4 = dw_w[4u * cp + ch];
-    var x0 = vec2(0.0);
-    var x1 = vec2(0.0);
-    var x2 = unpack2x16float(dw_x[in_base + ch]);
+    let w1 = dw_w[c + ch];
+    let w2 = dw_w[2u * c + ch];
+    let w3 = dw_w[3u * c + ch];
+    let w4 = dw_w[4u * c + ch];
+    var x0 = DW_ZERO;
+    var x1 = DW_ZERO;
+    var x2 = dw_load_x(in_base + ch);
     if (in_len >= 5u) {
-      var x3 = unpack2x16float(dw_x[in_base + cp + ch]);
-      var x4 = unpack2x16float(dw_x[in_base + 2u * cp + ch]);
-      {
-        let v = bv + w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3 + w4 * x4;
-        anchor = v;
-      }
+      var x3 = dw_load_x(in_base + c + ch);
+      var x4 = dw_load_x(in_base + 2u * c + ch);
+      anchor = bv + w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3 + w4 * x4;
       x0 = x1; x1 = x2; x2 = x3; x3 = x4;
-      x4 = unpack2x16float(dw_x[in_base + 3u * cp + ch]);
+      x4 = dw_load_x(in_base + 3u * c + ch);
       {
         let v = bv + w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3 + w4 * x4;
         let d = v - anchor; s1 += d; s2 += d * d;
@@ -62,25 +69,27 @@ fn dw_h_stats(
       x0 = x1; x1 = x2; x2 = x3; x3 = x4;
       let mid_end = in_len - 2u;
       for (var lo = 2u; lo < mid_end; lo++) {
-        x4 = unpack2x16float(dw_x[in_base + (lo + 2u) * cp + ch]);
+        x4 = dw_load_x(in_base + (lo + 2u) * c + ch);
         let v = bv + w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3 + w4 * x4;
         let d = v - anchor; s1 += d; s2 += d * d;
         x0 = x1; x1 = x2; x2 = x3; x3 = x4;
       }
-      x4 = vec2(0.0);
+      x4 = DW_ZERO;
       {
         let v = bv + w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3 + w4 * x4;
         let d = v - anchor; s1 += d; s2 += d * d;
       }
-      x0 = x1; x1 = x2; x2 = x3; x3 = vec2(0.0);
+      x0 = x1; x1 = x2; x2 = x3; x3 = DW_ZERO;
       {
         let v = bv + w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3 + w4 * x4;
         let d = v - anchor; s1 += d; s2 += d * d;
       }
     } else {
-      var x3 = select(vec2(0.0), unpack2x16float(dw_x[in_base + cp + ch]), in_len > 1u);
+      var x3 = DW_ZERO;
+      if (in_len > 1u) { x3 = dw_load_x(in_base + c + ch); }
       for (var lo = 0u; lo < out_len; lo++) {
-        let x4 = select(vec2(0.0), unpack2x16float(dw_x[in_base + (lo + 2u) * cp + ch]), lo + 2u < in_len);
+        var x4 = DW_ZERO;
+        if (lo + 2u < in_len) { x4 = dw_load_x(in_base + (lo + 2u) * c + ch); }
         let v = bv + w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3 + w4 * x4;
         if (lo == 0u) { anchor = v; } else { let d = v - anchor; s1 += d; s2 += d * d; }
         x0 = x1; x1 = x2; x2 = x3; x3 = x4;
@@ -88,18 +97,20 @@ fn dw_h_stats(
     }
   } else if (kernel == 5u && stride == 2u) {
     let w0 = dw_w[ch];
-    let w1 = dw_w[cp + ch];
-    let w2 = dw_w[2u * cp + ch];
-    let w3 = dw_w[3u * cp + ch];
-    let w4 = dw_w[4u * cp + ch];
-    var x0 = vec2(0.0);
-    var x1 = vec2(0.0);
-    var x2 = unpack2x16float(dw_x[in_base + ch]);
+    let w1 = dw_w[c + ch];
+    let w2 = dw_w[2u * c + ch];
+    let w3 = dw_w[3u * c + ch];
+    let w4 = dw_w[4u * c + ch];
+    var x0 = DW_ZERO;
+    var x1 = DW_ZERO;
+    var x2 = dw_load_x(in_base + ch);
     for (var lo = 0u; lo < out_len; lo++) {
       let i3 = lo * 2u + 1u;
       let i4 = lo * 2u + 2u;
-      let x3 = select(vec2(0.0), unpack2x16float(dw_x[in_base + i3 * cp + ch]), i3 < in_len);
-      let x4 = select(vec2(0.0), unpack2x16float(dw_x[in_base + i4 * cp + ch]), i4 < in_len);
+      var x3 = DW_ZERO;
+      var x4 = DW_ZERO;
+      if (i3 < in_len) { x3 = dw_load_x(in_base + i3 * c + ch); }
+      if (i4 < in_len) { x4 = dw_load_x(in_base + i4 * c + ch); }
       let v = bv + w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3 + w4 * x4;
       if (lo == 0u) { anchor = v; } else { let d = v - anchor; s1 += d; s2 += d * d; }
       x0 = x2; x1 = x3; x2 = x4;
@@ -111,82 +122,86 @@ fn dw_h_stats(
       for (var kk = 0u; kk < kernel; kk++) {
         let li = base_i + i32(kk);
         if (li >= 0 && u32(li) < in_len) {
-          v += dw_w[kk * cp + ch] * unpack2x16float(dw_x[in_base + u32(li) * cp + ch]);
+          v += dw_w[kk * c + ch] * dw_load_x(in_base + u32(li) * c + ch);
         }
       }
       if (lo == 0u) { anchor = v; } else { let d = v - anchor; s1 += d; s2 += d * d; }
     }
   }
-  return collapse_vec2_moments(anchor, s1, s2, out_len, inv_l);
+  return dw_collapse(anchor, s1, s2, out_len, inv_l);
 }
 
-fn dw_h_apply(
+fn dw_conv_apply(
   in_base: u32,
   in_len: u32,
   kernel: u32,
   stride: u32,
   pad: u32,
-  bv: vec2<f32>,
-  ctx: DwHOut,
+  bv: DwVal,
+  ctx: DwOut,
 ) {
-  let cp = ctx.cp;
+  let c = ctx.c;
   let ch = ctx.ch;
   let out_len = ctx.out_len;
   if (kernel == 1u && stride == 1u) {
     let w0 = dw_w[ch];
     for (var lo = 0u; lo < out_len; lo++) {
-      dw_h_store(lo, w0 * unpack2x16float(dw_x[in_base + lo * cp + ch]) + bv, ctx);
+      dw_store(lo, w0 * dw_load_x(in_base + lo * c + ch) + bv, ctx);
     }
   } else if (kernel == 5u && stride == 1u) {
     let w0 = dw_w[ch];
-    let w1 = dw_w[cp + ch];
-    let w2 = dw_w[2u * cp + ch];
-    let w3 = dw_w[3u * cp + ch];
-    let w4 = dw_w[4u * cp + ch];
-    var x0 = vec2(0.0);
-    var x1 = vec2(0.0);
-    var x2 = unpack2x16float(dw_x[in_base + ch]);
+    let w1 = dw_w[c + ch];
+    let w2 = dw_w[2u * c + ch];
+    let w3 = dw_w[3u * c + ch];
+    let w4 = dw_w[4u * c + ch];
+    var x0 = DW_ZERO;
+    var x1 = DW_ZERO;
+    var x2 = dw_load_x(in_base + ch);
     if (in_len >= 5u) {
-      var x3 = unpack2x16float(dw_x[in_base + cp + ch]);
-      var x4 = unpack2x16float(dw_x[in_base + 2u * cp + ch]);
-      dw_h_store(0u, bv + w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3 + w4 * x4, ctx);
+      var x3 = dw_load_x(in_base + c + ch);
+      var x4 = dw_load_x(in_base + 2u * c + ch);
+      dw_store(0u, bv + w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3 + w4 * x4, ctx);
       x0 = x1; x1 = x2; x2 = x3; x3 = x4;
-      x4 = unpack2x16float(dw_x[in_base + 3u * cp + ch]);
-      dw_h_store(1u, bv + w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3 + w4 * x4, ctx);
+      x4 = dw_load_x(in_base + 3u * c + ch);
+      dw_store(1u, bv + w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3 + w4 * x4, ctx);
       x0 = x1; x1 = x2; x2 = x3; x3 = x4;
       let mid_end = in_len - 2u;
       for (var lo = 2u; lo < mid_end; lo++) {
-        x4 = unpack2x16float(dw_x[in_base + (lo + 2u) * cp + ch]);
-        dw_h_store(lo, bv + w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3 + w4 * x4, ctx);
+        x4 = dw_load_x(in_base + (lo + 2u) * c + ch);
+        dw_store(lo, bv + w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3 + w4 * x4, ctx);
         x0 = x1; x1 = x2; x2 = x3; x3 = x4;
       }
-      x4 = vec2(0.0);
-      dw_h_store(mid_end, bv + w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3 + w4 * x4, ctx);
-      x0 = x1; x1 = x2; x2 = x3; x3 = vec2(0.0);
-      dw_h_store(mid_end + 1u, bv + w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3 + w4 * x4, ctx);
+      x4 = DW_ZERO;
+      dw_store(mid_end, bv + w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3 + w4 * x4, ctx);
+      x0 = x1; x1 = x2; x2 = x3; x3 = DW_ZERO;
+      dw_store(mid_end + 1u, bv + w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3 + w4 * x4, ctx);
     } else {
-      var x3 = select(vec2(0.0), unpack2x16float(dw_x[in_base + cp + ch]), in_len > 1u);
+      var x3 = DW_ZERO;
+      if (in_len > 1u) { x3 = dw_load_x(in_base + c + ch); }
       for (var lo = 0u; lo < out_len; lo++) {
-        let x4 = select(vec2(0.0), unpack2x16float(dw_x[in_base + (lo + 2u) * cp + ch]), lo + 2u < in_len);
-        dw_h_store(lo, bv + w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3 + w4 * x4, ctx);
+        var x4 = DW_ZERO;
+        if (lo + 2u < in_len) { x4 = dw_load_x(in_base + (lo + 2u) * c + ch); }
+        dw_store(lo, bv + w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3 + w4 * x4, ctx);
         x0 = x1; x1 = x2; x2 = x3; x3 = x4;
       }
     }
   } else if (kernel == 5u && stride == 2u) {
     let w0 = dw_w[ch];
-    let w1 = dw_w[cp + ch];
-    let w2 = dw_w[2u * cp + ch];
-    let w3 = dw_w[3u * cp + ch];
-    let w4 = dw_w[4u * cp + ch];
-    var x0 = vec2(0.0);
-    var x1 = vec2(0.0);
-    var x2 = unpack2x16float(dw_x[in_base + ch]);
+    let w1 = dw_w[c + ch];
+    let w2 = dw_w[2u * c + ch];
+    let w3 = dw_w[3u * c + ch];
+    let w4 = dw_w[4u * c + ch];
+    var x0 = DW_ZERO;
+    var x1 = DW_ZERO;
+    var x2 = dw_load_x(in_base + ch);
     for (var lo = 0u; lo < out_len; lo++) {
       let i3 = lo * 2u + 1u;
       let i4 = lo * 2u + 2u;
-      let x3 = select(vec2(0.0), unpack2x16float(dw_x[in_base + i3 * cp + ch]), i3 < in_len);
-      let x4 = select(vec2(0.0), unpack2x16float(dw_x[in_base + i4 * cp + ch]), i4 < in_len);
-      dw_h_store(lo, bv + w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3 + w4 * x4, ctx);
+      var x3 = DW_ZERO;
+      var x4 = DW_ZERO;
+      if (i3 < in_len) { x3 = dw_load_x(in_base + i3 * c + ch); }
+      if (i4 < in_len) { x4 = dw_load_x(in_base + i4 * c + ch); }
+      dw_store(lo, bv + w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3 + w4 * x4, ctx);
       x0 = x2; x1 = x3; x2 = x4;
     }
   } else {
@@ -196,10 +211,10 @@ fn dw_h_apply(
       for (var kk = 0u; kk < kernel; kk++) {
         let li = base_i + i32(kk);
         if (li >= 0 && u32(li) < in_len) {
-          v += dw_w[kk * cp + ch] * unpack2x16float(dw_x[in_base + u32(li) * cp + ch]);
+          v += dw_w[kk * c + ch] * dw_load_x(in_base + u32(li) * c + ch);
         }
       }
-      dw_h_store(lo, v, ctx);
+      dw_store(lo, v, ctx);
     }
   }
 }
@@ -285,213 +300,25 @@ fn pair_store(
 // @section tiger_dw_conv_norm
 // F32 depthwise Conv1d + optional GlobLN (skip_norm F32 path used by globalatt.dw).
 
-fn dw_f32_pass1(
-  in_base: u32,
-  in_len: u32,
-  out_len: u32,
-  c: u32,
-  ch: u32,
-  kernel: u32,
-  stride: u32,
-  pad: u32,
-  bv: f32,
-) -> vec3<f32> {
-  var anchor = 0.0;
-  var s1 = 0.0;
-  var s2 = 0.0;
-  if (kernel == 1u && stride == 1u) {
-    let w0 = dw_w[ch];
-    for (var lo = 0u; lo < out_len; lo++) {
-      let v = w0 * dw_x[in_base + lo * c + ch] + bv;
-      if (lo == 0u) { anchor = v; } else { let d = v - anchor; s1 += d; s2 += d * d; }
-    }
-  } else if (kernel == 5u && stride == 1u) {
-    let w0 = dw_w[ch];
-    let w1 = dw_w[c + ch];
-    let w2 = dw_w[2u * c + ch];
-    let w3 = dw_w[3u * c + ch];
-    let w4 = dw_w[4u * c + ch];
-    var x0 = 0.0;
-    var x1 = 0.0;
-    var x2 = dw_x[in_base + ch];
-    if (in_len >= 5u) {
-      var x3 = dw_x[in_base + c + ch];
-      var x4 = dw_x[in_base + 2u * c + ch];
-      anchor = bv + w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3 + w4 * x4;
-      x0 = x1; x1 = x2; x2 = x3; x3 = x4;
-      x4 = dw_x[in_base + 3u * c + ch];
-      {
-        let v = bv + w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3 + w4 * x4;
-        let d = v - anchor; s1 += d; s2 += d * d;
-      }
-      x0 = x1; x1 = x2; x2 = x3; x3 = x4;
-      let mid_end = in_len - 2u;
-      for (var lo = 2u; lo < mid_end; lo++) {
-        x4 = dw_x[in_base + (lo + 2u) * c + ch];
-        let v = bv + w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3 + w4 * x4;
-        let d = v - anchor; s1 += d; s2 += d * d;
-        x0 = x1; x1 = x2; x2 = x3; x3 = x4;
-      }
-      x4 = 0.0;
-      {
-        let v = bv + w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3 + w4 * x4;
-        let d = v - anchor; s1 += d; s2 += d * d;
-      }
-      x0 = x1; x1 = x2; x2 = x3; x3 = 0.0;
-      {
-        let v = bv + w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3 + w4 * x4;
-        let d = v - anchor; s1 += d; s2 += d * d;
-      }
-    } else {
-      var x3 = select(0.0, dw_x[in_base + c + ch], in_len > 1u);
-      for (var lo = 0u; lo < out_len; lo++) {
-        let x4 = select(0.0, dw_x[in_base + (lo + 2u) * c + ch], lo + 2u < in_len);
-        let v = bv + w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3 + w4 * x4;
-        if (lo == 0u) { anchor = v; } else { let d = v - anchor; s1 += d; s2 += d * d; }
-        x0 = x1; x1 = x2; x2 = x3; x3 = x4;
-      }
-    }
-  } else if (kernel == 5u && stride == 2u) {
-    let w0 = dw_w[ch];
-    let w1 = dw_w[c + ch];
-    let w2 = dw_w[2u * c + ch];
-    let w3 = dw_w[3u * c + ch];
-    let w4 = dw_w[4u * c + ch];
-    var x0 = 0.0;
-    var x1 = 0.0;
-    var x2 = dw_x[in_base + ch];
-    for (var lo = 0u; lo < out_len; lo++) {
-      let i3 = lo * 2u + 1u;
-      let i4 = lo * 2u + 2u;
-      let x3 = select(0.0, dw_x[in_base + i3 * c + ch], i3 < in_len);
-      let x4 = select(0.0, dw_x[in_base + i4 * c + ch], i4 < in_len);
-      let v = bv + w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3 + w4 * x4;
-      if (lo == 0u) { anchor = v; } else { let d = v - anchor; s1 += d; s2 += d * d; }
-      x0 = x2; x1 = x3; x2 = x4;
-    }
-  } else {
-    for (var lo = 0u; lo < out_len; lo++) {
-      var v = bv;
-      let base_i = i32(lo * stride) - i32(pad);
-      for (var kk = 0u; kk < kernel; kk++) {
-        let li = base_i + i32(kk);
-        if (li >= 0 && u32(li) < in_len) {
-          v += dw_w[kk * c + ch] * dw_x[in_base + u32(li) * c + ch];
-        }
-      }
-      if (lo == 0u) { anchor = v; } else { let d = v - anchor; s1 += d; s2 += d * d; }
-    }
-  }
-  return vec3(anchor, s1, s2);
-}
-
-fn dw_f32_store(
-  idx: u32,
-  v: f32,
-  scale: f32,
-  bias: f32,
-  skip_norm: bool,
-  do_relu: bool,
-  do_sig: bool,
-) {
-  if (skip_norm) {
-    dw_out[idx] = select(v, max(v, 0.0), do_relu);
-  } else {
-    let y = v * scale + bias;
-    dw_out[idx] = select(y, sigmoid_safe(y), do_sig);
-  }
-}
-
-fn dw_f32_apply(
-  in_base: u32,
+struct DwOut {
   out_base: u32,
-  in_len: u32,
   out_len: u32,
   c: u32,
   ch: u32,
-  kernel: u32,
-  stride: u32,
-  pad: u32,
-  bv: f32,
   scale: f32,
   bias: f32,
   skip_norm: bool,
   do_relu: bool,
   do_sig: bool,
-) {
-  if (kernel == 1u && stride == 1u) {
-    let w0 = dw_w[ch];
-    for (var lo = 0u; lo < out_len; lo++) {
-      let v = w0 * dw_x[in_base + lo * c + ch] + bv;
-      dw_f32_store(out_base + lo * c + ch, v, scale, bias, skip_norm, do_relu, do_sig);
-    }
-  } else if (kernel == 5u && stride == 1u) {
-    let w0 = dw_w[ch];
-    let w1 = dw_w[c + ch];
-    let w2 = dw_w[2u * c + ch];
-    let w3 = dw_w[3u * c + ch];
-    let w4 = dw_w[4u * c + ch];
-    var x0 = 0.0;
-    var x1 = 0.0;
-    var x2 = dw_x[in_base + ch];
-    if (in_len >= 5u) {
-      var x3 = dw_x[in_base + c + ch];
-      var x4 = dw_x[in_base + 2u * c + ch];
-      dw_f32_store(out_base + ch, bv + w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3 + w4 * x4, scale, bias, skip_norm, do_relu, do_sig);
-      x0 = x1; x1 = x2; x2 = x3; x3 = x4;
-      x4 = dw_x[in_base + 3u * c + ch];
-      dw_f32_store(out_base + c + ch, bv + w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3 + w4 * x4, scale, bias, skip_norm, do_relu, do_sig);
-      x0 = x1; x1 = x2; x2 = x3; x3 = x4;
-      let mid_end = in_len - 2u;
-      for (var lo = 2u; lo < mid_end; lo++) {
-        x4 = dw_x[in_base + (lo + 2u) * c + ch];
-        let v = bv + w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3 + w4 * x4;
-        dw_f32_store(out_base + lo * c + ch, v, scale, bias, skip_norm, do_relu, do_sig);
-        x0 = x1; x1 = x2; x2 = x3; x3 = x4;
-      }
-      x4 = 0.0;
-      dw_f32_store(out_base + mid_end * c + ch, bv + w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3 + w4 * x4, scale, bias, skip_norm, do_relu, do_sig);
-      x0 = x1; x1 = x2; x2 = x3; x3 = 0.0;
-      dw_f32_store(out_base + (mid_end + 1u) * c + ch, bv + w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3 + w4 * x4, scale, bias, skip_norm, do_relu, do_sig);
-    } else {
-      var x3 = select(0.0, dw_x[in_base + c + ch], in_len > 1u);
-      for (var lo = 0u; lo < out_len; lo++) {
-        let x4 = select(0.0, dw_x[in_base + (lo + 2u) * c + ch], lo + 2u < in_len);
-        let v = bv + w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3 + w4 * x4;
-        dw_f32_store(out_base + lo * c + ch, v, scale, bias, skip_norm, do_relu, do_sig);
-        x0 = x1; x1 = x2; x2 = x3; x3 = x4;
-      }
-    }
-  } else if (kernel == 5u && stride == 2u) {
-    let w0 = dw_w[ch];
-    let w1 = dw_w[c + ch];
-    let w2 = dw_w[2u * c + ch];
-    let w3 = dw_w[3u * c + ch];
-    let w4 = dw_w[4u * c + ch];
-    var x0 = 0.0;
-    var x1 = 0.0;
-    var x2 = dw_x[in_base + ch];
-    for (var lo = 0u; lo < out_len; lo++) {
-      let i3 = lo * 2u + 1u;
-      let i4 = lo * 2u + 2u;
-      let x3 = select(0.0, dw_x[in_base + i3 * c + ch], i3 < in_len);
-      let x4 = select(0.0, dw_x[in_base + i4 * c + ch], i4 < in_len);
-      let v = bv + w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3 + w4 * x4;
-      dw_f32_store(out_base + lo * c + ch, v, scale, bias, skip_norm, do_relu, do_sig);
-      x0 = x2; x1 = x3; x2 = x4;
-    }
+}
+
+fn dw_store(lo: u32, v: f32, ctx: DwOut) {
+  let idx = ctx.out_base + lo * ctx.c + ctx.ch;
+  if (ctx.skip_norm) {
+    dw_out[idx] = select(v, max(v, 0.0), ctx.do_relu);
   } else {
-    for (var lo = 0u; lo < out_len; lo++) {
-      var v = bv;
-      let base_i = i32(lo * stride) - i32(pad);
-      for (var kk = 0u; kk < kernel; kk++) {
-        let li = base_i + i32(kk);
-        if (li >= 0 && u32(li) < in_len) {
-          v += dw_w[kk * c + ch] * dw_x[in_base + u32(li) * c + ch];
-        }
-      }
-      dw_f32_store(out_base + lo * c + ch, v, scale, bias, skip_norm, do_relu, do_sig);
-    }
+    let y = v * ctx.scale + ctx.bias;
+    dw_out[idx] = select(y, sigmoid_safe(y), ctx.do_sig);
   }
 }
 
@@ -519,29 +346,27 @@ fn main(
     if (valid) {
       for (var ch = lid; ch < c; ch += WG) {
         let bv = select(0.0, dw_b[ch], has_bias);
-        dw_f32_apply(in_base, out_base, in_len, out_len, c, ch, kernel, stride, pad, bv, 1.0, 0.0, true, do_relu, false);
+        let ctx = DwOut(out_base, out_len, c, ch, 1.0, 0.0, true, do_relu, false);
+        dw_conv_apply(in_base, in_len, kernel, stride, pad, bv, ctx);
       }
     }
   } else {
     let inv_l = 1.0 / f32(max(out_len, 1u));
     var mv: vec2<f32>;
     if (c == 256u) {
-      var m_ch = 0.0;
-      var v_ch = 0.0;
+      var mc = vec2(0.0);
       if (valid) {
         let bv = select(0.0, dw_b[lid], has_bias);
-        let s = dw_f32_pass1(in_base, in_len, out_len, c, lid, kernel, stride, pad, bv);
-        m_ch = s.x + s.y * inv_l;
-        v_ch = max(s.z - s.y * s.y * inv_l, 0.0);
+        mc = dw_conv_stats(in_base, in_len, out_len, c, lid, kernel, stride, pad, bv, inv_l);
       }
-      mv = moments_eq(out_len, m_ch, v_ch, p.eps, lid);
+      mv = moments_eq(out_len, mc.x, mc.y, p.eps, lid);
     } else {
       var t_acc = vec3(0.0);
       if (valid) {
         for (var ch = lid; ch < c; ch += WG) {
           let bv = select(0.0, dw_b[ch], has_bias);
-          let s = dw_f32_pass1(in_base, in_len, out_len, c, ch, kernel, stride, pad, bv);
-          t_acc = chan_push_shifted(t_acc, s, out_len, inv_l);
+          let mc = dw_conv_stats(in_base, in_len, out_len, c, ch, kernel, stride, pad, bv, inv_l);
+          t_acc = chan_merge(t_acc, f32(DW_LANES * out_len), mc.x, mc.y);
         }
       }
       mv = moments(t_acc.x, t_acc.y, t_acc.z, p.eps, lid);
@@ -553,7 +378,8 @@ fn main(
         let bv = select(0.0, dw_b[ch], has_bias);
         let scale = rstd * dw_nw[ch];
         let bias = dw_nb[ch] - mean * scale;
-        dw_f32_apply(in_base, out_base, in_len, out_len, c, ch, kernel, stride, pad, bv, scale, bias, false, false, do_sig);
+        let ctx = DwOut(out_base, out_len, c, ch, scale, bias, false, false, do_sig);
+        dw_conv_apply(in_base, in_len, kernel, stride, pad, bv, ctx);
       }
     }
   }
@@ -562,9 +388,19 @@ fn main(
 // @section tiger_dw_conv_norm_h
 // Packed F16x2 depthwise Conv1d + GlobLN for UConvBlock pyramid (2x less DRAM traffic).
 
-fn dw_h_store(lo: u32, v: vec2<f32>, ctx: DwHOut) {
+struct DwOut {
+  out_base: u32,
+  out_len: u32,
+  c: u32,
+  ch: u32,
+  scale: vec2<f32>,
+  bias: vec2<f32>,
+  do_sig: u32,
+}
+
+fn dw_store(lo: u32, v: vec2<f32>, ctx: DwOut) {
   let y = v * ctx.scale + ctx.bias;
-  dw_out[ctx.out_base + lo * ctx.cp + ctx.ch] = pack_f16x2(select(y, sigmoid_vec2(y), ctx.do_sig != 0u));
+  dw_out[ctx.out_base + lo * ctx.c + ctx.ch] = pack_f16x2(select(y, sigmoid_vec2(y), ctx.do_sig != 0u));
 }
 
 @compute @workgroup_size(WG)
@@ -591,7 +427,7 @@ fn main(
     var mc = vec2(0.0);
     if (valid) {
       let bv = select(vec2(0.0), vec2(dw_b[lid * 2u], dw_b[lid * 2u + 1u]), has_bias);
-      mc = dw_h_stats(in_base, in_len, out_len, cp, lid, kernel, stride, pad, bv, inv_l);
+      mc = dw_conv_stats(in_base, in_len, out_len, cp, lid, kernel, stride, pad, bv, inv_l);
     }
     mv = moments_eq(out_len, mc.x, mc.y, p.eps, lid);
   } else {
@@ -599,8 +435,8 @@ fn main(
     if (valid) {
       for (var ch = lid; ch < cp; ch += WG) {
         let bv = select(vec2(0.0), vec2(dw_b[ch * 2u], dw_b[ch * 2u + 1u]), has_bias);
-        let mc = dw_h_stats(in_base, in_len, out_len, cp, ch, kernel, stride, pad, bv, inv_l);
-        t_acc = chan_merge(t_acc, f32(2u * out_len), mc.x, mc.y);
+        let mc = dw_conv_stats(in_base, in_len, out_len, cp, ch, kernel, stride, pad, bv, inv_l);
+        t_acc = chan_merge(t_acc, f32(DW_LANES * out_len), mc.x, mc.y);
       }
     }
     mv = moments(t_acc.x, t_acc.y, t_acc.z, p.eps, lid);
@@ -612,8 +448,8 @@ fn main(
       let bv = select(vec2(0.0), vec2(dw_b[ch * 2u], dw_b[ch * 2u + 1u]), has_bias);
       let scale = rstd * dw_nw[ch];
       let bias = dw_nb[ch] - mean * scale;
-      let ctx = DwHOut(out_base, out_len, cp, ch, scale, bias, do_sig, 0u, 0u);
-      dw_h_apply(in_base, in_len, kernel, stride, pad, bv, ctx);
+      let ctx = DwOut(out_base, out_len, cp, ch, scale, bias, do_sig);
+      dw_conv_apply(in_base, in_len, kernel, stride, pad, bv, ctx);
     }
   }
 }
@@ -886,13 +722,24 @@ fn main(
 // @section tiger_dw_conv_norm_ims_h
 // Fused InjectionMultiSum reading packed F16x2 local/global and storing via `ims_store`.
 
-fn dw_h_store(lo: u32, v: vec2<f32>, ctx: DwHOut) {
+struct DwOut {
+  out_base: u32,
+  out_len: u32,
+  c: u32,
+  ch: u32,
+  scale: vec2<f32>,
+  bias: vec2<f32>,
+  glo_len: u32,
+  g_base_h: u32,
+}
+
+fn dw_store(lo: u32, v: vec2<f32>, ctx: DwOut) {
   let src_i = min((lo * ctx.glo_len) / ctx.out_len, ctx.glo_len - 1u);
-  let gv = imh_gv[ctx.g_base_h + src_i * ctx.cp + ctx.ch];
+  let gv = imh_gv[ctx.g_base_h + src_i * ctx.c + ctx.ch];
   let g0 = unpack2x16float(gv.x);
   let g1 = unpack2x16float(gv.y);
   let out_v = (v * ctx.scale + ctx.bias) * vec2(g0.x, g1.x) + vec2(g0.y, g1.y);
-  ims_store(ctx.out_base + lo * ctx.cp + ctx.ch, out_v);
+  ims_store(ctx.out_base + lo * ctx.c + ctx.ch, out_v);
 }
 
 @compute @workgroup_size(WG)
@@ -915,15 +762,15 @@ fn main(
   if (cp == 128u) {
     var mc = vec2(0.0);
     if (valid) {
-      mc = dw_h_stats(l_base, loc_len, loc_len, cp, lid, kernel, 1u, pad, vec2(0.0), inv_l);
+      mc = dw_conv_stats(l_base, loc_len, loc_len, cp, lid, kernel, 1u, pad, vec2(0.0), inv_l);
     }
     mv = moments_eq(loc_len, mc.x, mc.y, p.eps, lid);
   } else {
     var t_acc = vec3(0.0);
     if (valid) {
       for (var ch = lid; ch < cp; ch += WG) {
-        let mc = dw_h_stats(l_base, loc_len, loc_len, cp, ch, kernel, 1u, pad, vec2(0.0), inv_l);
-        t_acc = chan_merge(t_acc, f32(2u * loc_len), mc.x, mc.y);
+        let mc = dw_conv_stats(l_base, loc_len, loc_len, cp, ch, kernel, 1u, pad, vec2(0.0), inv_l);
+        t_acc = chan_merge(t_acc, f32(DW_LANES * loc_len), mc.x, mc.y);
       }
     }
     mv = moments(t_acc.x, t_acc.y, t_acc.z, p.eps, lid);
@@ -934,8 +781,8 @@ fn main(
     for (var ch = lid; ch < cp; ch += WG) {
       let scale = rstd * imh_nw[ch];
       let bias = imh_nb[ch] - mean * scale;
-      let ctx = DwHOut(l_base, loc_len, cp, ch, scale, bias, 0u, glo_len, g_base_h);
-      dw_h_apply(l_base, loc_len, kernel, 1u, pad, vec2(0.0), ctx);
+      let ctx = DwOut(l_base, loc_len, cp, ch, scale, bias, glo_len, g_base_h);
+      dw_conv_apply(l_base, loc_len, kernel, 1u, pad, vec2(0.0), ctx);
     }
   }
 }

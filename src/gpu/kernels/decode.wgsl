@@ -4,8 +4,6 @@
 // Decoder causal GQA attention over a transposed F16 K/V cache.
 
 var<workgroup> att_q: array<f32, 128>;
-var<workgroup> att_s: array<f32, 256>;
-var<workgroup> rv: array<vec2<f32>, 256>;
 
 @compute @workgroup_size(WG)
 fn main(
@@ -28,49 +26,34 @@ fn main(
   workgroupBarrier();
   let j0 = wg.x * KEYS;
   let keys = p.n + r + 1u - num_workgroups.z;
-  var n = 0u;
-  if (keys > j0) {
-    n = min(keys - j0, KEYS);
-  }
-  var x = -3.0e38;
-  if (lid < n) {
-    x = kv_dot_k(k0 + j0 + lid, p.cols, pairs) * p.scale;
-  }
-  let m = reduce(x, lid, true);
-  var e = 0.0;
-  if (lid < n) {
-    e = exp(x - m);
-  }
-  att_s[lid] = e;
-  let l = reduce(e, lid, false);
-  let groups = 256u / pairs;
-  let c = lid % pairs;
-  let g = lid / pairs;
-  var o = vec2(0.0);
-  if (g < groups) {
-    o = kv_v_acc(v0 + j0 * v_stride + c, v_stride, g, groups, n);
-  }
-  rv[lid] = o;
-  workgroupBarrier();
+  let n = select(0u, min(keys - j0, KEYS), keys > j0);
+  let ml = gqa_attend_block(
+    k0 + j0 + lid,
+    p.cols,
+    pairs,
+    p.scale,
+    v0 + j0 * v_stride,
+    v_stride,
+    n,
+    lid < n,
+    lid,
+  );
   let parts = (p.n + KEYS - 1u) / KEYS;
   let part = ((r * num_workgroups.y + h) * parts + wg.x) * (hd + 2u);
   if (lid < pairs) {
-    var t = vec2(0.0);
-    for (var k = 0u; k < groups; k++) {
-      t += rv[k * pairs + lid];
-    }
+    let t = gqa_sum_v(pairs, lid);
     if (parts == 1u) {
       let at = ((p.src + r) * num_workgroups.y + h) * hd + 2u * lid;
-      at_o[at] = t.x / l;
-      at_o[at + 1u] = t.y / l;
+      at_o[at] = t.x / ml.y;
+      at_o[at + 1u] = t.y / ml.y;
     } else {
       at_part[part + 2u * lid] = t.x;
       at_part[part + 2u * lid + 1u] = t.y;
     }
   }
   if (lid == 0u) {
-    at_part[part + hd] = m;
-    at_part[part + hd + 1u] = l;
+    at_part[part + hd] = ml.x;
+    at_part[part + hd + 1u] = ml.y;
   }
 }
 
@@ -94,13 +77,9 @@ fn main(
       cb_o[out_base + i] = cb_part[base + i] / cb_part[base + hd + 1u];
     }
   } else if (parts <= 128u) {
-    let inv = combine_weights_128(base, stride, hd, parts, lid);
+    let inv = combine_weights_wg(base, stride, hd, parts, lid);
     for (var i = lid; i < hd; i += 128u) {
-      var o = 0.0;
-      for (var c = 0u; c < parts; c++) {
-        o += cb_w[c] * cb_part[base + c * stride + i];
-      }
-      cb_o[out_base + i] = o * inv;
+      cb_o[out_base + i] = combine_sum(base, stride, parts, i, false) * inv;
     }
   } else if (parts > 256u) {
     if (lid == 0u) {
@@ -128,11 +107,7 @@ fn main(
   } else {
     combine_weights_256(base, stride, hd, parts, lid);
     for (var i = lid; i < hd; i += 128u) {
-      var o = 0.0;
-      for (var c = 0u; c < parts; c++) {
-        o += cb_w[c] * cb_part[base + c * stride + i];
-      }
-      cb_o[out_base + i] = o;
+      cb_o[out_base + i] = combine_sum(base, stride, parts, i, false);
     }
   }
 }
