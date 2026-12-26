@@ -59,8 +59,9 @@ pub(super) static MAX64_SG: Frag =
 pub(super) static ATTEND_KEYS_CONST: Frag =
   Frag { src: Source::inline("const KEYS: u32 = 256u;"), uses: &[] };
 pub(super) static KV_DOT_K: Frag = Frag { src: section!("wgsl/common", "kv_dot_k"), uses: &[] };
-pub(super) static KV_DOT_K_T: Frag = Frag { src: section!("wgsl/common", "kv_dot_k_t"), uses: &[] };
 pub(super) static KV_V_ACC: Frag = Frag { src: section!("wgsl/common", "kv_v_acc"), uses: &[] };
+pub(super) static GQA_ATTEND_BLOCK: Frag =
+  Frag { src: section!("wgsl/common", "gqa_attend_block"), uses: &[&KV_DOT_K, &KV_V_ACC] };
 pub(super) static LANE_PHYS: Frag = Frag { src: section!("wgsl/common", "lane_phys"), uses: &[] };
 pub(super) static ROW1024: Frag =
   Frag { src: Source::inline("var<workgroup> row: array<f32, 1024>;"), uses: &[] };

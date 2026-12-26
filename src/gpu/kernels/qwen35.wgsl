@@ -148,8 +148,6 @@ fn attn_prep_impl(
 // Shared causal gated GQA attention helper over F16 KV cache (expects `at_*` bindings, `reduce`, `kv_dot_k`, `kv_v_acc`, `sigmoid`).
 
 var<workgroup> att_q: array<f32, 256>;
-var<workgroup> att_s: array<f32, 256>;
-var<workgroup> att_rv: array<vec2<f32>, 256>;
 
 fn attend_gated_impl(
   max_n: u32,
@@ -180,55 +178,40 @@ fn attend_gated_impl(
 
   let j0 = wg_x * KEYS;
   let n = select(0u, min(keys - j0, KEYS), keys > j0);
-  var x = -3.0e38;
-  if (lid < n) {
-    x = kv_dot_k(k0 + j0 + lid, cols, pairs) * scale;
-  }
-  let m = reduce(x, lid, true);
-  var e = 0.0;
-  if (lid < n) {
-    e = exp(x - m);
-  }
-  att_s[lid] = e;
-  let l = reduce(e, lid, false);
-
-  let groups = 256u / pairs;
-  let c = lid % pairs;
-  let g = lid / pairs;
-  var o = vec2(0.0);
-  if (g < groups) {
-    o = kv_v_acc(v0 + j0 * v_stride + c, v_stride, g, groups, n);
-  }
-  att_rv[lid] = o;
-  workgroupBarrier();
+  let ml = gqa_attend_block(
+    k0 + j0 + lid,
+    cols,
+    pairs,
+    scale,
+    v0 + j0 * v_stride,
+    v_stride,
+    n,
+    lid < n,
+    lid,
+  );
 
   let parts = (max_n + KEYS - 1u) / KEYS;
   let part = ((part_row * nwg_y + h) * parts + wg_x) * (hd + 2u);
   if (lid < pairs) {
-    var t = vec2(0.0);
-    for (var k = 0u; k < groups; k++) {
-      t += att_rv[k * pairs + lid];
-    }
+    let t = gqa_sum_v(pairs, lid);
     if (parts == 1u) {
       let gate_base = q_base + hd + 2u * lid;
       let at = out_head_base * hd + 2u * lid;
-      at_o[at] = (t.x / l) * sigmoid(at_q[gate_base]);
-      at_o[at + 1u] = (t.y / l) * sigmoid(at_q[gate_base + 1u]);
+      at_o[at] = (t.x / ml.y) * sigmoid(at_q[gate_base]);
+      at_o[at + 1u] = (t.y / ml.y) * sigmoid(at_q[gate_base + 1u]);
     } else {
       at_part[part + 2u * lid] = t.x;
       at_part[part + 2u * lid + 1u] = t.y;
     }
   }
   if (lid == 0u) {
-    at_part[part + hd] = m;
-    at_part[part + hd + 1u] = l;
+    at_part[part + hd] = ml.x;
+    at_part[part + hd + 1u] = ml.y;
   }
 }
 
 // @section q35_combine_gated_row
 // Shared gated split-attention combine helper (expects `cb_part`, `cb_q`, `cb_o`, `reduce`, `sigmoid`).
-
-var<workgroup> cb_w: array<f32, 256>;
 
 fn combine_gated_row(
   hd: u32,
@@ -239,24 +222,9 @@ fn combine_gated_row(
   lid: u32,
 ) {
   let stride = hd + 2u;
-  var mc = -3.0e38;
-  var lc = 0.0;
-  if (lid < parts) {
-    let at = base + lid * stride + hd;
-    mc = cb_part[at];
-    lc = cb_part[at + 1u];
-  }
-  let m = reduce(mc, lid, true);
-  let w = select(0.0, exp(mc - m), lid < parts);
-  cb_w[lid] = w;
-  let inv = 1.0 / reduce(w * lc, lid, false);
+  let inv = combine_weights_wg(base, stride, hd, parts, lid);
   for (var i = lid; i < hd; i += 256u) {
-    var o = 0.0;
-    for (var c = 0u; c < parts; c++) {
-      let wc = cb_w[c];
-      if (wc > 0.0) { o += wc * cb_part[base + c * stride + i]; }
-    }
-    cb_o[out_base + i] = (o * inv) * sigmoid(cb_q[gate_base + i]);
+    cb_o[out_base + i] = (combine_sum(base, stride, parts, i, true) * inv) * sigmoid(cb_q[gate_base + i]);
   }
 }
 

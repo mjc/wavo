@@ -3,8 +3,8 @@
 //! packed bit-fields, and lazy pipeline slots.
 use super::gemm::{GEMM_GROUP_SUM, GEMM_GROUP_SUM_SG, GEMM_SUM64, GEMM_SUM64_SG};
 use super::{
-  ACTIVATIONS, ARGMAX, ATTEND_KEYS_CONST, HALF, KV_DOT_K_T, KV_V_ACC, LANE_PHYS, REDUCE_WG,
-  REDUCE_WG_SG, ROPE,
+  ACTIVATIONS, ARGMAX, ATTEND_KEYS_CONST, COMBINE_WEIGHTS, GQA_ATTEND_BLOCK, HALF, LANE_PHYS,
+  REDUCE_WG, REDUCE_WG_SG, ROPE,
 };
 use crate::gpu::kernel::{Caps, Frag, OpSlot, SgPair, bundle, kernels, packed, section};
 
@@ -14,15 +14,15 @@ pub(super) static Q35_GDN_STEP: Frag =
 /// Shared full-attention Q/K RMSNorm + partial NeoX RoPE + F16 KV pack helper (calls `sum64`).
 pub(super) static Q35_ATTN_PREP_IMPL: Frag =
   Frag { src: section!("kernels/qwen35", "q35_attn_prep_impl"), uses: &[&HALF, &ROPE] };
-/// Shared causal gated GQA attention helper (calls `reduce`, `kv_dot_k`, `kv_v_acc`, `sigmoid`).
+/// Shared causal gated GQA attention helper (calls `reduce`, `gqa_attend_block`, `sigmoid`).
 pub(super) static Q35_ATTEND_IMPL: Frag = Frag {
   src: section!("kernels/qwen35", "q35_attend_impl"),
-  uses: &[&ATTEND_KEYS_CONST, &KV_DOT_K_T, &KV_V_ACC, &ACTIVATIONS],
+  uses: &[&ATTEND_KEYS_CONST, &GQA_ATTEND_BLOCK, &ACTIVATIONS],
 };
-/// Shared gated split-attention combine helper (calls `reduce`, `sigmoid`).
+/// Shared gated split-attention combine helper (calls `reduce`, `combine_weights_wg`, `sigmoid`).
 pub(super) static Q35_COMBINE_GATED_ROW: Frag = Frag {
   src: section!("kernels/qwen35", "q35_combine_gated_row"),
-  uses: &[&ATTEND_KEYS_CONST, &ACTIVATIONS],
+  uses: &[&ATTEND_KEYS_CONST, &COMBINE_WEIGHTS, &ACTIVATIONS],
 };
 
 packed!(

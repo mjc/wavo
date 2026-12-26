@@ -1,8 +1,6 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
 //! Decoder attention, split-attention combine, and F16 KV cache packer interfaces and slots.
-use super::{
-  ATTEND_KEYS_CONST, COMBINE_WEIGHTS, HALF, KV_DOT_K_T, KV_V_ACC, REDUCE_WG, REDUCE_WG_SG,
-};
+use super::{ATTEND_KEYS_CONST, COMBINE_WEIGHTS, GQA_ATTEND_BLOCK, HALF, REDUCE_WG, REDUCE_WG_SG};
 use crate::gpu::kernel::{Caps, OpSlot, SgPair, bundle, kernels, section};
 
 kernels! {
@@ -25,7 +23,7 @@ kernels! {
       at_o: read_write f32,
     },
     body: section!("kernels/decode", "decode_attend"),
-    uses: [ATTEND_KEYS_CONST, HALF, KV_DOT_K_T, KV_V_ACC],
+    uses: [ATTEND_KEYS_CONST, HALF, GQA_ATTEND_BLOCK],
     portable: [REDUCE_WG],
     subgroup: [REDUCE_WG_SG],
     wg: 256,

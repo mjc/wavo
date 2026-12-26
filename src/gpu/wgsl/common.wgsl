@@ -163,11 +163,11 @@ fn reduce(v: f32, lid: u32, is_max: bool) -> f32 {
 }
 
 // @section combine_weights
-// Shared split-attention part weight calculation for `decode_combine` and `q3b_combine`.
+// Shared split-attention part weight calculation and weighted-sum accumulation.
 
 var<workgroup> cb_w: array<f32, 256>;
 
-fn combine_weights_128(base: u32, stride: u32, hd: u32, parts: u32, lid: u32) -> f32 {
+fn combine_weights_wg(base: u32, stride: u32, hd: u32, parts: u32, lid: u32) -> f32 {
   var mc = -3.0e38;
   var lc = 0.0;
   if (lid < parts) {
@@ -196,6 +196,15 @@ fn combine_weights_256(base: u32, stride: u32, hd: u32, parts: u32, lid: u32) {
     for (var c = 0u; c < parts; c++) { cb_w[c] *= inv; }
   }
   workgroupBarrier();
+}
+
+fn combine_sum(base: u32, stride: u32, parts: u32, i: u32, skip_zero: bool) -> f32 {
+  var o = 0.0;
+  for (var c = 0u; c < parts; c++) {
+    let wc = cb_w[c];
+    if (!skip_zero || wc > 0.0) { o += wc * cb_part[base + c * stride + i]; }
+  }
+  return o;
 }
 
 // @section max64
@@ -234,20 +243,20 @@ fn max64(v: f32, lid: u32) -> f32 {
 }
 
 // @section kv_dot_k
-// 8-wide unrolled F16 pair K dot product (non-transposed layout, matches emit_kv_dot_k).
+// 8-wide unrolled F16 pair K dot product (`stride = 1u` contiguous, `cols` transposed).
 
-fn kv_dot_k(kp: u32, pairs: u32) -> f32 {
+fn kv_dot_k(kp: u32, stride: u32, pairs: u32) -> f32 {
   var acc0 = 0.0;
   var i = 0u;
   for (; i + 7u < pairs; i += 8u) {
-    let kv0 = unpack2x16float(at_kv[kp + i]);
-    let kv1 = unpack2x16float(at_kv[kp + (i + 1u)]);
-    let kv2 = unpack2x16float(at_kv[kp + (i + 2u)]);
-    let kv3 = unpack2x16float(at_kv[kp + (i + 3u)]);
-    let kv4 = unpack2x16float(at_kv[kp + (i + 4u)]);
-    let kv5 = unpack2x16float(at_kv[kp + (i + 5u)]);
-    let kv6 = unpack2x16float(at_kv[kp + (i + 6u)]);
-    let kv7 = unpack2x16float(at_kv[kp + (i + 7u)]);
+    let kv0 = unpack2x16float(at_kv[kp + i * stride]);
+    let kv1 = unpack2x16float(at_kv[kp + (i + 1u) * stride]);
+    let kv2 = unpack2x16float(at_kv[kp + (i + 2u) * stride]);
+    let kv3 = unpack2x16float(at_kv[kp + (i + 3u) * stride]);
+    let kv4 = unpack2x16float(at_kv[kp + (i + 4u) * stride]);
+    let kv5 = unpack2x16float(at_kv[kp + (i + 5u) * stride]);
+    let kv6 = unpack2x16float(at_kv[kp + (i + 6u) * stride]);
+    let kv7 = unpack2x16float(at_kv[kp + (i + 7u) * stride]);
     acc0 += att_q[2u * i] * kv0.x + att_q[2u * i + 1u] * kv0.y;
     acc0 += att_q[2u * i + 2u] * kv1.x + att_q[2u * i + 3u] * kv1.y;
     acc0 += att_q[2u * i + 4u] * kv2.x + att_q[2u * i + 5u] * kv2.y;
@@ -258,41 +267,56 @@ fn kv_dot_k(kp: u32, pairs: u32) -> f32 {
     acc0 += att_q[2u * i + 14u] * kv7.x + att_q[2u * i + 15u] * kv7.y;
   }
   for (; i < pairs; i++) {
-    let k = unpack2x16float(at_kv[kp + i]);
+    let k = unpack2x16float(at_kv[kp + i * stride]);
     acc0 += att_q[2u * i] * k.x + att_q[2u * i + 1u] * k.y;
   }
   return acc0;
 }
 
-// @section kv_dot_k_t
-// 8-wide unrolled F16 pair K dot product (transposed layout, matches emit_kv_dot_k).
+// @section gqa_attend_block
+// Shared single-row F16 GQA softmax + V accumulation step for decode, gemma3, and qwen35.
 
-fn kv_dot_k(kp: u32, cols: u32, pairs: u32) -> f32 {
-  var acc0 = 0.0;
-  var i = 0u;
-  for (; i + 7u < pairs; i += 8u) {
-    let kv0 = unpack2x16float(at_kv[kp + i * cols]);
-    let kv1 = unpack2x16float(at_kv[kp + (i + 1u) * cols]);
-    let kv2 = unpack2x16float(at_kv[kp + (i + 2u) * cols]);
-    let kv3 = unpack2x16float(at_kv[kp + (i + 3u) * cols]);
-    let kv4 = unpack2x16float(at_kv[kp + (i + 4u) * cols]);
-    let kv5 = unpack2x16float(at_kv[kp + (i + 5u) * cols]);
-    let kv6 = unpack2x16float(at_kv[kp + (i + 6u) * cols]);
-    let kv7 = unpack2x16float(at_kv[kp + (i + 7u) * cols]);
-    acc0 += att_q[2u * i] * kv0.x + att_q[2u * i + 1u] * kv0.y;
-    acc0 += att_q[2u * i + 2u] * kv1.x + att_q[2u * i + 3u] * kv1.y;
-    acc0 += att_q[2u * i + 4u] * kv2.x + att_q[2u * i + 5u] * kv2.y;
-    acc0 += att_q[2u * i + 6u] * kv3.x + att_q[2u * i + 7u] * kv3.y;
-    acc0 += att_q[2u * i + 8u] * kv4.x + att_q[2u * i + 9u] * kv4.y;
-    acc0 += att_q[2u * i + 10u] * kv5.x + att_q[2u * i + 11u] * kv5.y;
-    acc0 += att_q[2u * i + 12u] * kv6.x + att_q[2u * i + 13u] * kv6.y;
-    acc0 += att_q[2u * i + 14u] * kv7.x + att_q[2u * i + 15u] * kv7.y;
+var<workgroup> att_s: array<f32, 256>;
+var<workgroup> att_rv: array<vec2<f32>, 256>;
+
+fn gqa_attend_block(
+  kp: u32,
+  k_stride: u32,
+  pairs: u32,
+  scale: f32,
+  vp_base: u32,
+  v_stride: u32,
+  n: u32,
+  valid_k: bool,
+  lid: u32,
+) -> vec2<f32> {
+  var x = -3.0e38;
+  if (valid_k) {
+    x = kv_dot_k(kp, k_stride, pairs) * scale;
   }
-  for (; i < pairs; i++) {
-    let k = unpack2x16float(at_kv[kp + i * cols]);
-    acc0 += att_q[2u * i] * k.x + att_q[2u * i + 1u] * k.y;
+  let m = reduce(x, lid, true);
+  let e = select(0.0, exp(x - m), valid_k);
+  att_s[lid] = e;
+  let l = reduce(e, lid, false);
+  let groups = 256u / pairs;
+  let c = lid % pairs;
+  let g = lid / pairs;
+  var o = vec2(0.0);
+  if (g < groups) {
+    o = kv_v_acc(vp_base + c, v_stride, g, groups, n);
   }
-  return acc0;
+  att_rv[lid] = o;
+  workgroupBarrier();
+  return vec2(m, l);
+}
+
+fn gqa_sum_v(pairs: u32, lid: u32) -> vec2<f32> {
+  let groups = 256u / pairs;
+  var t = vec2(0.0);
+  for (var k = 0u; k < groups; k++) {
+    t += att_rv[k * pairs + lid];
+  }
+  return t;
 }
 
 // @section kv_v_acc

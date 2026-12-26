@@ -3,7 +3,7 @@
 // @section q3b_max32
 // Portable max over each 32-thread half of a 64-thread workgroup (expects `red`).
 
-fn max32(v: f32, lid: u32) -> f32 {
+fn max32_fallback(v: f32, lid: u32) -> f32 {
   red[lid] = v;
   workgroupBarrier();
   let half_off = lid & 32u;
@@ -20,7 +20,7 @@ fn max32(v: f32, lid: u32) -> f32 {
 }
 
 // @section q3b_max32_sg
-// Subgroup max over each 32-thread half of a 64-thread workgroup (expects `red`).
+// Subgroup max over each 32-thread half of a 64-thread workgroup (uses `max32_fallback`).
 
 fn max32(v: f32, lid: u32) -> f32 {
   let width = subgroupAdd(1u);
@@ -32,19 +32,7 @@ fn max32(v: f32, lid: u32) -> f32 {
     t = max(t, subgroupShuffleXor(t, 2u));
     return max(t, subgroupShuffleXor(t, 1u));
   }
-  red[lid] = v;
-  workgroupBarrier();
-  let half_off = lid & 32u;
-  let sub = lid & 31u;
-  for (var s = 16u; s > 0u; s >>= 1u) {
-    if (sub < s) {
-      red[half_off + sub] = max(red[half_off + sub], red[half_off + sub + s]);
-    }
-    workgroupBarrier();
-  }
-  let r = red[half_off];
-  workgroupBarrier();
-  return r;
+  return max32_fallback(v, lid);
 }
 
 // @section q3b_reduce256_pair
@@ -309,48 +297,33 @@ fn kv_v_acc_pair(vp: u32, v_stride: u32, g: u32, step: u32, n: u32) -> vec4<f32>
   return vec4(o0, o1);
 }
 
-// @section q3b_qkv_norm_pack
-// Batched Q/K RMSNorm + RoPE (in place on compact `qnp_x`) and F16 KV pack.
+// @section q3b_qkv_pack_f16
+// F16 KV cache pack hook for `q3b_qkv_norm_pack`.
 
-@compute @workgroup_size(WG)
-fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
-  let heads = p.heads;
-  let kv_heads = p.kv_heads;
-  let hd = p.hd;
-  let cols = p.cols;
-  let stride = p.stride;
-  let rope_first = q3b_rs_rope_first(p.rope) != 0u;
-  let no_norm = q3b_rs_no_norm(p.rope) != 0u;
-  let rope_dim = q3b_rs_rope_dim(p.rope);
-  let compact = wg.y;
-  let phys = lane_phys(p.lane_map, compact, 16u);
-  let head = wg.x;
-  let pos = qnp_pos[phys];
+fn qnp_pack_kv(
+  head: u32,
+  is_v: bool,
+  compact: u32,
+  phys: u32,
+  pos: u32,
+  heads: u32,
+  kv_heads: u32,
+  hd: u32,
+  cols: u32,
+  stride: u32,
+  lid: u32,
+) {
   let pairs = hd / 2u;
   let kv_pairs = kv_heads * pairs;
   let kv_lane = phys * 2u * kv_pairs * cols;
-
-  if (head >= heads + kv_heads) {
+  if (is_v) {
     let vh = head - (heads + kv_heads);
     let src = compact * stride + (heads + kv_heads + vh) * hd;
     let dst = kv_lane + kv_pairs * cols + pos * kv_pairs + vh * pairs;
     for (var i = lid; i < pairs; i += 64u) {
       qnp_kv[dst + i] = pack_half2(qnp_x[src + 2u * i], qnp_x[src + 2u * i + 1u]);
     }
-  } else if (qnp_norm_rope(
-    head,
-    head >= heads,
-    compact,
-    pos,
-    heads,
-    hd,
-    rope_dim,
-    stride,
-    p.eps,
-    rope_first,
-    no_norm,
-    lid,
-  )) {
+  } else {
     let kh = head - heads;
     let dst_base = kv_lane + kh * pairs * cols + pos;
     for (var i = lid; i < pairs; i += 64u) {
@@ -359,8 +332,64 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
   }
 }
 
-// @section q3b_qkv_norm_pack_q8
-// Batched Q/K RMSNorm + RoPE (in place on compact `qnp_x`) and per-32-element Q8_0 KV pack.
+// @section q3b_qkv_pack_q8
+// Per-32-element Q8_0 KV cache pack hook for `q3b_qkv_norm_pack`.
+
+fn qnp_pack_kv(
+  head: u32,
+  is_v: bool,
+  compact: u32,
+  phys: u32,
+  pos: u32,
+  heads: u32,
+  kv_heads: u32,
+  hd: u32,
+  cols: u32,
+  stride: u32,
+  lid: u32,
+) {
+  let quads = hd / 4u;
+  let kv_quads = kv_heads * quads;
+  let blocks = hd / 32u;
+  let sc_pairs = (blocks + 1u) / 2u;
+  let kv_lane = phys * 2u * kv_quads * cols;
+  let sc_lane = phys * 2u * kv_heads * sc_pairs * cols;
+  let idx = select(head - heads, head - (heads + kv_heads), is_v);
+  let v_src = compact * stride + (heads + kv_heads + idx) * hd;
+  let dst = select(
+    kv_lane + idx * quads * cols + pos,
+    kv_lane + kv_quads * cols + pos * kv_quads + idx * quads,
+    is_v,
+  );
+  let d_stride = select(cols, 1u, is_v);
+  let s_dst = select(
+    sc_lane + idx * sc_pairs * cols + pos,
+    sc_lane + kv_heads * sc_pairs * cols + (pos * kv_heads + idx) * sc_pairs,
+    is_v,
+  );
+  let s_stride = select(cols, 1u, is_v);
+  for (var sp = 0u; sp < sc_pairs; sp++) {
+    let dim0 = sp * 64u;
+    var val = 0.0;
+    if ((dim0 + lid) < hd) {
+      val = select(qnp_tmp[dim0 + lid], qnp_x[v_src + dim0 + lid], is_v);
+    }
+    q8_quantize_pair(val, lid);
+    let q_base = sp * 16u;
+    if (lid < 16u && q_base + lid < quads) {
+      qnp_kv[dst + (q_base + lid) * d_stride] = q8_pack_quad(lid);
+    }
+    if (lid == 0u) {
+      qnp_sc[s_dst + sp * s_stride] = q8_pack_scales(dim0, hd);
+    }
+    if (sp + 1u < sc_pairs) {
+      workgroupBarrier();
+    }
+  }
+}
+
+// @section q3b_qkv_norm_pack
+// Batched Q/K RMSNorm + RoPE (in place on compact `qnp_x`) parameterized by `qnp_pack_kv`.
 
 @compute @workgroup_size(WG)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
@@ -376,12 +405,6 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
   let phys = lane_phys(p.lane_map, compact, 16u);
   let head = wg.x;
   let pos = qnp_pos[phys];
-  let quads = hd / 4u;
-  let kv_quads = kv_heads * quads;
-  let blocks = hd / 32u;
-  let sc_pairs = (blocks + 1u) / 2u;
-  let kv_lane = phys * 2u * kv_quads * cols;
-  let sc_lane = phys * 2u * kv_heads * sc_pairs * cols;
 
   let is_v = head >= heads + kv_heads;
   var need_pack = is_v;
@@ -402,276 +425,118 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
     );
   }
   if (need_pack) {
-    let idx = select(head - heads, head - (heads + kv_heads), is_v);
-    let v_src = compact * stride + (heads + kv_heads + idx) * hd;
-    let dst = select(
-      kv_lane + idx * quads * cols + pos,
-      kv_lane + kv_quads * cols + pos * kv_quads + idx * quads,
-      is_v,
-    );
-    let d_stride = select(cols, 1u, is_v);
-    let s_dst = select(
-      sc_lane + idx * sc_pairs * cols + pos,
-      sc_lane + kv_heads * sc_pairs * cols + (pos * kv_heads + idx) * sc_pairs,
-      is_v,
-    );
-    let s_stride = select(cols, 1u, is_v);
-    for (var sp = 0u; sp < sc_pairs; sp++) {
-      let dim0 = sp * 64u;
-      var val = 0.0;
-      if ((dim0 + lid) < hd) {
-        val = select(qnp_tmp[dim0 + lid], qnp_x[v_src + dim0 + lid], is_v);
-      }
-      q8_quantize_pair(val, lid);
-      let q_base = sp * 16u;
-      if (lid < 16u && q_base + lid < quads) {
-        qnp_kv[dst + (q_base + lid) * d_stride] = q8_pack_quad(lid);
-      }
-      if (lid == 0u) {
-        qnp_sc[s_dst + sp * s_stride] = q8_pack_scales(dim0, hd);
-      }
-      if (sp + 1u < sc_pairs) {
-        workgroupBarrier();
-      }
-    }
+    qnp_pack_kv(head, is_v, compact, phys, pos, heads, kv_heads, hd, cols, stride, lid);
   }
 }
 
-// @section q3b_attend
-// GQA-paired batched attention over contiguous `[lanes][cols][kv]` F16 KV cache.
+// @section q3b_attend_io_f16
+// F16 KV cache loader/store hooks for `q3b_attend`.
+
+alias AttVec = vec2<f32>;
+const ATT_VEC_LEN: u32 = 2u;
+const ATT_M_UNSCALE: f32 = 1.0;
 
 var<workgroup> att_q: array<f32, 128>;
 var<workgroup> q1: array<f32, 128>;
-var<workgroup> rv0: array<vec2<f32>, 256>;
-var<workgroup> rv1: array<vec2<f32>, 256>;
 
-fn online_merge_exp(m: f32, l: f32, mt: f32, lt: f32) -> vec3<f32> {
-  let nm = max(m, mt);
-  let a = select(0.0, exp(m - nm), l > 0.0);
-  let b = select(0.0, exp(mt - nm), lt > 0.0);
-  return vec3(nm, a, b);
+struct AttCtx {
+  k0: u32,
+  v0: u32,
+  kv_width: u32,
+  cols: u32,
 }
 
-@compute @workgroup_size(WG)
-fn main(
-  @builtin(workgroup_id) wg: vec3<u32>,
-  @builtin(num_workgroups) num_workgroups: vec3<u32>,
-  @builtin(local_invocation_index) lid: u32,
-) {
-  let lane = wg.z;
-  let phys = lane_phys(p.lane_map, lane, 16u);
-  let hd = p.hd;
-  let pairs = hd / 2u;
-  let scale = p.scale;
-  let cols = p.cols;
-  let group = max(p.group, 1u);
-  let stride = p.stride;
-  let heads = q3b_ht_heads(p.heads_tpw);
-  let tpw = max(q3b_ht_tpw(p.heads_tpw), 1u);
-  let kv_heads = num_workgroups.y;
-  let kv = wg.y;
-  let kv_pairs = kv_heads * pairs;
-  let kv_lane = phys * 2u * kv_pairs * cols;
-  let k0 = kv_lane + kv * pairs * cols;
-  let v0 = kv_lane + kv_pairs * cols + kv * pairs;
-  let part_keys = tpw * KEYS;
-  let part_start = wg.x * part_keys;
-  let keys = at_pos[phys] + 1u;
-  let parts = (p.max_n + part_keys - 1u) / part_keys;
+fn att_scale(s: f32) -> f32 { return s; }
+fn att_exp(x: f32) -> f32 { return exp(x); }
 
-  let groups = 256u / pairs;
-  let c = lid % pairs;
-  let g = lid / pairs;
+fn att_ctx(phys: u32, kv: u32, kv_heads: u32, width: u32, cols: u32) -> AttCtx {
+  let kv_width = kv_heads * width;
+  let kv_lane = phys * 2u * kv_width * cols;
+  return AttCtx(kv_lane + kv * width * cols, kv_lane + kv_width * cols + kv * width, kv_width, cols);
+}
 
-  if (group == 2u) {
-    let h0 = kv * 2u;
-    let h1 = h0 + 1u;
-    let qb0 = lane * stride + h0 * hd;
-    let qb1 = lane * stride + h1 * hd;
-    for (var i = lid; i < hd; i += 256u) {
-      att_q[i] = to_half(at_q[qb0 + i]);
-      q1[i] = to_half(at_q[qb1 + i]);
-    }
-    workgroupBarrier();
-
-    var m0 = -3.0e38;
-    var l0 = 0.0;
-    var m1 = -3.0e38;
-    var l1 = 0.0;
-    var acc_o0 = vec2(0.0);
-    var acc_o1 = vec2(0.0);
-
-    for (var t = 0u; t < tpw; t++) {
-      let j0 = part_start + t * KEYS;
-      if (j0 >= keys) {
-        break;
-      }
-      let n = min(keys - j0, KEYS);
-      var x0 = -3.0e38;
-      var x1 = -3.0e38;
-      if (lid < n) {
-        let xs = kv_dot_k_pair(k0 + j0 + lid, cols, pairs) * scale;
-        x0 = xs.x;
-        x1 = xs.y;
-      }
-
-      let mv = reduce256_pair(x0, x1, lid, true);
-      let mt0 = mv.x;
-      let mt1 = mv.y;
-      let e0 = select(0.0, exp(x0 - mt0), lid < n);
-      let e1 = select(0.0, exp(x1 - mt1), lid < n);
-      att_s[lid] = e0;
-      s1[lid] = e1;
-      let lv = reduce256_pair(e0, e1, lid, false);
-      let lt0 = lv.x;
-      let lt1 = lv.y;
-
-      var o0 = vec2(0.0);
-      var o1 = vec2(0.0);
-      if (g < groups) {
-        let oo = kv_v_acc_pair(v0 + j0 * kv_pairs + c, kv_pairs, g, groups, n);
-        o0 = oo.xy;
-        o1 = oo.zw;
-      }
-
-      if (t == 0u) {
-        m0 = mt0;
-        l0 = lt0;
-        acc_o0 = o0;
-        m1 = mt1;
-        l1 = lt1;
-        acc_o1 = o1;
-      } else {
-        let m0_next = online_merge_exp(m0, l0, mt0, lt0);
-        acc_o0 = acc_o0 * m0_next.y + o0 * m0_next.z;
-        l0 = l0 * m0_next.y + lt0 * m0_next.z;
-        m0 = m0_next.x;
-
-        let m1_next = online_merge_exp(m1, l1, mt1, lt1);
-        acc_o1 = acc_o1 * m1_next.y + o1 * m1_next.z;
-        l1 = l1 * m1_next.y + lt1 * m1_next.z;
-        m1 = m1_next.x;
-      }
-      if (t + 1u < tpw) {
-        workgroupBarrier();
-      }
-    }
-    rv0[lid] = acc_o0;
-    rv1[lid] = acc_o1;
-    workgroupBarrier();
-
-    let p0 = ((lane * heads + h0) * parts + wg.x) * (hd + 2u);
-    let p1 = ((lane * heads + h1) * parts + wg.x) * (hd + 2u);
-    if (lid < pairs) {
-      var t0 = vec2(0.0);
-      var t1 = vec2(0.0);
-      for (var k = 0u; k < groups; k++) {
-        t0 += rv0[k * pairs + lid];
-        t1 += rv1[k * pairs + lid];
-      }
-      if (parts == 1u) {
-        let o_base0 = (lane * heads + h0) * hd + 2u * lid;
-        let o_base1 = (lane * heads + h1) * hd + 2u * lid;
-        at_o[o_base0] = t0.x / l0;
-        at_o[o_base0 + 1u] = t0.y / l0;
-        at_o[o_base1] = t1.x / l1;
-        at_o[o_base1 + 1u] = t1.y / l1;
-      } else {
-        at_part[p0 + 2u * lid] = t0.x;
-        at_part[p0 + 2u * lid + 1u] = t0.y;
-        at_part[p1 + 2u * lid] = t1.x;
-        at_part[p1 + 2u * lid + 1u] = t1.y;
-      }
-    }
-    if (lid == 0u) {
-      at_part[p0 + hd] = m0;
-      at_part[p0 + hd + 1u] = l0;
-      at_part[p1 + hd] = m1;
-      at_part[p1 + hd + 1u] = l1;
-    }
-  } else {
-    for (var qh = 0u; qh < group; qh++) {
-      let h = kv * group + qh;
-      let qb = lane * stride + h * hd;
-      for (var i = lid; i < hd; i += 256u) {
-        att_q[i] = to_half(at_q[qb + i]);
-      }
-      workgroupBarrier();
-      var m = -3.0e38;
-      var l = 0.0;
-      var acc_o = vec2(0.0);
-      for (var t = 0u; t < tpw; t++) {
-        let j0 = part_start + t * KEYS;
-        if (j0 >= keys) {
-          break;
-        }
-        let n = min(keys - j0, KEYS);
-        var x = -3.0e38;
-        if (lid < n) {
-          x = kv_dot_k(k0 + j0 + lid, cols, pairs) * scale;
-        }
-        let mt = reduce(x, lid, true);
-        let e = select(0.0, exp(x - mt), lid < n);
-        att_s[lid] = e;
-        let lt = reduce(e, lid, false);
-        var o = vec2(0.0);
-        if (g < groups) {
-          o = kv_v_acc(v0 + j0 * kv_pairs + c, kv_pairs, g, groups, n);
-        }
-        if (t == 0u) {
-          m = mt;
-          l = lt;
-          acc_o = o;
-        } else {
-          let mn = online_merge_exp(m, l, mt, lt);
-          acc_o = acc_o * mn.y + o * mn.z;
-          l = l * mn.y + lt * mn.z;
-          m = mn.x;
-        }
-        if (t + 1u < tpw) {
-          workgroupBarrier();
-        }
-      }
-      rv0[lid] = acc_o;
-      workgroupBarrier();
-      let part = ((lane * heads + h) * parts + wg.x) * (hd + 2u);
-      if (lid < pairs) {
-        var t_sum = vec2(0.0);
-        for (var k = 0u; k < groups; k++) {
-          t_sum += rv0[k * pairs + lid];
-        }
-        if (parts == 1u) {
-          let at = (lane * heads + h) * hd + 2u * lid;
-          at_o[at] = t_sum.x / l;
-          at_o[at + 1u] = t_sum.y / l;
-        } else {
-          at_part[part + 2u * lid] = t_sum.x;
-          at_part[part + 2u * lid + 1u] = t_sum.y;
-        }
-      }
-      if (lid == 0u) {
-        at_part[part + hd] = m;
-        at_part[part + hd + 1u] = l;
-      }
-      workgroupBarrier();
-    }
+fn att_load_q_pair(qb0: u32, qb1: u32, hd: u32, lid: u32) {
+  for (var i = lid; i < hd; i += 256u) {
+    att_q[i] = to_half(at_q[qb0 + i]);
+    q1[i] = to_half(at_q[qb1 + i]);
   }
 }
 
-// @section q3b_attend_q8
-// GQA-paired batched attention over per-32-element Q8_0 KV cache.
+fn att_load_q_single(qb: u32, hd: u32, lid: u32) {
+  for (var i = lid; i < hd; i += 256u) {
+    att_q[i] = to_half(at_q[qb + i]);
+  }
+}
+
+fn att_score_pair(ctx: AttCtx, key_idx: u32, width: u32, scale: f32) -> vec2<f32> {
+  return kv_dot_k_pair(ctx.k0 + key_idx, ctx.cols, width) * scale;
+}
+
+fn att_score_single(ctx: AttCtx, key_idx: u32, width: u32, scale: f32) -> f32 {
+  return kv_dot_k(ctx.k0 + key_idx, ctx.cols, width) * scale;
+}
+
+fn att_v_pair(ctx: AttCtx, j0: u32, c: u32, g: u32, groups: u32, n: u32) -> array<AttVec, 2> {
+  let oo = kv_v_acc_pair(ctx.v0 + j0 * ctx.kv_width + c, ctx.kv_width, g, groups, n);
+  return array<AttVec, 2>(oo.xy, oo.zw);
+}
+
+fn att_v_single(ctx: AttCtx, j0: u32, c: u32, g: u32, groups: u32, n: u32) -> AttVec {
+  return kv_v_acc(ctx.v0 + j0 * ctx.kv_width + c, ctx.kv_width, g, groups, n);
+}
+
+fn att_write_o(base: u32, t: AttVec, l: f32) {
+  at_o[base] = t.x / l;
+  at_o[base + 1u] = t.y / l;
+}
+
+fn att_write_p(base: u32, t: AttVec) {
+  at_part[base] = t.x;
+  at_part[base + 1u] = t.y;
+}
+
+// @section q3b_attend_io_q8
+// Per-32-element Q8_0 KV cache loader/store hooks for `q3b_attend`.
+
+alias AttVec = vec4<f32>;
+const ATT_VEC_LEN: u32 = 4u;
+// Scores stay in log2 domain for `exp2`; max is written back in natural domain for `q3b_combine`.
+const ATT_M_UNSCALE: f32 = 0.6931471805599453;
 
 var<workgroup> q0v: array<vec4<f32>, 32>;
 var<workgroup> q1v: array<vec4<f32>, 32>;
 var<workgroup> vsc: array<vec2<u32>, 256>;
-var<workgroup> rv0q: array<vec4<f32>, 256>;
-var<workgroup> rv1q: array<vec4<f32>, 256>;
 
-fn online_merge_exp2(m: f32, l: f32, mt: f32, lt: f32) -> vec3<f32> {
-  let nm = max(m, mt);
-  let a = select(0.0, exp2(m - nm), l > 0.0);
-  let b = select(0.0, exp2(mt - nm), lt > 0.0);
-  return vec3(nm, a, b);
+struct AttCtx {
+  k0: u32,
+  v0: u32,
+  kv_width: u32,
+  cols: u32,
+  ks0: u32,
+  vs0: u32,
+  vs_stride: u32,
+  sc_pairs: u32,
+}
+
+fn att_scale(s: f32) -> f32 { return s * 1.4426950408889634; }
+fn att_exp(x: f32) -> f32 { return exp2(x); }
+
+fn att_ctx(phys: u32, kv: u32, kv_heads: u32, width: u32, cols: u32) -> AttCtx {
+  let kv_width = kv_heads * width;
+  let kv_lane = phys * 2u * kv_width * cols;
+  let sc_pairs = (width / 8u + 1u) / 2u;
+  let sc_lane = phys * 2u * kv_heads * sc_pairs * cols;
+  let vs_stride = kv_heads * sc_pairs;
+  return AttCtx(
+    kv_lane + kv * width * cols,
+    kv_lane + kv_width * cols + kv * width,
+    kv_width,
+    cols,
+    sc_lane + kv * sc_pairs * cols,
+    sc_lane + kv_heads * sc_pairs * cols + kv * sc_pairs,
+    vs_stride,
+    sc_pairs,
+  );
 }
 
 fn load_q4(qb: u32, lid: u32) -> vec4<f32> {
@@ -679,11 +544,24 @@ fn load_q4(qb: u32, lid: u32) -> vec4<f32> {
   return half4(vec4(at_q[qb + d], at_q[qb + d + 1u], at_q[qb + d + 2u], at_q[qb + d + 3u]));
 }
 
-fn load_vsc(vs0: u32, key_idx: u32, vs_stride: u32, sc_pairs: u32) -> vec2<u32> {
-  let vsp = vs0 + key_idx * vs_stride;
+fn att_load_q_pair(qb0: u32, qb1: u32, hd: u32, lid: u32) {
+  if (lid < hd / 4u) {
+    q0v[lid] = load_q4(qb0, lid);
+    q1v[lid] = load_q4(qb1, lid);
+  }
+}
+
+fn att_load_q_single(qb: u32, hd: u32, lid: u32) {
+  if (lid < hd / 4u) {
+    q0v[lid] = load_q4(qb, lid);
+  }
+}
+
+fn load_vsc(ctx: AttCtx, key_idx: u32) -> vec2<u32> {
+  let vsp = ctx.vs0 + key_idx * ctx.vs_stride;
   let vs01 = at_sc[vsp];
   var vs23 = 0u;
-  if (sc_pairs > 1u) {
+  if (ctx.sc_pairs > 1u) {
     vs23 = at_sc[vsp + 1u];
   }
   return vec2(vs01, vs23);
@@ -717,18 +595,118 @@ fn q8_dot8_single(kp: u32, cols: u32, q_base: u32) -> f32 {
   return b;
 }
 
-fn write_head_o4(base: u32, t: vec4<f32>, inv: f32) {
+fn att_score_pair(ctx: AttCtx, key_idx: u32, width: u32, scale: f32) -> vec2<f32> {
+  let kp = ctx.k0 + key_idx;
+  let ksp = ctx.ks0 + key_idx;
+  var acc0 = 0.0;
+  var acc1 = 0.0;
+  for (var sp = 0u; sp < ctx.sc_pairs; sp++) {
+    let ks = unpack2x16float(at_sc[ksp + sp * ctx.cols]);
+    let q_lo = sp * 16u;
+    let lo = q8_dot8_pair(kp, ctx.cols, q_lo);
+    acc0 += lo.x * ks.x;
+    acc1 += lo.y * ks.x;
+    if (q_lo + 8u < width) {
+      let hi = q8_dot8_pair(kp, ctx.cols, q_lo + 8u);
+      acc0 += hi.x * ks.y;
+      acc1 += hi.y * ks.y;
+    }
+  }
+  vsc[key_idx % KEYS] = load_vsc(ctx, key_idx);
+  return vec2(acc0, acc1) * scale;
+}
+
+fn att_score_single(ctx: AttCtx, key_idx: u32, width: u32, scale: f32) -> f32 {
+  let kp = ctx.k0 + key_idx;
+  let ksp = ctx.ks0 + key_idx;
+  var acc = 0.0;
+  for (var sp = 0u; sp < ctx.sc_pairs; sp++) {
+    let ks = unpack2x16float(at_sc[ksp + sp * ctx.cols]);
+    let q_lo = sp * 16u;
+    acc += q8_dot8_single(kp, ctx.cols, q_lo) * ks.x;
+    if (q_lo + 8u < width) {
+      acc += q8_dot8_single(kp, ctx.cols, q_lo + 8u) * ks.y;
+    }
+  }
+  vsc[key_idx % KEYS] = load_vsc(ctx, key_idx);
+  return acc * scale;
+}
+
+fn att_v_pair(ctx: AttCtx, j0: u32, c: u32, g: u32, groups: u32, n: u32) -> array<AttVec, 2> {
+  let vp = ctx.v0 + j0 * ctx.kv_width + c;
+  let blk_v = c >> 3u;
+  let v_word = blk_v >> 1u;
+  let v_lane = blk_v & 1u;
+  var o0 = vec4(0.0);
+  var o1 = vec4(0.0);
+  var j = g;
+  for (; j + 3u * groups < n; j += 4u * groups) {
+    let w0 = vec4<f32>(unpack4xI8(at_kv[vp + j * ctx.kv_width]));
+    let w1 = vec4<f32>(unpack4xI8(at_kv[vp + (j + groups) * ctx.kv_width]));
+    let w2 = vec4<f32>(unpack4xI8(at_kv[vp + (j + 2u * groups) * ctx.kv_width]));
+    let w3 = vec4<f32>(unpack4xI8(at_kv[vp + (j + 3u * groups) * ctx.kv_width]));
+    let sc0 = unpack2x16float(vsc[j][v_word])[v_lane];
+    let sc1 = unpack2x16float(vsc[j + groups][v_word])[v_lane];
+    let sc2 = unpack2x16float(vsc[j + 2u * groups][v_word])[v_lane];
+    let sc3 = unpack2x16float(vsc[j + 3u * groups][v_word])[v_lane];
+    o0 += (att_s[j] * sc0) * w0
+      + (att_s[j + groups] * sc1) * w1
+      + (att_s[j + 2u * groups] * sc2) * w2
+      + (att_s[j + 3u * groups] * sc3) * w3;
+    o1 += (s1[j] * sc0) * w0
+      + (s1[j + groups] * sc1) * w1
+      + (s1[j + 2u * groups] * sc2) * w2
+      + (s1[j + 3u * groups] * sc3) * w3;
+  }
+  for (; j < n; j += groups) {
+    let wv = vec4<f32>(unpack4xI8(at_kv[vp + j * ctx.kv_width]));
+    let sc = unpack2x16float(vsc[j][v_word])[v_lane];
+    o0 += (att_s[j] * sc) * wv;
+    o1 += (s1[j] * sc) * wv;
+  }
+  return array<AttVec, 2>(o0, o1);
+}
+
+fn att_v_single(ctx: AttCtx, j0: u32, c: u32, g: u32, groups: u32, n: u32) -> AttVec {
+  let vp = ctx.v0 + j0 * ctx.kv_width + c;
+  let blk_v = c >> 3u;
+  let v_word = blk_v >> 1u;
+  let v_lane = blk_v & 1u;
+  var o = vec4(0.0);
+  for (var j = g; j < n; j += groups) {
+    let wv = vec4<f32>(unpack4xI8(at_kv[vp + j * ctx.kv_width]));
+    let sc = unpack2x16float(vsc[j][v_word])[v_lane];
+    o += (att_s[j] * sc) * wv;
+  }
+  return o;
+}
+
+fn att_write_o(base: u32, t: AttVec, l: f32) {
+  let inv = 1.0 / l;
   at_o[base] = t.x * inv;
   at_o[base + 1u] = t.y * inv;
   at_o[base + 2u] = t.z * inv;
   at_o[base + 3u] = t.w * inv;
 }
 
-fn write_head_p4(base: u32, t: vec4<f32>) {
+fn att_write_p(base: u32, t: AttVec) {
   at_part[base] = t.x;
   at_part[base + 1u] = t.y;
   at_part[base + 2u] = t.z;
   at_part[base + 3u] = t.w;
+}
+
+// @section q3b_attend
+// GQA-paired batched attention parameterized by `q3b_attend_io_{f16,q8}`.
+
+var<workgroup> rv0: array<AttVec, 256>;
+var<workgroup> rv1: array<AttVec, 256>;
+
+fn online_merge(m: f32, l: f32, mt: f32, lt: f32) -> vec3<f32> {
+  let nm = max(m, mt);
+  let a = select(0.0, att_exp(m - nm), l > 0.0);
+  let b = select(0.0, att_exp(mt - nm), lt > 0.0);
+  return vec3(nm, a, b);
 }
 
 @compute @workgroup_size(WG)
@@ -740,54 +718,35 @@ fn main(
   let lane = wg.z;
   let phys = lane_phys(p.lane_map, lane, 16u);
   let hd = p.hd;
-  let quads = hd / 4u;
-  let blocks = hd / 32u;
-  let sc_pairs = (blocks + 1u) / 2u;
-  // Scores in the log2 domain for `exp2`; the max is written back in the natural domain below so
-  // `q3b_combine`'s `exp` still merges parts.
-  let scale = p.scale * 1.4426950408889634;
+  let width = hd / ATT_VEC_LEN;
+  let scale = att_scale(p.scale);
   let cols = p.cols;
   let group = max(p.group, 1u);
   let stride = p.stride;
   let heads = q3b_ht_heads(p.heads_tpw);
   let tpw = max(q3b_ht_tpw(p.heads_tpw), 1u);
-  let kv_heads = num_workgroups.y;
-  let kv = wg.y;
-  let kv_quads = kv_heads * quads;
-  let kv_lane = phys * 2u * kv_quads * cols;
-  let k0 = kv_lane + kv * quads * cols;
-  let v0 = kv_lane + kv_quads * cols + kv * quads;
-  let sc_lane = phys * 2u * kv_heads * sc_pairs * cols;
-  let ks0 = sc_lane + kv * sc_pairs * cols;
-  let vs0 = sc_lane + kv_heads * sc_pairs * cols + kv * sc_pairs;
-  let vs_stride = kv_heads * sc_pairs;
+  let ctx = att_ctx(phys, wg.y, num_workgroups.y, width, cols);
   let part_keys = tpw * KEYS;
   let part_start = wg.x * part_keys;
   let keys = at_pos[phys] + 1u;
   let parts = (p.max_n + part_keys - 1u) / part_keys;
 
-  let groups = 256u / quads;
-  let c = lid % quads;
-  let g = lid / quads;
-  let blk_v = c >> 3u;
+  let groups = 256u / width;
+  let c = lid % width;
+  let g = lid / width;
 
   if (group == 2u) {
-    let h0 = kv * 2u;
+    let h0 = wg.y * 2u;
     let h1 = h0 + 1u;
-    let qb0 = lane * stride + h0 * hd;
-    let qb1 = lane * stride + h1 * hd;
-    if (lid < quads) {
-      q0v[lid] = load_q4(qb0, lid);
-      q1v[lid] = load_q4(qb1, lid);
-    }
+    att_load_q_pair(lane * stride + h0 * hd, lane * stride + h1 * hd, hd, lid);
     workgroupBarrier();
 
     var m0 = -3.0e38;
     var l0 = 0.0;
     var m1 = -3.0e38;
     var l1 = 0.0;
-    var acc_o0 = vec4(0.0);
-    var acc_o1 = vec4(0.0);
+    var acc_o0 = AttVec(0.0);
+    var acc_o1 = AttVec(0.0);
 
     for (var t = 0u; t < tpw; t++) {
       let j0 = part_start + t * KEYS;
@@ -798,71 +757,28 @@ fn main(
       var x0 = -3.0e38;
       var x1 = -3.0e38;
       if (lid < n) {
-        let kp = k0 + j0 + lid;
-        let ksp = ks0 + j0 + lid;
-        var acc0 = 0.0;
-        var acc1 = 0.0;
-        for (var sp = 0u; sp < sc_pairs; sp++) {
-          let ks = unpack2x16float(at_sc[ksp + sp * cols]);
-          let q_lo = sp * 16u;
-          let lo = q8_dot8_pair(kp, cols, q_lo);
-          acc0 += lo.x * ks.x;
-          acc1 += lo.y * ks.x;
-          if (q_lo + 8u < quads) {
-            let hi = q8_dot8_pair(kp, cols, q_lo + 8u);
-            acc0 += hi.x * ks.y;
-            acc1 += hi.y * ks.y;
-          }
-        }
-        x0 = acc0 * scale;
-        x1 = acc1 * scale;
-
-        vsc[lid] = load_vsc(vs0, j0 + lid, vs_stride, sc_pairs);
+        let xs = att_score_pair(ctx, j0 + lid, width, scale);
+        x0 = xs.x;
+        x1 = xs.y;
       }
 
       let mv = reduce256_pair(x0, x1, lid, true);
       let mt0 = mv.x;
       let mt1 = mv.y;
-      let e0 = select(0.0, exp2(x0 - mt0), lid < n);
-      let e1 = select(0.0, exp2(x1 - mt1), lid < n);
+      let e0 = select(0.0, att_exp(x0 - mt0), lid < n);
+      let e1 = select(0.0, att_exp(x1 - mt1), lid < n);
       att_s[lid] = e0;
       s1[lid] = e1;
       let lv = reduce256_pair(e0, e1, lid, false);
       let lt0 = lv.x;
       let lt1 = lv.y;
 
-      var o0 = vec4(0.0);
-      var o1 = vec4(0.0);
+      var o0 = AttVec(0.0);
+      var o1 = AttVec(0.0);
       if (g < groups) {
-        let vp = v0 + j0 * kv_quads + c;
-        let v_word = blk_v >> 1u;
-        let v_lane = blk_v & 1u;
-        var j = g;
-        let step = groups;
-        for (; j + 3u * step < n; j += 4u * step) {
-          let w0 = vec4<f32>(unpack4xI8(at_kv[vp + j * kv_quads]));
-          let w1 = vec4<f32>(unpack4xI8(at_kv[vp + (j + step) * kv_quads]));
-          let w2 = vec4<f32>(unpack4xI8(at_kv[vp + (j + 2u * step) * kv_quads]));
-          let w3 = vec4<f32>(unpack4xI8(at_kv[vp + (j + 3u * step) * kv_quads]));
-          let sc0 = unpack2x16float(vsc[j][v_word])[v_lane];
-          let sc1 = unpack2x16float(vsc[j + step][v_word])[v_lane];
-          let sc2 = unpack2x16float(vsc[j + 2u * step][v_word])[v_lane];
-          let sc3 = unpack2x16float(vsc[j + 3u * step][v_word])[v_lane];
-          o0 += (att_s[j] * sc0) * w0
-            + (att_s[j + step] * sc1) * w1
-            + (att_s[j + 2u * step] * sc2) * w2
-            + (att_s[j + 3u * step] * sc3) * w3;
-          o1 += (s1[j] * sc0) * w0
-            + (s1[j + step] * sc1) * w1
-            + (s1[j + 2u * step] * sc2) * w2
-            + (s1[j + 3u * step] * sc3) * w3;
-        }
-        for (; j < n; j += step) {
-          let wv = vec4<f32>(unpack4xI8(at_kv[vp + j * kv_quads]));
-          let sc = unpack2x16float(vsc[j][v_word])[v_lane];
-          o0 += (att_s[j] * sc) * wv;
-          o1 += (s1[j] * sc) * wv;
-        }
+        let oo = att_v_pair(ctx, j0, c, g, groups, n);
+        o0 = oo[0];
+        o1 = oo[1];
       }
 
       if (t == 0u) {
@@ -873,12 +789,12 @@ fn main(
         l1 = lt1;
         acc_o1 = o1;
       } else {
-        let m0_next = online_merge_exp2(m0, l0, mt0, lt0);
+        let m0_next = online_merge(m0, l0, mt0, lt0);
         acc_o0 = acc_o0 * m0_next.y + o0 * m0_next.z;
         l0 = l0 * m0_next.y + lt0 * m0_next.z;
         m0 = m0_next.x;
 
-        let m1_next = online_merge_exp2(m1, l1, mt1, lt1);
+        let m1_next = online_merge(m1, l1, mt1, lt1);
         acc_o1 = acc_o1 * m1_next.y + o1 * m1_next.z;
         l1 = l1 * m1_next.y + lt1 * m1_next.z;
         m1 = m1_next.x;
@@ -887,44 +803,41 @@ fn main(
         workgroupBarrier();
       }
     }
-    rv0q[lid] = acc_o0;
-    rv1q[lid] = acc_o1;
+    rv0[lid] = acc_o0;
+    rv1[lid] = acc_o1;
     workgroupBarrier();
 
     let p0 = ((lane * heads + h0) * parts + wg.x) * (hd + 2u);
     let p1 = ((lane * heads + h1) * parts + wg.x) * (hd + 2u);
-    if (lid < quads) {
-      var t0 = vec4(0.0);
-      var t1 = vec4(0.0);
+    if (lid < width) {
+      var t0 = AttVec(0.0);
+      var t1 = AttVec(0.0);
       for (var k = 0u; k < groups; k++) {
-        t0 += rv0q[k * quads + lid];
-        t1 += rv1q[k * quads + lid];
+        t0 += rv0[k * width + lid];
+        t1 += rv1[k * width + lid];
       }
       if (parts == 1u) {
-        write_head_o4((lane * heads + h0) * hd + 4u * lid, t0, 1.0 / l0);
-        write_head_o4((lane * heads + h1) * hd + 4u * lid, t1, 1.0 / l1);
+        att_write_o((lane * heads + h0) * hd + ATT_VEC_LEN * lid, t0, l0);
+        att_write_o((lane * heads + h1) * hd + ATT_VEC_LEN * lid, t1, l1);
       } else {
-        write_head_p4(p0 + 4u * lid, t0);
-        write_head_p4(p1 + 4u * lid, t1);
+        att_write_p(p0 + ATT_VEC_LEN * lid, t0);
+        att_write_p(p1 + ATT_VEC_LEN * lid, t1);
       }
     }
     if (lid == 0u) {
-      at_part[p0 + hd] = m0 * 0.6931471805599453;
+      at_part[p0 + hd] = m0 * ATT_M_UNSCALE;
       at_part[p0 + hd + 1u] = l0;
-      at_part[p1 + hd] = m1 * 0.6931471805599453;
+      at_part[p1 + hd] = m1 * ATT_M_UNSCALE;
       at_part[p1 + hd + 1u] = l1;
     }
   } else {
     for (var qh = 0u; qh < group; qh++) {
-      let h = kv * group + qh;
-      let qb = lane * stride + h * hd;
-      if (lid < quads) {
-        q0v[lid] = load_q4(qb, lid);
-      }
+      let h = wg.y * group + qh;
+      att_load_q_single(lane * stride + h * hd, hd, lid);
       workgroupBarrier();
       var m = -3.0e38;
       var l = 0.0;
-      var acc_o = vec4(0.0);
+      var acc_o = AttVec(0.0);
       for (var t = 0u; t < tpw; t++) {
         let j0 = part_start + t * KEYS;
         if (j0 >= keys) {
@@ -933,41 +846,22 @@ fn main(
         let n = min(keys - j0, KEYS);
         var x = -3.0e38;
         if (lid < n) {
-          let kp = k0 + j0 + lid;
-          let ksp = ks0 + j0 + lid;
-          var acc = 0.0;
-          for (var sp = 0u; sp < sc_pairs; sp++) {
-            let ks = unpack2x16float(at_sc[ksp + sp * cols]);
-            let q_lo = sp * 16u;
-            acc += q8_dot8_single(kp, cols, q_lo) * ks.x;
-            if (q_lo + 8u < quads) {
-              acc += q8_dot8_single(kp, cols, q_lo + 8u) * ks.y;
-            }
-          }
-          x = acc * scale;
-          vsc[lid] = load_vsc(vs0, j0 + lid, vs_stride, sc_pairs);
+          x = att_score_single(ctx, j0 + lid, width, scale);
         }
         let mt = reduce(x, lid, true);
-        let e = select(0.0, exp2(x - mt), lid < n);
+        let e = select(0.0, att_exp(x - mt), lid < n);
         att_s[lid] = e;
         let lt = reduce(e, lid, false);
-        var o = vec4(0.0);
+        var o = AttVec(0.0);
         if (g < groups) {
-          let vp = v0 + j0 * kv_quads + c;
-          let v_word = blk_v >> 1u;
-          let v_lane = blk_v & 1u;
-          for (var j = g; j < n; j += groups) {
-            let wv = vec4<f32>(unpack4xI8(at_kv[vp + j * kv_quads]));
-            let sc = unpack2x16float(vsc[j][v_word])[v_lane];
-            o += (att_s[j] * sc) * wv;
-          }
+          o = att_v_single(ctx, j0, c, g, groups, n);
         }
         if (t == 0u) {
           m = mt;
           l = lt;
           acc_o = o;
         } else {
-          let mn = online_merge_exp2(m, l, mt, lt);
+          let mn = online_merge(m, l, mt, lt);
           acc_o = acc_o * mn.y + o * mn.z;
           l = l * mn.y + lt * mn.z;
           m = mn.x;
@@ -976,22 +870,22 @@ fn main(
           workgroupBarrier();
         }
       }
-      rv0q[lid] = acc_o;
+      rv0[lid] = acc_o;
       workgroupBarrier();
       let part = ((lane * heads + h) * parts + wg.x) * (hd + 2u);
-      if (lid < quads) {
-        var t_sum = vec4(0.0);
+      if (lid < width) {
+        var t_sum = AttVec(0.0);
         for (var k = 0u; k < groups; k++) {
-          t_sum += rv0q[k * quads + lid];
+          t_sum += rv0[k * width + lid];
         }
         if (parts == 1u) {
-          write_head_o4((lane * heads + h) * hd + 4u * lid, t_sum, 1.0 / l);
+          att_write_o((lane * heads + h) * hd + ATT_VEC_LEN * lid, t_sum, l);
         } else {
-          write_head_p4(part + 4u * lid, t_sum);
+          att_write_p(part + ATT_VEC_LEN * lid, t_sum);
         }
       }
       if (lid == 0u) {
-        at_part[part + hd] = m * 0.6931471805599453;
+        at_part[part + hd] = m * ATT_M_UNSCALE;
         at_part[part + hd + 1u] = l;
       }
       workgroupBarrier();
@@ -1016,24 +910,14 @@ fn main(
   let base = head * parts * stride;
   let out_base = head * hd;
   if (parts <= 128u) {
-    let inv = combine_weights_128(base, stride, hd, parts, lid);
+    let inv = combine_weights_wg(base, stride, hd, parts, lid);
     for (var i = lid; i < hd; i += 128u) {
-      var o = 0.0;
-      for (var c = 0u; c < parts; c++) {
-        let wc = cb_w[c];
-        if (wc > 0.0) { o += wc * cb_part[base + c * stride + i]; }
-      }
-      cb_o[out_base + i] = o * inv;
+      cb_o[out_base + i] = combine_sum(base, stride, parts, i, true) * inv;
     }
   } else {
     combine_weights_256(base, stride, hd, parts, lid);
     for (var i = lid; i < hd; i += 128u) {
-      var o = 0.0;
-      for (var c = 0u; c < parts; c++) {
-        let wc = cb_w[c];
-        if (wc > 0.0) { o += wc * cb_part[base + c * stride + i]; }
-      }
-      cb_o[out_base + i] = o;
+      cb_o[out_base + i] = combine_sum(base, stride, parts, i, true);
     }
   }
 }

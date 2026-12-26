@@ -77,6 +77,23 @@ fn max_abs_bits(v: vec4<f32>, cur: u32) -> u32 {
   return max(cur, max(max(b.x, b.y), max(b.z, b.w)));
 }
 
+fn stage_k8_step(
+  r: u32, a_off: u32, nk: u32, ar: u32, ak: u32, wv: vec4<f16>,
+  tx: u32, ty: u32, acc: Acc, max_bits: ptr<function, u32>,
+) -> Acc {
+  var av = vec4<f32>(0.0);
+  if (r < p.m) {
+    av = a4[a_off + nk];
+  }
+  *max_bits = max_abs_bits(av, *max_bits);
+  at[ar * 2u + ak] = vec4<f16>(av);
+  wt[ak * 64u + ar] = wv;
+  workgroupBarrier();
+  let next = mac_k8(tx, ty, acc);
+  workgroupBarrier();
+  return next;
+}
+
 fn mark_ovf(wg: vec3<u32>, nwg: vec3<u32>, lid: u32, max_bits: u32) -> bool {
   if (max_bits >= 0x477ff000u) {
     atomicStore(&a_ovf, 1u);
@@ -149,19 +166,12 @@ fn main(
     }
     let sv = scale_from_pair(sp_raw, s_idx);
     for (var sub = 0u; sub < 4u; sub++) {
-      let nk = blk * 8u + sub * 2u;
-      var av = vec4<f32>(0.0);
-      if (r < p.m) {
-        av = a4[a_off + nk];
-      }
-      max_bits = max_abs_bits(av, max_bits);
-      at[ar * 2u + ak] = vec4<f16>(av);
       let wb = w2[w_off + blk * 4u + sub];
       let word = select(wb.x, wb.y, ak != 0u);
-      wt[ak * 64u + ar] = vec4<f16>(dequant_i8x4(word, sv));
-      workgroupBarrier();
-      acc = mac_k8(tx, ty, acc);
-      workgroupBarrier();
+      acc = stage_k8_step(
+        r, a_off, blk * 8u + sub * 2u, ar, ak, vec4<f16>(dequant_i8x4(word, sv)),
+        tx, ty, acc, &max_bits,
+      );
     }
   }
   if (mark_ovf(wg, nwg, lid, max_bits)) {
@@ -201,16 +211,7 @@ fn main(
   var max_bits = 0u;
   for (var st = 0u; st < steps; st++) {
     let nk = st * 2u;
-    var av = vec4<f32>(0.0);
-    if (r < p.m) {
-      av = a4[a_off + nk];
-    }
-    max_bits = max_abs_bits(av, max_bits);
-    at[ar * 2u + ak] = vec4<f16>(av);
-    wt[ak * 64u + ar] = load_w_f16(w_off + nk);
-    workgroupBarrier();
-    acc = mac_k8(tx, ty, acc);
-    workgroupBarrier();
+    acc = stage_k8_step(r, a_off, nk, ar, ak, load_w_f16(w_off + nk), tx, ty, acc, &max_bits);
   }
   if (mark_ovf(wg, nwg, lid, max_bits)) {
     return;
@@ -218,45 +219,8 @@ fn main(
   store_tile(m0, n0 + tx * 4u, ty, acc);
 }
 
-// @section gemm_f16_16k_exact_q8
-// Indirect exact F32 fallback for compact Q8_0 GEMM.
-
-@compute @workgroup_size(WG)
-fn main(
-  @builtin(workgroup_id) wg: vec3<u32>,
-  @builtin(num_workgroups) nwg: vec3<u32>,
-  @builtin(local_invocation_index) lid: u32,
-) {
-  if (!claim_wg(wg, nwg, lid)) {
-    return;
-  }
-  let tx = lid & 15u;
-  let ty = lid >> 4u;
-  let m0 = wg.y * 64u;
-  let col0 = wg.x * 64u + tx * 4u;
-  let k4 = p.k >> 2u;
-  for (var ri = 0u; ri < 8u; ri++) {
-    let row = m0 + ty + ri * 8u;
-    if (row >= p.m) {
-      continue;
-    }
-    let row_off = row * (p.n + p.dual);
-    let a_off = row * k4;
-    for (var ci = 0u; ci < 4u; ci++) {
-      let col = col0 + ci;
-      if (col < p.n) {
-        var sum = 0.0;
-        for (var q = 0u; q < k4; q++) {
-          sum += dot(half4(a4[a_off + q]), half4(q8_dequant_at(col, q)));
-        }
-        epilogue(row_off, col, sum);
-      }
-    }
-  }
-}
-
-// @section gemm_f16_16k_exact_dense
-// Indirect exact F32 fallback for compact dense (F16/F32) GEMM parameterized by `load_w_exact`.
+// @section gemm_f16_16k_exact
+// Indirect exact F32 fallback for compact Q8_0/F16/F32 GEMM parameterized by `load_w_exact_at`.
 
 @compute @workgroup_size(WG)
 fn main(
@@ -265,7 +229,7 @@ fn main(
   @builtin(local_invocation_index) lid: u32,
 ) {
   if (p.k == 0u) {
-    let _unused = scales_u32[0];
+    exact_touch_scales();
   } else if (claim_wg(wg, nwg, lid)) {
     let tx = lid & 15u;
     let ty = lid >> 4u;
@@ -285,7 +249,7 @@ fn main(
           let w_off = col * k4;
           var sum = 0.0;
           for (var q = 0u; q < k4; q++) {
-            sum += dot(half4(a4[a_off + q]), load_w_exact(w_off + q));
+            sum += dot(half4(a4[a_off + q]), load_w_exact_at(col, q, w_off));
           }
           epilogue(row_off, col, sum);
         }

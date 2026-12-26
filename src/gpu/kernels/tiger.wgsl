@@ -15,10 +15,6 @@ fn chan_merge(acc: vec3<f32>, n2: f32, m2: f32, v2: f32) -> vec3<f32> {
   return vec3(tot, acc.y + delta * (n2 / tot), acc.z + v2 + delta * delta * (acc.x * n2 / tot));
 }
 
-fn chan_push_shifted(t: vec3<f32>, s: vec3<f32>, len: u32, inv_l: f32) -> vec3<f32> {
-  return chan_merge(t, f32(len), s.x + s.y * inv_l, max(s.z - s.y * s.y * inv_l, 0.0));
-}
-
 fn pack_f16x2(v: vec2<f32>) -> u32 {
   return pack2x16float(clamp(v, vec2(-65504.0), vec2(65504.0)));
 }
@@ -208,8 +204,44 @@ fn ln_stats64(
   return vec2(mean, rstd);
 }
 
+// @section tiger_gln_io_f32
+// In-place F32 I/O hooks for `tiger_glob_ln`.
+
+alias GlnVal = f32;
+const GLN_ZERO: GlnVal = 0.0;
+const GLN_EQ_CH: u32 = 256u;
+const GLN_LANES: u32 = 1u;
+fn gln_chans(c: u32) -> u32 { return c; }
+fn gln_load_x(idx: u32) -> GlnVal { return gln_x[idx]; }
+fn gln_load_w(ch: u32) -> GlnVal { return gln_w[ch]; }
+fn gln_load_b(ch: u32) -> GlnVal { return gln_b[ch]; }
+fn gln_collapse(anchor: GlnVal, s1: GlnVal, s2: GlnVal, len: u32, inv_l: f32) -> vec2<f32> {
+  return vec2(anchor + s1 * inv_l, max(s2 - s1 * s1 * inv_l, 0.0));
+}
+fn gln_store(idx: u32, y: GlnVal, do_prelu: bool, alpha: f32) {
+  gln_x[idx] = select(y, prelu_val(y, alpha), do_prelu);
+}
+
+// @section tiger_gln_io_h
+// F32-to-packed-F16x2 I/O hooks for `tiger_glob_ln`.
+
+alias GlnVal = vec2<f32>;
+const GLN_ZERO: GlnVal = vec2(0.0);
+const GLN_EQ_CH: u32 = 128u;
+const GLN_LANES: u32 = 2u;
+fn gln_chans(c: u32) -> u32 { return c / 2u; }
+fn gln_load_x(idx: u32) -> GlnVal { return gh_x[idx]; }
+fn gln_load_w(ch: u32) -> GlnVal { return gh_w[ch]; }
+fn gln_load_b(ch: u32) -> GlnVal { return gh_b[ch]; }
+fn gln_collapse(anchor: GlnVal, s1: GlnVal, s2: GlnVal, len: u32, inv_l: f32) -> vec2<f32> {
+  return collapse_vec2_moments(anchor, s1, s2, len, inv_l);
+}
+fn gln_store(idx: u32, y: GlnVal, do_prelu: bool, alpha: f32) {
+  gh_out[idx] = pack_f16x2(select(y, prelu_vec2(y, alpha), do_prelu));
+}
+
 // @section tiger_glob_ln
-// Per-sequence GlobLN (GroupNorm(1, C, eps)) in place over x [other, len, c], optional PReLU.
+// Per-sequence GlobLN (GroupNorm(1, C, eps)) + optional PReLU parameterized by `tiger_gln_io_*`.
 
 @compute @workgroup_size(WG)
 fn main(
@@ -219,110 +251,39 @@ fn main(
   let o = wg.y * 65535u + wg.x;
   let valid = o < p.other_len;
   let len = p.len;
-  let c = p.c;
+  let c = gln_chans(p.c);
   let base = o * len * c;
   let inv_l = 1.0 / f32(max(len, 1u));
 
   var mv: vec2<f32>;
-  if (c == 256u) {
-    var m_ch = 0.0;
-    var v_ch = 0.0;
-    if (valid) {
-      let anchor = gln_x[base + lid];
-      var s1 = 0.0;
-      var s2 = 0.0;
-      for (var t = 1u; t < len; t++) {
-        let d = gln_x[base + t * c + lid] - anchor;
-        s1 += d;
-        s2 += d * d;
-      }
-      m_ch = anchor + s1 * inv_l;
-      v_ch = max(s2 - s1 * s1 * inv_l, 0.0);
-    }
-    mv = moments_eq(len, m_ch, v_ch, p.eps, lid);
-  } else {
-    var t_acc = vec3(0.0);
-    if (valid) {
-      for (var ch = lid; ch < c; ch += 256u) {
-        let anchor = gln_x[base + ch];
-        var s1 = 0.0;
-        var s2 = 0.0;
-        for (var t = 1u; t < len; t++) {
-          let d = gln_x[base + t * c + ch] - anchor;
-          s1 += d;
-          s2 += d * d;
-        }
-        t_acc = chan_push_shifted(t_acc, vec3(anchor, s1, s2), len, inv_l);
-      }
-    }
-    mv = moments(t_acc.x, t_acc.y, t_acc.z, p.eps, lid);
-  }
-  let mean = mv.x;
-  let rstd = mv.y;
-  let do_prelu = p.do_prelu != 0u;
-  let alpha = p.prelu_alpha;
-
-  if (valid) {
-    for (var ch = lid; ch < c; ch += 256u) {
-      let nw = gln_w[ch];
-      let nb = gln_b[ch];
-      for (var t = 0u; t < len; t++) {
-        let idx = base + t * c + ch;
-        var y = (gln_x[idx] - mean) * rstd * nw + nb;
-        if (do_prelu) {
-          y = prelu_val(y, alpha);
-        }
-        gln_x[idx] = y;
-      }
-    }
-  }
-}
-
-// @section tiger_glob_ln_to_h
-// Per-sequence GlobLN + optional PReLU reading F32 [other, len, c] and writing packed F16x2 u32.
-
-@compute @workgroup_size(WG)
-fn main(
-  @builtin(workgroup_id) wg: vec3<u32>,
-  @builtin(local_invocation_index) lid: u32,
-) {
-  let o = wg.y * 65535u + wg.x;
-  let valid = o < p.other_len;
-  let len = p.len;
-  let c = p.c;
-  let cp = c / 2u;
-  let base_h = o * len * cp;
-  let inv_l = 1.0 / f32(max(len, 1u));
-
-  var mv: vec2<f32>;
-  if (cp == 128u) {
+  if (c == GLN_EQ_CH) {
     var mc = vec2(0.0);
     if (valid) {
-      let anchor = gh_x[base_h + lid];
-      var s1 = vec2(0.0);
-      var s2 = vec2(0.0);
+      let anchor = gln_load_x(base + lid);
+      var s1 = GLN_ZERO;
+      var s2 = GLN_ZERO;
       for (var t = 1u; t < len; t++) {
-        let d = gh_x[base_h + t * cp + lid] - anchor;
+        let d = gln_load_x(base + t * c + lid) - anchor;
         s1 += d;
         s2 += d * d;
       }
-      mc = collapse_vec2_moments(anchor, s1, s2, len, inv_l);
+      mc = gln_collapse(anchor, s1, s2, len, inv_l);
     }
     mv = moments_eq(len, mc.x, mc.y, p.eps, lid);
   } else {
     var t_acc = vec3(0.0);
     if (valid) {
-      for (var hp = lid; hp < cp; hp += 128u) {
-        let anchor = gh_x[base_h + hp];
-        var s1 = vec2(0.0);
-        var s2 = vec2(0.0);
+      for (var ch = lid; ch < c; ch += WG) {
+        let anchor = gln_load_x(base + ch);
+        var s1 = GLN_ZERO;
+        var s2 = GLN_ZERO;
         for (var t = 1u; t < len; t++) {
-          let d = gh_x[base_h + t * cp + hp] - anchor;
+          let d = gln_load_x(base + t * c + ch) - anchor;
           s1 += d;
           s2 += d * d;
         }
-        let mc = collapse_vec2_moments(anchor, s1, s2, len, inv_l);
-        t_acc = chan_merge(t_acc, f32(2u * len), mc.x, mc.y);
+        let mc = gln_collapse(anchor, s1, s2, len, inv_l);
+        t_acc = chan_merge(t_acc, f32(GLN_LANES * len), mc.x, mc.y);
       }
     }
     mv = moments(t_acc.x, t_acc.y, t_acc.z, p.eps, lid);
@@ -332,16 +293,12 @@ fn main(
     let rstd = mv.y;
     let do_prelu = p.do_prelu != 0u;
     let alpha = p.prelu_alpha;
-    for (var hp = lid; hp < cp; hp += 128u) {
-      let scale = rstd * gh_w[hp];
-      let bias = gh_b[hp] - mean * scale;
+    for (var ch = lid; ch < c; ch += WG) {
+      let scale = rstd * gln_load_w(ch);
+      let bias = gln_load_b(ch) - mean * scale;
       for (var t = 0u; t < len; t++) {
-        let idx = base_h + t * cp + hp;
-        var y = gh_x[idx] * scale + bias;
-        if (do_prelu) {
-          y = prelu_vec2(y, alpha);
-        }
-        gh_out[idx] = pack_f16x2(y);
+        let idx = base + t * c + ch;
+        gln_store(idx, gln_load_x(idx) * scale + bias, do_prelu, alpha);
       }
     }
   }
@@ -817,6 +774,40 @@ fn main(
   }
 }
 
+// @section tiger_ln_apply
+// Shared 64-thread LayerNorm4D residual loops for Tiger out_proj and separator stages.
+
+fn ln_apply_inplace(s_base: u32, r_base: u32, d: u32, d_k: u32, alpha: f32, do_prelu: bool, valid: bool, lid: u32) {
+  let mv = ln_stats64(s_base, d, 1.0 / f32(d), alpha, do_prelu, valid, lid);
+  if (valid) {
+    for (var ch = lid; ch < d_k; ch += 64u) {
+      if (ch < d) {
+        let x = ln_src[s_base + ch];
+        let v = select(x, prelu_val(x, alpha), do_prelu);
+        ln_dst[r_base + ch] += (v - mv.x) * mv.y * ln_nw[ch] + ln_nb[ch];
+      } else {
+        ln_dst[r_base + ch] = 0.0;
+      }
+    }
+  }
+}
+
+// @section tiger_ln_apply_res
+// Shared 64-thread LayerNorm4D + external residual loop (uses `ln_res`).
+
+fn ln_apply_res(s_base: u32, d_base: u32, d: u32, limit: u32, valid: bool, lid: u32) {
+  let mv = ln_stats64(s_base, d, 1.0 / f32(d), 0.0, false, valid, lid);
+  if (valid) {
+    for (var ch = lid; ch < limit; ch += 64u) {
+      var v = 0.0;
+      if (ch < d) {
+        v = ln_res[s_base + ch] + (ln_src[s_base + ch] - mv.x) * mv.y * ln_nw[ch] + ln_nb[ch];
+      }
+      ln_dst[d_base + ch] = v;
+    }
+  }
+}
+
 // @section tiger_out_proj_post
 // Fused out_proj PReLU + LayerNorm4D(eps=1e-5) + residual add into ln_dst.
 
@@ -826,25 +817,7 @@ fn main(
   @builtin(local_invocation_index) lid: u32,
 ) {
   let row = wg.y * 65535u + wg.x;
-  let valid = row < p.rows;
-  let d = p.d;
-  let d_n = p.d_n;
-  let d_k = p.d_k;
-  let alpha = p.prelu_alpha;
-  let inv_d = 1.0 / f32(d);
-  let s_base = row * d_n;
-  let r_base = row * d_k;
-  let mv = ln_stats64(s_base, d, inv_d, alpha, true, valid, lid);
-  if (valid) {
-    for (var ch = lid; ch < d_k; ch += 64u) {
-      if (ch < d) {
-        let v = prelu_val(ln_src[s_base + ch], alpha);
-        ln_dst[r_base + ch] += (v - mv.x) * mv.y * ln_nw[ch] + ln_nb[ch];
-      } else {
-        ln_dst[r_base + ch] = 0.0;
-      }
-    }
-  }
+  ln_apply_inplace(row * p.d_n, row * p.d_k, p.d, p.d_k, p.prelu_alpha, true, row < p.rows, lid);
 }
 
 // @section tiger_ln_add_res_transpose
@@ -857,21 +830,7 @@ fn main(
 ) {
   let j = wg.x;
   let i = wg.y;
-  let d0 = p.d0;
-  let d1 = p.d1;
-  let d = p.d;
-  let d_k = p.d_k;
-  let inv_d = 1.0 / f32(d);
-  let s_base = (i * d1 + j) * d_k;
-  let d_base = (j * d0 + i) * d_k;
-  let mv = ln_stats64(s_base, d, inv_d, 0.0, false, true, lid);
-  for (var ch = lid; ch < d_k; ch += 64u) {
-    var v = 0.0;
-    if (ch < d) {
-      v = ln_res[s_base + ch] + (ln_src[s_base + ch] - mv.x) * mv.y * ln_nw[ch] + ln_nb[ch];
-    }
-    ln_dst[d_base + ch] = v;
-  }
+  ln_apply_res((i * p.d1 + j) * p.d_k, (j * p.d0 + i) * p.d_k, p.d, p.d_k, true, lid);
 }
 
 // @section tiger_ln_add_res_inplace
@@ -883,22 +842,8 @@ fn main(
   @builtin(local_invocation_index) lid: u32,
 ) {
   let row = wg.y * 65535u + wg.x;
-  let valid = row < p.rows;
-  let d = p.d;
-  let d_k = p.d_k;
-  let inv_d = 1.0 / f32(d);
-  let base = row * d_k;
-  let mv = ln_stats64(base, d, inv_d, 0.0, false, valid, lid);
-  if (valid) {
-    for (var ch = lid; ch < d_k; ch += 64u) {
-      if (ch < d) {
-        let v = ln_src[base + ch];
-        ln_dst[base + ch] += (v - mv.x) * mv.y * ln_nw[ch] + ln_nb[ch];
-      } else {
-        ln_dst[base + ch] = 0.0;
-      }
-    }
-  }
+  let base = row * p.d_k;
+  ln_apply_inplace(base, base, p.d, p.d_k, 0.0, false, row < p.rows, lid);
 }
 
 // @section tiger_ln_add_res_pack
@@ -910,17 +855,5 @@ fn main(
   @builtin(local_invocation_index) lid: u32,
 ) {
   let row = wg.y * 65535u + wg.x;
-  let valid = row < p.rows;
-  let d = p.d;
-  let d_k = p.d_k;
-  let inv_d = 1.0 / f32(d);
-  let s_base = row * d_k;
-  let d_base = row * d;
-  let mv = ln_stats64(s_base, d, inv_d, 0.0, false, valid, lid);
-  if (valid) {
-    for (var ch = lid; ch < d; ch += 64u) {
-      ln_dst[d_base + ch] =
-        ln_res[s_base + ch] + (ln_src[s_base + ch] - mv.x) * mv.y * ln_nw[ch] + ln_nb[ch];
-    }
-  }
+  ln_apply_res(row * p.d_k, row * p.d, p.d, p.d, row < p.rows, lid);
 }

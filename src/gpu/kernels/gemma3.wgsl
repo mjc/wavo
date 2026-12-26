@@ -49,8 +49,6 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
 // Gemma 3 sliding-window GQA attention over an F16 KV cache.
 
 var<workgroup> att_q: array<f32, 256>;
-var<workgroup> att_s: array<f32, 256>;
-var<workgroup> att_rv: array<vec2<f32>, 256>;
 
 @compute @workgroup_size(WG)
 fn main(
@@ -60,7 +58,6 @@ fn main(
 ) {
   let hd = p.hd;
   let pairs = hd / 2u;
-  let att_scale = p.scale;
   let cols = p.cols;
   let group = max(p.group, 1u);
   let h = wg.y;
@@ -77,59 +74,41 @@ fn main(
 
   let j0 = wg.x * KEYS;
   let keys = p.keys + r + 1u - num_workgroups.z;
-  var n = 0u;
-  if (keys > j0) {
-    n = min(keys - j0, KEYS);
-  }
+  let n = select(0u, min(keys - j0, KEYS), keys > j0);
   let start = select(0u, max(keys, p.window) - p.window, p.window > 0u && keys > p.window);
-  var x = -3.0e38;
-  if (lid < n && j0 + lid >= start) {
-    x = kv_dot_k((j0 + lid) * stride + kv * pairs, pairs) * att_scale;
-  }
-  let m = reduce(x, lid, true);
-  var e = 0.0;
-  if (lid < n && j0 + lid >= start) {
-    e = exp(x - m);
-  }
-  att_s[lid] = e;
-  let l = reduce(e, lid, false);
-
-  let groups = 256u / pairs;
-  let c = lid % pairs;
-  let g = lid / pairs;
-  var o = vec2(0.0);
-  if (g < groups) {
-    o = kv_v_acc(k_len + kv * pairs + c + j0 * stride, stride, g, groups, n);
-  }
-  att_rv[lid] = o;
-  workgroupBarrier();
+  let ml = gqa_attend_block(
+    (j0 + lid) * stride + kv * pairs,
+    1u,
+    pairs,
+    p.scale,
+    k_len + kv * pairs + j0 * stride,
+    stride,
+    n,
+    lid < n && j0 + lid >= start,
+    lid,
+  );
 
   let parts = (p.keys + KEYS - 1u) / KEYS;
   let part = ((r * num_workgroups.y + h) * parts + wg.x) * (hd + 2u);
   if (lid < pairs) {
-    var t = vec2(0.0);
-    for (var k = 0u; k < groups; k++) {
-      t += att_rv[k * pairs + lid];
-    }
+    let t = gqa_sum_v(pairs, lid);
     if (parts == 1u) {
       let at = ((p.first + r) * num_workgroups.y + h) * hd + 2u * lid;
-      at_o[at] = t.x / l;
-      at_o[at + 1u] = t.y / l;
+      at_o[at] = t.x / ml.y;
+      at_o[at + 1u] = t.y / ml.y;
     } else {
       at_part[part + 2u * lid] = t.x;
       at_part[part + 2u * lid + 1u] = t.y;
     }
   }
   if (lid == 0u) {
-    at_part[part + hd] = m;
-    at_part[part + hd + 1u] = l;
+    at_part[part + hd] = ml.x;
+    at_part[part + hd + 1u] = ml.y;
   }
 }
 
 // @section gemma3_combine
 // Gemma 3 split-attention combine (matches emit_combine with wg=256, check_wc_pos=true).
-
-var<workgroup> cb_w: array<f32, 256>;
 
 @compute @workgroup_size(WG)
 fn main(
@@ -143,24 +122,9 @@ fn main(
   let stride = hd + 2u;
   let base = head * parts * stride;
   let out_base = ((p.first + wg.y) * num_workgroups.x + wg.x) * hd;
-  var mc = -3.0e38;
-  var lc = 0.0;
-  if (lid < parts) {
-    let at = base + lid * stride + hd;
-    mc = cb_part[at];
-    lc = cb_part[at + 1u];
-  }
-  let m = reduce(mc, lid, true);
-  let w = select(0.0, exp(mc - m), lid < parts);
-  cb_w[lid] = w;
-  let inv = 1.0 / reduce(w * lc, lid, false);
+  let inv = combine_weights_wg(base, stride, hd, parts, lid);
   for (var i = lid; i < hd; i += 256u) {
-    var o = 0.0;
-    for (var c = 0u; c < parts; c++) {
-      let wc = cb_w[c];
-      if (wc > 0.0) { o += wc * cb_part[base + c * stride + i]; }
-    }
-    cb_o[out_base + i] = o * inv;
+    cb_o[out_base + i] = combine_sum(base, stride, parts, i, true) * inv;
   }
 }
 
