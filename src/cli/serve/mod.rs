@@ -32,7 +32,7 @@ use std::net::{Shutdown, TcpListener, TcpStream};
 use std::ops::ControlFlow;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
@@ -399,16 +399,21 @@ pub fn serve(args: &[&str]) -> Result<()> {
   Ok(())
 }
 
-/// A client's socket whose reads and writes wait up to `TIMEOUT` each and fail past `until`, also
-/// when the client sends or reads a byte at a time.
+/// A client's socket whose reads and writes wait up to `TIMEOUT` each and fail past `until`
+/// (unless `unlimited` is set for a qualifying streaming upload), also when the client sends or
+/// reads a byte at a time.
 struct Timed<'a> {
   stream: &'a TcpStream,
   until: Instant,
+  unlimited: Option<&'a AtomicBool>,
 }
 
 impl Timed<'_> {
   /// The time a read or write may wait.
   fn left(&self) -> io::Result<Option<Duration>> {
+    if self.unlimited.is_some_and(|u| u.load(Ordering::Relaxed)) {
+      return Ok(Some(TIMEOUT));
+    }
     let left = self.until.saturating_duration_since(Instant::now()).min(TIMEOUT);
     if left.is_zero() { Err(io::ErrorKind::TimedOut.into()) } else { Ok(Some(left)) }
   }
@@ -457,8 +462,13 @@ impl Server {
   fn connection(&self, stream: TcpStream, open: usize, _conn: Conn) {
     let (t, busy) = (Instant::now(), open >= MAX_CONNECTIONS);
     let limit = if busy { LINGER } else { TIMEOUT };
-    // The head must come within `limit`, the body within `MAX_UPLOAD`.
-    let mut r = BufReader::with_capacity(64 << 10, Timed { stream: &stream, until: t + limit });
+    let unlimited = AtomicBool::new(false);
+    // The head must come within `limit`, the body within `MAX_UPLOAD` (or per-I/O `TIMEOUT` once
+    // a qualifying multichannel streaming upload lifts the total deadline).
+    let mut r = BufReader::with_capacity(
+      64 << 10,
+      Timed { stream: &stream, until: t + limit, unlimited: Some(&unlimited) },
+    );
     let (method, path, reply) = match http::head(&mut r) {
       Ok(None) => return,
       Ok(Some(head)) if busy => {
@@ -467,8 +477,9 @@ impl Server {
       }
       Ok(Some(head)) => {
         r.get_mut().until = t + MAX_UPLOAD;
-        let mut w = Timed { stream: &stream, until: t + MAX_UPLOAD }; // for 100 Continue
-        let route = AssertUnwindSafe(|| self.route(&head, &mut r, &mut w));
+        let mut w = Timed { stream: &stream, until: t + MAX_UPLOAD, unlimited: Some(&unlimited) };
+        let route =
+          AssertUnwindSafe(|| self.route_with_deadline(&head, &mut r, &mut w, Some(&unlimited)));
         let reply = catch_unwind(route).unwrap_or_else(|_| Err(fail(500, "wavo panicked")));
         (head.method, head.path, reply)
       }
@@ -479,19 +490,21 @@ impl Server {
       Err(e) => (e.status, e.message.clone()),
     };
     let until = Instant::now() + if busy { LINGER } else { MAX_SEND };
-    let _ = send(Timed { stream: &stream, until }, reply); // fails when the client is gone
+    let _ = send(Timed { stream: &stream, until, unlimited: None }, reply); // fails when the client is gone
     let sep = if note.is_empty() { "" } else { ": " };
     eprintln!("{method} {path} {status} {} ms{sep}{note}", t.elapsed().as_millis());
     let _ = stream.shutdown(Shutdown::Write);
+    unlimited.store(false, Ordering::Relaxed);
     r.get_mut().until = Instant::now() + LINGER;
     let _ = io::copy(&mut r, &mut io::sink());
   }
 
-  fn route(
+  fn route_with_deadline(
     &self,
     head: &Head,
     r: &mut (impl BufRead + Send + Sync),
     w: &mut impl Write,
+    unlimited: Option<&AtomicBool>,
   ) -> Res<Reply> {
     if head.path != "/health" && !authorized(self.key.as_deref(), head.header("authorization")) {
       return Err(fail(401, "a missing or wrong API key: send Authorization: Bearer KEY"));
@@ -502,7 +515,7 @@ impl Server {
       ("GET", "/status") => Ok(status()),
       ("GET", "/models") => Ok(self.models()),
       ("GET", "/v1/models") => Ok(self.list()),
-      ("POST", "/v1/audio/transcriptions") => self.transcribe(head, r, w),
+      ("POST", "/v1/audio/transcriptions") => self.transcribe_with_deadline(head, r, w, unlimited),
       ("POST", "/asr") => self.asr(head, r, w),
       ("POST", "/detect-language") => self.detect(head, r, w),
       ("POST", "/translate") => self.translate_http(head, r, w),
@@ -728,8 +741,9 @@ fn health(device: &str, models: &[&str], warning: Option<&str>, separator: Optio
   let (device, names) = (quote(device), names.join(", "));
   let sep = separator.map(|s| format!(", \"separator\": {}", quote(s))).unwrap_or_default();
   let fields = format!("\"device\": {device}, \"models\": [{names}], \"warnings\": [{warning}]");
-  let body =
-    format!("{{\"status\": \"ok\", {fields}, \"max_concurrency\": {MAX_CONCURRENCY}{sep}}}\n");
+  let body = format!(
+    "{{\"status\": \"ok\", {fields}, \"max_concurrency\": {MAX_CONCURRENCY}, \"streaming_multichannel\": true{sep}}}\n"
+  );
   Reply { content_type: JSON, body, note: String::new() }
 }
 

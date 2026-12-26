@@ -1102,3 +1102,302 @@ fn streaming_decode_multi_matches_reference_selection() {
   assert_eq!(owned.selection, slice.selection);
   assert_eq!(bits(&owned.pcm), bits(&slice.pcm));
 }
+
+fn fmt_extensible_pcm16(channels: u16, rate: u32, mask: u32) -> Vec<u8> {
+  let mut fmt = fmt_extensible(channels, rate, 16);
+  fmt[20..24].copy_from_slice(&mask.to_le_bytes());
+  fmt
+}
+
+fn wav_riff_raw(riff_len: u32, chunks: &[(&[u8; 4], u32, Vec<u8>)]) -> Vec<u8> {
+  let mut out = b"RIFF".to_vec();
+  out.extend_from_slice(&riff_len.to_le_bytes());
+  out.extend_from_slice(b"WAVE");
+  for (tag, declared_len, body) in chunks {
+    out.extend_from_slice(*tag);
+    out.extend_from_slice(&declared_len.to_le_bytes());
+    out.extend_from_slice(body);
+    if body.len() & 1 == 1 {
+      out.push(0);
+    }
+  }
+  out
+}
+
+fn pcm16_from_f32(samples: &[f32]) -> Vec<i16> {
+  samples.iter().map(|&s| (s.clamp(-1.0, 1.0) * 32767.0).round() as i16).collect()
+}
+
+struct ChunkedReader<'a> {
+  data: &'a [u8],
+  pos: usize,
+  step: usize,
+}
+
+impl Read for ChunkedReader<'_> {
+  fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+    let rem = self.data.len() - self.pos;
+    let n = rem.min(buf.len()).min(self.step);
+    buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+    self.pos += n;
+    Ok(n)
+  }
+}
+
+#[test]
+fn probe_wav_pcm16_multi_accepts_extensible_51_71_and_unknown_len() {
+  for (ch, mask, label) in [
+    (6u16, 0x003Fu32, "5.1 back"),
+    (6, 0x060F, "5.1 side"),
+    (8, 0x063F, "7.1"),
+    (8, 0x00FF, "7.1 wide"),
+  ] {
+    let fmt = fmt_extensible_pcm16(ch, 16_000, mask);
+    let wav = wav_riff_raw(
+      u32::MAX,
+      &[(b"JUNK", 3, vec![1, 2, 3]), (b"fmt ", fmt.len() as u32, fmt), (b"data", u32::MAX, vec![])],
+    );
+    let mut seen = Vec::new();
+    let mut cur = ChunkedReader { data: &wav, pos: 0, step: 3 };
+    let hdr = probe_wav_pcm16_multi(&mut cur, &mut seen).expect(label);
+    assert_eq!(hdr.channel_count, ch as usize, "{label}");
+    assert_eq!(hdr.block_align, ch as usize * 2, "{label}");
+    assert_eq!(hdr.data_bytes, None, "{label}");
+    assert_eq!(seen.len(), wav.len(), "{label}");
+  }
+
+  // Plain PCM stereo and 6ch finite length.
+  let plain2 = riff(&[(b"fmt ", fmt_pcm(2, 16_000, 16)), (b"data", vec![0; 8])]);
+  let mut seen = Vec::new();
+  let hdr = probe_wav_pcm16_multi(&mut Cursor::new(&plain2), &mut seen).unwrap();
+  assert_eq!((hdr.channel_count, hdr.data_bytes), (2, Some(8)));
+
+  // Rejections: mono, non-16k, mask=0, wrong popcount, valid_bits!=16, float GUID, dup fmt,
+  // data before fmt, and chunk past finite RIFF.
+  let bad_valid_bits = {
+    let mut f = fmt_extensible_pcm16(6, 16_000, 0x003F);
+    f[18..20].copy_from_slice(&12u16.to_le_bytes());
+    f
+  };
+  let float_ext = {
+    let mut f = fmt_extensible_pcm16(6, 16_000, 0x003F);
+    f[24] = 0x03;
+    f
+  };
+  for (name, wav) in [
+    ("mono", riff(&[(b"fmt ", fmt_pcm(1, 16_000, 16)), (b"data", vec![])])),
+    ("44.1k", riff(&[(b"fmt ", fmt_extensible_pcm16(6, 44_100, 0x003F)), (b"data", vec![])])),
+    ("mask0", riff(&[(b"fmt ", fmt_extensible(6, 16_000, 16)), (b"data", vec![])])),
+    ("bad_mask", riff(&[(b"fmt ", fmt_extensible_pcm16(6, 16_000, 0x000F)), (b"data", vec![])])),
+    ("valid_bits", riff(&[(b"fmt ", bad_valid_bits), (b"data", vec![])])),
+    ("float_guid", riff(&[(b"fmt ", float_ext), (b"data", vec![])])),
+    (
+      "dup_fmt",
+      riff(&[
+        (b"fmt ", fmt_extensible_pcm16(6, 16_000, 0x003F)),
+        (b"fmt ", fmt_extensible_pcm16(6, 16_000, 0x003F)),
+        (b"data", vec![]),
+      ]),
+    ),
+    ("data_first", riff(&[(b"data", vec![]), (b"fmt ", fmt_extensible_pcm16(6, 16_000, 0x003F))])),
+    (
+      "past_riff",
+      wav_riff_raw(
+        20,
+        &[(b"fmt ", 40, fmt_extensible_pcm16(6, 16_000, 0x003F)), (b"data", 0, vec![])],
+      ),
+    ),
+  ] {
+    let mut seen = Vec::new();
+    assert!(probe_wav_pcm16_multi(&mut Cursor::new(&wav), &mut seen).is_none(), "{name}");
+  }
+}
+
+#[test]
+fn stream_wav_pcm16_multi_matches_reference_and_short_reads() {
+  use symphonia::core::audio::layouts;
+
+  let sr = 16_000usize;
+  let len = sr * 3;
+  let layout = layouts::CHANNEL_LAYOUT_5P1_SIDE;
+  let fc = pcm16_from_f32(&sine(len, sr, 1000.0, 0.5));
+  let fl = pcm16_from_f32(&sine(len, sr, 1200.0, 0.5));
+
+  // Hybrid auto-center: active center, 400 ms off-axis reply, active center.
+  let mut tracks_i16 = vec![vec![0i16; len]; 6];
+  tracks_i16[2][..sr].copy_from_slice(&fc[..sr]);
+  tracks_i16[0][sr..sr + sr * 4 / 10].copy_from_slice(&fl[..sr * 4 / 10]);
+  tracks_i16[2][sr + sr * 4 / 10..].copy_from_slice(&fc[sr + sr * 4 / 10..]);
+  let mut interleaved_i16 = Vec::with_capacity(len * 6);
+  for i in 0..len {
+    for t in &tracks_i16 {
+      interleaved_i16.push(t[i]);
+    }
+  }
+  let interleaved_f32: Vec<f32> = interleaved_i16.iter().map(|&s| s as f32 / 32768.0).collect();
+  let raw_data = pcm16(&interleaved_i16);
+
+  for (unknown_len, mode) in [
+    (false, ChannelMode::Center),
+    (true, ChannelMode::Center),
+    (false, ChannelMode::AutoCenter),
+    (true, ChannelMode::AutoCenter),
+  ] {
+    let expected = select_channels(&interleaved_f32, &layout, sr, mode).unwrap();
+    let fmt = fmt_extensible_pcm16(6, sr as u32, 0x060F);
+    let wav = if unknown_len {
+      wav_riff_raw(
+        u32::MAX,
+        &[(b"fmt ", fmt.len() as u32, fmt), (b"data", u32::MAX, raw_data.clone())],
+      )
+    } else {
+      riff(&[(b"fmt ", fmt), (b"data", raw_data.clone())])
+    };
+    for step in [1usize, 7, 13, 4096] {
+      let mut seen = Vec::new();
+      let mut reader = ChunkedReader { data: &wav, pos: 0, step };
+      let hdr = probe_wav_pcm16_multi(&mut reader, &mut seen).unwrap();
+      let mut got_pcm = Vec::new();
+      let mut decided = None;
+      let sel = stream_wav_pcm16_multi(
+        &mut reader,
+        &hdr,
+        None,
+        mode,
+        |d| decided = Some(d.clone()),
+        &mut |chunk| {
+          got_pcm.extend_from_slice(chunk);
+          ControlFlow::Continue(())
+        },
+      )
+      .unwrap();
+      assert_eq!(decided.as_ref(), Some(&sel));
+      assert_eq!(sel, expected.selection, "unknown={unknown_len} mode={mode:?} step={step}");
+      assert_eq!(
+        bits(&got_pcm),
+        bits(&expected.pcm),
+        "unknown={unknown_len} mode={mode:?} step={step}"
+      );
+    }
+  }
+
+  // Silent center falls back to whole-track mix for both Center and AutoCenter.
+  let mut silent_tracks = vec![vec![0i16; sr]; 6];
+  silent_tracks[0].copy_from_slice(&fl[..sr]);
+  let mut silent_i16 = Vec::with_capacity(sr * 6);
+  for i in 0..sr {
+    for t in &silent_tracks {
+      silent_i16.push(t[i]);
+    }
+  }
+  let silent_f32: Vec<f32> = silent_i16.iter().map(|&s| s as f32 / 32768.0).collect();
+  let fmt = fmt_extensible_pcm16(6, sr as u32, 0x060F);
+  let silent_wav = wav_riff_raw(
+    u32::MAX,
+    &[(b"fmt ", fmt.len() as u32, fmt), (b"data", u32::MAX, pcm16(&silent_i16))],
+  );
+  for mode in [ChannelMode::Center, ChannelMode::AutoCenter] {
+    let expected = select_channels(&silent_f32, &layout, sr, mode).unwrap();
+    let mut seen = Vec::new();
+    let mut cur = Cursor::new(&silent_wav);
+    let hdr = probe_wav_pcm16_multi(&mut cur, &mut seen).unwrap();
+    let mut got_pcm = Vec::new();
+    let sel = stream_wav_pcm16_multi(&mut cur, &hdr, None, mode, |_| {}, &mut |chunk| {
+      got_pcm.extend_from_slice(chunk);
+      ControlFlow::Continue(())
+    })
+    .unwrap();
+    assert_eq!(sel.selected_source, SelectedSource::Mix);
+    assert_eq!(sel.fallback_reason, Some(FallbackReason::SilentCenter));
+    assert!(sel.whole_track_fallback);
+    assert_eq!(bits(&got_pcm), bits(&expected.pcm));
+  }
+
+  // Stereo (no FRONT_CENTER) streams mix directly without spooling.
+  let stereo_wav =
+    riff(&[(b"fmt ", fmt_pcm(2, sr as u32, 16)), (b"data", pcm16(&[1000i16, -500, 0, 2000]))]);
+  let mut seen = Vec::new();
+  let mut cur = Cursor::new(&stereo_wav);
+  let hdr = probe_wav_pcm16_multi(&mut cur, &mut seen).unwrap();
+  let mut got_pcm = Vec::new();
+  let sel =
+    stream_wav_pcm16_multi(&mut cur, &hdr, None, ChannelMode::AutoCenter, |_| {}, &mut |chunk| {
+      got_pcm.extend_from_slice(chunk);
+      ControlFlow::Continue(())
+    })
+    .unwrap();
+  assert_eq!(sel.selected_source, SelectedSource::Mix);
+  assert_eq!(sel.fallback_reason, Some(FallbackReason::NoFrontCenter));
+  assert!(sel.whole_track_fallback);
+  assert_eq!(got_pcm, vec![250.0 / 32768.0, 1000.0 / 32768.0]);
+}
+
+#[test]
+fn stream_wav_pcm16_multi_rejects_truncated_and_partial_final_frames() {
+  let fmt = fmt_extensible_pcm16(6, 16_000, 0x060F);
+  // 1. Finite data chunk ends before declared byte count.
+  let trunc =
+    wav_riff_raw(100, &[(b"fmt ", fmt.len() as u32, fmt.clone()), (b"data", 24, vec![0; 12])]);
+  let mut seen = Vec::new();
+  let mut cur = Cursor::new(&trunc);
+  let hdr = probe_wav_pcm16_multi(&mut cur, &mut seen).unwrap();
+  assert!(
+    stream_wav_pcm16_multi(&mut cur, &hdr, None, ChannelMode::Center, |_| {}, &mut |_| {
+      ControlFlow::Continue(())
+    })
+    .is_err()
+  );
+
+  // 2. Finite data chunk is not a multiple of block_align (partial final frame).
+  let partial_finite =
+    wav_riff_raw(100, &[(b"fmt ", fmt.len() as u32, fmt.clone()), (b"data", 17, vec![0; 17])]);
+  seen.clear();
+  let mut cur = Cursor::new(&partial_finite);
+  let hdr = probe_wav_pcm16_multi(&mut cur, &mut seen).unwrap();
+  let err = stream_wav_pcm16_multi(&mut cur, &hdr, None, ChannelMode::Center, |_| {}, &mut |_| {
+    ControlFlow::Continue(())
+  })
+  .unwrap_err()
+  .to_string();
+  assert!(err.contains("truncated PCM16 frame"), "{err}");
+
+  // 3. Unknown-length (0xFFFF_FFFF) WAV ending mid-frame at EOF.
+  let partial_eof =
+    wav_riff_raw(u32::MAX, &[(b"fmt ", fmt.len() as u32, fmt), (b"data", u32::MAX, vec![0; 17])]);
+  seen.clear();
+  let mut cur = Cursor::new(&partial_eof);
+  let hdr = probe_wav_pcm16_multi(&mut cur, &mut seen).unwrap();
+  let err =
+    stream_wav_pcm16_multi(&mut cur, &hdr, None, ChannelMode::AutoCenter, |_| {}, &mut |_| {
+      ControlFlow::Continue(())
+    })
+    .unwrap_err()
+    .to_string();
+  assert!(err.contains("truncated PCM16 frame"), "{err}");
+}
+
+/// An unknown WAV size must not delay the first inference wave when the
+/// HTTP body bounds the duration and the center is already loud enough.
+#[test]
+fn center_hands_off_to_the_batcher_before_eof() {
+  let fmt = fmt_extensible_pcm16(6, 16_000, 0x003f);
+  let data = pcm16(&[0i16, 0, 16000, 0, 0, 0].repeat(32_000));
+  let wav = wav_riff_raw(u32::MAX, &[(b"fmt ", fmt.len() as u32, fmt), (b"data", u32::MAX, data)]);
+  let mut input = Cursor::new(&wav);
+  let hdr = probe_wav_pcm16_multi(&mut input, &mut Vec::new()).unwrap();
+  let mut delivered = 0;
+  stream_wav_pcm16_multi(
+    &mut input,
+    &hdr,
+    Some(5 << 30),
+    ChannelMode::Center,
+    |_| {},
+    &mut |chunk| {
+      delivered += chunk.len();
+      ControlFlow::Break(())
+    },
+  )
+  .unwrap();
+  assert!(delivered > 0);
+  assert!(input.position() < wav.len() as u64);
+}

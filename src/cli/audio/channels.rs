@@ -640,14 +640,333 @@ impl SpeechBand {
   }
 }
 
-struct WindowStats {
-  range: Range<usize>,
+pub(super) const fn silence_floor() -> f32 {
+  SILENCE_FLOOR
+}
+
+pub(super) fn is_silent_center(center_sum_sq: f64, mix_sum_sq: f64, frames: usize) -> bool {
+  if frames == 0 {
+    return false;
+  }
+  let c_rms = (center_sum_sq / frames as f64).sqrt() as f32;
+  let m_rms = (mix_sum_sq / frames as f64).sqrt() as f32;
+  c_rms < SILENCE_FLOOR && m_rms >= SILENCE_FLOOR
+}
+
+pub(super) fn center_lookup(channels: &Channels) -> Option<usize> {
+  match locate_front_center(channels) {
+    CenterLookup::Index(idx) if idx < channels.count() => Some(idx),
+    _ => None,
+  }
+}
+
+pub(super) fn fallback_reason_for_missing_center(channels: &Channels) -> FallbackReason {
+  match locate_front_center(channels) {
+    CenterLookup::NoFrontCenter => FallbackReason::NoFrontCenter,
+    _ => FallbackReason::UnknownLayout,
+  }
+}
+
+pub(super) fn selection_whole_mix(
+  mode: ChannelMode,
+  channels: &Channels,
+  sample_rate: usize,
+  reason: FallbackReason,
+  windows: usize,
+  spans: usize,
+) -> ChannelSelection {
+  make_selection(
+    Selection::WholeMix { reason, windows, spans },
+    mode,
+    channels,
+    channels.count(),
+    sample_rate,
+  )
+}
+
+pub(super) fn selection_mix(
+  mode: ChannelMode,
+  channels: &Channels,
+  sample_rate: usize,
+) -> ChannelSelection {
+  make_selection(Selection::Mix, mode, channels, channels.count(), sample_rate)
+}
+
+pub(super) fn selection_center(
+  mode: ChannelMode,
+  channels: &Channels,
+  sample_rate: usize,
+) -> ChannelSelection {
+  make_selection(Selection::Center, mode, channels, channels.count(), sample_rate)
+}
+
+pub(super) fn selection_hybrid(
+  mode: ChannelMode,
+  channels: &Channels,
+  sample_rate: usize,
+  reason: FallbackReason,
+  windows: usize,
+  spans: usize,
+) -> ChannelSelection {
+  make_selection(
+    Selection::Hybrid { reason, windows, spans },
+    mode,
+    channels,
+    channels.count(),
+    sample_rate,
+  )
+}
+
+#[derive(Clone, Copy)]
+struct CompactWindowStats {
   center_sb: f32,
   mix_sb: f32,
   mix_ratio: f32,
   residual_sb: f32,
   residual_perp_sb: f32,
   residual_ratio: f32,
+}
+
+/// Decision produced by [`AutoCenterAnalyzer::finish`] over a full track without holding audio
+/// samples in memory.
+pub(super) enum AutoCenterPlan {
+  Empty,
+  Center,
+  WholeMix { reason: FallbackReason, windows: usize, spans: usize },
+  Hybrid { reason: FallbackReason, windows: usize, spans: Vec<Range<usize>>, gain: f32 },
+}
+
+/// Incremental 100 ms speech-band analyzer matching [`auto_center_owned`] bit-for-bit across
+/// arbitrary chunk boundaries.
+pub(super) struct AutoCenterAnalyzer {
+  sample_rate: usize,
+  scale: f32,
+  win: usize,
+  cen_bp: SpeechBand,
+  mix_bp: SpeechBand,
+  res_bp: SpeechBand,
+  windows: Vec<CompactWindowStats>,
+  total_len: usize,
+  in_win: usize,
+  c_sb: f64,
+  m_sb: f64,
+  m_full: f64,
+  r_sb: f64,
+  r_full: f64,
+  cr_dot: f64,
+  center_full_e: f64,
+}
+
+impl AutoCenterAnalyzer {
+  pub(super) fn new(channel_count: usize, sample_rate: usize) -> Self {
+    Self {
+      sample_rate,
+      scale: channel_count as f32,
+      win: (sample_rate / 10).max(1),
+      cen_bp: SpeechBand::new(sample_rate),
+      mix_bp: SpeechBand::new(sample_rate),
+      res_bp: SpeechBand::new(sample_rate),
+      windows: Vec::new(),
+      total_len: 0,
+      in_win: 0,
+      c_sb: 0.0,
+      m_sb: 0.0,
+      m_full: 0.0,
+      r_sb: 0.0,
+      r_full: 0.0,
+      cr_dot: 0.0,
+      center_full_e: 0.0,
+    }
+  }
+
+  fn flush_window(&mut self) {
+    if self.in_win == 0 {
+      return;
+    }
+    let len = self.in_win as f64;
+    let m_full_rms = (self.m_full / len).sqrt() as f32;
+    let m_sb_rms = (self.m_sb / len).sqrt() as f32;
+    let r_full_rms = (self.r_full / len).sqrt() as f32;
+    let r_sb_rms = (self.r_sb / len).sqrt() as f32;
+    // Project out non-negative correlated center bleed/reverb so shared center energy in the
+    // non-center sum does not trigger false off-axis fallbacks.
+    let bleed_gain = if self.c_sb > 1e-12 { (self.cr_dot / self.c_sb).max(0.0) } else { 0.0 };
+    let r_perp_e =
+      (self.r_sb - 2.0 * bleed_gain * self.cr_dot + bleed_gain * bleed_gain * self.c_sb).max(0.0);
+    self.windows.push(CompactWindowStats {
+      center_sb: (self.c_sb / len).sqrt() as f32,
+      mix_sb: m_sb_rms,
+      mix_ratio: if m_full_rms > SILENCE_FLOOR { m_sb_rms / m_full_rms } else { 0.0 },
+      residual_sb: r_sb_rms,
+      residual_perp_sb: (r_perp_e / len).sqrt() as f32,
+      residual_ratio: if r_full_rms > SILENCE_FLOOR { r_sb_rms / r_full_rms } else { 0.0 },
+    });
+    self.in_win = 0;
+    self.c_sb = 0.0;
+    self.m_sb = 0.0;
+    self.m_full = 0.0;
+    self.r_sb = 0.0;
+    self.r_full = 0.0;
+    self.cr_dot = 0.0;
+  }
+
+  fn push_sample(&mut self, c: f32, m: f32) {
+    let r = m * self.scale - c;
+    let cs = self.cen_bp.step(c) as f64;
+    let ms = self.mix_bp.step(m) as f64;
+    let rs = self.res_bp.step(r) as f64;
+    self.center_full_e += (c as f64) * (c as f64);
+    self.c_sb += cs * cs;
+    self.m_sb += ms * ms;
+    self.m_full += (m as f64) * (m as f64);
+    self.r_sb += rs * rs;
+    self.r_full += (r as f64) * (r as f64);
+    self.cr_dot += cs * rs;
+    self.in_win += 1;
+    if self.in_win == self.win {
+      self.flush_window();
+    }
+  }
+
+  pub(super) fn push(&mut self, center: &[f32], mix: &[f32]) -> Result<()> {
+    if center.len() != mix.len() {
+      bail!("center length {} does not match mix length {}", center.len(), mix.len());
+    }
+    self.total_len = self
+      .total_len
+      .checked_add(center.len())
+      .ok_or_else(|| anyhow::anyhow!("audio sample count overflow"))?;
+    for (&c, &m) in center.iter().zip(mix.iter()) {
+      self.push_sample(sanitize(c), sanitize(m));
+    }
+    Ok(())
+  }
+
+  fn push_sanitized_in_place(&mut self, center: &mut [f32], mix: &mut [f32]) -> Result<()> {
+    if center.len() != mix.len() {
+      bail!("center length {} does not match mix length {}", center.len(), mix.len());
+    }
+    self.total_len = self
+      .total_len
+      .checked_add(center.len())
+      .ok_or_else(|| anyhow::anyhow!("audio sample count overflow"))?;
+    for (c_slot, m_slot) in center.iter_mut().zip(mix.iter_mut()) {
+      let c = sanitize(*c_slot);
+      let m = sanitize(*m_slot);
+      *c_slot = c;
+      *m_slot = m;
+      self.push_sample(c, m);
+    }
+    Ok(())
+  }
+
+  pub(super) fn finish(mut self) -> AutoCenterPlan {
+    if self.total_len == 0 {
+      return AutoCenterPlan::Empty;
+    }
+    self.flush_window();
+    let center_full_rms = (self.center_full_e / self.total_len as f64).sqrt() as f32;
+    let mix_has_speech = self
+      .windows
+      .iter()
+      .any(|w| w.mix_sb * self.scale > ENTER_SPEECH_FLOOR && w.mix_ratio >= ENTER_SPEECH_RATIO);
+    if center_full_rms < SILENCE_FLOOR {
+      if mix_has_speech {
+        return AutoCenterPlan::WholeMix {
+          reason: FallbackReason::SilentCenter,
+          windows: self.windows.len(),
+          spans: 1,
+        };
+      }
+      return AutoCenterPlan::Center;
+    }
+
+    // Hysteresis scan across 100 ms windows. Normalize the orthogonal residual by sqrt(N - 1) so
+    // summing N - 1 non-center channels compares on a per-channel RMS basis against center.
+    let res_norm = (self.scale - 1.0).max(1.0).sqrt();
+    let mut flagged = vec![false; self.windows.len()];
+    let mut in_fallback = false;
+    let mut quiet_streak = 0usize;
+    for (i, w) in self.windows.iter().enumerate() {
+      let r_rel = w.residual_perp_sb / res_norm;
+      let enter = w.residual_perp_sb > ENTER_SPEECH_FLOOR
+        && w.residual_ratio >= ENTER_SPEECH_RATIO
+        && (w.center_sb < CENTER_QUIET_FLOOR || r_rel >= ENTER_REL_RATIO * w.center_sb);
+      let stay = w.residual_perp_sb > EXIT_SPEECH_FLOOR
+        && w.residual_ratio >= EXIT_SPEECH_RATIO
+        && (w.center_sb < CENTER_QUIET_FLOOR || r_rel >= EXIT_REL_RATIO * w.center_sb);
+      if !in_fallback {
+        if enter {
+          flagged[i] = true;
+          in_fallback = true;
+          quiet_streak = 0;
+        }
+      } else if stay {
+        flagged[i] = true;
+        quiet_streak = 0;
+      } else if quiet_streak < HANGOVER_WINDOWS {
+        flagged[i] = true;
+        quiet_streak += 1;
+      } else {
+        in_fallback = false;
+      }
+    }
+
+    // Merge contiguous flagged windows into deduplicated sample spans.
+    let mut spans: Vec<Range<usize>> = Vec::new();
+    let mut fallback_windows = 0usize;
+    for (i, &is_flagged) in flagged.iter().enumerate() {
+      if !is_flagged {
+        continue;
+      }
+      let start = i * self.win;
+      let end = start.saturating_add(self.win).min(self.total_len);
+      fallback_windows += 1;
+      match spans.last_mut() {
+        Some(last) if last.end >= start => last.end = end,
+        _ => spans.push(start..end),
+      }
+    }
+
+    if spans.is_empty() {
+      return AutoCenterPlan::Center;
+    }
+
+    let active_windows = self
+      .windows
+      .iter()
+      .filter(|w| w.center_sb > EXIT_SPEECH_FLOOR || w.residual_sb > EXIT_SPEECH_FLOOR)
+      .count()
+      .max(1);
+    if fallback_windows as f32 / active_windows as f32 >= WHOLE_FALLBACK_FRACTION {
+      return AutoCenterPlan::WholeMix {
+        reason: FallbackReason::OffAxisDialogue,
+        windows: fallback_windows,
+        spans: spans.len(),
+      };
+    }
+
+    // Estimate level-matching gain from center-dominant windows so spliced mix spans match center.
+    let (mut cen_sum, mut mix_sum) = (0.0f64, 0.0f64);
+    for (w, &is_flagged) in self.windows.iter().zip(&flagged) {
+      if !is_flagged && w.center_sb > ENTER_SPEECH_FLOOR && w.mix_sb > SILENCE_FLOOR {
+        cen_sum += w.center_sb as f64;
+        mix_sum += w.mix_sb as f64;
+      }
+    }
+    let gain =
+      if mix_sum > 0.0 { ((cen_sum / mix_sum) as f32).clamp(1.0, self.scale) } else { 1.0 };
+
+    let max_span_ms =
+      spans.iter().map(|r| r.len().saturating_mul(1000) / self.sample_rate).max().unwrap_or(0);
+    let reason = if max_span_ms <= SHORT_REPLY_MAX_MS {
+      FallbackReason::ShortReplyMissing
+    } else {
+      FallbackReason::OffAxisDialogue
+    };
+
+    AutoCenterPlan::Hybrid { reason, windows: fallback_windows, spans, gain }
+  }
 }
 
 /// Compares labeled `FRONT_CENTER` against `Mix` across level-matched 100 ms speech-band windows
@@ -720,161 +1039,21 @@ pub(super) fn auto_center_owned(
     return Ok(finish(Vec::new(), Selection::Center));
   }
 
-  let win = (sample_rate / 10).max(1);
-  let scale = channel_count as f32;
-  let mut cen_bp = SpeechBand::new(sample_rate);
-  let mut mix_bp = SpeechBand::new(sample_rate);
-  let mut res_bp = SpeechBand::new(sample_rate);
-  let mut windows = Vec::with_capacity(center.len().div_ceil(win));
-  let mut center_full_e = 0.0f64;
-
-  for start in (0..center.len()).step_by(win) {
-    let end = (start + win).min(center.len());
-    let len = (end - start) as f64;
-    let (mut c_sb, mut m_sb, mut m_full, mut r_sb, mut r_full, mut cr_dot) =
-      (0.0f64, 0.0, 0.0, 0.0, 0.0, 0.0);
-    for i in start..end {
-      let c = sanitize(center[i]);
-      let m = sanitize(mix[i]);
-      center[i] = c;
-      mix[i] = m;
-      let r = m * scale - c;
-      let cs = cen_bp.step(c) as f64;
-      let ms = mix_bp.step(m) as f64;
-      let rs = res_bp.step(r) as f64;
-      center_full_e += (c as f64) * (c as f64);
-      c_sb += cs * cs;
-      m_sb += ms * ms;
-      m_full += (m as f64) * (m as f64);
-      r_sb += rs * rs;
-      r_full += (r as f64) * (r as f64);
-      cr_dot += cs * rs;
+  let mut analyzer = AutoCenterAnalyzer::new(channel_count, sample_rate);
+  analyzer.push_sanitized_in_place(&mut center, &mut mix)?;
+  match analyzer.finish() {
+    AutoCenterPlan::Empty | AutoCenterPlan::Center => Ok(finish(center, Selection::Center)),
+    AutoCenterPlan::WholeMix { reason, windows, spans } => {
+      Ok(finish(mix, Selection::WholeMix { reason, windows, spans }))
     }
-    let m_full_rms = (m_full / len).sqrt() as f32;
-    let m_sb_rms = (m_sb / len).sqrt() as f32;
-    let r_full_rms = (r_full / len).sqrt() as f32;
-    let r_sb_rms = (r_sb / len).sqrt() as f32;
-    // Project out non-negative correlated center bleed/reverb so shared center energy in the
-    // non-center sum does not trigger false off-axis fallbacks.
-    let bleed_gain = if c_sb > 1e-12 { (cr_dot / c_sb).max(0.0) } else { 0.0 };
-    let r_perp_e = (r_sb - 2.0 * bleed_gain * cr_dot + bleed_gain * bleed_gain * c_sb).max(0.0);
-    windows.push(WindowStats {
-      range: start..end,
-      center_sb: (c_sb / len).sqrt() as f32,
-      mix_sb: m_sb_rms,
-      mix_ratio: if m_full_rms > SILENCE_FLOOR { m_sb_rms / m_full_rms } else { 0.0 },
-      residual_sb: r_sb_rms,
-      residual_perp_sb: (r_perp_e / len).sqrt() as f32,
-      residual_ratio: if r_full_rms > SILENCE_FLOOR { r_sb_rms / r_full_rms } else { 0.0 },
-    });
-  }
-
-  let center_full_rms = (center_full_e / center.len() as f64).sqrt() as f32;
-  let mix_has_speech = windows
-    .iter()
-    .any(|w| w.mix_sb * scale > ENTER_SPEECH_FLOOR && w.mix_ratio >= ENTER_SPEECH_RATIO);
-  if center_full_rms < SILENCE_FLOOR {
-    if mix_has_speech {
-      return Ok(finish(
-        mix,
-        Selection::WholeMix {
-          reason: FallbackReason::SilentCenter,
-          windows: windows.len(),
-          spans: 1,
-        },
-      ));
-    }
-    return Ok(finish(center, Selection::Center));
-  }
-
-  // Hysteresis scan across 100 ms windows. Normalize the orthogonal residual by sqrt(N - 1) so
-  // summing N - 1 non-center channels compares on a per-channel RMS basis against center.
-  let res_norm = (scale - 1.0).max(1.0).sqrt();
-  let mut flagged = vec![false; windows.len()];
-  let mut in_fallback = false;
-  let mut quiet_streak = 0usize;
-  for (i, w) in windows.iter().enumerate() {
-    let r_rel = w.residual_perp_sb / res_norm;
-    let enter = w.residual_perp_sb > ENTER_SPEECH_FLOOR
-      && w.residual_ratio >= ENTER_SPEECH_RATIO
-      && (w.center_sb < CENTER_QUIET_FLOOR || r_rel >= ENTER_REL_RATIO * w.center_sb);
-    let stay = w.residual_perp_sb > EXIT_SPEECH_FLOOR
-      && w.residual_ratio >= EXIT_SPEECH_RATIO
-      && (w.center_sb < CENTER_QUIET_FLOOR || r_rel >= EXIT_REL_RATIO * w.center_sb);
-    if !in_fallback {
-      if enter {
-        flagged[i] = true;
-        in_fallback = true;
-        quiet_streak = 0;
+    AutoCenterPlan::Hybrid { reason, windows, spans, gain } => {
+      let span_count = spans.len();
+      for span in spans {
+        for i in span {
+          center[i] = (mix[i] * gain).clamp(-1.0, 1.0);
+        }
       }
-    } else if stay {
-      flagged[i] = true;
-      quiet_streak = 0;
-    } else if quiet_streak < HANGOVER_WINDOWS {
-      flagged[i] = true;
-      quiet_streak += 1;
-    } else {
-      in_fallback = false;
+      Ok(finish(center, Selection::Hybrid { reason, windows, spans: span_count }))
     }
   }
-
-  // Merge contiguous flagged windows into deduplicated sample spans.
-  let mut spans: Vec<Range<usize>> = Vec::new();
-  let mut fallback_windows = 0usize;
-  for (w, &is_flagged) in windows.iter().zip(&flagged) {
-    if !is_flagged {
-      continue;
-    }
-    fallback_windows += 1;
-    match spans.last_mut() {
-      Some(last) if last.end >= w.range.start => last.end = w.range.end,
-      _ => spans.push(w.range.clone()),
-    }
-  }
-
-  if spans.is_empty() {
-    return Ok(finish(center, Selection::Center));
-  }
-
-  let active_windows = windows
-    .iter()
-    .filter(|w| w.center_sb > EXIT_SPEECH_FLOOR || w.residual_sb > EXIT_SPEECH_FLOOR)
-    .count()
-    .max(1);
-  if fallback_windows as f32 / active_windows as f32 >= WHOLE_FALLBACK_FRACTION {
-    return Ok(finish(
-      mix,
-      Selection::WholeMix {
-        reason: FallbackReason::OffAxisDialogue,
-        windows: fallback_windows,
-        spans: spans.len(),
-      },
-    ));
-  }
-
-  // Estimate level-matching gain from center-dominant windows so spliced mix spans match center.
-  let (mut cen_sum, mut mix_sum) = (0.0f64, 0.0f64);
-  for (w, &is_flagged) in windows.iter().zip(&flagged) {
-    if !is_flagged && w.center_sb > ENTER_SPEECH_FLOOR && w.mix_sb > SILENCE_FLOOR {
-      cen_sum += w.center_sb as f64;
-      mix_sum += w.mix_sb as f64;
-    }
-  }
-  let gain = if mix_sum > 0.0 { ((cen_sum / mix_sum) as f32).clamp(1.0, scale) } else { 1.0 };
-
-  for span in &spans {
-    for i in span.clone() {
-      center[i] = (mix[i] * gain).clamp(-1.0, 1.0);
-    }
-  }
-
-  let max_span_ms =
-    spans.iter().map(|r| r.len().saturating_mul(1000) / sample_rate).max().unwrap_or(0);
-  let reason = if max_span_ms <= SHORT_REPLY_MAX_MS {
-    FallbackReason::ShortReplyMissing
-  } else {
-    FallbackReason::OffAxisDialogue
-  };
-
-  Ok(finish(center, Selection::Hybrid { reason, windows: fallback_windows, spans: spans.len() }))
 }

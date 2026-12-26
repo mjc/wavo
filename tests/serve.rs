@@ -495,6 +495,7 @@ fn capabilities_and_language_hints() {
   assert!(health["device"].is_string());
   assert_eq!(health["models"], serde_json::json!(["parakeet-v3"]));
   assert!(health["warnings"].is_array());
+  assert_eq!(health["streaming_multichannel"], true);
 
   let jfk = sample("jfk");
   let file = format!("file=@{}", jfk.display());
@@ -645,4 +646,97 @@ fn http_request_options() {
   assert!(!asr_diar.contains("\"embedding_model\""));
   assert!(!asr_diar.contains("\"embedding_revision\""));
   assert!(!asr_diar.contains("\"speakers\""));
+}
+
+/// Send the same speech as mono and as the front center of a surround track. The
+/// clip spans more than two windows, so the response comes from the rolling path.
+#[test]
+fn surround_upload_preserves_timing_and_channel_metadata() {
+  let (_server, url) = serve(&["parakeet-v3", "--backend", "cpu"]);
+  let post = |mode: &str, wav: &[u8]| {
+    let mut child = Command::new("curl")
+      .args([
+        "-sS",
+        "--fail-with-body",
+        "-F",
+        "response_format=verbose_json",
+        "-F",
+        "window_ms=4000",
+        "-F",
+        &format!("channel={mode}"),
+        "-F",
+        "file=@-;filename=speech.wav",
+        &format!("{url}/v1/audio/transcriptions"),
+      ])
+      .stdin(Stdio::piped())
+      .stdout(Stdio::piped())
+      .spawn()
+      .unwrap();
+    child.stdin.take().unwrap().write_all(wav).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+    serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+  };
+
+  let mono = std::fs::read(sample("jfk")).unwrap();
+  let reference = post("mix", &mono);
+  assert!(!reference["text"].as_str().unwrap().is_empty());
+  assert_eq!(reference["duration"].as_f64(), Some(11.0));
+
+  for (channels, mode) in [(6, "center"), (8, "auto-center")] {
+    let mut input = hound::WavReader::new(&mono[..]).unwrap();
+    let mut wav = std::io::Cursor::new(Vec::new());
+    let mut writer =
+      hound::WavWriter::new(&mut wav, hound::WavSpec { channels, ..input.spec() }).unwrap();
+    for sample in input.samples::<i16>() {
+      let sample = sample.unwrap();
+      for ch in 0..channels {
+        writer.write_sample(if ch == 2 { sample } else { 0 }).unwrap();
+      }
+    }
+    writer.finalize().unwrap();
+    let mut wav = wav.into_inner();
+    // FFmpeg writing to a pipe uses unknown RIFF and data sizes. Its 7.1 mask
+    // puts the last two channels at the sides.
+    if channels == 8 {
+      wav[40..44].copy_from_slice(&0x63fu32.to_le_bytes());
+    }
+    wav[4..8].fill(0xff);
+    let size = wav.windows(4).position(|s| s == b"data").unwrap() + 4;
+    wav[size..size + 4].fill(0xff);
+
+    // Announce a 5 GiB upload and disconnect after a few frames. A supported
+    // stream must reach the decoder. A whole-file request still has a byte cap.
+    if channels == 8 {
+      let incomplete = |window_ms, suffix: &[u8]| {
+        let mut socket = TcpStream::connect(url.strip_prefix("http://").unwrap()).unwrap();
+        write!(
+          socket,
+          "POST /v1/audio/transcriptions HTTP/1.1\r\nHost: localhost\r\n\
+           Content-Length: 5368709120\r\nContent-Type: multipart/form-data; boundary=b\r\n\r\n\
+           --b\r\nContent-Disposition: form-data; name=\"channel\"\r\n\r\n{mode}\r\n\
+           --b\r\nContent-Disposition: form-data; name=\"window_ms\"\r\n\r\n{window_ms}\r\n\
+           --b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"speech.wav\"\r\n\r\n"
+        )
+        .unwrap();
+        socket.write_all(&wav[..size + 4 + 4096]).unwrap();
+        socket.write_all(suffix).unwrap();
+        socket.shutdown(std::net::Shutdown::Write).unwrap();
+        BufReader::new(socket).lines().next().unwrap().unwrap()
+      };
+      assert!(incomplete(4000, b"").starts_with("HTTP/1.1 400 "));
+      assert!(incomplete(4000, b"\r\n--b--\r\n").starts_with("HTTP/1.1 400 "));
+      assert!(incomplete(0, b"").starts_with("HTTP/1.1 413 "));
+    }
+
+    let mut result = post(mode, &wav);
+    if mode == "auto-center" {
+      let meta = result.as_object_mut().unwrap().remove("channel_selection").unwrap();
+      assert_eq!(meta["mode"], mode);
+      assert_eq!(meta["selected_source"], "center");
+      assert_eq!(meta["fallback_windows"], 0);
+      assert_eq!(meta["whole_track_fallback"], false);
+    }
+    assert_eq!(result, reference, "{channels} channels, {mode}");
+  }
 }

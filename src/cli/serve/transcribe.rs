@@ -3,6 +3,7 @@ use std::borrow::Cow;
 use std::io::{BufRead, Write};
 use std::ops::ControlFlow;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use wavo::hub::{self, Hub};
@@ -22,8 +23,8 @@ use super::speaker_context::{
 };
 use super::translate::{TranslateJob, TranslateSpec, reply_translate, reply_translate_report};
 use super::upload::{
-  FormAudio, extend_capped, stream_audio_at_rate, stream_audio_into, stream_form_audio_at_rate,
-  stream_form_audio_into,
+  FormAudio, decode_selected_channel_prefixed, extend_capped, stream_audio_at_rate,
+  stream_audio_into, stream_form_audio_at_rate, stream_form_audio_into,
 };
 use super::{
   MAX_BODY, MAX_SPEAKER_CONTEXT, Reply, SPEAKER_CONTEXT_FIELD, Server, Used, not_downloaded,
@@ -33,6 +34,66 @@ use crate::{audio, output, split, translate};
 
 /// Input sample rate expected by DBS-TIGER soundtrack separation uploads.
 pub(super) const SEPARATION_SAMPLE_RATE: usize = 44_100;
+/// Maximum pre-file bytes allowed when `MAX_BODY` is deferred for a qualifying multichannel stream.
+pub(super) const MAX_PRE_FILE_BYTES: u64 = 8 << 20;
+/// Maximum explicit `window_ms` eligible for unbounded multichannel streaming.
+pub(super) const MAX_STREAM_WINDOW_MS: u32 = 300_000;
+
+/// Returns the parsed `Content-Length` when the request uses a known length (not chunked).
+pub(super) fn known_content_length(head: &Head) -> Option<u64> {
+  let encoding = head.header("transfer-encoding").map(str::to_ascii_lowercase);
+  if encoding.is_some_and(|e| e.ends_with("chunked")) {
+    return None;
+  }
+  head.header("content-length")?.trim().parse::<u64>().ok()
+}
+
+/// Returns true when the request carries a `multipart/form-data` content type.
+pub(super) fn is_multipart_form(head: &Head) -> bool {
+  head
+    .header("content-type")
+    .and_then(|ct| ct.split(';').next())
+    .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("multipart/form-data"))
+}
+
+/// Maps a streaming multichannel WAV error: spool I/O failures are HTTP 500; input/EOF errors 400.
+fn stream_multi_error(e: anyhow::Error) -> Fail {
+  if e.downcast_ref::<audio::SpoolError>().is_some() {
+    fail(500, format!("buffering audio channel candidates: {e:#}"))
+  } else {
+    fail(400, format!("reading the audio: {e:#}"))
+  }
+}
+
+fn body_too_large() -> Fail {
+  fail(413, format!("the body is over {} MB", MAX_BODY >> 20))
+}
+
+/// Pure static eligibility check for the unbounded multichannel PCM16 LE 16 kHz WAV streaming
+/// path: `channel=center|auto-center`, any speech model and language, no VAD/whole-window/sep,
+/// and native speakers whenever diarization or speaker clustering is requested.
+pub(super) fn multichannel_stream_eligible_for(
+  pre: &TranscribeRequest,
+  effective_channel: audio::ChannelMode,
+  routed: Option<&wavo::hub::ModelInfo>,
+) -> bool {
+  if !matches!(effective_channel, audio::ChannelMode::Center | audio::ChannelMode::AutoCenter)
+    || pre.separate
+    || pre.vad
+    || pre.stream_true
+  {
+    return false;
+  }
+  match pre.window {
+    Window::Whole => return false,
+    Window::Ms(ms) if ms.get() > MAX_STREAM_WINDOW_MS => return false,
+    Window::Auto | Window::Ms(_) => {}
+  }
+  let diarize = pre.speakers.is_diarized();
+  let needs_native_speakers =
+    diarize || pre.speakers.include_embeddings() || pre.speakers.speaker_context().is_some();
+  routed.is_some_and(|info| !needs_native_speakers || info.speakers())
+}
 
 /// Resolves `separate` after all multipart fields arrived, rejecting values that disagree with
 /// how the upload was already streamed/buffered.
@@ -138,6 +199,7 @@ pub(super) struct Rolled<M = Arc<Loaded>> {
   pub(super) used: Used,
   pub(super) reservoir: Option<wavo::SpanReservoir>,
   pub(super) stream_context: Option<Arc<wavo::ValidatedDictionary>>,
+  pub(super) channel_selection: Option<audio::ChannelSelection>,
 }
 
 /// Decision returned when a buffered upload reaches its window cap and attempts to stream.
@@ -182,7 +244,14 @@ pub(super) enum FinishedUpload<M = Arc<Loaded>> {
 
 impl<M, S> Upload<M, S> {
   pub(super) fn buffering(cap: Option<usize>) -> Self {
-    Self::Buffering { pending: Vec::new(), cap, stream_context: None }
+    Self::buffering_with_context(cap, None)
+  }
+
+  pub(super) fn buffering_with_context(
+    cap: Option<usize>,
+    stream_context: Option<Arc<wavo::ValidatedDictionary>>,
+  ) -> Self {
+    Self::Buffering { pending: Vec::new(), cap, stream_context }
   }
 
   pub(super) fn whole_file(
@@ -286,6 +355,7 @@ impl<M, S> Upload<M, S> {
           used,
           reservoir,
           stream_context,
+          channel_selection: None,
         })))
       }
       Self::Failed(e) => Err(e),
@@ -338,11 +408,12 @@ impl Server {
   /// (`mix|center|auto-center`, via query param or form field), and optional `separate`
   /// (`true|false`, via query param or form field). The rest is ignored,
   /// `prompt` too: free text for Whisper, split into terms it would boost arbitrary words.
-  pub(super) fn transcribe(
+  pub(super) fn transcribe_with_deadline(
     &self,
     head: &Head,
     r: &mut (impl BufRead + Send + Sync),
     w: &mut impl Write,
+    unlimited: Option<&AtomicBool>,
   ) -> Res<Reply> {
     let _upload = self.acquire_upload()?;
     let defaults = self.request_defaults();
@@ -355,10 +426,22 @@ impl Server {
     if query_separate == Some(true) {
       self.ensure_separator_configured()?;
     }
+    let content_length = known_content_length(head);
+    let over_max_body = content_length.is_some_and(|n| n > MAX_BODY as u64);
+    let may_stream_multi = content_length.is_some()
+      && is_multipart_form(head)
+      && query_separate != Some(true)
+      && query_channel != Some(audio::ChannelMode::Mix);
+    if over_max_body && is_multipart_form(head) && !may_stream_multi {
+      return Err(body_too_large());
+    }
+    let body_limit = if may_stream_multi && over_max_body { None } else { Some(MAX_BODY as u64) };
+    let pre_file_limit = body_limit.is_none().then_some(MAX_PRE_FILE_BYTES);
     let mut fields = Vec::new();
 
     let limits = http::MultipartLimits {
-      body: MAX_BODY,
+      body: body_limit,
+      pre_file: pre_file_limit,
       file_field: "file",
       fields: &[(SPEAKER_CONTEXT_FIELD, MAX_SPEAKER_CONTEXT)],
     };
@@ -380,35 +463,107 @@ impl Server {
           self.ensure_separator_configured()?;
         }
         let target_rate = if effective_separate { SEPARATION_SAMPLE_RATE } else { 16_000 };
-        let (upload, pre, pre_field_count) = if effective_channel != audio::ChannelMode::Mix
-          || effective_separate
-        {
+        let multi_channel_mode =
+          matches!(effective_channel, audio::ChannelMode::Center | audio::ChannelMode::AutoCenter)
+            && !effective_separate;
+        let mut multi_selection: Option<audio::ChannelSelection> = None;
+        let (upload, pre, pre_field_count) = if multi_channel_mode && may_stream_multi {
+          let pre = TranscribeRequest::from_form_pre_file(seen, defaults)?;
+          if !self.multichannel_stream_eligible(&pre, effective_channel) {
+            if over_max_body {
+              return Err(body_too_large());
+            }
+            let (pcm, selection) =
+              stream_audio_at_rate(reader, ext, false, effective_channel, target_rate)?;
+            (Upload::whole_file(pcm, selection), None, 0)
+          } else {
+            let mut prefix = Vec::new();
+            match audio::probe_wav_pcm16_multi(reader, &mut prefix) {
+              None if over_max_body => return Err(body_too_large()),
+              None => {
+                let selected = decode_selected_channel_prefixed(
+                  prefix,
+                  reader,
+                  ext,
+                  effective_channel,
+                  target_rate,
+                )?;
+                let selection = (effective_channel == audio::ChannelMode::AutoCenter)
+                  .then_some(selected.selection);
+                (Upload::whole_file(selected.pcm, selection), None, 0)
+              }
+              Some(wav_header) => {
+                if over_max_body {
+                  pre.finalize_form(embeddings_before_file, context_before_file)?;
+                  reader.require_file_last();
+                  if let Some(flag) = unlimited {
+                    flag.store(true, Ordering::Relaxed);
+                  }
+                }
+                let validated_ctx = self.validate_pre_file_context(&pre)?;
+                let wants_cluster = pre.speakers.is_diarized()
+                  && (self.cluster_default
+                    || pre.speakers.include_embeddings()
+                    || validated_ctx.is_some());
+                if wants_cluster {
+                  let _ = self.clusterer()?;
+                }
+                let cap = self.buffer_cap_for(&pre, true)?;
+                let mut upload = Upload::buffering_with_context(cap, validated_ctx.clone());
+                let sel = audio::stream_wav_pcm16_multi(
+                  reader,
+                  &wav_header,
+                  content_length,
+                  effective_channel,
+                  |decision| {
+                    if effective_channel == audio::ChannelMode::AutoCenter
+                      && let Some(note) = decision.fallback_note()
+                    {
+                      eprintln!("channel {note}");
+                    }
+                  },
+                  &mut |samples| self.push_upload(&mut upload, samples, &pre, true, &validated_ctx),
+                )
+                .map_err(stream_multi_error)?;
+                if effective_channel == audio::ChannelMode::AutoCenter {
+                  multi_selection = Some(sel);
+                }
+                (upload, Some(pre), seen.len())
+              }
+            }
+          }
+        } else if effective_channel != audio::ChannelMode::Mix || effective_separate {
+          if over_max_body {
+            return Err(body_too_large());
+          }
           // Channel selection and soundtrack separation both need the full track before inference.
           let (pcm, selection) =
             stream_audio_at_rate(reader, ext, false, effective_channel, target_rate)?;
           (Upload::whole_file(pcm, selection), None, 0)
         } else {
+          if over_max_body {
+            return Err(body_too_large());
+          }
           let pre = TranscribeRequest::from_form_pre_file(seen, defaults)?;
-          let cap = self.buffer_cap(&pre)?;
+          let cap = self.buffer_cap_for(&pre, false)?;
           let mut upload = Upload::buffering(cap);
           stream_audio_into(reader, ext, false, effective_channel, &mut |samples| {
-            upload.push(
-              samples,
-              || self.stream_start(&pre),
-              |model, stream, owned| {
-                stream.push_owned(&model.model, owned).map_err(transcribe_error)
-              },
-              |model, stream, chunk| stream.push(&model.model, chunk).map_err(transcribe_error),
-            )
+            self.push_upload(&mut upload, samples, &pre, false, &None)
           })?;
           (upload, Some(pre), seen.len())
         };
-        let upload = upload.finish(|model, stream| {
+        let mut upload = upload.finish(|model, stream| {
           let total = stream.total_samples();
           let (transcript, starts, reservoir) =
             stream._finish_with_reservoir(&model.model).map_err(transcribe_error)?;
           Ok((transcript, starts, total, reservoir))
         })?;
+        if let Some(sel) = multi_selection {
+          match &mut upload {
+            FinishedUpload::Buffered { channel_selection, .. } => *channel_selection = Some(sel),
+            FinishedUpload::Rolled(rolled) => rolled.channel_selection = Some(sel),
+          }
+        }
         Ok(FileOutcome {
           upload,
           pre,
@@ -421,6 +576,9 @@ impl Server {
       },
     )?;
     let Some(outcome) = found else {
+      if over_max_body {
+        return Err(body_too_large());
+      }
       return Err(fail(400, "send the audio in the form field file"));
     };
 
@@ -486,11 +644,12 @@ impl Server {
             profiles: profiles.as_deref(),
             matches: matches.as_deref(),
             speaker_context: speaker_context.as_deref(),
+            channel_selection: rolled.channel_selection.as_ref(),
             ..Report::new(
               &rolled.model,
               rolled.transcript,
               &rolled.starts,
-              (rolled.total / 16) as u32,
+              u32::try_from(rolled.total / 16).unwrap_or(u32::MAX),
               &options,
             )
           }
@@ -746,11 +905,64 @@ impl Server {
     }
   }
 
+  pub(super) fn multichannel_stream_eligible(
+    &self,
+    pre: &TranscribeRequest,
+    effective_channel: audio::ChannelMode,
+  ) -> bool {
+    let routed =
+      self.route_request(&pre.model, pre.language.as_deref(), pre.speakers.is_diarized());
+    multichannel_stream_eligible_for(pre, effective_channel, routed.info())
+  }
+
+  fn validate_pre_file_context(
+    &self,
+    pre: &TranscribeRequest,
+  ) -> Res<Option<Arc<wavo::ValidatedDictionary>>> {
+    match pre.speakers.speaker_context() {
+      Some(raw) => {
+        check_speaker_context_opts(pre.format, None, true)?;
+        Ok(Some(Arc::new(validate_speaker_context(
+          raw,
+          output::clusterer_pin(),
+          wavo::_SPEAKER_EMB_DIM,
+        )?)))
+      }
+      None => Ok(None),
+    }
+  }
+
+  /// Shared streaming backpressure/batching handoff for both mono and selected multichannel
+  /// uploads: feeds chunks through [`Upload::push`] into [`wavo::Stream`] (`flush_ready`/refill)
+  /// or keeps short inputs buffered for `run_short`/`ShortBatcher`.
+  fn push_upload(
+    &self,
+    upload: &mut Upload,
+    samples: &[f32],
+    pre: &TranscribeRequest,
+    allow_multichannel: bool,
+    validated_ctx: &Option<Arc<wavo::ValidatedDictionary>>,
+  ) -> ControlFlow<()> {
+    upload.push(
+      samples,
+      || self.stream_start_for(pre, allow_multichannel, validated_ctx.clone()),
+      |model, stream, owned| stream.push_owned(&model.model, owned).map_err(transcribe_error),
+      |model, stream, chunk| stream.push(&model.model, chunk).map_err(transcribe_error),
+    )
+  }
+
   /// How much audio the file callback buffers before it starts transcribing as it streams: two
   /// windows of the requested model (without loading model 0 when another model is named), or
   /// `None` when the request asks for one pass.
-  fn buffer_cap(&self, pre: &TranscribeRequest) -> Res<Option<usize>> {
-    if upload_needs_full_audio(pre) {
+  fn buffer_cap_for(
+    &self,
+    pre: &TranscribeRequest,
+    allow_multichannel: bool,
+  ) -> Res<Option<usize>> {
+    if !allow_multichannel && upload_needs_full_audio(pre) {
+      return Ok(None);
+    }
+    if allow_multichannel && (pre.window.is_whole() || pre.vad || pre.separate) {
       return Ok(None);
     }
     let window = match pre.window {
@@ -770,15 +982,23 @@ impl Server {
         }
       }
     };
-    Ok(Some(2 * (window as usize).saturating_mul(16)))
+    Ok(Some(2usize.saturating_mul((window as usize).saturating_mul(16))))
   }
 
   /// Whether an upload can stream through window-by-window, or must buffer the full PCM before
-  /// transcribing (VAD, non-`Mix` channel, single-window, speaker clustering, or diarization by a
-  /// model without native speakers).
-  fn stream_start(&self, pre: &TranscribeRequest) -> Res<UploadStart> {
-    if upload_needs_full_audio(pre) {
+  /// transcribing (VAD, non-`Mix` channel when not on the multichannel WAV path, single-window,
+  /// speaker clustering, or diarization by a model without native speakers).
+  fn stream_start_for(
+    &self,
+    pre: &TranscribeRequest,
+    allow_multichannel: bool,
+    existing_context: Option<Arc<wavo::ValidatedDictionary>>,
+  ) -> Res<UploadStart> {
+    if !allow_multichannel && upload_needs_full_audio(pre) {
       return Ok(UploadStart::Buffer(None));
+    }
+    if allow_multichannel && (pre.window.is_whole() || pre.vad || pre.separate) {
+      return Ok(UploadStart::Buffer(existing_context));
     }
 
     let mut options = pre.to_options(&self.hotwords);
@@ -786,22 +1006,13 @@ impl Server {
     let diarize = pre.speakers.is_diarized();
     let explicit_embeddings = pre.speakers.include_embeddings();
     // Validate speaker_context once here before selecting models or running streaming ASR.
-    let validated_context = match pre.speakers.speaker_context() {
-      Some(raw) => {
-        check_speaker_context_opts(pre.format, None, true)?;
-        Some(Arc::new(validate_speaker_context(
-          raw,
-          output::clusterer_pin(),
-          wavo::_SPEAKER_EMB_DIM,
-        )?))
-      }
-      None => None,
+    let validated_context = match existing_context {
+      Some(ctx) => Some(ctx),
+      None => self.validate_pre_file_context(pre)?,
     };
     let has_context = validated_context.is_some();
     let model = self.select(&pre.model, options.language.as_deref(), diarize)?;
-    if !model.model.has_speakers()
-      && (diarize || explicit_embeddings || has_context || self.cluster_default)
-    {
+    if !model.model.has_speakers() && (diarize || explicit_embeddings || has_context) {
       return Ok(UploadStart::Buffer(validated_context));
     }
 
@@ -813,8 +1024,8 @@ impl Server {
       clean: options.clean,
       diarize,
     };
-    let capture_spans =
-      model.model.has_speakers() && (self.cluster_default || explicit_embeddings || has_context);
+    let capture_spans = model.model.has_speakers()
+      && ((diarize && self.cluster_default) || explicit_embeddings || has_context);
     let options = stream_options(&model, &options, pre.window);
     let stream =
       model.model._stream_with_reservoir(&options, capture_spans).map_err(transcribe_error)?;
