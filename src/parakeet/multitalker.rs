@@ -584,6 +584,17 @@ pub(crate) fn score_transcript(transcript: Transcript, spk_raw: &[f32]) -> Score
   ScoredTranscript { transcript, tokens, activity }
 }
 
+/// Returns `true` when `frame`'s `[start_ms, start_ms + FRAME_MS)` span, expanded by `margin_ms`
+/// on both sides, overlaps at least one frame in `spk_raw` with `p > threshold`.
+fn frame_is_active(frame: u32, spk_raw: &[f32], threshold: f32, margin_ms: u32) -> bool {
+  let Some(start_ms) = frame.checked_mul(FRAME_MS) else {
+    return false;
+  };
+  let end_ms = start_ms.saturating_add(FRAME_MS);
+  span_frame_slice(spk_raw, start_ms, end_ms, margin_ms)
+    .is_some_and(|slice| slice.iter().any(|&p| p > threshold))
+}
+
 /// Filters `(token_id, enc_frame)` pairs to those whose `[start_ms, start_ms + FRAME_MS)` span,
 /// expanded by `margin_ms` on both sides, overlaps at least one frame with `p > threshold`.
 pub(crate) fn filter_inactive_tokens(
@@ -597,16 +608,42 @@ pub(crate) fn filter_inactive_tokens(
     raw
       .iter()
       .copied()
-      .filter(|&(_, frame)| {
-        let Some(start_ms) = frame.checked_mul(FRAME_MS) else {
-          return false;
-        };
-        let end_ms = start_ms.saturating_add(FRAME_MS);
-        span_frame_slice(spk_raw, start_ms, end_ms, margin_ms)
-          .is_some_and(|slice| slice.iter().any(|&p| p > threshold))
-      })
+      .filter(|&(_, frame)| frame_is_active(frame, spk_raw, threshold, margin_ms))
       .collect(),
   )
+}
+
+/// Groups consecutive SentencePiece subword tokens into words (starting a new word on `▁` or a
+/// leading ASCII space) and keeps an entire word whenever any token inside it overlaps an active
+/// frame (`p > threshold`) within `margin_ms`. Drops a word only when all of its tokens are
+/// outside active windows, preventing mid-word truncation at probability edges.
+pub(crate) fn filter_inactive_words(
+  raw: &[(u32, u32)],
+  pieces: &[String],
+  spk_raw: &[f32],
+  threshold: f32,
+  margin_ms: u32,
+) -> Result<Vec<(u32, u32)>> {
+  validate_activity_threshold(threshold)?;
+  if raw.len() != pieces.len() {
+    bail!("word filter length mismatch: {} tokens for {} pieces", raw.len(), pieces.len());
+  }
+  let mut out = Vec::with_capacity(raw.len());
+  let mut start = 0usize;
+  while start < raw.len() {
+    let mut end = start + 1;
+    while end < raw.len() && !pieces[end].starts_with(['▁', ' ']) {
+      end += 1;
+    }
+    if raw[start..end]
+      .iter()
+      .any(|&(_, frame)| frame_is_active(frame, spk_raw, threshold, margin_ms))
+    {
+      out.extend_from_slice(&raw[start..end]);
+    }
+    start = end;
+  }
+  Ok(out)
 }
 
 /// Pure-Rust CPU reference of a 2-layer bias+ReLU speaker kernel `W3 · relu(W0 · (x * m) + b0) +
@@ -1697,8 +1734,17 @@ impl MultiTalkerModel {
     match opts.inactive_token_margin_ms {
       None => Ok(self.tokens_to_transcript(raw)),
       Some(margin_ms) => {
-        let filtered =
-          filter_inactive_tokens(raw, &mask.spk_raw, opts.activity_threshold, margin_ms)?;
+        let non_special: Vec<(u32, u32)> =
+          raw.iter().copied().filter(|&(id, _)| !self.special[id as usize]).collect();
+        let ids: Vec<usize> = non_special.iter().map(|&(id, _)| id as usize).collect();
+        let pieces = self.tok.pieces(&ids);
+        let filtered = filter_inactive_words(
+          &non_special,
+          &pieces,
+          &mask.spk_raw,
+          opts.activity_threshold,
+          margin_ms,
+        )?;
         Ok(self.tokens_to_transcript(&filtered))
       }
     }
@@ -2214,9 +2260,11 @@ mod tests {
       assert!(build_speaker_supervision(bad_diar.probs_80ms, 1, 2, &[0], 0, bad_thr).is_err());
       assert!(SpeakerMask::from_diar(bad_diar, &[0], 0, bad_thr).is_err());
       assert!(filter_inactive_tokens(&[(1, 0)], &[0.4], bad_thr, 0).is_err());
+      assert!(filter_inactive_words(&[(1, 0)], &["▁hi".into()], &[0.4], bad_thr, 0).is_err());
       let opts = MaskOptions { activity_threshold: bad_thr, inactive_token_margin_ms: None };
       assert!(opts.validate().is_err());
     }
+    assert!(filter_inactive_words(&[(1, 0)], &[], &[0.4], OVERLAP_ACTIVITY_THRESHOLD, 0).is_err());
   }
 
   #[test]
@@ -2342,6 +2390,66 @@ mod tests {
 
     // Empty probability vector drops all tokens safely.
     assert!(filter_inactive_tokens(&raw, &[], OVERLAP_ACTIVITY_THRESHOLD, 160).unwrap().is_empty());
+  }
+
+  #[test]
+  fn filter_inactive_words_preserves_full_words_across_probability_edges() {
+    // Active for target only at frames 5..=8 ([400, 720), p=0.45 > 0.30).
+    let mut probs = vec![0.05f32; 16];
+    for p in &mut probs[5..=8] {
+      *p = 0.45;
+    }
+    // "▁early" at frame 1: fully inactive, dropped.
+    // "▁jon" (frame 5, active) + "es" (frame 11, outside 160 ms margin): trailing piece kept.
+    // "▁game" (frame 7, active) + "▁bo" (frame 8, active) + "y" (frame 12, outside): all kept.
+    // "pre" (frame 2, outside) + "fix" (frame 5, active): leading piece kept on rising edge.
+    // "▁late" (frame 14, outside) + "ly" (frame 15, outside): fully inactive, dropped.
+    let raw = vec![(1, 1), (2, 5), (3, 11), (4, 7), (5, 8), (6, 12), (7, 14), (8, 15)];
+    let pieces: Vec<String> = ["▁early", "▁jon", "es", "▁game", "▁bo", "y", "▁late", "ly"]
+      .into_iter()
+      .map(String::from)
+      .collect();
+
+    // Token-level gating truncates both trailing subwords ("es" and "y").
+    let tok_kept = filter_inactive_tokens(&raw, &probs, OVERLAP_ACTIVITY_THRESHOLD, 160).unwrap();
+    assert_eq!(tok_kept, [(2, 5), (4, 7), (5, 8)]);
+
+    // Word-level gating keeps whole words when any subword overlaps an active frame,
+    // while dropping distant fully-inactive words completely.
+    let word_kept =
+      filter_inactive_words(&raw, &pieces, &probs, OVERLAP_ACTIVITY_THRESHOLD, 160).unwrap();
+    assert_eq!(word_kept, [(2, 5), (3, 11), (4, 7), (5, 8), (6, 12)]);
+
+    // Rising-edge subword without a leading word-start marker keeps its opening piece.
+    let rising_raw = vec![(1, 2), (2, 5), (3, 13)];
+    let rising_pieces: Vec<String> =
+      ["pre", "fix", "▁drop"].into_iter().map(String::from).collect();
+    let rising_kept =
+      filter_inactive_words(&rising_raw, &rising_pieces, &probs, OVERLAP_ACTIVITY_THRESHOLD, 160)
+        .unwrap();
+    assert_eq!(rising_kept, [(1, 2), (2, 5)]);
+
+    // ASCII space word-start marker splits words the same as `▁`.
+    let space_raw = vec![(1, 1), (2, 5), (3, 12), (4, 14)];
+    let space_pieces: Vec<String> =
+      [" off", " on", "ward", " tail"].into_iter().map(String::from).collect();
+    let space_kept =
+      filter_inactive_words(&space_raw, &space_pieces, &probs, OVERLAP_ACTIVITY_THRESHOLD, 0)
+        .unwrap();
+    assert_eq!(space_kept, [(2, 5), (3, 12)]);
+
+    // Byte-fallback empty piece stays attached to its word.
+    let byte_raw = vec![(1, 5), (2, 12), (3, 12), (4, 14)];
+    let byte_pieces: Vec<String> = ["▁a", "", "й", "▁z"].into_iter().map(String::from).collect();
+    let byte_kept =
+      filter_inactive_words(&byte_raw, &byte_pieces, &probs, OVERLAP_ACTIVITY_THRESHOLD, 0)
+        .unwrap();
+    assert_eq!(byte_kept, [(1, 5), (2, 12), (3, 12)]);
+
+    // Empty inputs stay empty.
+    assert!(
+      filter_inactive_words(&[], &[], &probs, OVERLAP_ACTIVITY_THRESHOLD, 160).unwrap().is_empty()
+    );
   }
 
   #[test]
