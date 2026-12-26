@@ -18,17 +18,16 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
       s += acc;
     }
   }
-  if (p.layer_norm == 0u) {
-    return;
-  }
-  let mean = reduce(s, lid, false) / f32(p.ch);
-  var q = 0.0;
-  for (var i = lid; i < p.ch; i += 256u) {
-    let d = row[i] - mean;
-    q += d * d;
-  }
-  let rstd = inverseSqrt(reduce(q, lid, false) / f32(p.ch) + 1e-5);
-  for (var i = lid; i < p.ch; i += 256u) {
-    conv_y[t * p.ch + i] = silu((row[i] - mean) * rstd * conv_g[i] + conv_beta[i]);
+  if (p.layer_norm != 0u) {
+    let mean = reduce(s, lid, false) / f32(p.ch);
+    var q = 0.0;
+    for (var i = lid; i < p.ch; i += 256u) {
+      let d = row[i] - mean;
+      q += d * d;
+    }
+    let rstd = inverseSqrt(reduce(q, lid, false) / f32(p.ch) + 1e-5);
+    for (var i = lid; i < p.ch; i += 256u) {
+      conv_y[t * p.ch + i] = silu((row[i] - mean) * rstd * conv_g[i] + conv_beta[i]);
+    }
   }
 }

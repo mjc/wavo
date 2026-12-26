@@ -36,28 +36,28 @@ fn main(
       }
       cb_o[out_base + i] = o * inv;
     }
-    return;
-  }
-  if (lid == 0u) {
-    var m = -3.0e38;
-    for (var c = 0u; c < parts; c++) { m = max(m, cb_part[base + c * stride + hd]); }
-    var l = 0.0;
-    for (var c = 0u; c < parts; c++) {
-      let at = base + c * stride + hd;
-      let w = exp(cb_part[at] - m);
-      cb_w[c] = w;
-      l += w * cb_part[at + 1u];
+  } else {
+    if (lid == 0u) {
+      var m = -3.0e38;
+      for (var c = 0u; c < parts; c++) { m = max(m, cb_part[base + c * stride + hd]); }
+      var l = 0.0;
+      for (var c = 0u; c < parts; c++) {
+        let at = base + c * stride + hd;
+        let w = exp(cb_part[at] - m);
+        cb_w[c] = w;
+        l += w * cb_part[at + 1u];
+      }
+      let inv = 1.0 / l;
+      for (var c = 0u; c < parts; c++) { cb_w[c] *= inv; }
     }
-    let inv = 1.0 / l;
-    for (var c = 0u; c < parts; c++) { cb_w[c] *= inv; }
-  }
-  workgroupBarrier();
-  for (var i = lid; i < hd; i += 128u) {
-    var o = 0.0;
-    for (var c = 0u; c < parts; c++) {
-      let wc = cb_w[c];
-      if (wc > 0.0) { o += wc * cb_part[base + c * stride + i]; }
+    workgroupBarrier();
+    for (var i = lid; i < hd; i += 128u) {
+      var o = 0.0;
+      for (var c = 0u; c < parts; c++) {
+        let wc = cb_w[c];
+        if (wc > 0.0) { o += wc * cb_part[base + c * stride + i]; }
+      }
+      cb_o[out_base + i] = o;
     }
-    cb_o[out_base + i] = o;
   }
 }

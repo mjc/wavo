@@ -91,53 +91,52 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
     if (in_hd && denom > 0.0) {
       ra_o[qi * p.ch + h_off + lid] = acc / denom;
     }
-    return;
-  }
-
-  // Fallback for head_dim > 128 (up to 512): stage q+u and q+v in row[] and reduce per key.
-  for (var c = lid; c < hd; c += 128u) {
-    row[c] = ra_qkv[q_base + h_off + c];
-    row[hd + c] = ra_qkv[q_base + 3u * p.ch + h_off + c];
-  }
-  workgroupBarrier();
-  var m = -3.0e38;
-  var denom = 0.0;
-  var acc0 = 0.0;
-  var acc1 = 0.0;
-  for (var j = first_valid; j < t_virt; j++) {
-    var dot = 0.0;
-    let pr = p_base + j * p.ch;
+  } else {
+    // Fallback for head_dim > 128 (up to 512): stage q+u and q+v in row[] and reduce per key.
     for (var c = lid; c < hd; c += 128u) {
-      dot += row[c] * ra_key(j, t_cache, h_off + c) + row[hd + c] * ra_pos[pr + c];
+      row[c] = ra_qkv[q_base + h_off + c];
+      row[hd + c] = ra_qkv[q_base + 3u * p.ch + h_off + c];
     }
-    red[lid] = dot;
     workgroupBarrier();
-    for (var st = 64u; st > 0u; st >>= 1u) {
-      if (lid < st) {
-        red[lid] += red[lid + st];
+    var m = -3.0e38;
+    var denom = 0.0;
+    var acc0 = 0.0;
+    var acc1 = 0.0;
+    for (var j = first_valid; j < t_virt; j++) {
+      var dot = 0.0;
+      let pr = p_base + j * p.ch;
+      for (var c = lid; c < hd; c += 128u) {
+        dot += row[c] * ra_key(j, t_cache, h_off + c) + row[hd + c] * ra_pos[pr + c];
+      }
+      red[lid] = dot;
+      workgroupBarrier();
+      for (var st = 64u; st > 0u; st >>= 1u) {
+        if (lid < st) {
+          red[lid] += red[lid + st];
+        }
+        workgroupBarrier();
+      }
+      let score = red[0] * ls;
+      let nm = max(m, score);
+      let alpha = select(0.0, exp2(m - nm), denom > 0.0);
+      let beta = exp2(score - nm);
+      denom = denom * alpha + beta;
+      m = nm;
+      if (lid < hd) {
+        acc0 = acc0 * alpha + beta * ra_val(j, t_cache, h_off + lid);
+      }
+      if (lid + 128u < hd) {
+        acc1 = acc1 * alpha + beta * ra_val(j, t_cache, h_off + lid + 128u);
       }
       workgroupBarrier();
     }
-    let score = red[0] * ls;
-    let nm = max(m, score);
-    let alpha = select(0.0, exp2(m - nm), denom > 0.0);
-    let beta = exp2(score - nm);
-    denom = denom * alpha + beta;
-    m = nm;
-    if (lid < hd) {
-      acc0 = acc0 * alpha + beta * ra_val(j, t_cache, h_off + lid);
-    }
-    if (lid + 128u < hd) {
-      acc1 = acc1 * alpha + beta * ra_val(j, t_cache, h_off + lid + 128u);
-    }
-    workgroupBarrier();
-  }
-  if (denom > 0.0) {
-    if (lid < hd) {
-      ra_o[qi * p.ch + h_off + lid] = acc0 / denom;
-    }
-    if (lid + 128u < hd) {
-      ra_o[qi * p.ch + h_off + lid + 128u] = acc1 / denom;
+    if (denom > 0.0) {
+      if (lid < hd) {
+        ra_o[qi * p.ch + h_off + lid] = acc0 / denom;
+      }
+      if (lid + 128u < hd) {
+        ra_o[qi * p.ch + h_off + lid + 128u] = acc1 / denom;
+      }
     }
   }
 }

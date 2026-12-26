@@ -26,13 +26,9 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
     for (var i = lid; i < pairs; i += 64u) {
       qnp_kv[dst + i] = pack_half2(qnp_x[src + 2u * i], qnp_x[src + 2u * i + 1u]);
     }
-    return;
-  }
-
-  let is_k = head >= heads;
-  if (!qnp_norm_rope(
+  } else if (qnp_norm_rope(
     head,
-    is_k,
+    head >= heads,
     compact,
     pos,
     heads,
@@ -44,11 +40,10 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
     no_norm,
     lid,
   )) {
-    return;
-  }
-  let kh = head - heads;
-  let dst_base = kv_lane + kh * pairs * cols + pos;
-  for (var i = lid; i < pairs; i += 64u) {
-    qnp_kv[dst_base + i * cols] = pack_half2(qnp_tmp[2u * i], qnp_tmp[2u * i + 1u]);
+    let kh = head - heads;
+    let dst_base = kv_lane + kh * pairs * cols + pos;
+    for (var i = lid; i < pairs; i += 64u) {
+      qnp_kv[dst_base + i * cols] = pack_half2(qnp_tmp[2u * i], qnp_tmp[2u * i + 1u]);
+    }
   }
 }

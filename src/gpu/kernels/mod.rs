@@ -38,9 +38,7 @@ pub(super) use cohere::{
   CohereSwigluRowsBind, CohereSwigluRowsParams,
 };
 #[cfg(test)]
-pub(super) use cohere::{
-  CohereHeadNormKernel, CohereHeadNormSgKernel, CohereQkvNormPackKernel, CohereQkvNormPackSgKernel,
-};
+pub(super) use cohere::{CohereHeadNormSgKernel, CohereQkvNormPackSgKernel};
 pub(super) use decode::{
   Decode, DecodeAttendBind, DecodeAttendParams, DecodeCombineBind, DecodePackBind, DecodePackParams,
 };
@@ -57,9 +55,8 @@ pub(super) use gemm::{
 };
 #[cfg(test)]
 pub(super) use gemm::{
-  FastRowM8, FastRowM16, GEMM_EPILOGUE, GEMM_GROUP_SUM, GEMM_GROUP_SUM_SG, GEMM_SUM64,
-  GEMM_SUM64_SG, GemmFastM8F16Kernel, GemmFastM8PackedKernel, GemmFastM16W32F16Kernel,
-  GemmFastM16W32PackedKernel, GemmKernel,
+  GEMM_EPILOGUE, GEMM_GROUP_SUM, GEMM_GROUP_SUM_SG, GEMM_SUM64, GEMM_SUM64_SG,
+  GemmFastM8PackedKernel, GemmKernel,
 };
 pub(super) use gemma3::{
   G3AttendBind, G3AttendParams, G3CombineBind, G3GegluBind, G3GegluParams, G3KvPackBind,
@@ -76,10 +73,10 @@ pub(super) use gemma4::{
 };
 #[cfg(test)]
 pub(super) use ops_test::{
-  AddInplaceBind, ArgmaxRowsBind, ArgmaxRowsKernel, ArgmaxRowsParams, CausalConv2dBind,
-  CausalConv2dParams, CausalConvGluP1Bind, CausalConvGluP2Bind, CausalConvGluParams, Fddt4Bind,
-  FddtBind, FddtParams, OpsTest, RelAttnStreamBind, RelAttnStreamParams, RelAttnStreamSg,
-  RelAttnStreamSgBind, RelAttnStreamSgKernel, ScaleRowsBind, ShiftKvCacheBind, ShiftKvCacheParams,
+  AddInplaceBind, ArgmaxRowsBind, ArgmaxRowsParams, CausalConv2dBind, CausalConv2dParams,
+  CausalConvGluP1Bind, CausalConvGluP2Bind, CausalConvGluParams, Fddt4Bind, FddtBind, FddtParams,
+  OpsTest, RelAttnStreamBind, RelAttnStreamParams, RelAttnStreamSg, RelAttnStreamSgBind,
+  RelAttnStreamSgKernel, ScaleRowsBind, ShiftKvCacheBind, ShiftKvCacheParams,
 };
 pub(super) use qwen3_batch::{
   Q3bAttendBind, Q3bAttendParams, Q3bAttendQ8Bind, Q3bCombineBind, Q3bHeadsTpw, Q3bPackQ8Bind,
@@ -87,8 +84,8 @@ pub(super) use qwen3_batch::{
 };
 #[cfg(test)]
 pub(super) use qwen3_batch::{
-  Q3bAttendKernel, Q3bAttendQ8Kernel, Q3bAttendQ8SgKernel, Q3bAttendSgKernel, Q3bCombineSgKernel,
-  Q3bPackQ8AtSgKernel, Q3bQkvNormPackQ8SgKernel, Q3bQkvNormPackSgKernel,
+  Q3bAttendQ8SgKernel, Q3bAttendSgKernel, Q3bCombineSgKernel, Q3bPackQ8AtSgKernel,
+  Q3bQkvNormPackQ8SgKernel, Q3bQkvNormPackSgKernel,
 };
 pub(super) use qwen35::{
   Q35ArgmaxBMergeBind, Q35ArgmaxBMergeParams, Q35ArgmaxBPartBind, Q35ArgmaxBPartParams,
@@ -101,9 +98,9 @@ pub(super) use qwen35::{
 };
 #[cfg(test)]
 pub(super) use qwen35::{
-  Q35ArgmaxBMergeKernel, Q35ArgmaxBPartKernel, Q35AttendGatedBSgKernel, Q35AttendGatedSgKernel,
-  Q35AttnPrepBSgKernel, Q35AttnPrepSgKernel, Q35CombineGatedBSgKernel, Q35CombineGatedSgKernel,
-  Q35GdnPrepSgKernel, Q35GdnRecurBSgKernel, Q35GdnRecurSgKernel, Q35NormGatedSgKernel,
+  Q35AttendGatedBSgKernel, Q35AttendGatedSgKernel, Q35AttnPrepBSgKernel, Q35AttnPrepSgKernel,
+  Q35CombineGatedBSgKernel, Q35CombineGatedSgKernel, Q35GdnPrepSgKernel, Q35GdnRecurBSgKernel,
+  Q35GdnRecurSgKernel, Q35NormGatedSgKernel,
 };
 pub(super) use tiger::{
   Tiger, TigerAddPackResBind, TigerAddPackResParams, TigerAvgPool5HBind, TigerAvgPool5HParams,
@@ -115,13 +112,6 @@ pub(super) use tiger::{
   TigerLnAddResTransposeParams, TigerLnResParams, TigerOutProjPostBind, TigerOutProjPostParams,
   TigerQkvPostBind, TigerQkvPostParams, TigerScatterCtxBind, TigerScatterCtxParams,
   TigerScatterFlag, TigerSoftmaxRowsBind, TigerSoftmaxRowsParams,
-};
-#[cfg(test)]
-pub(super) use tiger::{
-  TigerDwConvNormHKernel, TigerDwConvNormImsF32Kernel, TigerDwConvNormImsHKernel,
-  TigerDwConvNormKernel, TigerDwConvNormPairHKernel, TigerDwConvNormPairKernel, TigerGlobLnKernel,
-  TigerLnAddResInplaceKernel, TigerLnAddResPackKernel, TigerLnAddResTransposeKernel,
-  TigerOutProjPostKernel, TigerQkvPostKernel, TigerQkvPostTiledKernel, TigerSoftmaxRowsKernel,
 };
 pub(super) use zap::{
   Im2col2dFlags, Zap, ZapColMeanBind, ZapColMeanParams, ZapConvBind, ZapConvParams, ZapDw2dBind,

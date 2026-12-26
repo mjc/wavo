@@ -40,6 +40,10 @@ fn main(
   let keys = at_pos[phys] + 1u;
   let parts = (p.max_n + part_keys - 1u) / part_keys;
 
+  let groups = 256u / pairs;
+  let c = lid % pairs;
+  let g = lid / pairs;
+
   if (group == 2u) {
     let h0 = kv * 2u;
     let h1 = h0 + 1u;
@@ -51,9 +55,6 @@ fn main(
     }
     workgroupBarrier();
 
-    let groups = 256u / pairs;
-    let c = lid % pairs;
-    let g = lid / pairs;
     var m0 = -3.0e38;
     var l0 = 0.0;
     var m1 = -3.0e38;
@@ -149,75 +150,71 @@ fn main(
       at_part[p1 + hd] = m1;
       at_part[p1 + hd + 1u] = l1;
     }
-    return;
-  }
-
-  let groups = 256u / pairs;
-  let c = lid % pairs;
-  let g = lid / pairs;
-  for (var qh = 0u; qh < group; qh++) {
-    let h = kv * group + qh;
-    let qb = lane * stride + h * hd;
-    for (var i = lid; i < hd; i += 256u) {
-      att_q[i] = to_half(at_q[qb + i]);
+  } else {
+    for (var qh = 0u; qh < group; qh++) {
+      let h = kv * group + qh;
+      let qb = lane * stride + h * hd;
+      for (var i = lid; i < hd; i += 256u) {
+        att_q[i] = to_half(at_q[qb + i]);
+      }
+      workgroupBarrier();
+      var m = -3.0e38;
+      var l = 0.0;
+      var acc_o = vec2(0.0);
+      for (var t = 0u; t < tpw; t++) {
+        let j0 = part_start + t * KEYS;
+        if (j0 >= keys) {
+          break;
+        }
+        let n = min(keys - j0, KEYS);
+        var x = -3.0e38;
+        if (lid < n) {
+          x = kv_dot_k(k0 + j0 + lid, cols, pairs) * scale;
+        }
+        let mt = reduce(x, lid, true);
+        let e = select(0.0, exp(x - mt), lid < n);
+        att_s[lid] = e;
+        let lt = reduce(e, lid, false);
+        var o = vec2(0.0);
+        if (g < groups) {
+          o = kv_v_acc(v0 + j0 * kv_pairs + c, kv_pairs, g, groups, n);
+        }
+        if (t == 0u) {
+          m = mt;
+          l = lt;
+          acc_o = o;
+        } else {
+          let mn = online_merge_exp(m, l, mt, lt);
+          acc_o = acc_o * mn.y + o * mn.z;
+          l = l * mn.y + lt * mn.z;
+          m = mn.x;
+        }
+        if (t + 1u < tpw) {
+          workgroupBarrier();
+        }
+      }
+      rv0[lid] = acc_o;
+      workgroupBarrier();
+      let part = ((lane * heads + h) * parts + wg.x) * (hd + 2u);
+      if (lid < pairs) {
+        var t_sum = vec2(0.0);
+        for (var k = 0u; k < groups; k++) {
+          t_sum += rv0[k * pairs + lid];
+        }
+        if (parts == 1u) {
+          let at = (lane * heads + h) * hd + 2u * lid;
+          at_o[at] = t_sum.x / l;
+          at_o[at + 1u] = t_sum.y / l;
+        } else {
+          at_part[part + 2u * lid] = t_sum.x;
+          at_part[part + 2u * lid + 1u] = t_sum.y;
+        }
+      }
+      if (lid == 0u) {
+        at_part[part + hd] = m;
+        at_part[part + hd + 1u] = l;
+      }
+      workgroupBarrier();
     }
-    workgroupBarrier();
-    var m = -3.0e38;
-    var l = 0.0;
-    var acc_o = vec2(0.0);
-    for (var t = 0u; t < tpw; t++) {
-      let j0 = part_start + t * KEYS;
-      if (j0 >= keys) {
-        break;
-      }
-      let n = min(keys - j0, KEYS);
-      var x = -3.0e38;
-      if (lid < n) {
-        x = kv_dot_k(k0 + j0 + lid, cols, pairs) * scale;
-      }
-      let mt = reduce(x, lid, true);
-      let e = select(0.0, exp(x - mt), lid < n);
-      att_s[lid] = e;
-      let lt = reduce(e, lid, false);
-      var o = vec2(0.0);
-      if (g < groups) {
-        o = kv_v_acc(v0 + j0 * kv_pairs + c, kv_pairs, g, groups, n);
-      }
-      if (t == 0u) {
-        m = mt;
-        l = lt;
-        acc_o = o;
-      } else {
-        let mn = online_merge_exp(m, l, mt, lt);
-        acc_o = acc_o * mn.y + o * mn.z;
-        l = l * mn.y + lt * mn.z;
-        m = mn.x;
-      }
-      if (t + 1u < tpw) {
-        workgroupBarrier();
-      }
-    }
-    rv0[lid] = acc_o;
-    workgroupBarrier();
-    let part = ((lane * heads + h) * parts + wg.x) * (hd + 2u);
-    if (lid < pairs) {
-      var t_sum = vec2(0.0);
-      for (var k = 0u; k < groups; k++) {
-        t_sum += rv0[k * pairs + lid];
-      }
-      if (parts == 1u) {
-        let at = (lane * heads + h) * hd + 2u * lid;
-        at_o[at] = t_sum.x / l;
-        at_o[at + 1u] = t_sum.y / l;
-      } else {
-        at_part[part + 2u * lid] = t_sum.x;
-        at_part[part + 2u * lid + 1u] = t_sum.y;
-      }
-    }
-    if (lid == 0u) {
-      at_part[part + hd] = m;
-      at_part[part + hd + 1u] = l;
-    }
-    workgroupBarrier();
   }
 }

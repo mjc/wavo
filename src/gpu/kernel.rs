@@ -275,7 +275,7 @@ impl<I: Interface> Abi<I> {
 }
 
 /// Element byte size for `min_binding_size` validation at bind-group creation.
-fn elem_bytes(elem: &str) -> Option<u64> {
+pub(super) fn elem_bytes(elem: &str) -> Option<u64> {
   match elem {
     "f16" => Some(2),
     "f32" | "u32" | "i32" | "vec2<f16>" | "atomic<u32>" => Some(4),
@@ -340,27 +340,6 @@ impl<K: Kernel> Slots<K> {
       Ok(pipe) => Ok(pipe),
       Err(reason) => Err((reason, freshly)),
     }
-  }
-
-  /// Synchronously compiles `variants` into the cache without spawning threads.
-  /// Returns the count of newly compiled variants or the first compilation error.
-  #[cfg(test)]
-  pub fn prewarm(
-    &self,
-    device: &wgpu::Device,
-    layout: &wgpu::PipelineLayout,
-    cache: Option<&wgpu::PipelineCache>,
-    variants: impl IntoIterator<Item = K::Axis>,
-  ) -> std::result::Result<usize, RejectionReason> {
-    let mut newly = 0usize;
-    for variant in variants {
-      let was_cached = self.pipes[variant.index()].get().is_some();
-      self.get_cached(device, layout, variant, cache).map_err(Clone::clone)?;
-      if !was_cached {
-        newly += 1;
-      }
-    }
-    Ok(newly)
   }
 
   #[cfg(test)]
