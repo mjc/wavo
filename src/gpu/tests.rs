@@ -331,12 +331,12 @@ fn failed_gemm_probe() {
   let fg = FastGemm::new(tier);
   let shader = fg.module_for(&gpu.device, GemmWeight::F32, |l, e| panic!("{l}: {e}")).unwrap();
   let mut bad =
-    fg.compile_pair(&gpu.device, &gpu.gemm_abi.layout, shader, GemmWeight::F32, None).unwrap();
+    fg.compile_pair(gpu.compile_ctx(), &gpu.gemm_abi.layout, shader, GemmWeight::F32).unwrap();
   // The portable GEMM writes nothing for m = 0.
   let PortableGemm::F32(g) = &gpu.kernels.gemm else {
     panic!("cooperative adapter should use F32 fallback GEMM");
   };
-  bad.short = Portable::get_f32_pipe(&gpu.device, g, GemmWeight::F32).clone();
+  bad.short = Portable::get_f32_pipe(gpu.compile_ctx(), g, GemmWeight::F32).clone();
   let mut rejected = Vec::new();
   assert!(gpu.probe_gemm_pair(tier, bad, &mut rejected).is_none());
   assert!(
@@ -345,7 +345,7 @@ fn failed_gemm_probe() {
   );
 
   let facts = gpu.op_facts();
-  let compiled = compile_fast(&gpu.device, tier, &facts, &gpu.kernels.ops, None).unwrap();
+  let compiled = compile_fast(gpu.compile_ctx(), tier, &facts, &gpu.kernels.ops).unwrap();
   let expected_ln = compiled.layer_norm.clone();
   let expected_att = compiled.attention.as_ref().map(|a| a.probe_target().0.clone());
   let fast = gpu.probe(tier, compiled);
@@ -531,7 +531,11 @@ fn check_gemm_exponent(gpu: &Gpu) {
       let file = Gguf::with_tensors(&[("w", &[kk, n], ty, bytes)]);
       let l = gpu.linear(&[file.tensor("w", &[kk, n]).unwrap()], &[]).unwrap();
       assert!(l.fits_f16);
-      if gpu.fast_gemm(&l, 1).is_none() && !gpu.fast.has_tensor() {
+      let metal_simd = matches!(
+        gpu.fast.metal_gemm,
+        Some(MetalGemm::Simd(ref k)) if k.get(l.weight.kind()).is_some()
+      );
+      if gpu.fast_gemm(&l, 1).is_none() && !gpu.fast.has_tensor() && !metal_simd {
         let got = run(gpu, &vec![0.0; n], |p, out| p.gemm(&ab, &l, out, 1, Epilogue::Bias));
         assert_eq!(got[0], 65536.0, "{ty:?} k={kk} {:?}", gpu.info());
         assert_eq!(got[1], 2.0, "{ty:?} k={kk} inf*0 recovery {:?}", gpu.info());

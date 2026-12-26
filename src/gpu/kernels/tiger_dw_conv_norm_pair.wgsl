@@ -76,9 +76,15 @@ fn dw_pair_stats(
         sg1 += dg; sg2 += dg * dg; sv1 += dv; sv2 += dv * dv;
       }
     } else {
-      var x3 = select(PAIR_ZERO, pair_load_x(base + c + ch), in_len > 1u);
+      var x3 = PAIR_ZERO;
+      if (in_len > 1u) {
+        x3 = pair_load_x(base + c + ch);
+      }
       for (var lo = 0u; lo < in_len; lo++) {
-        let x4 = select(PAIR_ZERO, pair_load_x(base + (lo + 2u) * c + ch), lo + 2u < in_len);
+        var x4 = PAIR_ZERO;
+        if (lo + 2u < in_len) {
+          x4 = pair_load_x(base + (lo + 2u) * c + ch);
+        }
         let vg = gw0 * x0 + gw1 * x1 + gw2 * x2 + gw3 * x3 + gw4 * x4;
         let vv = vw0 * x0 + vw1 * x1 + vw2 * x2 + vw3 * x3 + vw4 * x4;
         if (lo == 0u) {
@@ -170,9 +176,15 @@ fn dw_pair_apply(
       x0 = x1; x1 = x2; x2 = x3; x3 = PAIR_ZERO;
       pair_store(base + (mid_end + 1u) * c + ch, gw0 * x0 + gw1 * x1 + gw2 * x2 + gw3 * x3 + gw4 * x4, vw0 * x0 + vw1 * x1 + vw2 * x2 + vw3 * x3 + vw4 * x4, scale_g, bias_g, scale_v, bias_v);
     } else {
-      var x3 = select(PAIR_ZERO, pair_load_x(base + c + ch), in_len > 1u);
+      var x3 = PAIR_ZERO;
+      if (in_len > 1u) {
+        x3 = pair_load_x(base + c + ch);
+      }
       for (var lo = 0u; lo < in_len; lo++) {
-        let x4 = select(PAIR_ZERO, pair_load_x(base + (lo + 2u) * c + ch), lo + 2u < in_len);
+        var x4 = PAIR_ZERO;
+        if (lo + 2u < in_len) {
+          x4 = pair_load_x(base + (lo + 2u) * c + ch);
+        }
         let vg = gw0 * x0 + gw1 * x1 + gw2 * x2 + gw3 * x3 + gw4 * x4;
         let vv = vw0 * x0 + vw1 * x1 + vw2 * x2 + vw3 * x3 + vw4 * x4;
         pair_store(base + lo * c + ch, vg, vv, scale_g, bias_g, scale_v, bias_v);

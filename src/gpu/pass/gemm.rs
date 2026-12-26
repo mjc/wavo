@@ -121,8 +121,8 @@ impl Pass<'_> {
           if let Some(guard) = &gpu.compact_ovf {
             let grid = [l.n.div_ceil(64), m.div_ceil(64), 1];
             if OverflowGuard::can_track(grid)
-              && let Some((pipe, main_bgl)) = g.get_or_init(&gpu.device, ty)
-              && let Some((ex_pipe, exact_bgl)) = g.exact.get_or_init(&gpu.device, ty)
+              && let Some((pipe, main_bgl)) = g.get_or_init(gpu.compile_ctx(), ty)
+              && let Some((ex_pipe, exact_bgl)) = g.exact.get_or_init(gpu.compile_ctx(), ty)
             {
               let compact = params.compact();
               return self.run_guarded(OverflowDispatch {
@@ -139,7 +139,7 @@ impl Pass<'_> {
           }
         }
         PortableGemm::F16(_) => {
-          if let Some((pipe, bgl, grid)) = gpu.kernels.gemm.pick_pipe(&gpu.device, l, m) {
+          if let Some((pipe, bgl, grid)) = gpu.kernels.gemm.pick_pipe(gpu.compile_ctx(), l, m) {
             let compact = params.compact();
             let grid = grid.map(|v| v as u32);
             match ty {
@@ -169,7 +169,7 @@ impl Pass<'_> {
           }
         }
         PortableGemm::F32(_) => {
-          if let Some((pipe, bgl, grid)) = gpu.kernels.gemm.pick_pipe(&gpu.device, l, m) {
+          if let Some((pipe, bgl, grid)) = gpu.kernels.gemm.pick_pipe(gpu.compile_ctx(), l, m) {
             return self.dispatch_typed_shared::<kernels::Gemm>(
               pipe,
               bgl,
@@ -182,7 +182,7 @@ impl Pass<'_> {
       }
     }
     let bind = kernels::GemmBind { a4: a, norm_w4: &l.bias, c, w2: weight, scales };
-    let (pipe, bgl, grid) = gpu.kernels.dispatch_wide(&gpu.device, &gpu.gemm_abi, l, m);
+    let (pipe, bgl, grid) = gpu.kernels.dispatch_wide(gpu.compile_ctx(), &gpu.gemm_abi, l, m);
     self.dispatch_typed_shared::<kernels::Gemm>(pipe, bgl, &bind, &params, grid.map(|v| v as u32));
   }
 
@@ -236,25 +236,17 @@ impl Pass<'_> {
       scales: l.weight.scales().unwrap_or(&l.bias),
     };
     let dec = self.gpu.decoder();
+    let ctx = self.gpu.compile_ctx();
     let kind = l.weight.kind();
     let on_reject = |r| self.gpu.record_lazy_rejected(r);
     let (k, grid) =
       if kind.is_kquant() && l.k.is_multiple_of(256) && l.cols.is_multiple_of(32) && l.src_k == 0 {
         let kq = kernels::KQuant::from_weight(kind);
-        (
-          dec.gemvs.get_pair(&self.gpu.device, &dec.gemvs.kquant, kq, on_reject),
-          [l.cols as u32 / 32, 1, 1],
-        )
+        (dec.gemvs.get_pair(ctx, &dec.gemvs.kquant, kq, on_reject), [l.cols as u32 / 32, 1, 1])
       } else if l.cols <= 8192 && l.k >= 512 {
-        (
-          dec.gemvs.get_pair(&self.gpu.device, &dec.gemvs.wide, kind, on_reject),
-          [l.cols as u32, 1, 1],
-        )
+        (dec.gemvs.get_pair(ctx, &dec.gemvs.wide, kind, on_reject), [l.cols as u32, 1, 1])
       } else {
-        (
-          dec.gemvs.get_pair(&self.gpu.device, &dec.gemvs.plain, kind, on_reject),
-          [l.cols as u32 / 8, 1, 1],
-        )
+        (dec.gemvs.get_pair(ctx, &dec.gemvs.plain, kind, on_reject), [l.cols as u32 / 8, 1, 1])
       };
     self.dispatch_typed_shared::<kernels::Gemm>(k, &dec.gemvs.abi.bgl, &bind, &params, grid);
   }
@@ -392,7 +384,7 @@ impl Pass<'_> {
     for r0 in (0..args.m).step_by(8) {
       let take = 8.min(args.m - r0);
       let k = dec.gemvs.get_pair(
-        &self.gpu.device,
+        self.gpu.compile_ctx(),
         pair,
         (l.weight.kind(), kernels::BatchCap::for_rows(take)),
         |r| self.gpu.record_lazy_rejected(r),
@@ -514,20 +506,16 @@ impl Pass<'_> {
       scales: l.weight.scales().unwrap_or(&l.bias),
     };
     let dec = self.gpu.decoder();
+    let ctx = self.gpu.compile_ctx();
     let on_reject = |r| self.gpu.record_lazy_rejected(r);
     let (k, grid) = if swiglu {
       (
-        dec.gemvs.get_pair(
-          &self.gpu.device,
-          &dec.gemvs.wide_rms_swiglu,
-          l.weight.kind(),
-          on_reject,
-        ),
+        dec.gemvs.get_pair(ctx, &dec.gemvs.wide_rms_swiglu, l.weight.kind(), on_reject),
         [l.cols as u32 / 2, 1, 1],
       )
     } else {
       (
-        dec.gemvs.get_pair(&self.gpu.device, &dec.gemvs.wide_rms, l.weight.kind(), on_reject),
+        dec.gemvs.get_pair(ctx, &dec.gemvs.wide_rms, l.weight.kind(), on_reject),
         [l.cols as u32, 1, 1],
       )
     };

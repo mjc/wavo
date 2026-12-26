@@ -5,7 +5,8 @@
 use super::{ACTIVATIONS, HALF, HALF_PACK4};
 use crate::gpu::formats::GemmWeight;
 use crate::gpu::kernel::{
-  Abi, Axis, Caps, Frag, Interface, Kernel, OpSlot, SgPair, Slots, interface, kernels, msl_params,
+  Abi, Axis, Caps, CompileCtx, Frag, Interface, Kernel, OpSlot, SgPair, Slots, interface, kernels,
+  msl_params,
 };
 use crate::gpu::tiers::{FastTier, Matrix16, PortableTile, RowTiling};
 use crate::gpu::{KernelRejection, WEIGHT_TYPES};
@@ -1005,7 +1006,7 @@ impl GemvKernels {
   /// failure once and falling back cleanly to the portable sibling sharing `self.abi`.
   pub(in crate::gpu) fn get_pair<'a, P, S>(
     &'a self,
-    device: &wgpu::Device,
+    ctx: CompileCtx<'_>,
     pair: &'a SgPair<P, S>,
     variant: P::Axis,
     on_reject: impl FnOnce(KernelRejection),
@@ -1014,7 +1015,7 @@ impl GemvKernels {
     P: Kernel<Abi = Gemm>,
     S: Kernel<Abi = Gemm, Axis = P::Axis>,
   {
-    pair.get_or_panic(device, self.subgroup, variant, on_reject)
+    pair.get_or_panic(ctx, self.subgroup, variant, on_reject)
   }
 
   #[cfg(test)]

@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicU16, Ordering};
 
 pub(super) use super::formats::GemmWeight;
 use super::kernel::{
-  Abi, ActiveOp, Binding, Def, Facts, Interface, Kernel, LazyOp, OpSlot, Rejection, Slots,
-  compile_def_cached,
+  Abi, ActiveOp, Binding, CompileCtx, Def, Facts, Interface, Kernel, LazyOp, OpSlot, Rejection,
+  Slots, compile_def_cached,
 };
 #[cfg(test)]
 use super::kernels::OpsTest;
@@ -122,21 +122,21 @@ impl CompactExact {
 
   pub(super) fn get_or_init(
     &self,
-    device: &wgpu::Device,
+    ctx: CompileCtx<'_>,
     w: GemmWeight,
   ) -> Option<(&Pipeline, &wgpu::BindGroupLayout)> {
     match w {
       GemmWeight::F32 => {
-        Some((self.f32.get(device, &self.f32_abi.layout, ()).ok()?, &self.f32_abi.bgl))
+        Some((self.f32.get(ctx, &self.f32_abi.layout, ()).ok()?, &self.f32_abi.bgl))
       }
-      GemmWeight::F16 => Some((self.f16.get(device, &self.abi.layout, ()).ok()?, &self.abi.bgl)),
-      GemmWeight::Q8_0 => Some((self.q8.get(device, &self.abi.layout, ()).ok()?, &self.abi.bgl)),
+      GemmWeight::F16 => Some((self.f16.get(ctx, &self.abi.layout, ()).ok()?, &self.abi.bgl)),
+      GemmWeight::Q8_0 => Some((self.q8.get(ctx, &self.abi.layout, ()).ok()?, &self.abi.bgl)),
       _ => None,
     }
   }
 
-  pub(super) fn probe_pipe(&self, device: &wgpu::Device) -> Option<&Pipeline> {
-    self.f16.get(device, &self.abi.layout, ()).ok()
+  pub(super) fn probe_pipe(&self, ctx: CompileCtx<'_>) -> Option<&Pipeline> {
+    self.f16.get(ctx, &self.abi.layout, ()).ok()
   }
 }
 
@@ -154,7 +154,8 @@ impl OverflowGuard {
   pub(super) const WORDS: usize = 4096;
   pub(super) const MAX_WGS: usize = Self::WORDS * 32;
 
-  pub(super) fn new(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) -> Self {
+  pub(super) fn new(ctx: CompileCtx<'_>) -> Self {
+    let device = ctx.device;
     let make = |size, usage| {
       let b = device.create_buffer(&wgpu::BufferDescriptor {
         label: None,
@@ -179,12 +180,11 @@ impl OverflowGuard {
       entries: &[wgpu::BindGroupEntry { binding: 0, resource: ind.as_entire_binding() }],
     });
     let reset = super::kernel::compile_def_cached(
-      device,
+      ctx,
       &reset_abi.layout,
       CompactResetKernel::DEF,
       &OnceLock::new(),
       0,
-      cache,
     )
     .expect("compact_reset failed to compile");
     Self { ind, bits, reset_bg, reset }
@@ -216,26 +216,26 @@ impl F16Gemm {
 
   pub(super) fn get_or_init(
     &self,
-    device: &wgpu::Device,
+    ctx: CompileCtx<'_>,
     w: GemmWeight,
     rows: F16Rows,
   ) -> Option<(&Pipeline, &wgpu::BindGroupLayout)> {
     match w {
       GemmWeight::F32 => {
-        Some((self.f32.get(device, &self.f32_abi.layout, rows).ok()?, &self.f32_abi.bgl))
+        Some((self.f32.get(ctx, &self.f32_abi.layout, rows).ok()?, &self.f32_abi.bgl))
       }
       GemmWeight::F16 => {
-        Some((self.f16.get(device, &self.f16_abi.layout, rows).ok()?, &self.f16_abi.bgl))
+        Some((self.f16.get(ctx, &self.f16_abi.layout, rows).ok()?, &self.f16_abi.bgl))
       }
       GemmWeight::Q8_0 => {
-        Some((self.q8.get(device, &self.q8_abi.layout, rows).ok()?, &self.q8_abi.bgl))
+        Some((self.q8.get(ctx, &self.q8_abi.layout, rows).ok()?, &self.q8_abi.bgl))
       }
       _ => None,
     }
   }
 
-  pub(super) fn probe_pipe(&self, device: &wgpu::Device) -> Option<&Pipeline> {
-    self.f16.get(device, &self.f16_abi.layout, F16Rows::Rows32).ok()
+  pub(super) fn probe_pipe(&self, ctx: CompileCtx<'_>) -> Option<&Pipeline> {
+    self.f16.get(ctx, &self.f16_abi.layout, F16Rows::Rows32).ok()
   }
 }
 
@@ -253,25 +253,25 @@ impl F16CompactGemm {
 
   pub(super) fn get_or_init(
     &self,
-    device: &wgpu::Device,
+    ctx: CompileCtx<'_>,
     w: GemmWeight,
   ) -> Option<(&Pipeline, &wgpu::BindGroupLayout)> {
     match w {
       GemmWeight::F32 => {
-        Some((self.f32.get(device, &self.ovf_f32_abi.layout, ()).ok()?, &self.ovf_f32_abi.bgl))
+        Some((self.f32.get(ctx, &self.ovf_f32_abi.layout, ()).ok()?, &self.ovf_f32_abi.bgl))
       }
       GemmWeight::F16 => {
-        Some((self.f16.get(device, &self.ovf_abi.layout, ()).ok()?, &self.ovf_abi.bgl))
+        Some((self.f16.get(ctx, &self.ovf_abi.layout, ()).ok()?, &self.ovf_abi.bgl))
       }
       GemmWeight::Q8_0 => {
-        Some((self.q8.get(device, &self.ovf_abi.layout, ()).ok()?, &self.ovf_abi.bgl))
+        Some((self.q8.get(ctx, &self.ovf_abi.layout, ()).ok()?, &self.ovf_abi.bgl))
       }
       _ => None,
     }
   }
 
-  pub(super) fn probe_pipe(&self, device: &wgpu::Device) -> Option<&Pipeline> {
-    self.f16.get(device, &self.ovf_abi.layout, ()).ok()
+  pub(super) fn probe_pipe(&self, ctx: CompileCtx<'_>) -> Option<&Pipeline> {
+    self.f16.get(ctx, &self.ovf_abi.layout, ()).ok()
   }
 }
 
@@ -289,7 +289,7 @@ impl PortableGemm {
   /// F16 (which dispatches through `Pass::run_guarded`) or unsupported F16 weight types.
   pub(super) fn pick_pipe<'a>(
     &'a self,
-    device: &wgpu::Device,
+    ctx: CompileCtx<'_>,
     l: &Linear,
     m: usize,
   ) -> Option<(&'a Pipeline, &'a wgpu::BindGroupLayout, [usize; 3])> {
@@ -301,13 +301,13 @@ impl PortableGemm {
         // Prefer 32-row tiles when 64-row tiles leave too few workgroups or pad more rows.
         let use_32 = m8 * cols < 64 || (m <= 224 && m4 * 32 < m8 * 64);
         let (rows, row_h) = if use_32 { (F16Rows::Rows32, 32) } else { (F16Rows::Rows64, 64) };
-        let (pipe, bgl) = g.get_or_init(device, ty, rows)?;
+        let (pipe, bgl) = g.get_or_init(ctx, ty, rows)?;
         Some((pipe, bgl, [cols, m.div_ceil(row_h), 1]))
       }
       Self::F16Compact(_) => None,
       Self::F32(g) => {
         let (cols, rows) = g.tile.dims_for(ty);
-        let pipe = Portable::get_f32_pipe(device, g, ty);
+        let pipe = Portable::get_f32_pipe(ctx, g, ty);
         Some((
           pipe,
           &g.abi.bgl,
@@ -370,38 +370,35 @@ pub(super) const fn wide_tile(tile: PortableTile, max_lds: u32) -> (u16, u16) {
 }
 
 impl Portable {
-  pub(super) fn compile_f16_gemm(
-    device: &wgpu::Device,
-    cache: Option<&wgpu::PipelineCache>,
-  ) -> CompileResult<PortableGemm> {
-    let compact = device.limits().max_compute_workgroup_storage_size < F16_COMPACT_LDS;
+  pub(super) fn compile_f16_gemm(ctx: CompileCtx<'_>) -> CompileResult<PortableGemm> {
+    let compact = ctx.device.limits().max_compute_workgroup_storage_size < F16_COMPACT_LDS;
     if compact {
-      let g = F16CompactGemm::new(device);
+      let g = F16CompactGemm::new(ctx.device);
       // Compile only the probe pipelines; the others compile on first use.
-      g.f16.get_cached(device, &g.ovf_abi.layout, (), cache).map_err(Clone::clone)?;
-      g.exact.f16.get_cached(device, &g.exact.abi.layout, (), cache).map_err(Clone::clone)?;
+      g.f16.get(ctx, &g.ovf_abi.layout, ()).map_err(Clone::clone)?;
+      g.exact.f16.get(ctx, &g.exact.abi.layout, ()).map_err(Clone::clone)?;
       Ok(PortableGemm::F16Compact(g))
     } else {
-      let g = F16Gemm::new(device);
-      g.f16.get_cached(device, &g.f16_abi.layout, F16Rows::Rows32, cache).map_err(Clone::clone)?;
+      let g = F16Gemm::new(ctx.device);
+      g.f16.get(ctx, &g.f16_abi.layout, F16Rows::Rows32).map_err(Clone::clone)?;
       Ok(PortableGemm::F16(g))
     }
   }
 
   pub(super) fn get_f32_pipe<'a>(
-    device: &wgpu::Device,
+    ctx: CompileCtx<'_>,
     g: &'a GemmKernels,
     w: GemmWeight,
   ) -> &'a Pipeline {
     match g.tile {
       PortableTile::Cpu => {
-        g.cpu.get(device, &g.abi.layout, w).unwrap_or_else(|e| panic!("gemm64 failed: {e}"))
+        g.cpu.get(ctx, &g.abi.layout, w).unwrap_or_else(|e| panic!("gemm64 failed: {e}"))
       }
       PortableTile::Rows64 | PortableTile::Rows32 => {
         let (cols, rows) = g.tile.dims_for(w);
         let tile = GemmTile::from_dims(cols, rows);
         g.f16_staged
-          .get(device, &g.abi.layout, (w, tile))
+          .get(ctx, &g.abi.layout, (w, tile))
           .unwrap_or_else(|e| panic!("gemm failed: {e}"))
       }
     }
@@ -415,18 +412,18 @@ impl Portable {
   /// binary16, returning its pipeline, shared bind-group layout, and dispatch grid.
   pub(super) fn dispatch_wide<'a>(
     &'a self,
-    device: &wgpu::Device,
+    ctx: CompileCtx<'_>,
     gemm_abi: &'a Abi<Gemm>,
     l: &Linear,
     m: usize,
   ) -> (&'a Pipeline, &'a wgpu::BindGroupLayout, [usize; 3]) {
     let ty = l.weight.kind();
-    let max_lds = device.limits().max_compute_workgroup_storage_size;
+    let max_lds = ctx.device.limits().max_compute_workgroup_storage_size;
     let (abi, slots, tile) = match &self.gemm {
       // `gemm_cpu.wgsl` already stages weights in F32 (`wt64: array<f32, 2112>`).
       PortableGemm::F32(g) if g.tile == PortableTile::Cpu => {
         let (cols, rows) = PortableTile::Cpu.dims();
-        let pipe = Self::get_f32_pipe(device, g, ty);
+        let pipe = Self::get_f32_pipe(ctx, g, ty);
         return (
           pipe,
           &g.abi.bgl,
@@ -441,21 +438,21 @@ impl Portable {
     let (cols, rows) = wide_tile(tile, max_lds);
     let gt = GemmTile::from_dims(cols, rows);
     let pipe =
-      slots.get(device, &abi.layout, (ty, gt)).unwrap_or_else(|e| panic!("gemm_wide failed: {e}"));
+      slots.get(ctx, &abi.layout, (ty, gt)).unwrap_or_else(|e| panic!("gemm_wide failed: {e}"));
     (pipe, &abi.bgl, [l.n.div_ceil(usize::from(cols)), m.div_ceil(usize::from(rows)), 1])
   }
 
   pub(super) fn new(
-    device: &wgpu::Device,
+    ctx: CompileCtx<'_>,
     gemm_abi: &Abi<Gemm>,
     gemm_mode: PortableGemmMode,
-    cache: Option<&wgpu::PipelineCache>,
   ) -> Result<(Self, Vec<KernelRejection>)> {
+    let device = ctx.device;
     let max_lds = device.limits().max_compute_workgroup_storage_size;
     let ops = OpsKernels::new(device);
     let mut rejected = Vec::new();
     let gemm = match gemm_mode {
-      PortableGemmMode::F16 => match Self::compile_f16_gemm(device, cache) {
+      PortableGemmMode::F16 => match Self::compile_f16_gemm(ctx) {
         Ok(gemm) => gemm,
         Err(reason) => {
           let kernel =
@@ -613,19 +610,34 @@ impl FastGemm {
   /// Compiles the `4F` (`short`) and `8F` (`tall`) cooperative GEMM pipelines for `ty`.
   pub(super) fn compile_pair(
     &self,
-    device: &wgpu::Device,
+    ctx: CompileCtx<'_>,
     layout: &wgpu::PipelineLayout,
     shader: &wgpu::ShaderModule,
     ty: GemmWeight,
-    cache: Option<&wgpu::PipelineCache>,
   ) -> CompileResult<GemmPair> {
     let label = fast_gemm_def(self.tier, ty).name;
-    try_compile(device, || {
+    try_compile(ctx.device, || {
       let short_c = fast_gemm_constants(self.tier, ty, false);
       let tall_c = fast_gemm_constants(self.tier, ty, true);
       GemmPair {
-        short: pipeline_with_layout(device, shader, label, "main", &short_c, Some(layout), cache),
-        tall: pipeline_with_layout(device, shader, label, "main", &tall_c, Some(layout), cache),
+        short: pipeline_with_layout(
+          ctx.device,
+          shader,
+          label,
+          "main",
+          &short_c,
+          Some(layout),
+          ctx.cache,
+        ),
+        tall: pipeline_with_layout(
+          ctx.device,
+          shader,
+          label,
+          "main",
+          &tall_c,
+          Some(layout),
+          ctx.cache,
+        ),
       }
     })
   }
@@ -738,12 +750,11 @@ impl LazyConvGlu {
         let pipe = gpu.keep_lazy(
           KernelId::ConvGluFast,
           compile_def_cached(
-            &gpu.device,
+            gpu.compile_ctx(),
             &abi.layout,
             kernels::ConvGluFastKernel::DEF,
             &OnceLock::new(),
             0,
-            gpu.pipeline_cache_ref(),
           ),
         )?;
         let expected = super::SubgroupLayout::new(32.0, 4.0);
@@ -837,7 +848,7 @@ impl FastRelative {
   ) -> bool {
     let gpu = pass.gpu();
     let facts = gpu.op_facts();
-    let cache = gpu.pipeline_cache_ref();
+    let ctx = gpu.compile_ctx();
     let check_probe =
       |probed: &OnceLock<bool>, spec: ProbeSpec<'_>, kernel: KernelId, exact: Option<[f32; 2]>| {
         *probed.get_or_init(|| {
@@ -889,8 +900,7 @@ impl FastRelative {
         if probed.get() == Some(&false) {
           return false;
         }
-        let Some((pipe, bgl, grid)) =
-          op.pick(&gpu.device, &facts, cache, params, |r| gpu.record_lazy_rejected(r))
+        let Some((pipe, bgl, grid)) = op.pick(ctx, &facts, params, |r| gpu.record_lazy_rejected(r))
         else {
           return false;
         };
@@ -908,8 +918,7 @@ impl FastRelative {
         if probed.get() == Some(&false) {
           return false;
         }
-        let Some((pipe, bgl, grid)) =
-          op.pick(&gpu.device, &facts, cache, params, |r| gpu.record_lazy_rejected(r))
+        let Some((pipe, bgl, grid)) = op.pick(ctx, &facts, params, |r| gpu.record_lazy_rejected(r))
         else {
           return false;
         };
@@ -927,8 +936,7 @@ impl FastRelative {
         if probed.get() == Some(&false) {
           return false;
         }
-        let Some((pipe, bgl, grid)) =
-          op.pick(&gpu.device, &facts, cache, params, |r| gpu.record_lazy_rejected(r))
+        let Some((pipe, bgl, grid)) = op.pick(ctx, &facts, params, |r| gpu.record_lazy_rejected(r))
         else {
           return false;
         };
@@ -1102,33 +1110,30 @@ fn first_op_rejection(skipped: Vec<(&'static Def, Rejection)>) -> RejectionReaso
 /// GEMMs compile lazily per weight type via [`FastGemm`]. Returns the error text if the core
 /// cooperative kernels fail.
 pub(super) fn compile_fast(
-  device: &wgpu::Device,
+  ctx: CompileCtx<'_>,
   tier: FastTier,
   facts: &Facts,
   ops: &OpsKernels,
-  cache: Option<&wgpu::PipelineCache>,
 ) -> CompileResult<FastPipelines> {
   let (layer_norm, attention) = match tier {
     FastTier::Matrix8 => {
       let ln = compile_def_cached(
-        device,
+        ctx,
         &ops.layer_norm.abi.layout,
         kernels::LayerNormFastKernel::DEF,
         &OnceLock::new(),
         0,
-        cache,
       )?;
       let mut sk = Vec::new();
-      let flash = kernels::FLASH_COOP8
-        .choose_cached(device, facts, cache, &mut sk)
-        .ok_or_else(|| first_op_rejection(sk))?;
+      let flash =
+        kernels::FLASH_COOP8.choose(ctx, facts, &mut sk).ok_or_else(|| first_op_rejection(sk))?;
       (Some(ln), Some(FastAttention::Matrix8(flash)))
     }
     FastTier::Matrix16(m16) => {
       let mut sk = Vec::new();
       let flash = match m16 {
-        Matrix16::Wave32 => kernels::FLASH_F16_W32.choose_cached(device, facts, cache, &mut sk),
-        Matrix16::Wave64(_) => kernels::FLASH_F16_W64.choose_cached(device, facts, cache, &mut sk),
+        Matrix16::Wave32 => kernels::FLASH_F16_W32.choose(ctx, facts, &mut sk),
+        Matrix16::Wave64(_) => kernels::FLASH_F16_W64.choose(ctx, facts, &mut sk),
       }
       .ok_or_else(|| first_op_rejection(sk))?;
       (None, Some(FastAttention::Matrix16(flash)))

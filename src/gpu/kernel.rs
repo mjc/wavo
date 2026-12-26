@@ -293,6 +293,20 @@ enum SlotStore {
   },
 }
 
+/// Borrowed device and optional driver [`wgpu::PipelineCache`] threaded through every production
+/// pipeline compilation path.
+#[derive(Clone, Copy)]
+pub(super) struct CompileCtx<'a> {
+  pub device: &'a wgpu::Device,
+  pub cache: Option<&'a wgpu::PipelineCache>,
+}
+
+impl<'a> CompileCtx<'a> {
+  pub const fn new(device: &'a wgpu::Device, cache: Option<&'a wgpu::PipelineCache>) -> Self {
+    Self { device, cache }
+  }
+}
+
 /// Lazy per-variant pipeline cache for one kernel; compiles both the shader module and each
 /// requested specialization once inside wgpu error scopes, keeping typed [`RejectionReason`]s.
 /// Single-variant kernels store their pipeline inline and drop the temporary `ShaderModule`
@@ -317,31 +331,20 @@ impl<K: Kernel> Slots<K> {
 
   pub fn get(
     &self,
-    device: &wgpu::Device,
+    ctx: CompileCtx<'_>,
     layout: &wgpu::PipelineLayout,
     variant: K::Axis,
   ) -> std::result::Result<&Pipeline, &RejectionReason> {
-    self.get_cached(device, layout, variant, None)
+    self.get_tracked(ctx, layout, variant).map_err(|(reason, _)| reason)
   }
 
-  pub fn get_cached(
-    &self,
-    device: &wgpu::Device,
-    layout: &wgpu::PipelineLayout,
-    variant: K::Axis,
-    cache: Option<&wgpu::PipelineCache>,
-  ) -> std::result::Result<&Pipeline, &RejectionReason> {
-    self.get_tracked(device, layout, variant, cache).map_err(|(reason, _)| reason)
-  }
-
-  /// Like [`Self::get_cached`], also returning whether this call ran the initial compile attempt
-  /// so callers can record compile failures once without duplicating entries.
+  /// Like [`Self::get`], also returning whether this call ran the initial compile attempt so
+  /// callers can record compile failures once without duplicating entries.
   pub fn get_tracked(
     &self,
-    device: &wgpu::Device,
+    ctx: CompileCtx<'_>,
     layout: &wgpu::PipelineLayout,
     variant: K::Axis,
-    cache: Option<&wgpu::PipelineCache>,
   ) -> std::result::Result<&Pipeline, (&RejectionReason, bool)> {
     let i = variant.index();
     let mut freshly = false;
@@ -350,12 +353,12 @@ impl<K: Kernel> Slots<K> {
         debug_assert_eq!(i, 0, "single-variant kernel index must be 0");
         slot.get_or_init(|| {
           freshly = true;
-          compile_single(device, layout, K::DEF, i, cache)
+          compile_single(ctx, layout, K::DEF, i)
         })
       }
       SlotStore::Multi { module, pipes } => pipes[i].get_or_init(|| {
         freshly = true;
-        compile_def_cached(device, layout, K::DEF, module, i, cache)
+        compile_def_cached(ctx, layout, K::DEF, module, i)
       }),
     };
     match res {
@@ -403,10 +406,10 @@ impl<K: Kernel> OpSlot<K> {
 
   pub fn get(
     &self,
-    device: &wgpu::Device,
+    ctx: CompileCtx<'_>,
     variant: K::Axis,
   ) -> std::result::Result<&Pipeline, &RejectionReason> {
-    self.slots.get(device, &self.abi.layout, variant)
+    self.slots.get(ctx, &self.abi.layout, variant)
   }
 
   #[cfg(test)]
@@ -443,13 +446,13 @@ where
   /// compile failure calls `on_reject` once and falls back to the portable sibling sharing `abi`.
   pub fn resolve(
     &self,
-    device: &wgpu::Device,
+    ctx: CompileCtx<'_>,
     use_sg: bool,
     variant: P::Axis,
     on_reject: impl FnOnce(KernelRejection),
   ) -> std::result::Result<&Pipeline, &RejectionReason> {
     if use_sg {
-      match self.subgroup.get_tracked(device, &self.abi.layout, variant, None) {
+      match self.subgroup.get_tracked(ctx, &self.abi.layout, variant) {
         Ok(pipe) => return Ok(pipe),
         Err((reason, freshly)) => {
           if freshly {
@@ -464,20 +467,20 @@ where
         }
       }
     }
-    self.portable.get(device, &self.abi.layout, variant)
+    self.portable.get(ctx, &self.abi.layout, variant)
   }
 
   /// Resolves `variant`, falling back to portable on subgroup failure and panicking only if the
   /// portable fallback itself fails to compile.
   pub fn get_or_panic(
     &self,
-    device: &wgpu::Device,
+    ctx: CompileCtx<'_>,
     use_sg: bool,
     variant: P::Axis,
     on_reject: impl FnOnce(KernelRejection),
   ) -> &Pipeline {
     self
-      .resolve(device, use_sg, variant, on_reject)
+      .resolve(ctx, use_sg, variant, on_reject)
       .unwrap_or_else(|e| panic!("portable {} failed: {e}", P::DEF.name))
   }
 
@@ -499,42 +502,47 @@ fn compile_shader(device: &wgpu::Device, def: &Def) -> CompileResult<wgpu::Shade
 }
 
 fn compile_variant(
-  device: &wgpu::Device,
+  ctx: CompileCtx<'_>,
   layout: &wgpu::PipelineLayout,
   def: &Def,
   shader: &wgpu::ShaderModule,
   variant: usize,
-  cache: Option<&wgpu::PipelineCache>,
 ) -> CompileResult<Pipeline> {
   let mut constants = Vec::new();
   (def.constants)(variant, &mut constants);
-  try_compile(device, || {
-    super::pipeline_with_layout(device, shader, def.name, "main", &constants, Some(layout), cache)
+  try_compile(ctx.device, || {
+    super::pipeline_with_layout(
+      ctx.device,
+      shader,
+      def.name,
+      "main",
+      &constants,
+      Some(layout),
+      ctx.cache,
+    )
   })
 }
 
 fn compile_single(
-  device: &wgpu::Device,
+  ctx: CompileCtx<'_>,
   layout: &wgpu::PipelineLayout,
   def: &Def,
   variant: usize,
-  cache: Option<&wgpu::PipelineCache>,
 ) -> CompileResult<Pipeline> {
-  let shader = compile_shader(device, def)?;
-  compile_variant(device, layout, def, &shader, variant, cache)
+  let shader = compile_shader(ctx.device, def)?;
+  compile_variant(ctx, layout, def, &shader, variant)
 }
 
 pub(super) fn compile_def_cached(
-  device: &wgpu::Device,
+  ctx: CompileCtx<'_>,
   layout: &wgpu::PipelineLayout,
   def: &Def,
   module: &OnceLock<CompileResult<wgpu::ShaderModule>>,
   variant: usize,
-  cache: Option<&wgpu::PipelineCache>,
 ) -> CompileResult<Pipeline> {
-  let compiled_module = module.get_or_init(|| compile_shader(device, def));
+  let compiled_module = module.get_or_init(|| compile_shader(ctx.device, def));
   let shader = compiled_module.as_ref().map_err(Clone::clone)?;
-  compile_variant(device, layout, def, shader, variant, cache)
+  compile_variant(ctx, layout, def, shader, variant)
 }
 
 /// Adapter capabilities and limits inspected by tier rules; built from a device or synthesized in
@@ -732,19 +740,8 @@ impl<I: Interface> Op<I> {
   /// candidate compiles.
   pub fn choose(
     &self,
-    device: &wgpu::Device,
+    ctx: CompileCtx<'_>,
     facts: &Facts,
-    rejected: &mut Vec<(&'static Def, Rejection)>,
-  ) -> Option<ActiveOp<I>> {
-    self.choose_cached(device, facts, None, rejected)
-  }
-
-  /// Like [`Self::choose`], forwarding an optional driver [`wgpu::PipelineCache`].
-  pub fn choose_cached(
-    &self,
-    device: &wgpu::Device,
-    facts: &Facts,
-    cache: Option<&wgpu::PipelineCache>,
     rejected: &mut Vec<(&'static Def, Rejection)>,
   ) -> Option<ActiveOp<I>> {
     let mut abi = None;
@@ -758,8 +755,8 @@ impl<I: Interface> Op<I> {
         rejected.push((c.def, Rejection::DoesNotFit(why)));
         continue;
       }
-      let abi = abi.get_or_insert_with(|| Abi::<I>::new(device));
-      match compile_def_cached(device, &abi.layout, c.def, &OnceLock::new(), 0, cache) {
+      let abi = abi.get_or_insert_with(|| Abi::<I>::new(ctx.device));
+      match compile_def_cached(ctx, &abi.layout, c.def, &OnceLock::new(), 0) {
         Ok(pipeline) => tiers.push(Selected { candidate: c, pipeline }),
         Err(reason) => rejected.push((c.def, Rejection::Compile { id: c.id, reason })),
       }
@@ -812,9 +809,8 @@ impl<I: Interface> LazyOp<I> {
   /// bind-group layout and dispatch grid. Calls `on_reject` at most once per failing candidate.
   pub fn pick(
     &self,
-    device: &wgpu::Device,
+    ctx: CompileCtx<'_>,
     facts: &Facts,
-    cache: Option<&wgpu::PipelineCache>,
     params: &I::Params,
     mut on_reject: impl FnMut(KernelRejection),
   ) -> Option<(&Pipeline, &wgpu::BindGroupLayout, [u32; 3])> {
@@ -822,11 +818,11 @@ impl<I: Interface> LazyOp<I> {
       if !facts.caps.has(c.def.needs) || (c.fits)(facts).is_err() || !(c.takes)(params) {
         continue;
       }
-      let abi = self.abi.get_or_init(|| Abi::<I>::new(device));
+      let abi = self.abi.get_or_init(|| Abi::<I>::new(ctx.device));
       let mut freshly = false;
       let res = self.pipes[i].get_or_init(|| {
         freshly = true;
-        compile_def_cached(device, &abi.layout, c.def, &OnceLock::new(), 0, cache)
+        compile_def_cached(ctx, &abi.layout, c.def, &OnceLock::new(), 0)
       });
       match res {
         Ok(pipeline) => return Some((pipeline, &abi.bgl, (c.grid)(params))),
