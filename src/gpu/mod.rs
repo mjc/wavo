@@ -814,9 +814,9 @@ fn armed_weights() -> Option<Arc<Mutex<Vec<WeightBytes>>>> {
 
 mod tiers;
 use tiers::{
-  AttentionTier, ByWeight, CompileResult, Decoder, Fast, FastPipelines, FastTier, GemmWeight,
-  MatrixSize, MetalGemm, OverflowGuard, Portable, PortableGemm, PortableTile, ProbeSpec,
-  TensorGemm, compile_fast, compile_pipeline, keep_or_reject, try_compile,
+  AttentionTier, ByWeight, CompileResult, Decoder, Fast, FastGemm, FastPipelines, FastTier,
+  GemmPair, GemmWeight, MatrixSize, MetalGemm, OverflowGuard, Portable, PortableGemm, PortableTile,
+  ProbeSpec, TensorGemm, compile_fast, compile_pipeline, keep_or_reject, try_compile,
 };
 
 /// Uploaded weights of a [`Linear`] layer, pairing packed data with its required block scales.
@@ -1154,6 +1154,9 @@ impl Gpu {
           rejected.push(KernelRejection::new(kernel, reason));
           gpu.fast.metal_gemm = None;
         }
+        if gpu.fast.has_tensor() {
+          gpu.fast.gemm = None;
+        }
       }
     }
     if matches!(plan, KernelPlan::NonCoop { subgroup_attention: true, .. })
@@ -1190,7 +1193,7 @@ impl Gpu {
 
     gpu.info.rejected = rejected;
     // The tensor GEMM runs even when the 8×8 one failed its probe.
-    gpu.info.kernels = match gpu.fast.gemm.as_ref().map(|g| g.size) {
+    gpu.info.kernels = match gpu.fast.tier.map(FastTier::matrix_size) {
       _ if gpu.fast.has_tensor() => Kernels::Tensor,
       Some(MatrixSize::M8) => Kernels::Matrix8,
       Some(MatrixSize::M16) => Kernels::Matrix16,
@@ -1463,20 +1466,16 @@ impl Gpu {
     rejected: &mut Vec<KernelRejection>,
   ) -> Fast {
     let wave = f32::from(tier.wave());
-    let FastPipelines { gemm, layer_norm, conv_glu, attention, relative, relative_error } =
-      compiled;
+    let FastPipelines { layer_norm, conv_glu, attention, relative, relative_error } = compiled;
     if let Some(reason) = relative_error {
       rejected.push(KernelRejection::new(KernelId::RelativeF16, reason));
     }
-    let mut specs: Vec<ProbeSpec<'_>> =
-      gemm.short.each_ref().iter().map(|p| ProbeSpec::gemm(p)).collect();
-    specs.extend(gemm.tall.each_ref().iter().map(|p| ProbeSpec::gemm(p)));
-    specs.extend([
+    let specs = [
       ProbeSpec::layer_norm(layer_norm.as_ref()),
       ProbeSpec::conv_glu(conv_glu.as_ref()),
       ProbeSpec::flash(attention.as_ref()),
       ProbeSpec::relative(relative.as_ref()),
-    ]);
+    ];
     let got = match self.run_probes_raw(&specs) {
       Ok(got) => got,
       Err(reason) => {
@@ -1484,18 +1483,13 @@ impl Gpu {
         return Fast::default();
       }
     };
-    drop(specs);
-    let types = GemmWeight::ALL.len();
-    let (short, rest) = got.split_at(types);
-    let (tall, rest) = rest.split_at(types);
-    let [ln, cg, attn, rel] = [rest[0], rest[1], rest[2], rest[3]];
-    let gemm_expected = SubgroupLayout::new(wave, 4.0);
-    if let Some(&bad) = short.iter().chain(tall).find(|&&g| g != gemm_expected) {
+    let &[ln, cg, attn, rel] = got.as_slice() else {
       rejected.push(KernelRejection::new(
-        KernelId::GemmFast,
-        RejectionReason::ProbeLayout { got: bad, expected: Some(gemm_expected) },
+        KernelId::FastProbe,
+        RejectionReason::DeviceError(format!("unexpected readback length {}", got.len())),
       ));
-    }
+      return Fast::default();
+    };
     let mut check = |present: bool, got: SubgroupLayout, kernel: KernelId, subgroups: f32| {
       let expected = SubgroupLayout::new(wave, subgroups);
       let passed = got == expected;
@@ -1510,7 +1504,6 @@ impl Gpu {
     let ln_ok = check(layer_norm.is_some(), ln, KernelId::LayerNormFast, 4.0);
     let cg_ok = check(conv_glu.is_some(), cg, KernelId::ConvGluFast, 4.0);
     let attn_ok = check(attention.is_some(), attn, KernelId::FlashFast, 4.0);
-    let gemm = short.iter().chain(tall).all(|&g| g == gemm_expected).then_some(gemm);
     let rel_ok = match tier {
       FastTier::Matrix8 => check(relative.is_some(), rel, KernelId::RelativeFast, 1.0),
       FastTier::Matrix16(_) => {
@@ -1526,7 +1519,8 @@ impl Gpu {
     };
     let attn_tier = tier.matrix_size().attention_tier();
     Fast {
-      gemm,
+      tier: attn_ok.then_some(tier),
+      gemm: attn_ok.then(|| FastGemm::new(tier)),
       layer_norm: layer_norm.filter(|_| ln_ok),
       conv_glu: conv_glu.filter(|_| cg_ok),
       attention: attention.filter(|_| attn_ok).map(|k| (attn_tier, k)),
@@ -1537,6 +1531,68 @@ impl Gpu {
       layer_norm_sg: None,
       conv_glu_ln_sg: None,
     }
+  }
+
+  /// Probes one lazy fast GEMM `(short, tall)` pair for `[tier.wave(), 4.0]`.
+  fn probe_gemm_pair(
+    &self,
+    tier: FastTier,
+    pair: GemmPair,
+    rejected: &mut Vec<KernelRejection>,
+  ) -> Option<GemmPair> {
+    let expected = SubgroupLayout::new(f32::from(tier.wave()), 4.0);
+    let specs = [ProbeSpec::gemm(&pair.short), ProbeSpec::gemm(&pair.tall)];
+    let got = match self.run_probes_raw(&specs) {
+      Ok(got) => got,
+      Err(reason) => {
+        rejected.push(KernelRejection::new(KernelId::GemmFast, reason));
+        return None;
+      }
+    };
+    if got.len() != 2 {
+      rejected.push(KernelRejection::new(
+        KernelId::GemmFast,
+        RejectionReason::DeviceError(format!("unexpected readback length {}", got.len())),
+      ));
+      return None;
+    }
+    if let Some(&bad) = got.iter().find(|&&g| g != expected) {
+      rejected.push(KernelRejection::new(
+        KernelId::GemmFast,
+        RejectionReason::ProbeLayout { got: bad, expected: Some(expected) },
+      ));
+      return None;
+    }
+    Some(pair)
+  }
+
+  /// Compiles and probes the fast GEMM pair (`short`, `tall`) for `ty` once on demand.
+  fn ensure_fast_gemm(&self, ty: GemmWeight) -> Option<&GemmPair> {
+    let g = self.fast.gemm.as_ref()?;
+    let handled_by_metal = match &self.fast.metal_gemm {
+      Some(MetalGemm::Tensor(_)) => true,
+      Some(MetalGemm::Simd(_)) => SIMD_WEIGHTS.contains(&ty),
+      None => false,
+    };
+    if handled_by_metal {
+      return None;
+    }
+    g.get_or_init(ty, || {
+      let shader = g.module_for(&self.device, ty, |kernel, reason| {
+        self.record_lazy_rejected(KernelRejection::new(kernel, reason));
+      })?;
+      let pair = self.keep_lazy(KernelId::GemmFast, g.compile_pair(&self.device, shader, ty))?;
+      let mut rejected = Vec::new();
+      let probed = self.probe_gemm_pair(g.tier, pair, &mut rejected);
+      for entry in rejected {
+        self.record_lazy_rejected(entry);
+      }
+      probed
+    })
+  }
+
+  fn record_lazy_rejected(&self, entry: KernelRejection) {
+    self.lazy_rejected.lock().unwrap_or_else(PoisonError::into_inner).push(entry);
   }
 
   fn keep_lazy<T>(&self, kernel: KernelId, result: CompileResult<T>) -> Option<T> {
@@ -1822,6 +1878,7 @@ impl Gpu {
         LinearWeight::Quant { kind, data: self.filled(dv), scales: self.filled(sv) }
       }
     };
+    self.ensure_fast_gemm(weight.kind());
     Ok(Linear {
       n,
       cols,
@@ -1982,6 +2039,7 @@ impl Gpu {
     let bias = self.upload(&padded)?;
     #[cfg(all(test, feature = "hub"))]
     self.note_weights(rows, n, k, weight.kind() as usize, weight.buffer(), weight.scales());
+    self.ensure_fast_gemm(weight.kind());
     Ok(Linear { n, cols, k: kp, src_k, dual, fits_f16, weight, bias })
   }
 
@@ -2020,7 +2078,7 @@ impl Gpu {
   fn decoder(&self) -> &Decoder {
     self.kernels.decoder.get_or_init(|| {
       let device = &self.device;
-      let fast = self.fast.gemm.is_some();
+      let fast = self.fast.tier.is_some();
       let sg_sub = device.features().contains(wgpu::Features::SUBGROUP);
       let sg = (fast || sg_sub) && self.subgroups[0] >= 32;
       let red = if sg { Reduction::Subgroup } else { Reduction::Portable };
@@ -2070,6 +2128,12 @@ impl Gpu {
     self.kernels.decoder.get().map_or(0, |d| d.gemvs.compiled_count())
   }
 
+  /// Number of fast GEMM pipelines currently kept (2 per initialized weight type).
+  #[cfg(test)]
+  pub(crate) fn fast_gemm_pipeline_count(&self) -> usize {
+    self.fast.gemm.as_ref().map_or(0, FastGemm::compiled_count)
+  }
+
   fn reduction(&self, min_wave: u32) -> Reduction {
     if self.device.features().contains(wgpu::Features::SUBGROUP) && self.subgroups[0] >= min_wave {
       Reduction::Subgroup
@@ -2081,9 +2145,9 @@ impl Gpu {
   /// Fast GEMM pipeline and dispatch grid for `m` rows of `l`, or `None` for the portable GEMM.
   fn fast_gemm(&self, l: &Linear, m: usize) -> Option<(&Pipeline, [usize; 3])> {
     let g = self.fast.gemm.as_ref()?;
-    let short = 4 * usize::from(g.size.dim());
+    let short = 4 * usize::from(g.tier.matrix_size().dim());
     let (cols, m8, m4) = (l.n.div_ceil(2 * short), m.div_ceil(2 * short), m.div_ceil(short));
-    let (min_wgs, row_wgs, row_num, row_den) = match (g.size, self.info.kind) {
+    let (min_wgs, row_wgs, row_num, row_den) = match (g.tier.matrix_size(), self.info.kind) {
       (MatrixSize::M16, DeviceKind::IntegratedGpu) => (8, 16, 4, 3),
       // Tiles 128 wide (F = 16) in fewer than 16 workgroups ran slower than the portable 64×64
       // ones on an RTX 4060: GigaAM's 768-wide layers at 113 rows, 12 workgroups, by 1.5×.
@@ -2093,12 +2157,12 @@ impl Gpu {
     if cols * m4 < min_wgs {
       return None;
     }
-    let ty = l.weight.kind();
+    let pair = self.ensure_fast_gemm(l.weight.kind())?;
     // 8F-row tiles unless they leave few workgroups or pad more rows than 4F-row ones.
     let (k, row_tiles) = if m8 * cols >= row_wgs && m8 * row_num <= m4 * row_den {
-      (g.tall.get(ty), m8)
+      (&pair.tall, m8)
     } else {
-      (g.short.get(ty), m4)
+      (&pair.short, m4)
     };
     Some((k, [cols, row_tiles, 1]))
   }

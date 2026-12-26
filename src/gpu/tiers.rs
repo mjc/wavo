@@ -557,21 +557,104 @@ impl Portable {
   }
 }
 
-/// Compiled fast GEMM pipelines: 4F-row (`short`) and 8F-row (`tall`) tiles per weight type.
+/// Compiled fast GEMM pipeline pair for one weight type: 4F-row (`short`) and 8F-row (`tall`).
 #[derive(Clone)]
-pub(super) struct FastGemm {
-  pub(super) size: MatrixSize,
-  pub(super) short: ByWeight<Pipeline>,
-  pub(super) tall: ByWeight<Pipeline>,
+pub(super) struct GemmPair {
+  pub(super) short: Pipeline,
+  pub(super) tall: Pipeline,
 }
 
-/// Compiled fast kernels (before their subgroup layout probes).
+/// Lazy cache of per-weight fast GEMM pipeline pairs for a cooperative-matrix [`FastTier`].
 ///
-/// With F = 16 only the GEMM, flash attention, and relative attention (`relative_f16.wgsl` on
-/// packed f16 tiles) compile: on an RTX 4060 the fast `LayerNorm` and `conv_glu` were slower.
+/// Neither `gemm_fast.wgsl` module nor any per-weight pipeline compiles at device load: each
+/// weight type compiles and probes once on demand when first uploaded or dispatched.
+pub(super) struct FastGemm {
+  pub(super) tier: FastTier,
+  packed_module: OnceLock<CompileResult<wgpu::ShaderModule>>,
+  f16_module: OnceLock<CompileResult<wgpu::ShaderModule>>,
+  pairs: ByWeight<OnceLock<Option<GemmPair>>>,
+}
+
+impl FastGemm {
+  pub(super) fn new(tier: FastTier) -> Self {
+    Self {
+      tier,
+      packed_module: OnceLock::new(),
+      f16_module: OnceLock::new(),
+      pairs: ByWeight::new(|_| OnceLock::new()),
+    }
+  }
+
+  pub(super) fn get_or_init(
+    &self,
+    ty: GemmWeight,
+    init: impl FnOnce() -> Option<GemmPair>,
+  ) -> Option<&GemmPair> {
+    self.pairs.get(ty).get_or_init(init).as_ref()
+  }
+
+  /// Returns the cached shader module for `ty`, compiling it once on first request and reporting
+  /// a compile error through `on_err` only on the failing compilation.
+  pub(super) fn module_for(
+    &self,
+    device: &wgpu::Device,
+    ty: GemmWeight,
+    on_err: impl FnOnce(KernelId, RejectionReason),
+  ) -> Option<&wgpu::ShaderModule> {
+    // Naga 30 lacks width-changing `bitcast<vec2<f16>>(u32)`, so F16 weights use a second typed
+    // view (`wf16`) at @binding(3) instead of round-tripping through `unpack2x16float`. WGSL
+    // forbids one entry point from statically referencing both bindings at the same slot, so
+    // compile a separate module selecting `fast_stage_f16.wgsl` rather than duplicating `fn gemm`.
+    let (slot, stage) = match ty {
+      GemmWeight::F16 => (&self.f16_module, FastStage::F16),
+      _ => (&self.packed_module, FastStage::Packed),
+    };
+    slot
+      .get_or_init(|| {
+        let res = try_compile(device, || {
+          module(device, &shader::gemm_fast_source(self.tier.gemm_prelude(), stage))
+        });
+        if let Err(ref reason) = res {
+          on_err(KernelId::GemmFast, reason.clone());
+        }
+        res
+      })
+      .as_ref()
+      .ok()
+  }
+
+  /// Compiles the `4F` (`short`) and `8F` (`tall`) cooperative GEMM pipelines for `ty`.
+  pub(super) fn compile_pair(
+    &self,
+    device: &wgpu::Device,
+    shader: &wgpu::ShaderModule,
+    ty: GemmWeight,
+  ) -> CompileResult<GemmPair> {
+    let f = self.tier.matrix_size().dim();
+    try_compile(device, || {
+      let pipe = |rows: u16| {
+        let mut constants = vec![("WTYPE", ty.wtype()), ("ROWS", f64::from(rows))];
+        constants.extend_from_slice(self.tier.gemm_overrides());
+        pipeline(device, shader, "gemm", &constants)
+      };
+      GemmPair { short: pipe(4 * f), tall: pipe(8 * f) }
+    })
+  }
+
+  /// Number of fast GEMM pipelines currently kept (2 per initialized weight type).
+  #[cfg(test)]
+  pub(super) fn compiled_count(&self) -> usize {
+    self.pairs.0.iter().filter(|s| s.get().is_some_and(Option::is_some)).count() * 2
+  }
+}
+
+/// Compiled non-GEMM fast kernels (before their subgroup layout probes).
+///
+/// With F = 16 only flash attention and relative attention (`relative_f16.wgsl` on packed f16
+/// tiles) compile: on an RTX 4060 the fast `LayerNorm` and `conv_glu` were slower. Fast GEMMs
+/// live in [`FastGemm`] and compile lazily per weight type.
 #[derive(Clone)]
 pub(super) struct FastPipelines {
-  pub(super) gemm: FastGemm,
   pub(super) layer_norm: Option<Pipeline>,
   pub(super) conv_glu: Option<Pipeline>,
   pub(super) attention: Option<Pipeline>,
@@ -615,15 +698,6 @@ impl<T> ByWeight<T> {
 
   pub(super) const fn get(&self, w: GemmWeight) -> &T {
     &self.0[w as usize]
-  }
-
-  #[cfg(test)]
-  pub(super) const fn get_mut(&mut self, w: GemmWeight) -> &mut T {
-    &mut self.0[w as usize]
-  }
-
-  pub(super) fn each_ref(&self) -> [&T; WEIGHT_TYPES] {
-    self.0.each_ref()
   }
 }
 
@@ -750,31 +824,10 @@ pub(super) fn try_compile<T>(device: &wgpu::Device, build: impl FnOnce() -> T) -
   if errors.is_empty() { Ok(out) } else { Err(RejectionReason::Compile(errors.join("; "))) }
 }
 
-/// Compiles the fast kernels for `tier`; returns the error text if the core cooperative kernels
-/// fail.
+/// Compiles the non-GEMM fast kernels for `tier`; fast GEMMs compile lazily per weight type via
+/// [`FastGemm`]. Returns the error text if the core cooperative kernels fail.
 pub(super) fn compile_fast(device: &wgpu::Device, tier: FastTier) -> CompileResult<FastPipelines> {
   let mut fast = try_compile(device, || {
-    let size = tier.matrix_size();
-    let f = size.dim();
-    let packed_module =
-      module(device, &shader::gemm_fast_source(tier.gemm_prelude(), FastStage::Packed));
-    // Naga 30 lacks width-changing `bitcast<vec2<f16>>(u32)`, so F16 weights use a second typed
-    // view (`wf16`) at @binding(3) instead of round-tripping through `unpack2x16float`. WGSL
-    // forbids one entry point from statically referencing both bindings at the same slot, so
-    // compile a separate module selecting `fast_stage_f16.wgsl` rather than duplicating `fn gemm`.
-    let f16_module = module(device, &shader::gemm_fast_source(tier.gemm_prelude(), FastStage::F16));
-    let compile_row = |rows: u16| {
-      ByWeight::new(|ty| {
-        let shader = match ty {
-          GemmWeight::F16 => &f16_module,
-          _ => &packed_module,
-        };
-        let mut constants = vec![("WTYPE", ty.wtype()), ("ROWS", f64::from(rows))];
-        constants.extend_from_slice(tier.gemm_overrides());
-        pipeline(device, shader, "gemm", &constants)
-      })
-    };
-    let gemm = FastGemm { size, short: compile_row(4 * f), tall: compile_row(8 * f) };
     let (layer_norm, conv_glu, attention, relative) = match tier {
       FastTier::Matrix8 => {
         let ops = module(device, &shader::ops_fast_source());
@@ -793,7 +846,7 @@ pub(super) fn compile_fast(device: &wgpu::Device, tier: FastTier) -> CompileResu
         (None, None, Some(pipeline(device, &flash, "flash", &[])), None)
       }
     };
-    FastPipelines { gemm, layer_norm, conv_glu, attention, relative, relative_error: None }
+    FastPipelines { layer_norm, conv_glu, attention, relative, relative_error: None }
   })?;
   if matches!(tier, FastTier::Matrix16(_)) {
     // Isolated error scope so a `relative_f16` failure never disables `gemm_fast` / `flash_f16`.
@@ -917,7 +970,10 @@ impl<'a> ProbeSpec<'a> {
 
 #[derive(Default)]
 pub(super) struct Fast {
-  /// Kept fast GEMM pipelines paired with their cooperative-matrix tile size.
+  /// Active cooperative-matrix tier after its upfront subgroup-layout probe passed.
+  pub(super) tier: Option<FastTier>,
+  /// Lazy per-weight fast GEMM cache; `None` when no cooperative tier is active or when
+  /// `MetalGemm::Tensor` passed its probe on Apple M5+.
   pub(super) gemm: Option<FastGemm>,
   pub(super) layer_norm: Option<Pipeline>,
   pub(super) conv_glu: Option<Pipeline>,

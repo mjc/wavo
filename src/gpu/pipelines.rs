@@ -3,8 +3,8 @@
 //!
 //! Replaces eager compilation of all 140 decoder weight variants with `OnceLock`-backed
 //! per-weight slots: a loaded model compiles only the `(op, weight)` pipelines it actually
-//! dispatches, and warm lookups are a single array index plus atomic acquire load. The fast GEMM's
-//! per-weight pipelines are still compiled eagerly when their tier is probed.
+//! dispatches, and warm lookups are a single array index plus atomic acquire load. Fast GEMMs
+//! compile lazily per weight type through [`super::tiers::FastGemm`].
 
 use std::sync::OnceLock;
 

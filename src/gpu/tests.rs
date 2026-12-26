@@ -32,7 +32,8 @@ fn gpus() -> &'static [Gpu; 2] {
     match KernelPlan::resolve(true, forced, &facts, &ad_info.name).unwrap() {
       KernelPlan::Matrix8(gemm) => {
         assert!(
-          f.gemm.is_some()
+          (gemm == Metal8Gemm::Tensor || f.gemm.is_some())
+            && f.tier == Some(FastTier::Matrix8)
             && f.layer_norm.is_some()
             && f.conv_glu.is_some()
             && f.attention.is_some()
@@ -44,6 +45,7 @@ fn gpus() -> &'static [Gpu; 2] {
       KernelPlan::Matrix16(_) => {
         assert!(
           f.gemm.is_some()
+            && f.tier.is_some_and(|t| t.matrix_size() == MatrixSize::M16)
             && f.layer_norm.is_none()
             && f.conv_glu.is_none()
             && f.attention.is_some()
@@ -317,25 +319,36 @@ fn forced_kernels() {
 
 #[test]
 fn failed_gemm_probe() {
-  // A GEMM that fails its probe turns the fast GEMM off and leaves the kernels after it in place.
+  // A GEMM pair that fails its probe disables only that weight type and leaves the other fast
+  // kernels in place.
   let gpu = &gpus()[1];
   let Some(tier) = choose_kernels(&AdapterFacts::from(&adapter().unwrap())).fast_tier() else {
     return;
   };
-  let mut compiled = compile_fast(&gpu.device, tier).unwrap();
-  let expected = compiled.clone();
+  let fg = FastGemm::new(tier);
+  let shader = fg.module_for(&gpu.device, GemmWeight::F32, |l, e| panic!("{l}: {e}")).unwrap();
+  let mut bad = fg.compile_pair(&gpu.device, shader, GemmWeight::F32).unwrap();
   // The portable GEMM writes nothing for m = 0.
   let PortableGemm::F32 { module, pipes, tile } = &gpu.kernels.gemm else {
     panic!("cooperative adapter should use F32 fallback GEMM");
   };
-  let f32_pipe = pipes
+  bad.short = pipes
     .get_or_init(GemmWeight::F32, || {
       Portable::compile_f32_pipe(&gpu.device, module, *tile, GemmWeight::F32)
     })
     .clone();
-  *compiled.gemm.short.get_mut(GemmWeight::F32) = f32_pipe;
+  let mut rejected = Vec::new();
+  assert!(gpu.probe_gemm_pair(tier, bad, &mut rejected).is_none());
+  assert!(
+    rejected.iter().any(|r| r.kernel == KernelId::GemmFast),
+    "expected GemmFast probe rejection, got {rejected:?}"
+  );
+
+  let compiled = compile_fast(&gpu.device, tier).unwrap();
+  let expected = compiled.clone();
   let fast = gpu.probe(tier, compiled);
-  assert!(fast.gemm.is_none());
+  assert_eq!(fast.tier, Some(tier));
+  assert!(fast.gemm.is_some());
   // Fast attention keeps its cooperative-matrix tier, which picks its head sizes.
   let expected_tier = tier.matrix_size().attention_tier();
   assert_eq!(fast.layer_norm, expected.layer_norm);

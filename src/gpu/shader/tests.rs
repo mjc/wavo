@@ -8,7 +8,7 @@ use naga::valid::{Capabilities as Caps, ModuleInfo, ValidationFlags, Validator};
 use super::*;
 use crate::gpu::device::{AdapterFacts, COOP, Driver, KernelPlan, Metal8Gemm, Silicon, Vendor};
 use crate::gpu::tiers::{
-  FastTier, Matrix16, Portable, PortableGemm, PortableTile, RowTiling, compile_fast,
+  FastGemm, FastTier, Matrix16, Portable, PortableGemm, PortableTile, RowTiling, compile_fast,
   compile_pipeline, try_compile, wide_tile,
 };
 use crate::gpu::{
@@ -342,6 +342,28 @@ fn assert_no_failure(label: &str, gpu: &Gpu) {
   assert!(err.is_none(), "{label}: unexpected wgpu error: {err:?}");
 }
 
+fn check_lazy_gemm(device: &wgpu::Device, tier: FastTier, name: &str) {
+  let fg = FastGemm::new(tier);
+  assert_eq!(fg.compiled_count(), 0, "{name}: FastGemm must start empty");
+  for (idx, ty) in GemmWeight::ALL.into_iter().enumerate() {
+    let init = || {
+      let shader =
+        fg.module_for(device, ty, |label, err| panic!("{name}: {label} failed: {err}")).unwrap();
+      Some(
+        fg.compile_pair(device, shader, ty)
+          .unwrap_or_else(|e| panic!("{name}: gemm_fast({ty:?}) failed: {e}")),
+      )
+    };
+    assert!(fg.get_or_init(ty, init).is_some(), "{name}: gemm_fast({ty:?}) missing");
+    assert_eq!(fg.compiled_count(), (idx + 1) * 2, "{name}: unexpected lazy pipeline count");
+    // Second lookup must reuse the cached slot without invoking the initializer.
+    assert!(
+      fg.get_or_init(ty, || panic!("{name}: gemm_fast({ty:?}) recompiled")).is_some(),
+      "{name}: cached gemm_fast({ty:?}) missing"
+    );
+  }
+}
+
 pub(crate) fn noop_tier_plans_construct_cleanly() {
   use wgpu::{Backend, CooperativeScalarType as Scalar, DeviceType, Features};
 
@@ -549,6 +571,12 @@ pub(crate) fn noop_tier_plans_construct_cleanly() {
     let gpu = Gpu::from_plan(&adapter, &info, &facts, plan)
       .unwrap_or_else(|e| panic!("{}: Gpu::from_plan failed: {e}", profile.name));
     assert_no_failure(profile.name, &gpu);
+    assert_eq!(
+      gpu.fast_gemm_pipeline_count(),
+      0,
+      "{}: fast GEMMs must not compile upfront",
+      profile.name
+    );
 
     // Lazy decoder module, lazy ops_test module, and explicit GemvCache bind-group layout.
     let _ = gpu.decoder();
@@ -594,6 +622,7 @@ pub(crate) fn noop_tier_plans_construct_cleanly() {
       KernelPlan::Matrix8(gemm) => {
         compile_fast(&gpu.device, FastTier::Matrix8)
           .unwrap_or_else(|e| panic!("{}: Matrix8 compile_fast failed: {e}", profile.name));
+        check_lazy_gemm(&gpu.device, FastTier::Matrix8, profile.name);
         match gemm {
           Metal8Gemm::Coop => {}
           // `wgpu-core` rejects `create_shader_module_passthrough` on `Backend::Noop` with
@@ -648,6 +677,7 @@ pub(crate) fn noop_tier_plans_construct_cleanly() {
           profile.name,
           fast.relative_error
         );
+        check_lazy_gemm(&gpu.device, FastTier::Matrix16(m16), profile.name);
       }
       KernelPlan::Portable(_) => {}
     }

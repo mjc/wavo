@@ -5,7 +5,7 @@ use std::mem::MaybeUninit;
 use wgpu::BindGroup;
 
 use super::pipelines::{BatchCap, GemvOp};
-use super::tiers::{MatrixSize, MetalGemm};
+use super::tiers::{FastTier, MetalGemm};
 use super::{
   ATTEND_KEYS, Buffer, Channels, ConvNorm, DeviceKind, Epilogue, Gpu, GroupKeyRef, Groups, Kernels,
   Linear, Pipeline, SIMD_WEIGHTS, StackedLinear, attend_len, half,
@@ -284,7 +284,7 @@ impl<'a> Pass<'a> {
   fn flush(&mut self, after: &Buffer) {
     if self.gpu.info.kernels == Kernels::Tensor
       || self.gpu.fast.metal_gemm.is_some()
-      || self.gpu.fast.gemm.as_ref().is_some_and(|g| g.size == MatrixSize::M8)
+      || self.gpu.fast.tier == Some(FastTier::Matrix8)
     {
       return;
     }
