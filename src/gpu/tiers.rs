@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU16, Ordering};
 pub(super) use super::formats::GemmWeight;
 use super::kernel::{
   Abi, ActiveOp, Binding, CompileCtx, Facts, Interface, Kernel, LazyOp, Op, OpSlot, Rejection,
-  Slots, compile_def_cached,
+  Slots, compile_shader, compile_single,
 };
 use super::kernels::attention::{
   self, AttentionFast, FlashCoop8, FlashF16, FlashParams, FlashVec4, RelativeF16, RelativeVec4,
@@ -30,11 +30,9 @@ use super::kernels::qwen35::Qwen35;
 use super::kernels::tiger::Tiger;
 use super::kernels::zap::Zap;
 use super::kernels::{self, FlashCausal, OpsKernels, SoftmaxKernel};
-#[cfg(test)]
-use super::pipeline;
 use super::{
   Buffer, KernelId, KernelRejection, Linear, Pipeline, RejectionReason, SubgroupLayout,
-  WEIGHT_TYPES, module_labeled, pipeline_with_layout,
+  WEIGHT_TYPES, pipeline_with_layout,
 };
 use crate::Result;
 
@@ -189,14 +187,8 @@ impl OverflowGuard {
       layout: &reset_abi.bgl,
       entries: &[wgpu::BindGroupEntry { binding: 0, resource: ind.as_entire_binding() }],
     });
-    let reset = super::kernel::compile_def_cached(
-      ctx,
-      &reset_abi.layout,
-      CompactResetKernel::DEF,
-      &OnceLock::new(),
-      0,
-    )
-    .expect("compact_reset failed to compile");
+    let reset = compile_single(ctx, &reset_abi.layout, CompactResetKernel::DEF)
+      .expect("compact_reset failed to compile");
     Self { ind, bits, reset_bg, reset }
   }
 
@@ -607,7 +599,7 @@ impl FastGemm {
     slot
       .get_or_init(|| {
         let def = fast_gemm_def(self.tier, ty);
-        let res = try_compile(device, || module_labeled(device, Some(def.name), &def.wgsl()));
+        let res = compile_shader(device, def);
         if let Err(ref reason) = res {
           on_err(KernelId::GemmFast, reason.clone());
         }
@@ -685,7 +677,7 @@ impl<I: Interface> ProbedOp<I> {
     facts: &Facts,
     expected: Option<SubgroupLayout>,
   ) -> std::result::Result<Self, Rejection> {
-    let mut tier = Self::new(op, op.0[0].id.expect("tracked probe"), expected);
+    let tier = Self::new(op, op.0[0].id.expect("tracked probe"), expected);
     tier.op.prepare(ctx, facts)?;
     Ok(tier)
   }
@@ -1050,6 +1042,14 @@ pub(super) fn keep_or_reject<T>(
 /// Runs `build` inside wgpu's per-thread internal and validation error scopes; returns
 /// [`RejectionReason::Compile`] with joined error text if any error fired.
 pub(super) fn try_compile<T>(device: &wgpu::Device, build: impl FnOnce() -> T) -> CompileResult<T> {
+  compile_scoped(device, build).map_err(|(_, msg)| RejectionReason::Compile(msg))
+}
+
+// Retain the failed object so shader compilation can query its structured diagnostics.
+pub(super) fn compile_scoped<T>(
+  device: &wgpu::Device,
+  build: impl FnOnce() -> T,
+) -> std::result::Result<T, (T, String)> {
   // Error scopes are per thread and pop in LIFO order.
   let scopes = [wgpu::ErrorFilter::Internal, wgpu::ErrorFilter::Validation]
     .map(|f| device.push_error_scope(f));
@@ -1064,7 +1064,7 @@ pub(super) fn try_compile<T>(device: &wgpu::Device, build: impl FnOnce() -> T) -
       if trimmed.is_empty() { format!("{e:?}") } else { trimmed.to_owned() }
     })
     .collect();
-  if errors.is_empty() { Ok(out) } else { Err(RejectionReason::Compile(errors.join("; "))) }
+  if errors.is_empty() { Ok(out) } else { Err((out, errors.join("; "))) }
 }
 
 fn prepare_flash<I: Interface>(
@@ -1095,13 +1095,7 @@ pub(super) fn compile_fast(
   let expected = SubgroupLayout::new(f32::from(tier.wave()), 4.0);
   let (layer_norm, attention) = match tier {
     FastTier::Matrix8 => {
-      let ln = compile_def_cached(
-        ctx,
-        &ops.layer_norm.abi.layout,
-        kernels::LayerNormFastKernel::DEF,
-        &OnceLock::new(),
-        0,
-      )?;
+      let ln = compile_single(ctx, &ops.layer_norm.abi.layout, kernels::LayerNormFastKernel::DEF)?;
       let flash = prepare_flash(&attention::FLASH_COOP8, ctx, facts, expected)?;
       (Some(ln), Some(Flash::Matrix8(flash)))
     }
@@ -1114,20 +1108,6 @@ pub(super) fn compile_fast(
     }
   };
   Ok(FastPipelines { layer_norm, attention })
-}
-
-/// Compiles a single WGSL entry point inside error scopes; returns the error text if validation
-/// or compilation fails.
-#[cfg(test)]
-pub(super) fn compile_pipeline(
-  device: &wgpu::Device,
-  source: &str,
-  entry: &str,
-) -> CompileResult<Pipeline> {
-  try_compile(device, || {
-    let shader = module_labeled(device, Some(entry), source);
-    pipeline(device, &shader, entry, &[])
-  })
 }
 
 /// Kernels for one decoder token: `gemv` and `embed` per weight type, `attend`, `combine`, `pack`

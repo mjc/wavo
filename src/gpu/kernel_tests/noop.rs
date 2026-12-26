@@ -5,8 +5,8 @@ use std::sync::PoisonError;
 
 use crate::gpu::device::{AdapterFacts, COOP, Driver, KernelPlan, Metal8Gemm, Silicon, Vendor};
 use crate::gpu::tiers::{
-  FastGemm, FastTier, Matrix16, Portable, PortableTile, RowTiling, compile_fast, compile_pipeline,
-  try_compile, wide_tile,
+  FastGemm, FastTier, Matrix16, Portable, PortableTile, RowTiling, compile_fast, try_compile,
+  wide_tile,
 };
 use crate::gpu::{
   GemmWeight, Gpu, KernelId, RejectionReason, compile_simd, compile_tensor, module, pipeline,
@@ -400,12 +400,10 @@ pub(crate) fn noop_tier_plans_construct_cleanly() {
           profile.name
         );
         assert!(
-          crate::gpu::kernel::compile_def_cached(
+          crate::gpu::kernel::compile_single(
             ctx,
             &gpu.kernels.ops.conv_glu.abi.layout,
             <crate::gpu::kernels::ConvGluFastKernel as crate::gpu::kernel::Kernel>::DEF,
-            &std::sync::OnceLock::new(),
-            0,
           )
           .is_ok(),
           "{}: conv_glu_fast failed",
@@ -475,7 +473,7 @@ pub(crate) fn noop_tier_plans_construct_cleanly() {
     assert_no_failure(profile.name, &gpu);
   }
 
-  // `try_compile` preserves wgpu error text for both module validation and pipeline creation.
+  // Pipeline creation preserves wgpu error text.
   let adapter = noop_adapter(
     Features::IMMEDIATES | Features::SUBGROUP,
     noop_limits(32768, 16),
@@ -486,17 +484,6 @@ pub(crate) fn noop_tier_plans_construct_cleanly() {
   let facts = AdapterFacts::from_adapter(&adapter, &info);
   let plan = KernelPlan::NonCoop { f16_gemm: false, subgroup_attention: true };
   let gpu = Gpu::from_plan(&adapter, &info, &facts, plan).expect("noop subgroup device");
-
-  let shader_err = compile_pipeline(
-    &gpu.device,
-    "@compute @workgroup_size(1) fn broken() { let x: u32 = true; }",
-    "broken",
-  )
-  .expect_err("broken WGSL must fail inside try_compile");
-  assert!(
-    matches!(&shader_err, RejectionReason::Compile(msg) if msg.contains("u32") || msg.contains("bool")),
-    "expected WGSL type error text, got: {shader_err:?}"
-  );
 
   let ln_sg = module(
     &gpu.device,
@@ -1685,4 +1672,38 @@ pub(crate) fn kernel_op_tiers_and_slots_on_noop() {
     );
     assert_no_failure(name, &g);
   }
+}
+
+pub(crate) fn shader_error_locations() {
+  use crate::gpu::kernel::{Caps, Def, Frag, Source, compile_shader};
+
+  const FILE: &str = "// license\r\n// @section helper\r\n\r\nfn helper() {\r\n  missing();\r\n}\r\n\
+// @section entry\n@compute @workgroup_size(1) fn main() {\n  missing();\n}";
+  static HELPER: Frag =
+    Frag { src: Source::section(FILE, "kernels/test.wgsl", "helper"), uses: &[] };
+  static SHARED: Frag = Frag { src: Source::inline("const N = 1u;"), uses: &[] };
+  let (device, _) = wgpu::Device::noop(&Default::default());
+  let mut def = Def {
+    name: "broken",
+    body: Source::section(FILE, "kernels/test.wgsl", "entry"),
+    uses: const { &[&SHARED, &SHARED] },
+    needs: Caps::PORTABLE,
+    wg: 1,
+    params: &[],
+    binds: &[],
+    variants: 1,
+    constants: |_, _| {},
+  };
+  let check = |def: &Def, expected: &str| {
+    let err = compile_shader(&device, def).expect_err("invalid WGSL must fail");
+    let RejectionReason::Compile(msg) = err else { panic!("{err:?}") };
+    assert!(msg.starts_with(expected) && msg.contains("missing"), "{msg}");
+  };
+  check(&def, "broken at src/gpu/kernels/test.wgsl:9:3 [entry]");
+  def.uses = const { &[&SHARED, &HELPER] };
+  check(&def, "broken at src/gpu/kernels/test.wgsl:5:3 [helper]");
+  def.uses = &[];
+  def.body = Source::inline("fn f() { missing(); }");
+  check(&def, "broken: ");
+  assert_eq!(def.diagnostic(None, "driver".into()), "broken: driver");
 }

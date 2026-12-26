@@ -5,7 +5,9 @@ mod noop;
 mod unit;
 mod validate;
 
-pub(crate) use noop::{kernel_op_tiers_and_slots_on_noop, noop_tier_plans_construct_cleanly};
+pub(crate) use noop::{
+  kernel_op_tiers_and_slots_on_noop, noop_tier_plans_construct_cleanly, shader_error_locations,
+};
 pub(crate) use unit::{
   kernel_frag_dedup_packed_and_interface, metal_sources_share_helpers_without_duplicates,
 };

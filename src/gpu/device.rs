@@ -537,7 +537,10 @@ impl super::Gpu {
       out.push(kernel::TierEntry {
         op: "load",
         kernel,
-        outcome: kernel::TierOutcome::Compile(r.reason.to_string()),
+        outcome: kernel::TierOutcome::Rejected(kernel::Rejection::Compile {
+          id: Some(r.kernel),
+          reason: r.reason.clone(),
+        }),
       });
     }
     out
