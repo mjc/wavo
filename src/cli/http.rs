@@ -98,8 +98,8 @@ pub struct BodyReader<'a, R: BufRead> {
   r: &'a mut R,
   framing: Framing,
   /// The body bytes read so far, for `limit`.
-  read: usize,
-  limit: usize,
+  read: u64,
+  limit: Option<u64>,
 }
 
 enum Framing {
@@ -120,13 +120,26 @@ impl<'a, R: BufRead> BodyReader<'a, R> {
     head: &Head,
     limit: usize,
   ) -> Res<BodyReader<'a, R>> {
+    Self::new_with_limit(r, w, head, Some(limit as u64))
+  }
+
+  /// Like [`Self::new`], with an optional 64-bit byte cap (`None` leaves body length uncapped for
+  /// callers that validate streaming eligibility on a known `Content-Length`).
+  pub fn new_with_limit(
+    r: &'a mut R,
+    w: &mut impl Write,
+    head: &Head,
+    limit: Option<u64>,
+  ) -> Res<BodyReader<'a, R>> {
     let encoding = head.header("transfer-encoding").map(str::to_ascii_lowercase);
     let chunked = encoding.is_some_and(|e| e.ends_with("chunked"));
     let framing = match head.header("content-length") {
       _ if chunked => Framing::Chunked { left: 0 },
       Some(len) => {
         let len = len.trim().parse::<u64>().map_err(|_| fail(400, "bad Content-Length"))?;
-        if len > limit as u64 {
+        if let Some(limit) = limit
+          && len > limit
+        {
           return Err(too_large(limit));
         }
         Framing::Length(len)
@@ -140,6 +153,11 @@ impl<'a, R: BufRead> BodyReader<'a, R> {
     }
 
     Ok(BodyReader { r, framing, read: 0, limit })
+  }
+
+  /// Total raw body bytes read so far.
+  pub fn bytes_read(&self) -> u64 {
+    self.read
   }
 
   /// The length of a Content-Length body, for sizing a buffer up front.
@@ -191,8 +209,10 @@ impl<'a, R: BufRead> BodyReader<'a, R> {
         self.framing = Framing::Done;
         return Ok(0);
       }
-      if size > self.limit.saturating_sub(self.read) as u64 {
-        return Err(self.http_error(too_large(self.limit)));
+      if let Some(limit) = self.limit
+        && size > limit.saturating_sub(self.read)
+      {
+        return Err(self.http_error(too_large(limit)));
       }
       left = size;
       self.framing = Framing::Chunked { left };
@@ -204,7 +224,7 @@ impl<'a, R: BufRead> BodyReader<'a, R> {
       return Err(self.http_error(fail(400, "a chunked body ended early")));
     }
     left -= n as u64;
-    self.read = self.read.saturating_add(n);
+    self.read = self.read.saturating_add(n as u64);
     self.framing = Framing::Chunked { left };
     if left == 0 && !matches!(&self.next_line()?[..], b"\r\n" | b"\n") {
       return Err(self.http_error(fail(400, "bad chunk")));
@@ -251,7 +271,7 @@ impl<R: BufRead> Read for BodyReader<'_, R> {
         }
         let remaining = left - n as u64;
         self.framing = if remaining == 0 { Framing::Done } else { Framing::Length(remaining) };
-        self.read = self.read.saturating_add(n);
+        self.read = self.read.saturating_add(n as u64);
         Ok(n)
       }
       Framing::Chunked { left } => self.chunk(left, buf),
@@ -272,7 +292,7 @@ pub fn body(r: &mut impl BufRead, w: &mut impl Write, head: &Head, limit: usize)
   }
 }
 
-fn too_large(limit: usize) -> Fail {
+fn too_large(limit: u64) -> Fail {
   fail(413, format!("the body is over {} MB", limit >> 20))
 }
 
@@ -377,6 +397,14 @@ pub struct FileReader<'p, 'a, R: BufRead> {
   form: &'p mut Form<'a, R>,
 }
 
+impl<R: BufRead> FileReader<'_, '_, R> {
+  /// Marks this multipart upload as file-last: any form part following the current file part is
+  /// rejected with HTTP 400.
+  pub fn require_file_last(&mut self) {
+    self.form.file_last = true;
+  }
+}
+
 impl<R: BufRead> Read for FileReader<'_, '_, R> {
   fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
     match self.form.read_part(out) {
@@ -413,11 +441,20 @@ struct Form<'a, R: BufRead> {
   scanned: usize,
   delim: Vec<u8>,
   parts: usize,
+  pre_file_limit: Option<u64>,
+  pre_file_done: bool,
+  file_last: bool,
   state: FormState,
 }
 
 impl<'a, R: BufRead> Form<'a, R> {
-  fn new(r: &'a mut R, w: &mut impl Write, head: &Head, limit: usize) -> Res<Form<'a, R>> {
+  fn new(
+    r: &'a mut R,
+    w: &mut impl Write,
+    head: &Head,
+    limit: Option<u64>,
+    pre_file_limit: Option<u64>,
+  ) -> Res<Form<'a, R>> {
     let content_type = head.header("content-type").unwrap_or_default();
     let kind = content_type.split(';').next().unwrap_or_default().trim();
     if !kind.eq_ignore_ascii_case("multipart/form-data") {
@@ -428,7 +465,7 @@ impl<'a, R: BufRead> Form<'a, R> {
     if !(1..=70).contains(&boundary.len()) {
       return Err(fail(400, "a multipart boundary is 1 to 70 characters (RFC 2046)"));
     }
-    let body = BodyReader::new(r, w, head, limit)?;
+    let body = BodyReader::new_with_limit(r, w, head, limit)?;
     // A leading line end lets the first boundary match like every other one.
     let mut buf = vec![0u8; FORM_BUFFER];
     buf[0] = b'\r';
@@ -441,8 +478,23 @@ impl<'a, R: BufRead> Form<'a, R> {
       scanned: 0,
       delim: format!("\r\n--{boundary}").into_bytes(),
       parts: 0,
+      pre_file_limit,
+      pre_file_done: false,
+      file_last: false,
       state: FormState::Boundary,
     })
+  }
+
+  fn check_pre_file_limit(&self) -> Res<()> {
+    if !self.pre_file_done
+      && let Some(max) = self.pre_file_limit
+    {
+      let consumed = self.body.bytes_read().saturating_sub((self.len - self.pos) as u64);
+      if consumed > max {
+        return Err(fail(400, format!("pre-file form data is over {} MB", max >> 20)));
+      }
+    }
+    Ok(())
   }
 
   fn take_error(&mut self) -> Option<Fail> {
@@ -515,6 +567,11 @@ impl<'a, R: BufRead> Form<'a, R> {
         self.fill(2)?;
         let rest = &self.buf[self.pos..self.len];
         if rest.starts_with(b"--") {
+          // The multipart terminator can arrive before the end of a length-delimited
+          // body. Consume a bounded epilogue so an early disconnect still fails.
+          if self.file_last && self.fill(MAX_HEAD + 1)? {
+            return Err(fail(400, "too much data after the final multipart boundary"));
+          }
           self.state = FormState::Done;
           return Ok(false);
         }
@@ -535,6 +592,7 @@ impl<'a, R: BufRead> Form<'a, R> {
       if !self.fill(available + 1)? {
         return Err(fail(400, "a broken multipart/form-data body"));
       }
+      self.check_pre_file_limit()?;
     }
   }
 
@@ -634,6 +692,7 @@ impl<'a, R: BufRead> Form<'a, R> {
         return Err(fail(400, format!("the form field is over {max} bytes")));
       }
       out.extend_from_slice(&tmp[..n]);
+      self.check_pre_file_limit()?;
     }
   }
 }
@@ -658,8 +717,11 @@ pub fn multipart_stream<'a, R: BufRead, T>(
 /// Limits and target field name for [`multipart_stream_with_limits`].
 #[derive(Clone, Copy)]
 pub struct MultipartLimits<'a> {
-  /// Maximum total request body size in bytes.
-  pub body: usize,
+  /// Maximum total request body size in bytes (`None` defers the cap to the caller for
+  /// qualifying known-`Content-Length` streaming uploads).
+  pub body: Option<u64>,
+  /// Maximum bytes consumed before the `file_field` part starts.
+  pub pre_file: Option<u64>,
   /// Form field name carrying the streamed file upload.
   pub file_field: &'a str,
   /// Per-field byte limits overriding [`MAX_FORM_FIELD`].
@@ -677,7 +739,8 @@ pub fn multipart_stream_with<'a, R: BufRead, T>(
   fields: &mut Vec<(String, Vec<u8>)>,
   file: impl FnMut(Option<&str>, &mut FileReader<'_, 'a, R>, &[(String, Vec<u8>)]) -> Res<T>,
 ) -> Res<Option<T>> {
-  let limits = MultipartLimits { body: limit, file_field, fields: &[] };
+  let limits =
+    MultipartLimits { body: Some(limit as u64), pre_file: None, file_field, fields: &[] };
   multipart_stream_with_limits(r, w, head, limits, fields, file)
 }
 
@@ -690,11 +753,16 @@ pub fn multipart_stream_with_limits<'a, R: BufRead, T>(
   fields: &mut Vec<(String, Vec<u8>)>,
   mut file: impl FnMut(Option<&str>, &mut FileReader<'_, 'a, R>, &[(String, Vec<u8>)]) -> Res<T>,
 ) -> Res<Option<T>> {
-  let mut form = Form::new(r, w, head, limits.body)?;
+  let mut form = Form::new(r, w, head, limits.body, limits.pre_file)?;
   let mut found = None;
   while form.next_part()? {
+    if form.file_last {
+      return Err(fail(400, "all form fields must be sent before file when streaming past 512 MB"));
+    }
     let (name, filename) = form.headers()?;
+    form.check_pre_file_limit()?;
     if name == limits.file_field && found.is_none() {
+      form.pre_file_done = true;
       let value = {
         let mut reader = FileReader { form: &mut form };
         file(filename.as_deref(), &mut reader, fields)
@@ -1056,7 +1124,7 @@ mod tests {
     // Streaming a large payload compacts the sliding buffer within FORM_BUFFER.
     let mut r = &req[..];
     let req_head = head(&mut r).unwrap().unwrap();
-    let mut form = Form::new(&mut r, &mut w, &req_head, 1 << 20).unwrap();
+    let mut form = Form::new(&mut r, &mut w, &req_head, Some(1 << 20), None).unwrap();
     assert!(form.next_part().unwrap());
     let _ = form.headers().unwrap();
     let mut total = 0;
@@ -1107,7 +1175,7 @@ mod tests {
     let mut r = &req[..];
     let req_head = self::head(&mut r).unwrap().unwrap();
     let mut w = Vec::new();
-    let mut form = Form::new(&mut r, &mut w, &req_head, 1 << 20).unwrap();
+    let mut form = Form::new(&mut r, &mut w, &req_head, Some(1 << 20), None).unwrap();
     assert!(form.next_part().unwrap());
     assert_eq!(form.headers().unwrap().0, "file");
     let mut got = Vec::new();
@@ -1135,7 +1203,7 @@ mod tests {
     let mut r = &req[..];
     let req_head = self::head(&mut r).unwrap().unwrap();
     let mut w = Vec::new();
-    let mut form = Form::new(&mut r, &mut w, &req_head, 1 << 20).unwrap();
+    let mut form = Form::new(&mut r, &mut w, &req_head, Some(1 << 20), None).unwrap();
     assert!(form.next_part().unwrap());
     assert_eq!(form.headers().unwrap().0, "file");
     let mut out = Vec::with_capacity(big.len());
@@ -1150,6 +1218,67 @@ mod tests {
     }
     assert_eq!(out, big);
     assert!(!form.next_part().unwrap());
+  }
+
+  #[test]
+  fn multipart_file_last_pre_file_and_large_content_length() {
+    // Known Content-Length past u32::MAX is accepted when limit is None.
+    let raw = b"POST / HTTP/1.1\r\nContent-Length: 6000000000\r\n\r\n";
+    let mut r = &raw[..];
+    let req_head = head(&mut r).unwrap().unwrap();
+    let mut w = Vec::new();
+    let body = BodyReader::new_with_limit(&mut r, &mut w, &req_head, None).unwrap();
+    assert!(matches!(body.framing, Framing::Length(6_000_000_000)));
+
+    // require_file_last rejects a trailing field after file.
+    let body = [
+      b"--XyZ\r\nContent-Disposition: form-data; name=\"channel\"\r\n\r\ncenter".as_slice(),
+      b"\r\n--XyZ\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\n\r\n1234",
+      b"\r\n--XyZ\r\nContent-Disposition: form-data; name=\"after\"\r\n\r\nno",
+      b"\r\n--XyZ--\r\n",
+    ]
+    .concat();
+    let req = form_request(&body);
+    let mut r = &req[..];
+    let req_head = head(&mut r).unwrap().unwrap();
+    let mut fields = Vec::new();
+    let limits =
+      MultipartLimits { body: None, pre_file: Some(256), file_field: "file", fields: &[] };
+    let err =
+      multipart_stream_with_limits(&mut r, &mut w, &req_head, limits, &mut fields, |_, fr, _| {
+        fr.require_file_last();
+        let mut out = Vec::new();
+        fr.read_to_end(&mut out).unwrap();
+        Ok(out)
+      })
+      .unwrap_err();
+    assert_eq!(err.status, 400);
+    assert!(err.message.contains("before file"), "{}", err.message);
+
+    // pre_file cap rejects oversized fields before file.
+    let big_field = vec![b'z'; 300];
+    let body = [
+      b"--XyZ\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\n".as_slice(),
+      &big_field,
+      b"\r\n--XyZ\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\n\r\n1",
+      b"\r\n--XyZ--\r\n",
+    ]
+    .concat();
+    let req = form_request(&body);
+    let mut r = &req[..];
+    let req_head = head(&mut r).unwrap().unwrap();
+    fields.clear();
+    let err = multipart_stream_with_limits(
+      &mut r,
+      &mut w,
+      &req_head,
+      limits,
+      &mut fields,
+      |_, _, _| Ok(()),
+    )
+    .unwrap_err();
+    assert_eq!(err.status, 400);
+    assert!(err.message.contains("pre-file"), "{}", err.message);
   }
 
   /// The naive reference `find` and the vector scan are checked against.

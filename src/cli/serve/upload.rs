@@ -139,15 +139,16 @@ pub(super) fn stream_form_audio_into<R: BufRead + Send + Sync>(
 }
 
 /// Decodes a non-`Mix` upload into an owned [`audio::SelectedAudio`] without buffering a second
-/// PCM copy.
-fn decode_selected_channel<R: BufRead + Send + Sync>(
+/// PCM copy, prepending any already-probed `prefix` bytes before reading the rest from `reader`.
+pub(super) fn decode_selected_channel_prefixed<R: BufRead + Send + Sync>(
+  prefix: Vec<u8>,
   reader: &mut http::FileReader<'_, '_, R>,
   ext: Option<&str>,
   channel: audio::ChannelMode,
   target_rate: usize,
 ) -> Res<audio::SelectedAudio> {
   // Channel selection needs the whole interleaved track: hold the upload, not a temp file.
-  let mut bytes = Vec::new();
+  let mut bytes = prefix;
   reader.read_to_end(&mut bytes).map_err(|e| fail(400, format!("reading the audio: {e}")))?;
   let selected = audio::decode_bytes_channel_at_rate(bytes, ext, MAX_AUDIO, channel, target_rate)
     .map_err(decode_error)?;
@@ -156,6 +157,15 @@ fn decode_selected_channel<R: BufRead + Send + Sync>(
     eprintln!("channel {note}");
   }
   Ok(selected)
+}
+
+fn decode_selected_channel<R: BufRead + Send + Sync>(
+  reader: &mut http::FileReader<'_, '_, R>,
+  ext: Option<&str>,
+  channel: audio::ChannelMode,
+  target_rate: usize,
+) -> Res<audio::SelectedAudio> {
+  decode_selected_channel_prefixed(Vec::new(), reader, ext, channel, target_rate)
 }
 
 /// Reads a request's audio part at `target_rate` Hz, returning owned PCM: `raw` 16 kHz mono

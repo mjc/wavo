@@ -171,6 +171,18 @@ curl -F file=@talk.mp3 -F model=whisper-1 http://127.0.0.1:8000/v1/audio/transcr
 - `-F hotwords=QuirkQuid,Kubernetes` replaces `wavo serve --hotwords` for one request.
 - `wavo help serve` lists the endpoints and options.
 
+For long 5.1 or 7.1 recordings, check that `GET /health` returns `"streaming_multichannel": true`. Send a multipart request with a known `Content-Length` and put `file` last. Use a 16 kHz, 16-bit little-endian PCM WAV with a channel mask. Set `channel=center` to use the front center, or `channel=auto-center` to recover dialogue from other channels. With `verbose_json` or `diarized_json`, `auto-center` reports where the speech came from in `channel_selection`.
+
+```sh
+curl -F model=moss-transcribe -F language=en -F response_format=diarized_json \
+  -F channel=auto-center -F 'speaker_context={}' -F file=@movie.wav \
+  http://127.0.0.1:8000/v1/audio/transcriptions
+```
+
+Leave VAD and separation off and keep the default window size. For diarization, use a model with native speakers such as MOSS. The example requests speaker embeddings, so download `redimnet2-plus` first.
+
+Allow up to 330 MiB of temporary disk space per hour of audio. With `center`, transcription can start during upload once the center is loud enough to rule out a silent track. With `auto-center`, dialogue near the end can change the selection for the entire recording, so transcription starts after the upload. Both modes use the same rolling batches as mono audio.
+
 </details>
 
 ## 🎬 Subtitles with Bazarr

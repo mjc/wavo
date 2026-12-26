@@ -2,6 +2,7 @@
 //! Audio files to the 16 kHz mono samples the models take.
 
 mod channels;
+mod multi_stream;
 
 use std::fs::File;
 use std::io::{Cursor, Read, Seek, SeekFrom};
@@ -13,6 +14,7 @@ use channels::MultiAccum;
 pub use channels::{ChannelMode, ChannelSelection, FallbackReason, SelectedAudio};
 #[cfg(test)]
 pub use channels::{SelectedSource, passthrough_mono_16k, select_auto_center, select_channels};
+pub use multi_stream::{SpoolError, probe_wav_pcm16_multi, stream_wav_pcm16_multi};
 use rubato::audioadapter_buffers::direct::InterleavedSlice;
 use rubato::{Fft, FixedSync, Indexing, Resampler};
 use symphonia::core::codecs::audio::{AudioCodecParameters, AudioDecoderOptions};
@@ -442,11 +444,13 @@ fn read_into(source: &mut (impl Read + ?Sized), seen: &mut Vec<u8>, len: usize) 
   Some(start)
 }
 
-/// The header probe [`wav_data_with`] walks a RIFF/WAVE stream through: a seekable source, or a
+/// The header probe [`walk_riff_wave`] walks a RIFF/WAVE stream through: a seekable source, or a
 /// buffered stream that records what it reads for replay.
 trait WavProbe {
   /// Reads exactly `N` header bytes.
   fn read_exact_n<const N: usize>(&mut self) -> Option<[u8; N]>;
+  /// Reads a chunk body of `len` bytes and passes it to `f`.
+  fn read_chunk<T>(&mut self, len: u32, f: impl FnOnce(&[u8]) -> Option<T>) -> Option<T>;
   /// Skips a chunk body of `len` bytes.
   fn skip_chunk(&mut self, len: u32) -> Option<()>;
   /// Ends the data chunk of `len` bytes.
@@ -456,7 +460,7 @@ trait WavProbe {
 /// A non-seekable stream, recording every header byte it reads in `seen` (up to
 /// [`MAX_WAV_HEADER`]).
 struct StreamProbe<'a> {
-  source: &'a mut dyn MediaSource,
+  source: &'a mut dyn Read,
   seen: &'a mut Vec<u8>,
 }
 
@@ -464,6 +468,12 @@ impl WavProbe for StreamProbe<'_> {
   fn read_exact_n<const N: usize>(&mut self) -> Option<[u8; N]> {
     let start = read_into(&mut *self.source, &mut *self.seen, N)?;
     self.seen[start..start + N].try_into().ok()
+  }
+
+  fn read_chunk<T>(&mut self, len: u32, f: impl FnOnce(&[u8]) -> Option<T>) -> Option<T> {
+    let n = usize::try_from(len).ok()?;
+    let start = read_into(&mut *self.source, &mut *self.seen, n)?;
+    f(&self.seen[start..start + n])
   }
 
   fn skip_chunk(&mut self, len: u32) -> Option<()> {
@@ -484,6 +494,16 @@ impl WavProbe for &mut dyn MediaSource {
     read_arr(&mut **self)
   }
 
+  fn read_chunk<T>(&mut self, len: u32, f: impl FnOnce(&[u8]) -> Option<T>) -> Option<T> {
+    let n = usize::try_from(len).ok()?;
+    if n > MAX_WAV_HEADER {
+      return None;
+    }
+    let mut buf = vec![0u8; n];
+    self.read_exact(&mut buf).ok()?;
+    f(&buf)
+  }
+
   fn skip_chunk(&mut self, len: u32) -> Option<()> {
     let end = stream_len(&mut **self)?;
     skip(&mut **self, u64::from(len), end)
@@ -501,18 +521,24 @@ impl WavProbe for &mut dyn MediaSource {
 }
 
 /// Whether `fmt` is the one format chunk Symphonia decodes as 16-bit mono PCM at 16 kHz.
-fn parse_pcm16_fmt(fmt: [u8; 16]) -> bool {
+fn parse_pcm16_fmt(fmt: &[u8]) -> Option<()> {
+  let fmt: [u8; 16] = fmt.try_into().ok()?;
   let format = u16::from_le_bytes([fmt[0], fmt[1]]);
   let channels = u16::from_le_bytes([fmt[2], fmt[3]]);
   let rate = u32::from_le_bytes([fmt[4], fmt[5], fmt[6], fmt[7]]);
   let block_align = u16::from_le_bytes([fmt[12], fmt[13]]);
   let bits = u16::from_le_bytes([fmt[14], fmt[15]]);
-  format == 1 && channels == 1 && rate as usize == RATE && bits == 16 && block_align == 2
+  (format == 1 && channels == 1 && rate as usize == RATE && bits == 16 && block_align == 2)
+    .then_some(())
 }
 
-/// Walks a RIFF/WAVE header through `probe` to its data chunk, if the stream is plain 16 kHz mono
-/// PCM16, else None after reading only its header.
-fn wav_data_with(probe: &mut impl WavProbe) -> Option<WavData> {
+/// Walks a RIFF/WAVE header through `probe` to its `data` chunk, validating the `fmt ` chunk with
+/// `parse_fmt` and rejecting duplicate `fmt ` chunks, `data` before `fmt `, oversized headers, and
+/// chunks exceeding a finite RIFF length.
+fn walk_riff_wave<F>(
+  probe: &mut impl WavProbe,
+  mut parse_fmt: impl FnMut(&[u8]) -> Option<F>,
+) -> Option<(F, WavData)> {
   let head: [u8; 12] = probe.read_exact_n()?;
   if &head[..4] != b"RIFF" || &head[8..] != b"WAVE" {
     return None;
@@ -523,42 +549,36 @@ fn wav_data_with(probe: &mut impl WavProbe) -> Option<WavData> {
   }
   // The bytes after the form type that the RIFF chunk covers, or none when unknown.
   let limit = (riff_len < u32::MAX).then(|| u64::from(riff_len) - 4);
-  let (mut consumed, mut pcm) = (0u64, false);
+  let (mut consumed, mut fmt) = (0u64, None);
   loop {
     if limit.is_some_and(|limit| consumed >= limit) {
       return None;
     }
     if consumed & 1 == 1 {
       probe.read_exact_n::<1>()?; // RIFF pads odd chunks to an even length
-      consumed += 1;
+      consumed = consumed.checked_add(1)?;
     }
-    if limit.is_some_and(|limit| consumed + 8 > limit) {
+    if limit.is_some_and(|limit| limit.saturating_sub(consumed) < 8) {
       return None;
     }
     let tag: [u8; 4] = probe.read_exact_n()?;
     let len = u32::from_le_bytes(probe.read_exact_n()?);
-    consumed += 8;
-    if limit.is_some_and(|limit| limit - consumed < u64::from(len)) {
+    consumed = consumed.checked_add(8)?;
+    if limit.is_some_and(|limit| limit.saturating_sub(consumed) < u64::from(len)) {
       return None; // Symphonia's own error for a chunk past its parent
     }
-    consumed = consumed.saturating_add(u64::from(len));
+    consumed = consumed.checked_add(u64::from(len))?;
 
     match &tag {
       b"fmt " => {
-        // The one format Symphonia decodes as 16-bit mono PCM: a plain 16-byte fmt chunk.
-        if len != 16 {
+        if fmt.is_some() {
           return None;
         }
-        pcm = parse_pcm16_fmt(probe.read_exact_n()?);
-        if !pcm {
-          return None;
-        }
+        fmt = Some(probe.read_chunk(len, &mut parse_fmt)?);
       }
       b"data" => {
-        if !pcm {
-          return None;
-        }
-        return probe.finish_data(len);
+        let fmt = fmt?;
+        return Some((fmt, probe.finish_data(len)?));
       }
       _ => probe.skip_chunk(len)?,
     }
@@ -568,13 +588,13 @@ fn wav_data_with(probe: &mut impl WavProbe) -> Option<WavData> {
 /// The data chunk of a plain 16 kHz mono PCM16 WAV, leaving `source` at its first byte, or None
 /// for any other stream after reading only its header.
 fn wav_data(mut source: &mut dyn MediaSource) -> Option<WavData> {
-  wav_data_with(&mut source)
+  walk_riff_wave(&mut source, parse_pcm16_fmt).map(|((), data)| data)
 }
 
 /// Non-seekable variant of [`wav_data`] for streaming sources: records probed header bytes in
 /// `seen` (up to [`MAX_WAV_HEADER`]) so callers can replay them into Symphonia on `None`.
 fn wav_data_stream(source: &mut dyn MediaSource, seen: &mut Vec<u8>) -> Option<WavData> {
-  wav_data_with(&mut StreamProbe { source, seen })
+  walk_riff_wave(&mut StreamProbe { source, seen }, parse_pcm16_fmt).map(|((), data)| data)
 }
 
 /// Appends `bytes` as little-endian 16-bit samples, scaled like Symphonia's, keeping an odd last

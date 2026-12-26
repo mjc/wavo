@@ -1052,19 +1052,19 @@ fn health_reports_max_concurrency() {
   assert_eq!(reply.content_type, JSON);
   assert_eq!(
     reply.body,
-    "{\"status\": \"ok\", \"device\": \"Test GPU\", \"models\": [\"whisper-tiny\"], \"warnings\": [], \"max_concurrency\": 1}\n"
+    "{\"status\": \"ok\", \"device\": \"Test GPU\", \"models\": [\"whisper-tiny\"], \"warnings\": [], \"max_concurrency\": 1, \"streaming_multichannel\": true}\n"
   );
 
   let with_warning = health("llvmpipe", &[], Some("software GPU"), None);
   assert_eq!(
     with_warning.body,
-    "{\"status\": \"ok\", \"device\": \"llvmpipe\", \"models\": [], \"warnings\": [\"software GPU\"], \"max_concurrency\": 1}\n"
+    "{\"status\": \"ok\", \"device\": \"llvmpipe\", \"models\": [], \"warnings\": [\"software GPU\"], \"max_concurrency\": 1, \"streaming_multichannel\": true}\n"
   );
 
   let with_sep = health("Test GPU", &["whisper-tiny"], None, Some("dbs-tiger-dnr-F16.gguf"));
   assert_eq!(
     with_sep.body,
-    "{\"status\": \"ok\", \"device\": \"Test GPU\", \"models\": [\"whisper-tiny\"], \"warnings\": [], \"max_concurrency\": 1, \"separator\": \"dbs-tiger-dnr-F16.gguf\"}\n"
+    "{\"status\": \"ok\", \"device\": \"Test GPU\", \"models\": [\"whisper-tiny\"], \"warnings\": [], \"max_concurrency\": 1, \"streaming_multichannel\": true, \"separator\": \"dbs-tiger-dnr-F16.gguf\"}\n"
   );
 }
 
@@ -1172,7 +1172,7 @@ fn writes_stop_at_the_deadline() {
     }
   });
   let (stream, t) = (listener.accept().unwrap().0, Instant::now());
-  let mut w = Timed { stream: &stream, until: t + Duration::from_millis(300) };
+  let mut w = Timed { stream: &stream, until: t + Duration::from_millis(300), unlimited: None };
   let e = w.write_all(&vec![0; 64 << 20]).unwrap_err();
   assert!(matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock), "{e}");
   assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
@@ -2028,4 +2028,81 @@ fn run_value_releases_lane_before_post_processing() {
   let panicked = batcher.run_value::<usize>(model, 16_000, |_| panic!("boom")).unwrap_err();
   assert_eq!(panicked, fail(500, "wavo panicked"));
   assert!(!batcher.lane.lock().unwrap().running);
+}
+
+#[test]
+fn multichannel_stream_headers_and_eligibility() {
+  let mk = |headers: &[(&str, &str)]| Head {
+    method: "POST".into(),
+    path: "/v1/audio/transcriptions".into(),
+    query: String::new(),
+    headers: headers.iter().map(|&(k, v)| (k.into(), v.into())).collect(),
+  };
+  assert_eq!(known_content_length(&mk(&[("content-length", "6000000000")])), Some(6_000_000_000));
+  assert_eq!(
+    known_content_length(&mk(&[
+      ("content-length", "6000000000"),
+      ("transfer-encoding", "chunked"),
+    ])),
+    None
+  );
+  assert_eq!(known_content_length(&mk(&[("content-length", "bad")])), None);
+  assert_eq!(known_content_length(&mk(&[])), None);
+  assert!(is_multipart_form(&mk(&[("content-type", "Multipart/Form-Data; boundary=abc")])));
+  assert!(!is_multipart_form(&mk(&[("content-type", "application/json")])));
+
+  let parse = |pairs: &[(&str, &str)]| {
+    let fields: Vec<(String, Vec<u8>)> =
+      pairs.iter().map(|&(k, v)| (k.to_string(), v.as_bytes().to_vec())).collect();
+    TranscribeRequest::from_form_pre_file(&fields, RequestDefaults::default()).unwrap()
+  };
+  let parakeet = hub::lookup("parakeet-v3").unwrap();
+  let moss = hub::lookup("moss-transcribe").unwrap();
+
+  // Non-diarized parakeet-v3 with verbose_json, window_ms=4000, and any language qualifies.
+  let pk_req =
+    parse(&[("response_format", "verbose_json"), ("window_ms", "4000"), ("language", "fr")]);
+  assert!(multichannel_stream_eligible_for(&pk_req, audio::ChannelMode::Center, Some(parakeet)));
+  assert!(multichannel_stream_eligible_for(
+    &pk_req,
+    audio::ChannelMode::AutoCenter,
+    Some(parakeet)
+  ));
+  assert!(!multichannel_stream_eligible_for(&pk_req, audio::ChannelMode::Mix, Some(parakeet)));
+
+  // Diarization, embeddings, or speaker_context require native speakers (MOSS, not parakeet).
+  for pairs in [
+    &[("response_format", "diarized_json")][..],
+    &[("diarize", "true")][..],
+    &[("include_embeddings", "true")][..],
+    &[("response_format", "diarized_json"), ("speaker_context", "{}")][..],
+  ] {
+    let req = parse(pairs);
+    assert!(!multichannel_stream_eligible_for(
+      &req,
+      audio::ChannelMode::AutoCenter,
+      Some(parakeet)
+    ));
+    assert!(multichannel_stream_eligible_for(&req, audio::ChannelMode::AutoCenter, Some(moss)));
+  }
+
+  // Whole-track features and oversized windows stay ineligible.
+  for pairs in [
+    &[("window_ms", "0")][..],
+    &[("window_ms", "4294967295")][..],
+    &[("window_ms", "300001")][..],
+    &[("vad", "true")][..],
+    &[("separate", "true")][..],
+    &[("stream", "true")][..],
+  ] {
+    let req = parse(pairs);
+    assert!(
+      !multichannel_stream_eligible_for(&req, audio::ChannelMode::Center, Some(moss)),
+      "{pairs:?}"
+    );
+  }
+
+  // Missing routed model is ineligible.
+  let req = parse(&[("response_format", "verbose_json")]);
+  assert!(!multichannel_stream_eligible_for(&req, audio::ChannelMode::Center, None));
 }
