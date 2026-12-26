@@ -4,7 +4,7 @@
 
 use super::gemm::GEMM_RED256;
 use super::{ACTIVATIONS, ARGMAX, ARGMAX_SCAN, REDUCE256, ROW1024};
-use crate::gpu::kernel::{Abi, Caps, Slots, interface, kernels};
+use crate::gpu::kernel::{Caps, OpSlot, interface, kernels};
 
 interface! {
   /// Batched row-wise argmax over `am_x[row * stride .. + t]`.
@@ -245,51 +245,31 @@ kernels! {
 
 /// Shared explicit layouts and lazy pipeline caches for test-only `ops_test` kernels.
 pub(in crate::gpu) struct OpsTest {
-  pub(in crate::gpu) argmax_rows_abi: Abi<ArgmaxRows>,
-  pub(in crate::gpu) argmax_rows: Slots<ArgmaxRowsKernel>,
-  pub(in crate::gpu) fddt_abi: Abi<Fddt>,
-  pub(in crate::gpu) fddt: Slots<FddtKernel>,
-  pub(in crate::gpu) fddt4_abi: Abi<Fddt4>,
-  pub(in crate::gpu) fddt4: Slots<Fddt4Kernel>,
-  pub(in crate::gpu) add_inplace_abi: Abi<AddInplace>,
-  pub(in crate::gpu) add_inplace: Slots<AddInplaceKernel>,
-  pub(in crate::gpu) causal_conv2d_abi: Abi<CausalConv2d>,
-  pub(in crate::gpu) causal_conv2d: Slots<CausalConv2dKernel>,
-  pub(in crate::gpu) scale_rows_abi: Abi<ScaleRows>,
-  pub(in crate::gpu) scale_rows: Slots<ScaleRowsKernel>,
-  pub(in crate::gpu) causal_conv_glu_p1_abi: Abi<CausalConvGluP1>,
-  pub(in crate::gpu) causal_conv_glu_p1: Slots<CausalConvGluP1Kernel>,
-  pub(in crate::gpu) causal_conv_glu_p2_abi: Abi<CausalConvGluP2>,
-  pub(in crate::gpu) causal_conv_glu_p2: Slots<CausalConvGluP2Kernel>,
-  pub(in crate::gpu) rel_attn_stream_abi: Abi<RelAttnStream>,
-  pub(in crate::gpu) rel_attn_stream: Slots<RelAttnStreamKernel>,
-  pub(in crate::gpu) shift_kv_cache_abi: Abi<ShiftKvCache>,
-  pub(in crate::gpu) shift_kv_cache: Slots<ShiftKvCacheKernel>,
+  pub(in crate::gpu) argmax_rows: OpSlot<ArgmaxRowsKernel>,
+  pub(in crate::gpu) fddt: OpSlot<FddtKernel>,
+  pub(in crate::gpu) fddt4: OpSlot<Fddt4Kernel>,
+  pub(in crate::gpu) add_inplace: OpSlot<AddInplaceKernel>,
+  pub(in crate::gpu) causal_conv2d: OpSlot<CausalConv2dKernel>,
+  pub(in crate::gpu) scale_rows: OpSlot<ScaleRowsKernel>,
+  pub(in crate::gpu) causal_conv_glu_p1: OpSlot<CausalConvGluP1Kernel>,
+  pub(in crate::gpu) causal_conv_glu_p2: OpSlot<CausalConvGluP2Kernel>,
+  pub(in crate::gpu) rel_attn_stream: OpSlot<RelAttnStreamKernel>,
+  pub(in crate::gpu) shift_kv_cache: OpSlot<ShiftKvCacheKernel>,
 }
 
 impl OpsTest {
   pub(in crate::gpu) fn new(device: &wgpu::Device) -> Self {
     Self {
-      argmax_rows_abi: Abi::new(device),
-      argmax_rows: Slots::new(),
-      fddt_abi: Abi::new(device),
-      fddt: Slots::new(),
-      fddt4_abi: Abi::new(device),
-      fddt4: Slots::new(),
-      add_inplace_abi: Abi::new(device),
-      add_inplace: Slots::new(),
-      causal_conv2d_abi: Abi::new(device),
-      causal_conv2d: Slots::new(),
-      scale_rows_abi: Abi::new(device),
-      scale_rows: Slots::new(),
-      causal_conv_glu_p1_abi: Abi::new(device),
-      causal_conv_glu_p1: Slots::new(),
-      causal_conv_glu_p2_abi: Abi::new(device),
-      causal_conv_glu_p2: Slots::new(),
-      rel_attn_stream_abi: Abi::new(device),
-      rel_attn_stream: Slots::new(),
-      shift_kv_cache_abi: Abi::new(device),
-      shift_kv_cache: Slots::new(),
+      argmax_rows: OpSlot::new(device),
+      fddt: OpSlot::new(device),
+      fddt4: OpSlot::new(device),
+      add_inplace: OpSlot::new(device),
+      causal_conv2d: OpSlot::new(device),
+      scale_rows: OpSlot::new(device),
+      causal_conv_glu_p1: OpSlot::new(device),
+      causal_conv_glu_p2: OpSlot::new(device),
+      rel_attn_stream: OpSlot::new(device),
+      shift_kv_cache: OpSlot::new(device),
     }
   }
 }

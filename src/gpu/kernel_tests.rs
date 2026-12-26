@@ -592,6 +592,7 @@ pub(crate) fn assembled_shaders_validate_and_translate_all_backends() {
   // with production flags and real IR hazard lints.
   let mut dyn_fn_arrays = BTreeSet::new();
   let mut barrier_hazards = BTreeSet::new();
+  assert_eq!(crate::gpu::kernels::ALL.len(), 179, "kernels::ALL count drifted");
   for def in crate::gpu::kernels::ALL {
     let src = def.wgsl();
     assert_valid_module(def.name, &src);
@@ -980,7 +981,7 @@ pub(crate) fn noop_tier_plans_construct_cleanly() {
     let _ = gpu.decoder();
     let _ = gpu.kernels.ops_test(&gpu.device);
     assert!(
-      gpu.kernels.softmax.get(&gpu.device, &gpu.kernels.softmax_abi.layout, ()).is_ok(),
+      gpu.kernels.softmax.get(&gpu.device, ()).is_ok(),
       "{}: softmax slot missing",
       profile.name
     );
@@ -1056,7 +1057,7 @@ pub(crate) fn noop_tier_plans_construct_cleanly() {
         assert!(
           crate::gpu::kernel::compile_def_cached(
             &gpu.device,
-            &gpu.kernels.ops.conv_glu_abi.layout,
+            &gpu.kernels.ops.conv_glu.abi.layout,
             <crate::gpu::kernels::ConvGluFastKernel as crate::gpu::kernel::Kernel>::DEF,
             &std::sync::OnceLock::new(),
             0,
@@ -2021,6 +2022,23 @@ pub(crate) fn kernel_op_tiers_and_slots_on_noop() {
   let kr = skipped[0].1.kernel_rejection().expect("tracked compile error yields KernelRejection");
   assert_eq!(kr.kernel, KernelId::FlashCausal);
   assert!(matches!(kr.reason, RejectionReason::Compile(ref msg) if !msg.is_empty()));
+
+  // `SgPair::resolve` records a subgroup compile failure once and falls back to its portable
+  // sibling.
+  let sg_pair = crate::gpu::kernel::SgPair::<SoftmaxKernel, BrokenKernel>::new(&gpu.device);
+  let mut sg_rejections = Vec::new();
+  let p_first =
+    sg_pair.resolve(&gpu.device, true, (), |r| sg_rejections.push(r)).expect("fallback");
+  let p_second =
+    sg_pair.resolve(&gpu.device, true, (), |r| sg_rejections.push(r)).expect("cached fallback");
+  let p_port = sg_pair.portable.get(&gpu.device, &sg_pair.abi.layout, ()).expect("portable");
+  assert!(std::ptr::eq(p_first, p_port));
+  assert!(std::ptr::eq(p_second, p_port));
+  assert_eq!(sg_rejections.len(), 1, "subgroup rejection must be recorded once");
+  assert_eq!(sg_rejections[0].kernel, KernelId::OpsSg);
+  assert!(
+    matches!(sg_rejections[0].reason, RejectionReason::Compile(ref msg) if msg.contains("broken_softmax"))
+  );
   let pick64 = active.pick(&SoftmaxParams { t: 64, heads: 2 }).expect("t=64 picked");
   assert!(std::ptr::eq(pick64.0.candidate, &SOFTMAX_TIERS.0[1]));
   assert_eq!(pick64.1, [64, 2, 1]);
@@ -2121,16 +2139,11 @@ pub(crate) fn kernel_op_tiers_and_slots_on_noop() {
     &FlashCausalBind { q: &q, kv: &kv, o: &o },
     &FlashCausalParams { rows: 8, pos: 0, cols: 128, stride: 1024, shape, scale: 0.1, kv_off: 0 },
   ));
-  pass
-    .run_typed(
-      SoftmaxKernel,
-      &gpu.kernels.softmax_abi,
-      &gpu.kernels.softmax,
-      (),
-      &SoftmaxBind { s: &s },
-      &SoftmaxParams { t: 16, heads: 2 },
-    )
-    .expect("softmax dispatch ok");
+  pass.run_op_slot(
+    &gpu.kernels.softmax,
+    &SoftmaxBind { s: &s },
+    &SoftmaxParams { t: 16, heads: 2 },
+  );
 
   // Exercise all migrated ops and spatial kernels through their lazy `Slots` and shared `Abi`s.
   let ops = &gpu.kernels.ops;
@@ -2191,8 +2204,8 @@ pub(crate) fn kernel_op_tiers_and_slots_on_noop() {
   );
   pass.flatten(&q, (&y, 0), 4, 4, 8);
   pass.mark(&y);
-  assert!(ops.layer_norm_sg.get(&gpu.device, &ops.layer_norm_abi.layout, ()).is_ok());
-  assert!(ops.conv_glu_sg.get(&gpu.device, &ops.conv_glu_abi.layout, ()).is_ok());
+  assert!(ops.layer_norm.subgroup.get(&gpu.device, &ops.layer_norm.abi.layout, ()).is_ok());
+  assert!(ops.conv_glu.subgroup.get(&gpu.device, &ops.conv_glu.abi.layout, ()).is_ok());
 
   // Attention Op<I> tier-chain `fits` / `takes` selection on wgpu/noop.
   use crate::gpu::kernels::{
@@ -2369,21 +2382,40 @@ pub(crate) fn kernel_op_tiers_and_slots_on_noop() {
     crate::gpu::pass::AttentionArgs { t: 8, heads: 1, head_dim: 96 },
   );
 
-  // Lazy GemvKernels `Slots` caching on noop: starts empty, compiles once per (op, weight, cap).
+  // Lazy GemvKernels `SgPair`/`OpSlot` caching on noop: starts empty, compiles once per (op,
+  // weight, cap).
   let dec = gpu.decoder();
   assert_eq!(gpu.decoder_pipeline_count(), 0, "GemvKernels must start empty");
-  let p1 = dec.gemvs.plain(&gpu.device, GemmWeight::Q8_0) as *const crate::gpu::Pipeline;
+  let noop_rej = |r| panic!("unexpected subgroup rejection on noop: {r:?}");
+  let p1 = dec.gemvs.get_pair(&gpu.device, &dec.gemvs.plain, GemmWeight::Q8_0, noop_rej)
+    as *const crate::gpu::Pipeline;
   assert_eq!(gpu.decoder_pipeline_count(), 1);
-  let p2 = dec.gemvs.plain(&gpu.device, GemmWeight::Q8_0) as *const crate::gpu::Pipeline;
+  let p2 = dec.gemvs.get_pair(&gpu.device, &dec.gemvs.plain, GemmWeight::Q8_0, noop_rej)
+    as *const crate::gpu::Pipeline;
   assert_eq!(p1, p2);
   assert_eq!(gpu.decoder_pipeline_count(), 1);
-  let _ = dec.gemvs.b8(&gpu.device, GemmWeight::Q8_0, crate::gpu::kernels::BatchCap::M2);
+  let _ = dec.gemvs.get_pair(
+    &gpu.device,
+    &dec.gemvs.b8,
+    (GemmWeight::Q8_0, crate::gpu::kernels::BatchCap::M2),
+    noop_rej,
+  );
   assert_eq!(gpu.decoder_pipeline_count(), 2);
-  let _ = dec.gemvs.b8(&gpu.device, GemmWeight::Q8_0, crate::gpu::kernels::BatchCap::M2);
+  let _ = dec.gemvs.get_pair(
+    &gpu.device,
+    &dec.gemvs.b8,
+    (GemmWeight::Q8_0, crate::gpu::kernels::BatchCap::M2),
+    noop_rej,
+  );
   assert_eq!(gpu.decoder_pipeline_count(), 2);
-  let _ = dec.gemvs.b8(&gpu.device, GemmWeight::Q8_0, crate::gpu::kernels::BatchCap::M4);
+  let _ = dec.gemvs.get_pair(
+    &gpu.device,
+    &dec.gemvs.b8,
+    (GemmWeight::Q8_0, crate::gpu::kernels::BatchCap::M4),
+    noop_rej,
+  );
   assert_eq!(gpu.decoder_pipeline_count(), 3);
-  let _ = dec.gemvs.embed(&gpu.device, GemmWeight::Q8_0);
+  let _ = dec.gemvs.embed.get(&gpu.device, GemmWeight::Q8_0).expect("embed compiles");
   assert_eq!(gpu.decoder_pipeline_count(), 4);
 
   // Lazy model families stay uninitialized until first dispatch and execute cleanly on noop.
@@ -2899,7 +2931,7 @@ pub(crate) fn kernel_op_tiers_and_slots_on_noop() {
     // Bug C: `run_guarded` must not panic when `Groups` hits its 2,048-entry rollover boundary.
     let mut gs = crate::gpu::Groups::new();
     let dummy = g.buffer(64);
-    let bgl = &g.kernels.softmax_abi.bgl;
+    let bgl = &g.kernels.softmax.abi.bgl;
     for _ in 0..2047 {
       let buf = g.buffer(64);
       let bg = g.device.create_bind_group(&wgpu::BindGroupDescriptor {

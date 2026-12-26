@@ -318,10 +318,28 @@ impl<K: Kernel> Slots<K> {
     variant: K::Axis,
     cache: Option<&wgpu::PipelineCache>,
   ) -> std::result::Result<&Pipeline, &RejectionReason> {
+    self.get_tracked(device, layout, variant, cache).map_err(|(reason, _)| reason)
+  }
+
+  /// Like [`Self::get_cached`], also returning whether this call ran the initial compile attempt
+  /// so callers can record compile failures once without duplicating entries.
+  pub fn get_tracked(
+    &self,
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    variant: K::Axis,
+    cache: Option<&wgpu::PipelineCache>,
+  ) -> std::result::Result<&Pipeline, (&RejectionReason, bool)> {
     let i = variant.index();
-    self.pipes[i]
-      .get_or_init(|| compile_def_cached(device, layout, K::DEF, &self.module, i, cache))
-      .as_ref()
+    let mut freshly = false;
+    let res = self.pipes[i].get_or_init(|| {
+      freshly = true;
+      compile_def_cached(device, layout, K::DEF, &self.module, i, cache)
+    });
+    match res {
+      Ok(pipe) => Ok(pipe),
+      Err(reason) => Err((reason, freshly)),
+    }
   }
 
   /// Synchronously compiles `variants` into the cache without spawning threads.
@@ -348,6 +366,112 @@ impl<K: Kernel> Slots<K> {
   #[cfg(test)]
   pub fn is_cached(&self, variant: K::Axis) -> bool {
     self.pipes[variant.index()].get().is_some()
+  }
+
+  #[cfg(test)]
+  pub fn compiled_count(&self) -> usize {
+    self.pipes.iter().filter(|s| matches!(s.get(), Some(Ok(_)))).count()
+  }
+}
+
+/// Shared explicit bind-group/pipeline layout paired with a lazy [`Slots`] cache for one kernel.
+pub(super) struct OpSlot<K: Kernel> {
+  pub abi: Abi<K::Abi>,
+  pub slots: Slots<K>,
+}
+
+impl<K: Kernel> OpSlot<K> {
+  pub fn new(device: &wgpu::Device) -> Self {
+    Self::with_abi(Abi::new(device))
+  }
+
+  pub fn with_abi(abi: Abi<K::Abi>) -> Self {
+    Self { abi, slots: Slots::new() }
+  }
+
+  pub fn get(
+    &self,
+    device: &wgpu::Device,
+    variant: K::Axis,
+  ) -> std::result::Result<&Pipeline, &RejectionReason> {
+    self.slots.get(device, &self.abi.layout, variant)
+  }
+
+  #[cfg(test)]
+  pub fn compiled_count(&self) -> usize {
+    self.slots.compiled_count()
+  }
+}
+
+/// Shared explicit layout and lazy pipeline caches for a portable/subgroup kernel pair.
+pub(super) struct SgPair<P, S>
+where
+  P: Kernel,
+  S: Kernel<Abi = P::Abi, Axis = P::Axis>,
+{
+  pub abi: Abi<P::Abi>,
+  pub portable: Slots<P>,
+  pub subgroup: Slots<S>,
+}
+
+impl<P, S> SgPair<P, S>
+where
+  P: Kernel,
+  S: Kernel<Abi = P::Abi, Axis = P::Axis>,
+{
+  pub fn new(device: &wgpu::Device) -> Self {
+    Self::with_abi(Abi::new(device))
+  }
+
+  pub fn with_abi(abi: Abi<P::Abi>) -> Self {
+    Self { abi, portable: Slots::new(), subgroup: Slots::new() }
+  }
+
+  /// Resolves the subgroup variant when `use_sg` is true and it compiles cleanly; on subgroup
+  /// compile failure calls `on_reject` once and falls back to the portable sibling sharing `abi`.
+  pub fn resolve(
+    &self,
+    device: &wgpu::Device,
+    use_sg: bool,
+    variant: P::Axis,
+    on_reject: impl FnOnce(KernelRejection),
+  ) -> std::result::Result<&Pipeline, &RejectionReason> {
+    if use_sg {
+      match self.subgroup.get_tracked(device, &self.abi.layout, variant, None) {
+        Ok(pipe) => return Ok(pipe),
+        Err((reason, freshly)) => {
+          if freshly {
+            let detail = match reason {
+              RejectionReason::Compile(msg) => {
+                RejectionReason::Compile(format!("{}: {msg}", S::DEF.name))
+              }
+              other => other.clone(),
+            };
+            on_reject(KernelRejection::new(KernelId::OpsSg, detail));
+          }
+        }
+      }
+    }
+    self.portable.get(device, &self.abi.layout, variant)
+  }
+
+  /// Resolves `variant`, falling back to portable on subgroup failure and panicking only if the
+  /// portable fallback itself fails to compile.
+  pub fn get_or_panic(
+    &self,
+    device: &wgpu::Device,
+    use_sg: bool,
+    variant: P::Axis,
+    on_reject: impl FnOnce(KernelRejection),
+  ) -> &Pipeline {
+    self
+      .resolve(device, use_sg, variant, on_reject)
+      .unwrap_or_else(|e| panic!("portable {} failed: {e}", P::DEF.name))
+  }
+
+  #[cfg(test)]
+  pub fn compiled_count(&self) -> usize {
+    self.portable.compiled_count() + self.subgroup.compiled_count()
   }
 }
 
@@ -694,33 +818,18 @@ macro_rules! interface {
   ($(#[$doc:meta])* $vis:vis $abi:ident,
    $params:ident { $($(#[$fd:meta])* $f:ident: $ft:ty),+ $(,)? },
    $bind:ident { $($(#[$bd:meta])* $b:ident: $acc:ident $elem:ty),+ $(,)? } $(,)?) => {
-    $(#[$doc])*
-    #[derive(Clone, Copy)]
-    $vis struct $abi;
-
     #[derive(Clone, Copy)]
     #[repr(C)]
     $vis struct $params { $($(#[$fd])* pub $f: $ft),+ }
 
-    #[derive(Clone, Copy)]
-    $vis struct $bind<'a> { $($(#[$bd])* pub $b: &'a crate::gpu::Buffer),+ }
-
     const _: () = {
       const fn assert_scalar<T: crate::gpu::kernel::Scalar>() {}
-      const fn assert_access(acc: &str) {
-        match acc.as_bytes() {
-          b"read" | b"read_write" => {}
-          _ => panic!("binding access must be `read` or `read_write`"),
-        }
-      }
       $(assert_scalar::<$ft>();)+
-      $(assert_access(stringify!($acc));)+
       assert!(std::mem::size_of::<$params>() == 4 * [$(stringify!($f)),+].len());
       assert!(
         std::mem::size_of::<$params>() <= crate::gpu::kernel::MAX_IMMEDIATES,
         "Params exceed 32 bytes"
       );
-      assert!([$(stringify!($b)),+].len() <= 8);
     };
 
     // SAFETY: `repr(C)` over 4-byte `Scalar` fields only (asserted above), so no padding or
@@ -729,66 +838,41 @@ macro_rules! interface {
     // SAFETY: same as `Zeroable` above.
     unsafe impl bytemuck::Pod for $params {}
 
-    impl crate::gpu::kernel::Interface for $abi {
-      const NAME: &'static str = stringify!($abi);
-      type Params = $params;
-      type Bind<'a> = $bind<'a>;
-      const PARAMS: &'static [crate::gpu::kernel::Field] = &[$(crate::gpu::kernel::Field {
+    crate::gpu::kernel::interface!(
+      @emit $(#[$doc])* $vis $abi,
+      params_ty: $params,
+      params_meta: &[$(crate::gpu::kernel::Field {
         name: stringify!($f),
         wgsl: <$ft as crate::gpu::kernel::Scalar>::WGSL,
         msl: <$ft as crate::gpu::kernel::Scalar>::MSL,
-      }),+];
-      const BINDS: &'static [crate::gpu::kernel::Binding] = &[$(crate::gpu::kernel::Binding {
-        name: stringify!($b),
-        access: stringify!($acc),
-        elem: stringify!($elem),
-      }),+];
-
-      fn with_buffers<R>(b: &Self::Bind<'_>, f: impl FnOnce(&[&crate::gpu::Buffer]) -> R) -> R {
-        f(&[$(b.$b),+])
-      }
-    }
+      }),+],
+      $bind { $($(#[$bd])* $b: $acc $elem),+ }
+    );
   };
   ($(#[$doc:meta])* $vis:vis $abi:ident,
    no_params,
    $bind:ident { $($(#[$bd:meta])* $b:ident: $acc:ident $elem:ty),+ $(,)? } $(,)?) => {
-    $(#[$doc])*
-    #[derive(Clone, Copy)]
-    $vis struct $abi;
-
-    #[derive(Clone, Copy)]
-    $vis struct $bind<'a> { $($(#[$bd])* pub $b: &'a crate::gpu::Buffer),+ }
-
-    const _: () = {
-      const fn assert_access(acc: &str) {
-        match acc.as_bytes() {
-          b"read" | b"read_write" => {}
-          _ => panic!("binding access must be `read` or `read_write`"),
-        }
-      }
-      $(assert_access(stringify!($acc));)+
-      assert!([$(stringify!($b)),+].len() <= 8);
-    };
-
-    impl crate::gpu::kernel::Interface for $abi {
-      const NAME: &'static str = stringify!($abi);
-      type Params = ();
-      type Bind<'a> = $bind<'a>;
-      const PARAMS: &'static [crate::gpu::kernel::Field] = &[];
-      const BINDS: &'static [crate::gpu::kernel::Binding] = &[$(crate::gpu::kernel::Binding {
-        name: stringify!($b),
-        access: stringify!($acc),
-        elem: stringify!($elem),
-      }),+];
-
-      fn with_buffers<R>(b: &Self::Bind<'_>, f: impl FnOnce(&[&crate::gpu::Buffer]) -> R) -> R {
-        f(&[$(b.$b),+])
-      }
-    }
+    crate::gpu::kernel::interface!(
+      @emit $(#[$doc])* $vis $abi,
+      params_ty: (),
+      params_meta: &[],
+      $bind { $($(#[$bd])* $b: $acc $elem),+ }
+    );
   };
   ($(#[$doc:meta])* $vis:vis $abi:ident,
    params: $base:ident,
    $bind:ident { $($(#[$bd:meta])* $b:ident: $acc:ident $elem:ty),+ $(,)? } $(,)?) => {
+    crate::gpu::kernel::interface!(
+      @emit $(#[$doc])* $vis $abi,
+      params_ty: <$base as crate::gpu::kernel::Interface>::Params,
+      params_meta: <$base as crate::gpu::kernel::Interface>::PARAMS,
+      $bind { $($(#[$bd])* $b: $acc $elem),+ }
+    );
+  };
+  (@emit $(#[$doc:meta])* $vis:vis $abi:ident,
+   params_ty: $params_ty:ty,
+   params_meta: $params_meta:expr,
+   $bind:ident { $($(#[$bd:meta])* $b:ident: $acc:ident $elem:ty),+ $(,)? }) => {
     $(#[$doc])*
     #[derive(Clone, Copy)]
     $vis struct $abi;
@@ -809,10 +893,9 @@ macro_rules! interface {
 
     impl crate::gpu::kernel::Interface for $abi {
       const NAME: &'static str = stringify!($abi);
-      type Params = <$base as crate::gpu::kernel::Interface>::Params;
+      type Params = $params_ty;
       type Bind<'a> = $bind<'a>;
-      const PARAMS: &'static [crate::gpu::kernel::Field] =
-        <$base as crate::gpu::kernel::Interface>::PARAMS;
+      const PARAMS: &'static [crate::gpu::kernel::Field] = $params_meta;
       const BINDS: &'static [crate::gpu::kernel::Binding] = &[$(crate::gpu::kernel::Binding {
         name: stringify!($b),
         access: stringify!($acc),
@@ -826,50 +909,95 @@ macro_rules! interface {
   };
 }
 
-/// Declares typed [`Kernel`] marker structs and collects every kernel's [`Def`] into `ALL`.
+/// Declares typed [`Kernel`] marker structs (including paired portable/subgroup variants sharing
+/// body, ABI, workgroup size, axis, and grid) and collects every [`Def`] into `ALL`.
 macro_rules! kernels {
-  ($($(#[$doc:meta])* $ty:ident = $name:literal: $abi:ident {
-    body: $body:literal, uses: [$($frag:ident),* $(,)?], needs: $needs:expr, wg: $wg:literal,
-    axis: $axis:ty, grid: |$p:pat_param| $grid:expr $(,)?
-  })+) => {
-    crate::gpu::kernel::kernels!(@emit ALL; $($(#[$doc])* $ty = $name: $abi {
-      body: $body, uses: [$($frag),*], needs: $needs, wg: $wg, axis: $axis, grid: |$p| $grid,
-    })+);
+  (@emit $all:ident; $($rest:tt)+) => {
+    crate::gpu::kernel::kernels!(@munch $all; []; $($rest)+);
   };
-  (@emit $all:ident; $($(#[$doc:meta])* $ty:ident = $name:literal: $abi:ident {
-    body: $body:literal, uses: [$($frag:ident),* $(,)?], needs: $needs:expr, wg: $wg:literal,
-    axis: $axis:ty, grid: |$p:pat_param| $grid:expr $(,)?
-  })+) => {
-    $(
-      $(#[$doc])*
-      #[derive(Clone, Copy)]
-      pub(in crate::gpu) struct $ty;
-
-      impl crate::gpu::kernel::Kernel for $ty {
-        type Abi = $abi;
-        type Axis = $axis;
-        const DEF: &'static crate::gpu::kernel::Def = &crate::gpu::kernel::Def {
-          name: $name,
-          body: include_str!($body),
-          uses: &[$(&$frag),*],
-          needs: $needs,
-          wg: $wg,
-          params: <$abi as crate::gpu::kernel::Interface>::PARAMS,
-          binds: <$abi as crate::gpu::kernel::Interface>::BINDS,
-          variants: <$axis as crate::gpu::kernel::Axis>::COUNT,
-          constants: <$axis as crate::gpu::kernel::Axis>::constants,
-        };
-
-        fn grid($p: &<$abi as crate::gpu::kernel::Interface>::Params) -> [u32; 3] {
-          $grid
-        }
-      }
-    )+
-
+  (@munch $all:ident; [$($acc:ident),*]; ) => {
     /// Every declared kernel in this module, so shader validation cannot skip one.
     #[cfg(test)]
     pub(super) const $all: &[&crate::gpu::kernel::Def] =
-      &[$(<$ty as crate::gpu::kernel::Kernel>::DEF),+];
+      &[$(<$acc as crate::gpu::kernel::Kernel>::DEF),*];
+  };
+  (@munch $all:ident; [$($acc:ident),*];
+   $(#[$doc:meta])* pair $p_ty:ident = $p_name:literal / $s_ty:ident = $s_name:literal: $abi:ident {
+     body: $body:literal,
+     uses: [$($frag:ident),* $(,)?],
+     portable: [$($p_frag:ident),* $(,)?],
+     subgroup: [$($s_frag:ident),* $(,)?],
+     wg: $wg:literal,
+     axis: $axis:ty,
+     grid: |$p:pat_param| $grid:expr $(,)?
+   } $($rest:tt)*) => {
+    crate::gpu::kernel::kernels!(@one $(#[$doc])* $p_ty = $p_name: $abi {
+      body: $body,
+      uses: [$($frag,)* $($p_frag),*],
+      needs: crate::gpu::kernel::Caps::PORTABLE,
+      wg: $wg,
+      axis: $axis,
+      grid: |$p| $grid,
+    });
+    crate::gpu::kernel::kernels!(@one $(#[$doc])* $s_ty = $s_name: $abi {
+      body: $body,
+      uses: [$($frag,)* $($s_frag),*],
+      needs: crate::gpu::kernel::Caps::SUBGROUP,
+      wg: $wg,
+      axis: $axis,
+      grid: |$p| $grid,
+    });
+    crate::gpu::kernel::kernels!(@munch $all; [$($acc,)* $p_ty, $s_ty]; $($rest)*);
+  };
+  (@munch $all:ident; [$($acc:ident),*];
+   $(#[$doc:meta])* $ty:ident = $name:literal: $abi:ident {
+     body: $body:literal,
+     uses: [$($frag:ident),* $(,)?],
+     needs: $needs:expr,
+     wg: $wg:literal,
+     axis: $axis:ty,
+     grid: |$p:pat_param| $grid:expr $(,)?
+   } $($rest:tt)*) => {
+    crate::gpu::kernel::kernels!(@one $(#[$doc])* $ty = $name: $abi {
+      body: $body,
+      uses: [$($frag),*],
+      needs: $needs,
+      wg: $wg,
+      axis: $axis,
+      grid: |$p| $grid,
+    });
+    crate::gpu::kernel::kernels!(@munch $all; [$($acc,)* $ty]; $($rest)*);
+  };
+  (@one $(#[$doc:meta])* $ty:ident = $name:literal: $abi:ident {
+    body: $body:literal, uses: [$($frag:ident),* $(,)?], needs: $needs:expr, wg: $wg:literal,
+    axis: $axis:ty, grid: |$p:pat_param| $grid:expr $(,)?
+  }) => {
+    $(#[$doc])*
+    #[derive(Clone, Copy)]
+    pub(in crate::gpu) struct $ty;
+
+    impl crate::gpu::kernel::Kernel for $ty {
+      type Abi = $abi;
+      type Axis = $axis;
+      const DEF: &'static crate::gpu::kernel::Def = &crate::gpu::kernel::Def {
+        name: $name,
+        body: include_str!($body),
+        uses: &[$(&$frag),*],
+        needs: $needs,
+        wg: $wg,
+        params: <$abi as crate::gpu::kernel::Interface>::PARAMS,
+        binds: <$abi as crate::gpu::kernel::Interface>::BINDS,
+        variants: <$axis as crate::gpu::kernel::Axis>::COUNT,
+        constants: <$axis as crate::gpu::kernel::Axis>::constants,
+      };
+
+      fn grid($p: &<$abi as crate::gpu::kernel::Interface>::Params) -> [u32; 3] {
+        $grid
+      }
+    }
+  };
+  ($($rest:tt)+) => {
+    crate::gpu::kernel::kernels!(@munch ALL; []; $($rest)+);
   };
 }
 

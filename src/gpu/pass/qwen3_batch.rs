@@ -124,10 +124,9 @@ impl Pass<'_> {
     let grid = [heads + 2 * kv_heads, args.batch, 1];
     match kv {
       KvCacheRef::F16(data) => {
-        self.run_sg_or_portable(
-          &k.qkv_abi,
-          k.sg.then_some(&k.qkv_norm_pack_sg),
+        self.run_pair_grid(
           &k.qkv_norm_pack,
+          k.sg,
           &kernels::Q3bQkvBind {
             qnp_x: qkv,
             qnp_w: w,
@@ -144,10 +143,9 @@ impl Pass<'_> {
           hd.is_multiple_of(32) && hd <= 128,
           "q3b_qkv_norm_pack with Q8_0 requires hd in {{32, 64, 96, 128}}"
         );
-        self.run_sg_or_portable(
-          &k.qkv_q8_abi,
-          k.sg.then_some(&k.qkv_norm_pack_q8_sg),
+        self.run_pair_grid(
           &k.qkv_norm_pack_q8,
+          k.sg,
           &kernels::Q3bQkvQ8Bind {
             qnp_x: qkv,
             qnp_w: w,
@@ -201,20 +199,18 @@ impl Pass<'_> {
     let grid = [max_n.div_ceil(part_keys), kv_heads, args.batch];
     match kv {
       KvCacheRef::F16(data) => {
-        self.run_sg_or_portable(
-          &k.attend_abi,
-          k.sg.then_some(&k.attend_sg),
+        self.run_pair_grid(
           &k.attend,
+          k.sg,
           &kernels::Q3bAttendBind { at_q: q, at_kv: data, at_part: part, at_o: o, at_pos: pos_buf },
           &params,
           grid,
         );
       }
       KvCacheRef::Q8 { data, scales } => {
-        self.run_sg_or_portable(
-          &k.attend_q8_abi,
-          k.sg.then_some(&k.attend_q8_sg),
+        self.run_pair_grid(
           &k.attend_q8,
+          k.sg,
           &kernels::Q3bAttendQ8Bind {
             at_q: q,
             at_kv: data,
@@ -230,10 +226,9 @@ impl Pass<'_> {
     }
     if max_n > part_keys {
       assert!(max_n <= part_keys * 256, "qwen3 combine_b supports at most 256 parts");
-      self.run_sg_or_portable(
-        &k.combine_abi,
-        k.sg.then_some(&k.combine_sg),
+      self.run_pair_grid(
         &k.combine,
+        k.sg,
         &kernels::Q3bCombineBind { cb_part: part, cb_o: o },
         &params,
         [heads, args.batch, 1],
@@ -255,10 +250,9 @@ impl Pass<'_> {
     let [kv_heads, hd] = args.dims;
     assert!(hd.is_multiple_of(32) && hd <= 128, "q3b_pack_q8 requires hd in {{32, 64, 96, 128}}");
     let k = qwen3_batch(self.gpu);
-    self.run_sg_or_portable(
-      &k.pack_q8_abi,
-      k.sg.then_some(&k.pack_q8_at_sg),
+    self.run_pair_grid(
       &k.pack_q8_at,
+      k.sg,
       &kernels::Q3bPackQ8Bind { pq8_x: qkv, pq8_kv: kv, pq8_sc: scales },
       &kernels::Q3bPackQ8Params {
         rows: args.rows as u32,

@@ -1,10 +1,8 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
 //! Gemma 3 kernel interfaces and lazy pipeline slots (all portable).
 
-use super::{
-  G3AttendKernel, G3CombineKernel, G3GegluKernel, G3KvPackKernel, G3RmsAddKernel, G3ScaleKernel,
-};
-use crate::gpu::kernel::{Abi, Slots, interface};
+use super::{ACTIVATIONS, ATTEND_KEYS_CONST, HALF, KV_DOT_K, KV_V_ACC, REDUCE256};
+use crate::gpu::kernel::{Caps, OpSlot, interface, kernels};
 
 interface! {
   /// Row-wise GeGLU (`g3_geglu`).
@@ -91,38 +89,83 @@ interface! {
   },
 }
 
+kernels! {
+  /// Portable Gemma 3 GeGLU (`gemma3_geglu.wgsl`).
+  G3GegluKernel = "g3_geglu": G3Geglu {
+    body: "gemma3_geglu.wgsl",
+    uses: [ACTIVATIONS],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |p| [p.ch.div_ceil(256), 1, 1],
+  }
+  /// Portable Gemma 3 slice scale (`gemma3_scale.wgsl`).
+  G3ScaleKernel = "g3_scale": G3Scale {
+    body: "gemma3_scale.wgsl",
+    uses: [],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |p| [p.n.div_ceil(256).min(65535), 1, 1],
+  }
+  /// Portable Gemma 3 F16 KV cache packer (`gemma3_kv_pack.wgsl`).
+  G3KvPackKernel = "g3_kv_pack": G3KvPack {
+    body: "gemma3_kv_pack.wgsl",
+    uses: [HALF],
+    needs: Caps::PORTABLE,
+    wg: 64,
+    axis: (),
+    grid: |p| [p.kv_heads, 1, 1],
+  }
+  /// Portable Gemma 3 sliding-window GQA attention (`gemma3_attend.wgsl`).
+  G3AttendKernel = "g3_attend": G3Attend {
+    body: "gemma3_attend.wgsl",
+    uses: [ATTEND_KEYS_CONST, REDUCE256, KV_DOT_K, KV_V_ACC],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |p| [p.keys.div_ceil(256), 1, 1],
+  }
+  /// Portable Gemma 3 split-attention combine (`gemma3_combine.wgsl`).
+  G3CombineKernel = "g3_combine": G3Combine {
+    body: "gemma3_combine.wgsl",
+    uses: [ATTEND_KEYS_CONST, REDUCE256],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |_| [1, 1, 1],
+  }
+  /// Portable Gemma 3 in-place RMSNorm residual add (`gemma3_rms_add.wgsl`).
+  G3RmsAddKernel = "g3_rms_add": G3RmsAdd {
+    body: "gemma3_rms_add.wgsl",
+    uses: [REDUCE256],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |_| [1, 1, 1],
+  }
+}
+
 /// Shared explicit layouts and lazy pipeline caches for Gemma 3 kernels.
 pub(in crate::gpu) struct Gemma3 {
-  pub(in crate::gpu) geglu_abi: Abi<G3Geglu>,
-  pub(in crate::gpu) geglu: Slots<G3GegluKernel>,
-  pub(in crate::gpu) scale_abi: Abi<G3Scale>,
-  pub(in crate::gpu) scale: Slots<G3ScaleKernel>,
-  pub(in crate::gpu) kv_pack_abi: Abi<G3KvPack>,
-  pub(in crate::gpu) kv_pack: Slots<G3KvPackKernel>,
-  pub(in crate::gpu) attend_abi: Abi<G3Attend>,
-  pub(in crate::gpu) attend: Slots<G3AttendKernel>,
-  pub(in crate::gpu) combine_abi: Abi<G3Combine>,
-  pub(in crate::gpu) combine: Slots<G3CombineKernel>,
-  pub(in crate::gpu) rms_add_abi: Abi<G3RmsAdd>,
-  pub(in crate::gpu) rms_add: Slots<G3RmsAddKernel>,
+  pub(in crate::gpu) geglu: OpSlot<G3GegluKernel>,
+  pub(in crate::gpu) scale: OpSlot<G3ScaleKernel>,
+  pub(in crate::gpu) kv_pack: OpSlot<G3KvPackKernel>,
+  pub(in crate::gpu) attend: OpSlot<G3AttendKernel>,
+  pub(in crate::gpu) combine: OpSlot<G3CombineKernel>,
+  pub(in crate::gpu) rms_add: OpSlot<G3RmsAddKernel>,
 }
 
 impl Gemma3 {
   /// Allocates explicit layouts without compiling shaders; pipelines compile lazily on first use.
   pub(in crate::gpu) fn new(device: &wgpu::Device) -> Self {
     Self {
-      geglu_abi: Abi::new(device),
-      geglu: Slots::new(),
-      scale_abi: Abi::new(device),
-      scale: Slots::new(),
-      kv_pack_abi: Abi::new(device),
-      kv_pack: Slots::new(),
-      attend_abi: Abi::new(device),
-      attend: Slots::new(),
-      combine_abi: Abi::new(device),
-      combine: Slots::new(),
-      rms_add_abi: Abi::new(device),
-      rms_add: Slots::new(),
+      geglu: OpSlot::new(device),
+      scale: OpSlot::new(device),
+      kv_pack: OpSlot::new(device),
+      attend: OpSlot::new(device),
+      combine: OpSlot::new(device),
+      rms_add: OpSlot::new(device),
     }
   }
 }

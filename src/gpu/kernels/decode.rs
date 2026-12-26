@@ -2,10 +2,10 @@
 //! Decoder attention, split-attention combine, and F16 KV cache packer interfaces and slots.
 
 use super::{
-  DecodeAttendKernel, DecodeAttendSgKernel, DecodeCombineKernel, DecodeCombineSgKernel,
-  DecodePackKernel,
+  ATTEND_KEYS_CONST, HALF, KV_DOT_K_T, KV_V_ACC, RED128, REDUCE128, REDUCE128_SG, REDUCE256,
+  REDUCE256_SG,
 };
-use crate::gpu::kernel::{Abi, Slots, interface};
+use crate::gpu::kernel::{Caps, OpSlot, SgPair, interface, kernels};
 
 interface! {
   /// Causal GQA attention over transposed F16 K/V cache (`decode_attend`).
@@ -56,17 +56,50 @@ interface! {
   },
 }
 
+kernels! {
+  /// Decoder causal GQA attention (`decode_attend.wgsl`).
+  pair DecodeAttendKernel = "decode_attend" / DecodeAttendSgKernel = "decode_attend_sg": DecodeAttend {
+    body: "decode_attend.wgsl",
+    uses: [ATTEND_KEYS_CONST, HALF, KV_DOT_K_T, KV_V_ACC],
+    portable: [REDUCE256],
+    subgroup: [REDUCE256_SG],
+    wg: 256,
+    axis: (),
+    grid: |p| [p.n.div_ceil(256), 1, 1],
+  }
+  /// Decoder split-attention combine (`decode_combine.wgsl`).
+  pair DecodeCombineKernel = "decode_combine" / DecodeCombineSgKernel = "decode_combine_sg": DecodeCombine {
+    body: "decode_combine.wgsl",
+    uses: [ATTEND_KEYS_CONST, RED128],
+    portable: [REDUCE128],
+    subgroup: [REDUCE128_SG],
+    wg: 128,
+    axis: (),
+    grid: |_| [1, 1, 1],
+  }
+  /// Portable decoder transposed F16 K/V cache packer (`decode_pack.wgsl`).
+  DecodePackKernel = "decode_pack": DecodePack {
+    body: "decode_pack.wgsl",
+    uses: [HALF],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |p| {
+      if p.rows == 1 {
+        [p.dim.div_ceil(256), 1, 1]
+      } else {
+        [p.rows.div_ceil(16), p.dim.div_ceil(16), 1]
+      }
+    },
+  }
+}
+
 /// Shared explicit layouts and lazy pipeline caches for decoder attention/KV kernels.
 pub(in crate::gpu) struct Decode {
   pub(in crate::gpu) sg: bool,
-  pub(in crate::gpu) attend_abi: Abi<DecodeAttend>,
-  pub(in crate::gpu) attend: Slots<DecodeAttendKernel>,
-  pub(in crate::gpu) attend_sg: Slots<DecodeAttendSgKernel>,
-  pub(in crate::gpu) combine_abi: Abi<DecodeCombine>,
-  pub(in crate::gpu) combine: Slots<DecodeCombineKernel>,
-  pub(in crate::gpu) combine_sg: Slots<DecodeCombineSgKernel>,
-  pub(in crate::gpu) pack_abi: Abi<DecodePack>,
-  pub(in crate::gpu) pack: Slots<DecodePackKernel>,
+  pub(in crate::gpu) attend: SgPair<DecodeAttendKernel, DecodeAttendSgKernel>,
+  pub(in crate::gpu) combine: SgPair<DecodeCombineKernel, DecodeCombineSgKernel>,
+  pub(in crate::gpu) pack: OpSlot<DecodePackKernel>,
 }
 
 impl Decode {
@@ -74,14 +107,9 @@ impl Decode {
   pub(in crate::gpu) fn new(device: &wgpu::Device, sg: bool) -> Self {
     Self {
       sg,
-      attend_abi: Abi::new(device),
-      attend: Slots::new(),
-      attend_sg: Slots::new(),
-      combine_abi: Abi::new(device),
-      combine: Slots::new(),
-      combine_sg: Slots::new(),
-      pack_abi: Abi::new(device),
-      pack: Slots::new(),
+      attend: SgPair::new(device),
+      combine: SgPair::new(device),
+      pack: OpSlot::new(device),
     }
   }
 }

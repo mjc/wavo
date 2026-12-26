@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU16, Ordering};
 
 pub(super) use super::formats::GemmWeight;
 use super::kernel::{
-  Abi, ActiveOp, Binding, Def, Facts, Interface, Kernel, LazyOp, Rejection, Slots,
+  Abi, ActiveOp, Binding, Def, Facts, Interface, Kernel, LazyOp, OpSlot, Rejection, Slots,
   compile_def_cached,
 };
 #[cfg(test)]
@@ -17,8 +17,8 @@ use super::kernels::{
   GemmF16ExactF32, GemmF16ExactF32Kernel, GemmF16ExactQ8Kernel, GemmF16F16, GemmF16F16Kernel,
   GemmF16F32, GemmF16F32Kernel, GemmF16Ovf, GemmF16OvfF32, GemmF16Q8, GemmF16Q8Kernel, GemmKernels,
   GemmTile, GemmWideKernel, Gemma3, Gemma4, GemvKernels, OpsKernels, Qwen3Batch, Qwen35,
-  RelativeF16, RelativeVec4, Scores, ScoresKernel, Softmax, SoftmaxKernel, Tiger, Values,
-  ValuesKernel, Zap, fast_gemm_constants, fast_gemm_def,
+  RelativeF16, RelativeVec4, ScoresKernel, SoftmaxKernel, Tiger, ValuesKernel, Zap,
+  fast_gemm_constants, fast_gemm_def,
 };
 #[cfg(test)]
 use super::pipeline;
@@ -328,12 +328,9 @@ pub(super) struct Portable {
   /// `None` when the adapter has `< 24 KiB` LDS without compact F16 GEMM; otherwise lazy
   /// `relative_portable` / `relative_16k`.
   pub(super) relative: Option<LazyOp<RelativeVec4>>,
-  pub(super) scores_abi: Abi<Scores>,
-  pub(super) scores: Slots<ScoresKernel>,
-  pub(super) softmax_abi: Abi<Softmax>,
-  pub(super) softmax: Slots<SoftmaxKernel>,
-  pub(super) values_abi: Abi<Values>,
-  pub(super) values: Slots<ValuesKernel>,
+  pub(super) scores: OpSlot<ScoresKernel>,
+  pub(super) softmax: OpSlot<SoftmaxKernel>,
+  pub(super) values: OpSlot<ValuesKernel>,
   /// Compiled on first use in tests only: test-only `kernels::OpsTest` kernels.
   #[cfg(test)]
   ops_test: OnceLock<OpsTest>,
@@ -472,23 +469,17 @@ impl Portable {
     let flash = LazyOp::new(&kernels::FLASH_PORTABLE);
     let relative = (max_lds >= F16_COMPACT_LDS || gemm.is_compact())
       .then(|| LazyOp::new(&kernels::RELATIVE_PORTABLE));
-    let scores_abi = Abi::<Scores>::new(device);
-    let scores = Slots::<ScoresKernel>::new();
-    let softmax_abi = Abi::<Softmax>::new(device);
-    let softmax = Slots::<SoftmaxKernel>::new();
-    let values_abi = Abi::<Values>::new(device);
-    let values = Slots::<ValuesKernel>::new();
+    let scores = OpSlot::new(device);
+    let softmax = OpSlot::new(device);
+    let values = OpSlot::new(device);
     Ok((
       Self {
         gemm,
         ops,
         flash,
         relative,
-        scores_abi,
         scores,
-        softmax_abi,
         softmax,
-        values_abi,
         values,
         #[cfg(test)]
         ops_test: OnceLock::new(),
@@ -743,7 +734,7 @@ impl LazyConvGlu {
     self
       .pipe
       .get_or_init(|| {
-        let abi = &gpu.kernels.ops.conv_glu_abi;
+        let abi = &gpu.kernels.ops.conv_glu.abi;
         let pipe = gpu.keep_lazy(
           KernelId::ConvGluFast,
           compile_def_cached(
@@ -1111,7 +1102,7 @@ pub(super) fn compile_fast(
     FastTier::Matrix8 => {
       let ln = compile_def_cached(
         device,
-        &ops.layer_norm_abi.layout,
+        &ops.layer_norm.abi.layout,
         kernels::LayerNormFastKernel::DEF,
         &OnceLock::new(),
         0,

@@ -2,17 +2,12 @@
 //! Qwen3.5 hybrid Gated DeltaNet + gated full-attention kernel interfaces, shared fragments,
 //! packed bit-fields, and lazy pipeline slots.
 
+use super::gemm::{GEMM_GROUP_SUM, GEMM_GROUP_SUM_SG, GEMM_SUM64, GEMM_SUM64_SG};
 use super::{
-  ACTIVATIONS, ATTEND_KEYS_CONST, HALF, KV_DOT_K_T, KV_V_ACC, Q35ArgmaxBMergeKernel,
-  Q35ArgmaxBPartKernel, Q35AttendGatedBKernel, Q35AttendGatedBSgKernel, Q35AttendGatedKernel,
-  Q35AttendGatedSgKernel, Q35AttnPrepBKernel, Q35AttnPrepBSgKernel, Q35AttnPrepKernel,
-  Q35AttnPrepSgKernel, Q35CombineGatedBKernel, Q35CombineGatedBSgKernel, Q35CombineGatedKernel,
-  Q35CombineGatedSgKernel, Q35ConvSiluBKernel, Q35ConvSiluKernel, Q35CopyU32Kernel,
-  Q35GdnPrepKernel, Q35GdnPrepSgKernel, Q35GdnRecurBKernel, Q35GdnRecurBSgKernel,
-  Q35GdnRecurKernel, Q35GdnRecurSgKernel, Q35IncPosKernel, Q35NormGatedKernel,
-  Q35NormGatedSgKernel, ROPE,
+  ACTIVATIONS, ARGMAX, ATTEND_KEYS_CONST, HALF, KV_DOT_K_T, KV_V_ACC, LANE_PHYS, REDUCE256,
+  REDUCE256_SG, ROPE,
 };
-use crate::gpu::kernel::{Abi, Frag, Slots, interface, packed};
+use crate::gpu::kernel::{Caps, Frag, OpSlot, SgPair, interface, kernels, packed};
 
 /// Shared Gated DeltaNet recurrence step helpers (calls `group_sum`).
 pub(super) static Q35_GDN_STEP: Frag = Frag { src: include_str!("q35_gdn_step.wgsl"), uses: &[] };
@@ -345,51 +340,185 @@ interface! {
   },
 }
 
+kernels! {
+  /// Portable Qwen3.5 causal depthwise conv1d + SiLU (`q35_conv_silu.wgsl`).
+  Q35ConvSiluKernel = "q35_conv_silu": Q35Conv {
+    body: "q35_conv_silu.wgsl",
+    uses: [ACTIVATIONS],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |p| [p.conv_dim.div_ceil(256), 1, 1],
+  }
+  /// Qwen3.5 GDN Q/K L2 norm + decay/beta prep (`q35_gdn_prep.wgsl`).
+  pair Q35GdnPrepKernel = "q35_gdn_prep" / Q35GdnPrepSgKernel = "q35_gdn_prep_sg": Q35GdnPrep {
+    body: "q35_gdn_prep.wgsl",
+    uses: [ACTIVATIONS],
+    portable: [GEMM_SUM64],
+    subgroup: [GEMM_SUM64_SG],
+    wg: 64,
+    axis: (),
+    grid: |p| [2 * p.num_k_heads + 1, 1, 1],
+  }
+  /// Qwen3.5 Gated DeltaNet recurrence (`q35_gdn_recur.wgsl`).
+  pair Q35GdnRecurKernel = "q35_gdn_recur" / Q35GdnRecurSgKernel = "q35_gdn_recur_sg": Q35GdnRecur {
+    body: "q35_gdn_recur.wgsl",
+    uses: [Q35_ROWS_RESET, Q35_HEAD_LANE, Q35_BA_LAYOUT, Q35_GDN_STEP],
+    portable: [GEMM_GROUP_SUM],
+    subgroup: [GEMM_GROUP_SUM_SG],
+    wg: 32,
+    axis: (),
+    grid: |p| [p.hd, p.head_lane.num_v_heads(), 1],
+  }
+  /// Qwen3.5 per-head gated RMSNorm (`q35_norm_gated.wgsl`).
+  pair Q35NormGatedKernel = "q35_norm_gated" / Q35NormGatedSgKernel = "q35_norm_gated_sg": Q35NormGated {
+    body: "q35_norm_gated.wgsl",
+    uses: [ACTIVATIONS],
+    portable: [GEMM_SUM64],
+    subgroup: [GEMM_SUM64_SG],
+    wg: 64,
+    axis: (),
+    grid: |p| [p.num_v_heads, 1, 1],
+  }
+  /// Qwen3.5 full-attention prep (`q35_attn_prep.wgsl`).
+  pair Q35AttnPrepKernel = "q35_attn_prep" / Q35AttnPrepSgKernel = "q35_attn_prep_sg": Q35AttnPrep {
+    body: "q35_attn_prep.wgsl",
+    uses: [Q35_HEAD_COUNTS, Q35_HEAD_ROPE, Q35_ATTN_PREP_IMPL],
+    portable: [GEMM_SUM64],
+    subgroup: [GEMM_SUM64_SG],
+    wg: 64,
+    axis: (),
+    grid: |p| [p.counts.heads() + 2 * p.counts.kv_heads(), 1, 1],
+  }
+  /// Qwen3.5 gated GQA attention (`q35_attend_gated.wgsl`).
+  pair Q35AttendGatedKernel = "q35_attend_gated" / Q35AttendGatedSgKernel = "q35_attend_gated_sg": Q35Attend {
+    body: "q35_attend_gated.wgsl",
+    uses: [Q35_ATTEND_IMPL],
+    portable: [REDUCE256],
+    subgroup: [REDUCE256_SG],
+    wg: 256,
+    axis: (),
+    grid: |p| [p.keys.div_ceil(256), 1, 1],
+  }
+  /// Qwen3.5 gated split-attention combine (`q35_combine_gated.wgsl`).
+  pair Q35CombineGatedKernel = "q35_combine_gated" / Q35CombineGatedSgKernel = "q35_combine_gated_sg": Q35Combine {
+    body: "q35_combine_gated.wgsl",
+    uses: [Q35_COMBINE_GATED_ROW],
+    portable: [REDUCE256],
+    subgroup: [REDUCE256_SG],
+    wg: 256,
+    axis: (),
+    grid: |_| [1, 1, 1],
+  }
+  /// Portable Qwen3.5 `u32` range copy (`q35_copy_u32.wgsl`).
+  Q35CopyU32Kernel = "q35_copy_u32": Q35CopyU32 {
+    body: "q35_copy_u32.wgsl",
+    uses: [],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |p| {
+      let groups = p.count.div_ceil(256);
+      [groups.min(65535), groups.div_ceil(65535), 1]
+    },
+  }
+  /// Portable batched Qwen3.5 causal depthwise conv1d + SiLU (`q35_conv_silu_b.wgsl`).
+  Q35ConvSiluBKernel = "q35_conv_silu_b": Q35ConvB {
+    body: "q35_conv_silu_b.wgsl",
+    uses: [LANE_PHYS, ACTIVATIONS],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |p| [p.conv_dim.div_ceil(256), 1, 1],
+  }
+  /// Batched Qwen3.5 Gated DeltaNet recurrence (`q35_gdn_recur_b.wgsl`).
+  pair Q35GdnRecurBKernel = "q35_gdn_recur_b" / Q35GdnRecurBSgKernel = "q35_gdn_recur_b_sg": Q35GdnRecurB {
+    body: "q35_gdn_recur_b.wgsl",
+    uses: [LANE_PHYS, Q35_BA_LAYOUT, Q35_GDN_STEP],
+    portable: [GEMM_GROUP_SUM],
+    subgroup: [GEMM_GROUP_SUM_SG],
+    wg: 32,
+    axis: (),
+    grid: |p| [p.hd, p.num_v_heads, 1],
+  }
+  /// Batched Qwen3.5 full-attention prep (`q35_attn_prep_b.wgsl`).
+  pair Q35AttnPrepBKernel = "q35_attn_prep_b" / Q35AttnPrepBSgKernel = "q35_attn_prep_b_sg": Q35AttnPrepB {
+    body: "q35_attn_prep_b.wgsl",
+    uses: [LANE_PHYS, Q35_HEAD_COUNTS, Q35_HEAD_ROPE, Q35_ATTN_PREP_IMPL],
+    portable: [GEMM_SUM64],
+    subgroup: [GEMM_SUM64_SG],
+    wg: 64,
+    axis: (),
+    grid: |p| [p.counts.heads() + 2 * p.counts.kv_heads(), 1, 1],
+  }
+  /// Batched Qwen3.5 gated GQA attention (`q35_attend_gated_b.wgsl`).
+  pair Q35AttendGatedBKernel = "q35_attend_gated_b" / Q35AttendGatedBSgKernel = "q35_attend_gated_b_sg": Q35AttendB {
+    body: "q35_attend_gated_b.wgsl",
+    uses: [LANE_PHYS, Q35_ATTEND_IMPL],
+    portable: [REDUCE256],
+    subgroup: [REDUCE256_SG],
+    wg: 256,
+    axis: (),
+    grid: |p| [p.max_n.div_ceil(256), 1, 1],
+  }
+  /// Batched Qwen3.5 gated split-attention combine (`q35_combine_gated_b.wgsl`).
+  pair Q35CombineGatedBKernel = "q35_combine_gated_b" / Q35CombineGatedBSgKernel = "q35_combine_gated_b_sg": Q35CombineB {
+    body: "q35_combine_gated_b.wgsl",
+    uses: [Q35_COMBINE_GATED_ROW],
+    portable: [REDUCE256],
+    subgroup: [REDUCE256_SG],
+    wg: 256,
+    axis: (),
+    grid: |_| [1, 1, 1],
+  }
+  /// Portable stage-1 batched Qwen3.5 argmax (`q35_argmax_b_part.wgsl`).
+  Q35ArgmaxBPartKernel = "q35_argmax_b_part": Q35ArgmaxBPart {
+    body: "q35_argmax_b_part.wgsl",
+    uses: [ARGMAX],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |p| [p.parts, 1, 1],
+  }
+  /// Portable stage-2 batched Qwen3.5 argmax merge (`q35_argmax_b_merge.wgsl`).
+  Q35ArgmaxBMergeKernel = "q35_argmax_b_merge": Q35ArgmaxBMerge {
+    body: "q35_argmax_b_merge.wgsl",
+    uses: [ARGMAX],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |_| [1, 1, 1],
+  }
+  /// Portable Qwen3.5 per-lane position increment (`q35_inc_pos.wgsl`).
+  Q35IncPosKernel = "q35_inc_pos": Q35IncPos {
+    body: "q35_inc_pos.wgsl",
+    uses: [],
+    needs: Caps::PORTABLE,
+    wg: 32,
+    axis: (),
+    grid: |_| [1, 1, 1],
+  }
+}
+
 /// Shared explicit layouts and lazy pipeline caches for Qwen3.5 kernels.
 pub(in crate::gpu) struct Qwen35 {
   pub(in crate::gpu) sg: bool,
-  pub(in crate::gpu) conv_abi: Abi<Q35Conv>,
-  pub(in crate::gpu) conv_silu: Slots<Q35ConvSiluKernel>,
-  pub(in crate::gpu) gdn_prep_abi: Abi<Q35GdnPrep>,
-  pub(in crate::gpu) gdn_prep: Slots<Q35GdnPrepKernel>,
-  pub(in crate::gpu) gdn_prep_sg: Slots<Q35GdnPrepSgKernel>,
-  pub(in crate::gpu) gdn_recur_abi: Abi<Q35GdnRecur>,
-  pub(in crate::gpu) gdn_recur: Slots<Q35GdnRecurKernel>,
-  pub(in crate::gpu) gdn_recur_sg: Slots<Q35GdnRecurSgKernel>,
-  pub(in crate::gpu) norm_gated_abi: Abi<Q35NormGated>,
-  pub(in crate::gpu) norm_gated: Slots<Q35NormGatedKernel>,
-  pub(in crate::gpu) norm_gated_sg: Slots<Q35NormGatedSgKernel>,
-  pub(in crate::gpu) attn_prep_abi: Abi<Q35AttnPrep>,
-  pub(in crate::gpu) attn_prep: Slots<Q35AttnPrepKernel>,
-  pub(in crate::gpu) attn_prep_sg: Slots<Q35AttnPrepSgKernel>,
-  pub(in crate::gpu) attend_abi: Abi<Q35Attend>,
-  pub(in crate::gpu) attend_gated: Slots<Q35AttendGatedKernel>,
-  pub(in crate::gpu) attend_gated_sg: Slots<Q35AttendGatedSgKernel>,
-  pub(in crate::gpu) combine_abi: Abi<Q35Combine>,
-  pub(in crate::gpu) combine_gated: Slots<Q35CombineGatedKernel>,
-  pub(in crate::gpu) combine_gated_sg: Slots<Q35CombineGatedSgKernel>,
-  pub(in crate::gpu) copy_u32_abi: Abi<Q35CopyU32>,
-  pub(in crate::gpu) copy_u32: Slots<Q35CopyU32Kernel>,
-  pub(in crate::gpu) conv_b_abi: Abi<Q35ConvB>,
-  pub(in crate::gpu) conv_silu_b: Slots<Q35ConvSiluBKernel>,
-  pub(in crate::gpu) gdn_recur_b_abi: Abi<Q35GdnRecurB>,
-  pub(in crate::gpu) gdn_recur_b: Slots<Q35GdnRecurBKernel>,
-  pub(in crate::gpu) gdn_recur_b_sg: Slots<Q35GdnRecurBSgKernel>,
-  pub(in crate::gpu) attn_prep_b_abi: Abi<Q35AttnPrepB>,
-  pub(in crate::gpu) attn_prep_b: Slots<Q35AttnPrepBKernel>,
-  pub(in crate::gpu) attn_prep_b_sg: Slots<Q35AttnPrepBSgKernel>,
-  pub(in crate::gpu) attend_b_abi: Abi<Q35AttendB>,
-  pub(in crate::gpu) attend_gated_b: Slots<Q35AttendGatedBKernel>,
-  pub(in crate::gpu) attend_gated_b_sg: Slots<Q35AttendGatedBSgKernel>,
-  pub(in crate::gpu) combine_b_abi: Abi<Q35CombineB>,
-  pub(in crate::gpu) combine_gated_b: Slots<Q35CombineGatedBKernel>,
-  pub(in crate::gpu) combine_gated_b_sg: Slots<Q35CombineGatedBSgKernel>,
-  pub(in crate::gpu) argmax_b_part_abi: Abi<Q35ArgmaxBPart>,
-  pub(in crate::gpu) argmax_b_part: Slots<Q35ArgmaxBPartKernel>,
-  pub(in crate::gpu) argmax_b_merge_abi: Abi<Q35ArgmaxBMerge>,
-  pub(in crate::gpu) argmax_b_merge: Slots<Q35ArgmaxBMergeKernel>,
-  pub(in crate::gpu) inc_pos_abi: Abi<Q35IncPos>,
-  pub(in crate::gpu) inc_pos: Slots<Q35IncPosKernel>,
+  pub(in crate::gpu) conv_silu: OpSlot<Q35ConvSiluKernel>,
+  pub(in crate::gpu) gdn_prep: SgPair<Q35GdnPrepKernel, Q35GdnPrepSgKernel>,
+  pub(in crate::gpu) gdn_recur: SgPair<Q35GdnRecurKernel, Q35GdnRecurSgKernel>,
+  pub(in crate::gpu) norm_gated: SgPair<Q35NormGatedKernel, Q35NormGatedSgKernel>,
+  pub(in crate::gpu) attn_prep: SgPair<Q35AttnPrepKernel, Q35AttnPrepSgKernel>,
+  pub(in crate::gpu) attend_gated: SgPair<Q35AttendGatedKernel, Q35AttendGatedSgKernel>,
+  pub(in crate::gpu) combine_gated: SgPair<Q35CombineGatedKernel, Q35CombineGatedSgKernel>,
+  pub(in crate::gpu) copy_u32: OpSlot<Q35CopyU32Kernel>,
+  pub(in crate::gpu) conv_silu_b: OpSlot<Q35ConvSiluBKernel>,
+  pub(in crate::gpu) gdn_recur_b: SgPair<Q35GdnRecurBKernel, Q35GdnRecurBSgKernel>,
+  pub(in crate::gpu) attn_prep_b: SgPair<Q35AttnPrepBKernel, Q35AttnPrepBSgKernel>,
+  pub(in crate::gpu) attend_gated_b: SgPair<Q35AttendGatedBKernel, Q35AttendGatedBSgKernel>,
+  pub(in crate::gpu) combine_gated_b: SgPair<Q35CombineGatedBKernel, Q35CombineGatedBSgKernel>,
+  pub(in crate::gpu) argmax_b_part: OpSlot<Q35ArgmaxBPartKernel>,
+  pub(in crate::gpu) argmax_b_merge: OpSlot<Q35ArgmaxBMergeKernel>,
+  pub(in crate::gpu) inc_pos: OpSlot<Q35IncPosKernel>,
 }
 
 impl Qwen35 {
@@ -397,48 +526,22 @@ impl Qwen35 {
   pub(in crate::gpu) fn new(device: &wgpu::Device, sg: bool) -> Self {
     Self {
       sg,
-      conv_abi: Abi::new(device),
-      conv_silu: Slots::new(),
-      gdn_prep_abi: Abi::new(device),
-      gdn_prep: Slots::new(),
-      gdn_prep_sg: Slots::new(),
-      gdn_recur_abi: Abi::new(device),
-      gdn_recur: Slots::new(),
-      gdn_recur_sg: Slots::new(),
-      norm_gated_abi: Abi::new(device),
-      norm_gated: Slots::new(),
-      norm_gated_sg: Slots::new(),
-      attn_prep_abi: Abi::new(device),
-      attn_prep: Slots::new(),
-      attn_prep_sg: Slots::new(),
-      attend_abi: Abi::new(device),
-      attend_gated: Slots::new(),
-      attend_gated_sg: Slots::new(),
-      combine_abi: Abi::new(device),
-      combine_gated: Slots::new(),
-      combine_gated_sg: Slots::new(),
-      copy_u32_abi: Abi::new(device),
-      copy_u32: Slots::new(),
-      conv_b_abi: Abi::new(device),
-      conv_silu_b: Slots::new(),
-      gdn_recur_b_abi: Abi::new(device),
-      gdn_recur_b: Slots::new(),
-      gdn_recur_b_sg: Slots::new(),
-      attn_prep_b_abi: Abi::new(device),
-      attn_prep_b: Slots::new(),
-      attn_prep_b_sg: Slots::new(),
-      attend_b_abi: Abi::new(device),
-      attend_gated_b: Slots::new(),
-      attend_gated_b_sg: Slots::new(),
-      combine_b_abi: Abi::new(device),
-      combine_gated_b: Slots::new(),
-      combine_gated_b_sg: Slots::new(),
-      argmax_b_part_abi: Abi::new(device),
-      argmax_b_part: Slots::new(),
-      argmax_b_merge_abi: Abi::new(device),
-      argmax_b_merge: Slots::new(),
-      inc_pos_abi: Abi::new(device),
-      inc_pos: Slots::new(),
+      conv_silu: OpSlot::new(device),
+      gdn_prep: SgPair::new(device),
+      gdn_recur: SgPair::new(device),
+      norm_gated: SgPair::new(device),
+      attn_prep: SgPair::new(device),
+      attend_gated: SgPair::new(device),
+      combine_gated: SgPair::new(device),
+      copy_u32: OpSlot::new(device),
+      conv_silu_b: OpSlot::new(device),
+      gdn_recur_b: SgPair::new(device),
+      attn_prep_b: SgPair::new(device),
+      attend_gated_b: SgPair::new(device),
+      combine_gated_b: SgPair::new(device),
+      argmax_b_part: OpSlot::new(device),
+      argmax_b_merge: OpSlot::new(device),
+      inc_pos: OpSlot::new(device),
     }
   }
 }

@@ -1,12 +1,9 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
 //! Gemma 4 kernel interfaces, shared online-softmax attention fragment, and lazy pipeline slots.
 
-use super::{
-  G4AttendRowsKernel, G4AttendRowsPosKernel, G4AttendRowsPosSgKernel, G4AttendRowsSgKernel,
-  G4GeluMulKernel, G4HeadNormRowsKernel, G4HeadNormRowsSgKernel, G4PackKernel, G4PackRowsKernel,
-  G4PleKernel, G4RmsAddScaleKernel, G4RmsAddScaleSgKernel,
-};
-use crate::gpu::kernel::{Abi, Frag, Slots, interface};
+use super::gemm::{GEMM_SUM64, GEMM_SUM64_SG};
+use super::{ACTIVATIONS, MAX64, MAX64_SG, ROPE};
+use crate::gpu::kernel::{Caps, Frag, OpSlot, SgPair, interface, kernels};
 
 /// Shared online-softmax causal attention helper for `g4_attend_rows` and `g4_attend_rows_pos`.
 pub(super) static G4_ATTEND_ROW: Frag = Frag { src: include_str!("g4_attend_row.wgsl"), uses: &[] };
@@ -132,29 +129,99 @@ interface! {
   },
 }
 
+kernels! {
+  /// Portable Gemma 4 GeGLU / PLE gate (`g4_gelu_mul.wgsl`).
+  G4GeluMulKernel = "g4_gelu_mul": G4GeluMul {
+    body: "g4_gelu_mul.wgsl",
+    uses: [ACTIVATIONS],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |p| [p.cols.div_ceil(256), 1, 1],
+  }
+  /// Portable Gemma 4 per-layer input mix (`g4_ple.wgsl`).
+  G4PleKernel = "g4_ple": G4Ple {
+    body: "g4_ple.wgsl",
+    uses: [],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |p| {
+      let groups = p.n.div_ceil(256);
+      [groups.min(65535), groups.div_ceil(65535), 1]
+    },
+  }
+  /// Gemma 4 post-norm residual add with scale (`g4_rms_add_scale.wgsl`).
+  pair G4RmsAddScaleKernel = "g4_rms_add_scale" / G4RmsAddScaleSgKernel = "g4_rms_add_scale_sg": G4RmsAddScale {
+    body: "g4_rms_add_scale.wgsl",
+    uses: [],
+    portable: [GEMM_SUM64],
+    subgroup: [GEMM_SUM64_SG],
+    wg: 64,
+    axis: (),
+    grid: |_| [1, 1, 1],
+  }
+  /// Portable Gemma 4 F16 KV row packer (`g4_pack.wgsl`).
+  G4PackKernel = "g4_pack": G4Pack {
+    body: "g4_pack.wgsl",
+    uses: [],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |p| [p.pairs.div_ceil(256), 1, 1],
+  }
+  /// Portable Gemma 4 batched F16 KV row packer (`g4_pack_rows.wgsl`).
+  G4PackRowsKernel = "g4_pack_rows": G4PackRows {
+    body: "g4_pack_rows.wgsl",
+    uses: [],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |p| [p.pairs.div_ceil(256), 1, 1],
+  }
+  /// Gemma 4 per-head RMS norm + NeoX RoPE (`g4_head_norm_rows.wgsl`).
+  pair G4HeadNormRowsKernel = "g4_head_norm_rows" / G4HeadNormRowsSgKernel = "g4_head_norm_rows_sg": G4HeadNormRows {
+    body: "g4_head_norm_rows.wgsl",
+    uses: [ROPE],
+    portable: [GEMM_SUM64],
+    subgroup: [GEMM_SUM64_SG],
+    wg: 64,
+    axis: (),
+    grid: |_| [1, 1, 1],
+  }
+  /// Gemma 4 causal attention (`g4_attend_rows.wgsl`).
+  pair G4AttendRowsKernel = "g4_attend_rows" / G4AttendRowsSgKernel = "g4_attend_rows_sg": G4Attend {
+    body: "g4_attend_rows.wgsl",
+    uses: [G4_ATTEND_ROW],
+    portable: [GEMM_SUM64, MAX64],
+    subgroup: [GEMM_SUM64_SG, MAX64_SG],
+    wg: 64,
+    axis: (),
+    grid: |p| [p.heads, 1, 1],
+  }
+  /// Gemma 4 batched causal attention (`g4_attend_rows_pos.wgsl`).
+  pair G4AttendRowsPosKernel = "g4_attend_rows_pos" / G4AttendRowsPosSgKernel = "g4_attend_rows_pos_sg": G4AttendPos {
+    body: "g4_attend_rows_pos.wgsl",
+    uses: [G4_ATTEND_ROW],
+    portable: [GEMM_SUM64, MAX64],
+    subgroup: [GEMM_SUM64_SG, MAX64_SG],
+    wg: 64,
+    axis: (),
+    grid: |p| [p.heads, 1, 1],
+  }
+}
+
 /// Shared explicit layouts and lazy pipeline caches for Gemma 4 kernels.
 pub(in crate::gpu) struct Gemma4 {
   pub(in crate::gpu) sg: bool,
-  pub(in crate::gpu) gelu_mul_abi: Abi<G4GeluMul>,
-  pub(in crate::gpu) gelu_mul: Slots<G4GeluMulKernel>,
-  pub(in crate::gpu) ple_abi: Abi<G4Ple>,
-  pub(in crate::gpu) ple: Slots<G4PleKernel>,
-  pub(in crate::gpu) rms_add_scale_abi: Abi<G4RmsAddScale>,
-  pub(in crate::gpu) rms_add_scale: Slots<G4RmsAddScaleKernel>,
-  pub(in crate::gpu) rms_add_scale_sg: Slots<G4RmsAddScaleSgKernel>,
-  pub(in crate::gpu) pack_abi: Abi<G4Pack>,
-  pub(in crate::gpu) pack: Slots<G4PackKernel>,
-  pub(in crate::gpu) pack_rows_abi: Abi<G4PackRows>,
-  pub(in crate::gpu) pack_rows: Slots<G4PackRowsKernel>,
-  pub(in crate::gpu) head_norm_rows_abi: Abi<G4HeadNormRows>,
-  pub(in crate::gpu) head_norm_rows: Slots<G4HeadNormRowsKernel>,
-  pub(in crate::gpu) head_norm_rows_sg: Slots<G4HeadNormRowsSgKernel>,
-  pub(in crate::gpu) attend_abi: Abi<G4Attend>,
-  pub(in crate::gpu) attend: Slots<G4AttendRowsKernel>,
-  pub(in crate::gpu) attend_sg: Slots<G4AttendRowsSgKernel>,
-  pub(in crate::gpu) attend_pos_abi: Abi<G4AttendPos>,
-  pub(in crate::gpu) attend_pos: Slots<G4AttendRowsPosKernel>,
-  pub(in crate::gpu) attend_pos_sg: Slots<G4AttendRowsPosSgKernel>,
+  pub(in crate::gpu) gelu_mul: OpSlot<G4GeluMulKernel>,
+  pub(in crate::gpu) ple: OpSlot<G4PleKernel>,
+  pub(in crate::gpu) rms_add_scale: SgPair<G4RmsAddScaleKernel, G4RmsAddScaleSgKernel>,
+  pub(in crate::gpu) pack: OpSlot<G4PackKernel>,
+  pub(in crate::gpu) pack_rows: OpSlot<G4PackRowsKernel>,
+  pub(in crate::gpu) head_norm_rows: SgPair<G4HeadNormRowsKernel, G4HeadNormRowsSgKernel>,
+  pub(in crate::gpu) attend: SgPair<G4AttendRowsKernel, G4AttendRowsSgKernel>,
+  pub(in crate::gpu) attend_pos: SgPair<G4AttendRowsPosKernel, G4AttendRowsPosSgKernel>,
 }
 
 impl Gemma4 {
@@ -162,26 +229,14 @@ impl Gemma4 {
   pub(in crate::gpu) fn new(device: &wgpu::Device, sg: bool) -> Self {
     Self {
       sg,
-      gelu_mul_abi: Abi::new(device),
-      gelu_mul: Slots::new(),
-      ple_abi: Abi::new(device),
-      ple: Slots::new(),
-      rms_add_scale_abi: Abi::new(device),
-      rms_add_scale: Slots::new(),
-      rms_add_scale_sg: Slots::new(),
-      pack_abi: Abi::new(device),
-      pack: Slots::new(),
-      pack_rows_abi: Abi::new(device),
-      pack_rows: Slots::new(),
-      head_norm_rows_abi: Abi::new(device),
-      head_norm_rows: Slots::new(),
-      head_norm_rows_sg: Slots::new(),
-      attend_abi: Abi::new(device),
-      attend: Slots::new(),
-      attend_sg: Slots::new(),
-      attend_pos_abi: Abi::new(device),
-      attend_pos: Slots::new(),
-      attend_pos_sg: Slots::new(),
+      gelu_mul: OpSlot::new(device),
+      ple: OpSlot::new(device),
+      rms_add_scale: SgPair::new(device),
+      pack: OpSlot::new(device),
+      pack_rows: OpSlot::new(device),
+      head_norm_rows: SgPair::new(device),
+      attend: SgPair::new(device),
+      attend_pos: SgPair::new(device),
     }
   }
 }

@@ -161,10 +161,9 @@ impl Pass<'_> {
     let [stride, first, heads, hd] = args.dims;
     let (table, pos) = args.rope.unwrap_or((w, 0));
     let c = cohere(self.gpu);
-    self.run_sg_or_portable(
-      &c.head_norm_abi,
-      c.sg.then_some(&c.head_norm_sg),
+    self.run_pair_grid(
       &c.head_norm,
+      c.sg,
       &kernels::CohereHeadNormBind { hn_x: x, hn_w: w, hn_t: table },
       &kernels::CohereHeadNormParams {
         stride: stride as u32,
@@ -194,10 +193,9 @@ impl Pass<'_> {
     let [heads, kv_heads, hd] = args.dims;
     let [cols, pos] = args.pos_cols;
     let c = cohere(self.gpu);
-    self.run_sg_or_portable(
-      &c.qkv_norm_pack_abi,
-      c.sg.then_some(&c.qkv_norm_pack_sg),
+    self.run_pair_grid(
       &c.qkv_norm_pack,
+      c.sg,
       &kernels::CohereQkvNormPackBind { hn_x: qkv, hn_w: w, hn_t: table, qp_kv: cache },
       &kernels::CohereQkvNormPackParams {
         heads: heads as u32,
@@ -225,10 +223,9 @@ impl Pass<'_> {
     [cols, pos]: [usize; 2],
   ) {
     let c = cohere(self.gpu);
-    self.run_sg_or_portable(
-      &c.qkv_norm_pack_abi,
-      c.sg.then_some(&c.qkv_norm_pack_sg),
+    self.run_pair_grid(
       &c.qkv_norm_pack,
+      c.sg,
       &kernels::CohereQkvNormPackBind { hn_x: qkv, hn_w: table, hn_t: table, qp_kv: cache },
       &kernels::CohereQkvNormPackParams {
         heads: heads as u32,
@@ -259,9 +256,7 @@ impl Pass<'_> {
     interleaved: bool,
   ) {
     let c = cohere(self.gpu);
-    self.run_portable_grid(
-      kernels::CohereSwigluRowsKernel,
-      &c.swiglu_rows_abi,
+    self.run_op_slot_grid(
       &c.swiglu_rows,
       &kernels::CohereSwigluRowsBind { sw_h: h, sw_y: y },
       &kernels::CohereSwigluRowsParams { ch: ch as u32, interleaved: interleaved as u32 },

@@ -1,11 +1,9 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
 //! Cohere Transcribe kernel interfaces, shared fragment, and lazy pipeline slots.
 
-use super::{
-  CohereHeadNormKernel, CohereHeadNormSgKernel, CohereQkvNormPackKernel, CohereQkvNormPackSgKernel,
-  CohereSwigluRowsKernel, ROPE,
-};
-use crate::gpu::kernel::{Abi, Frag, Slots, interface};
+use super::gemm::{GEMM_SUM64, GEMM_SUM64_SG};
+use super::{ACTIVATIONS, HALF, ROPE};
+use crate::gpu::kernel::{Caps, Frag, OpSlot, SgPair, interface, kernels};
 
 /// Shared RMS-norm + NeoX rotary pair helper for `cohere_head_norm` and `cohere_qkv_norm_pack`.
 pub(super) static COHERE_NORM_ROTATE_PAIR: Frag =
@@ -65,17 +63,44 @@ interface! {
   },
 }
 
+kernels! {
+  /// Cohere per-head RMS norm with optional NeoX RoPE (`cohere_head_norm.wgsl`).
+  pair CohereHeadNormKernel = "cohere_head_norm" / CohereHeadNormSgKernel = "cohere_head_norm_sg": CohereHeadNorm {
+    body: "cohere_head_norm.wgsl",
+    uses: [ROPE, COHERE_NORM_ROTATE_PAIR],
+    portable: [GEMM_SUM64],
+    subgroup: [GEMM_SUM64_SG],
+    wg: 64,
+    axis: (),
+    grid: |_| [1, 1, 1],
+  }
+  /// Fused q/k norm, NeoX RoPE, and F16 KV pack (`cohere_qkv_norm_pack.wgsl`).
+  pair CohereQkvNormPackKernel = "cohere_qkv_norm_pack" / CohereQkvNormPackSgKernel = "cohere_qkv_norm_pack_sg": CohereQkvNormPack {
+    body: "cohere_qkv_norm_pack.wgsl",
+    uses: [HALF, ROPE, COHERE_NORM_ROTATE_PAIR],
+    portable: [GEMM_SUM64],
+    subgroup: [GEMM_SUM64_SG],
+    wg: 64,
+    axis: (),
+    grid: |p| [p.heads + 2 * p.kv_heads, 1, 1],
+  }
+  /// Portable row-wise SwiGLU (`cohere_swiglu_rows.wgsl`).
+  CohereSwigluRowsKernel = "cohere_swiglu_rows": CohereSwigluRows {
+    body: "cohere_swiglu_rows.wgsl",
+    uses: [ACTIVATIONS],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |p| [p.ch.div_ceil(256), 1, 1],
+  }
+}
+
 /// Shared explicit layouts and lazy pipeline caches for Cohere Transcribe kernels.
 pub(in crate::gpu) struct Cohere {
   pub(in crate::gpu) sg: bool,
-  pub(in crate::gpu) head_norm_abi: Abi<CohereHeadNorm>,
-  pub(in crate::gpu) head_norm: Slots<CohereHeadNormKernel>,
-  pub(in crate::gpu) head_norm_sg: Slots<CohereHeadNormSgKernel>,
-  pub(in crate::gpu) qkv_norm_pack_abi: Abi<CohereQkvNormPack>,
-  pub(in crate::gpu) qkv_norm_pack: Slots<CohereQkvNormPackKernel>,
-  pub(in crate::gpu) qkv_norm_pack_sg: Slots<CohereQkvNormPackSgKernel>,
-  pub(in crate::gpu) swiglu_rows_abi: Abi<CohereSwigluRows>,
-  pub(in crate::gpu) swiglu_rows: Slots<CohereSwigluRowsKernel>,
+  pub(in crate::gpu) head_norm: SgPair<CohereHeadNormKernel, CohereHeadNormSgKernel>,
+  pub(in crate::gpu) qkv_norm_pack: SgPair<CohereQkvNormPackKernel, CohereQkvNormPackSgKernel>,
+  pub(in crate::gpu) swiglu_rows: OpSlot<CohereSwigluRowsKernel>,
 }
 
 impl Cohere {
@@ -83,14 +108,9 @@ impl Cohere {
   pub(in crate::gpu) fn new(device: &wgpu::Device, sg: bool) -> Self {
     Self {
       sg,
-      head_norm_abi: Abi::new(device),
-      head_norm: Slots::new(),
-      head_norm_sg: Slots::new(),
-      qkv_norm_pack_abi: Abi::new(device),
-      qkv_norm_pack: Slots::new(),
-      qkv_norm_pack_sg: Slots::new(),
-      swiglu_rows_abi: Abi::new(device),
-      swiglu_rows: Slots::new(),
+      head_norm: SgPair::new(device),
+      qkv_norm_pack: SgPair::new(device),
+      swiglu_rows: OpSlot::new(device),
     }
   }
 }
