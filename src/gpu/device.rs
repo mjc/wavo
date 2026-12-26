@@ -487,12 +487,13 @@ impl Forced {
     match self {
       Self::Portable(_) => true,
       Self::Matrix8 | Self::Tensor => {
-        fast.gemm.is_some()
+        fast.tier.is_some()
           && fast.layer_norm.is_some()
           && fast.conv_glu.is_some()
           && fast.attention.is_some()
           && fast.relative.is_some()
           && fast.has_tensor() == (self == Self::Tensor)
+          && (self == Self::Tensor || fast.gemm.is_some())
       }
     }
   }
