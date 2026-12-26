@@ -694,21 +694,16 @@ fn min_vram_from_drm_dir(dir: &std::path::Path, vendor: u32, device: u32) -> Vra
   for entry in entries.flatten() {
     let name = entry.file_name();
     let name = name.to_string_lossy();
-    if !name.starts_with("card") || name.contains('-') {
+    if !is_drm_card_name(&name) {
       continue;
     }
     let dev = entry.path().join("device");
-    let parse_hex = |file: &str| -> Option<u32> {
-      let s = std::fs::read_to_string(dev.join(file)).ok()?;
-      u32::from_str_radix(s.trim().strip_prefix("0x")?, 16).ok()
-    };
+    let parse_hex =
+      |file: &str| std::fs::read_to_string(dev.join(file)).ok().and_then(|s| parse_hex_u32(&s));
     if parse_hex("vendor") != Some(vendor) || parse_hex("device") != Some(device) {
       continue;
     }
-    let parsed = std::fs::read_to_string(dev.join("mem_info_vram_total"))
-      .ok()
-      .and_then(|total| total.trim().parse::<u64>().ok())
-      .filter(|&b| b > 0);
+    let parsed = read_u64(&dev.join("mem_info_vram_total")).filter(|&b| b > 0);
     match parsed {
       Some(bytes) => {
         min_readable = Some(min_readable.map_or(bytes, |prev| prev.min(bytes)));
@@ -721,6 +716,211 @@ fn min_vram_from_drm_dir(dir: &std::path::Path, vendor: u32, device: u32) -> Vra
     (Some(bytes), true) => Vram::AtMost(bytes),
     (None, _) => Vram::Unknown,
   }
+}
+
+/// Whether `name` is a DRM card directory (`card0`, `card1`, ...), excluding connectors like
+/// `card0-DP-1` and render nodes like `renderD128`.
+#[cfg(any(target_os = "linux", test))]
+fn is_drm_card_name(name: &str) -> bool {
+  name
+    .strip_prefix("card")
+    .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_hex_u32(s: &str) -> Option<u32> {
+  let s = s.trim();
+  let hex = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X"))?;
+  u32::from_str_radix(hex, 16).ok()
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn read_u64(path: &std::path::Path) -> Option<u64> {
+  std::fs::read_to_string(path).ok()?.trim().parse::<u64>().ok()
+}
+
+/// Whether `MESA_VK_DEVICE_SELECT` or `MESA_VK_DEVICE_SELECT_FORCE_DEFAULT_DEVICE` asks Mesa to
+/// override Vulkan adapter selection.
+#[cfg(target_os = "linux")]
+pub(super) fn has_mesa_device_select_override() -> bool {
+  mesa_override_active(
+    std::env::var_os("MESA_VK_DEVICE_SELECT").as_deref(),
+    std::env::var_os("MESA_VK_DEVICE_SELECT_FORCE_DEFAULT_DEVICE").as_deref(),
+  )
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn mesa_override_active(
+  select: Option<&std::ffi::OsStr>,
+  force_default: Option<&std::ffi::OsStr>,
+) -> bool {
+  let active_select = select.is_some_and(|v| {
+    let s = v.to_string_lossy();
+    let s = s.trim();
+    !s.is_empty() && !s.eq_ignore_ascii_case("list")
+  });
+  let active_force = force_default.is_some_and(|v| {
+    let s = v.to_string_lossy();
+    let s = s.trim();
+    !s.is_empty() && s != "0"
+  });
+  active_select || active_force
+}
+
+/// Utilization and identity telemetry read from one `/sys/class/drm/cardN/device` entry.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct DrmCard {
+  pub(super) pci_bus_id: Option<String>,
+  pub(super) vendor: Option<u32>,
+  pub(super) device: Option<u32>,
+  pub(super) busy_percent: Option<u8>,
+  pub(super) free_vram: Option<u64>,
+}
+
+/// Minimal adapter metadata needed to match a GPU against DRM telemetry and rank candidates.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct AdapterCandidate<'a> {
+  pub(super) device_type: wgpu::DeviceType,
+  pub(super) vendor: u32,
+  pub(super) device: u32,
+  pub(super) device_pci_bus_id: &'a str,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl<'a> From<&'a wgpu::AdapterInfo> for AdapterCandidate<'a> {
+  fn from(info: &'a wgpu::AdapterInfo) -> Self {
+    Self {
+      device_type: info.device_type,
+      vendor: info.vendor,
+      device: info.device,
+      device_pci_bus_id: &info.device_pci_bus_id,
+    }
+  }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn looks_like_pci_bus_id(s: &str) -> bool {
+  let Some((domain, rest)) = s.split_once(':') else { return false };
+  let Some((bus, dev_fn)) = rest.split_once(':') else { return false };
+  let Some((dev, func)) = dev_fn.split_once('.') else { return false };
+  !domain.is_empty()
+    && bus.len() == 2
+    && dev.len() == 2
+    && !func.is_empty()
+    && [domain, bus, dev, func].iter().all(|part| part.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_pci_slot_from_uevent(text: &str) -> Option<String> {
+  text.lines().find_map(|line| {
+    let slot = line.trim().strip_prefix("PCI_SLOT_NAME=")?.trim();
+    looks_like_pci_bus_id(slot).then(|| slot.to_ascii_lowercase())
+  })
+}
+
+/// Reads PCI identity, utilization (`gpu_busy_percent`), and free dedicated VRAM from every
+/// `cardN/device` entry under `dir`. Missing or unreadable files leave the corresponding fields
+/// `None` so callers fall back cleanly.
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn read_drm_cards(dir: &std::path::Path) -> Vec<DrmCard> {
+  let Ok(entries) = std::fs::read_dir(dir) else {
+    return Vec::new();
+  };
+  let mut cards = Vec::new();
+  for entry in entries.flatten() {
+    let name = entry.file_name();
+    let name = name.to_string_lossy();
+    if !is_drm_card_name(&name) {
+      continue;
+    }
+    let dev = entry.path().join("device");
+    let pci_bus_id = std::fs::read_to_string(dev.join("uevent"))
+      .ok()
+      .and_then(|s| parse_pci_slot_from_uevent(&s))
+      .or_else(|| {
+        let resolved = std::fs::canonicalize(&dev).ok()?;
+        let slot = resolved.file_name()?.to_str()?;
+        looks_like_pci_bus_id(slot).then(|| slot.to_ascii_lowercase())
+      });
+    let vendor = std::fs::read_to_string(dev.join("vendor")).ok().and_then(|s| parse_hex_u32(&s));
+    let device = std::fs::read_to_string(dev.join("device")).ok().and_then(|s| parse_hex_u32(&s));
+    let busy_percent = std::fs::read_to_string(dev.join("gpu_busy_percent"))
+      .ok()
+      .and_then(|s| s.trim().parse::<u8>().ok())
+      .filter(|&p| p <= 100);
+    let free_vram = match (
+      read_u64(&dev.join("mem_info_vram_total")).filter(|&b| b > 0),
+      read_u64(&dev.join("mem_info_vram_used")),
+    ) {
+      (Some(total), Some(used)) => Some(total.saturating_sub(used)),
+      _ => None,
+    };
+    cards.push(DrmCard { pci_bus_id, vendor, device, busy_percent, free_vram });
+  }
+  cards
+}
+
+/// Matches a Vulkan/wgpu adapter against `cards` by exact PCI bus ID first, falling back to a
+/// unique `(vendor, device)` match only when `device_pci_bus_id` is empty.
+#[cfg(any(target_os = "linux", test))]
+fn match_drm_card<'a>(
+  candidate: &AdapterCandidate<'_>,
+  cards: &'a [DrmCard],
+) -> Option<&'a DrmCard> {
+  let bus = candidate.device_pci_bus_id.trim();
+  if !bus.is_empty() {
+    let bus = bus.to_ascii_lowercase();
+    return cards.iter().find(|c| c.pci_bus_id.as_deref() == Some(bus.as_str()));
+  }
+  if candidate.vendor == 0 || candidate.device == 0 {
+    return None;
+  }
+  let mut matches = cards
+    .iter()
+    .filter(|c| c.vendor == Some(candidate.vendor) && c.device == Some(candidate.device));
+  let first = matches.next()?;
+  matches.next().is_none().then_some(first)
+}
+
+/// Picks the index of the least-busy suitable hardware GPU (`DiscreteGpu` or `IntegratedGpu`),
+/// returning `None` to fall back to the default selection order when fewer than two hardware GPUs
+/// exist or any hardware GPU lacks utilization telemetry.
+///
+/// Ties break deterministically by:
+/// 1. `DiscreteGpu` before `IntegratedGpu`
+/// 2. more free dedicated VRAM (`Some(more)` before `Some(less)` before `None`)
+/// 3. original adapter enumeration index ascending
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn select_least_busy_index(
+  candidates: &[AdapterCandidate<'_>],
+  cards: &[DrmCard],
+) -> Option<usize> {
+  let hw: Vec<usize> = candidates
+    .iter()
+    .enumerate()
+    .filter(|(_, c)| {
+      matches!(c.device_type, wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu)
+    })
+    .map(|(i, _)| i)
+    .collect();
+  if hw.len() < 2 {
+    return None;
+  }
+  let mut best: Option<usize> = None;
+  let mut best_key = (u8::MAX, u8::MAX, std::cmp::Reverse(None), usize::MAX);
+  for i in hw {
+    let card = match_drm_card(&candidates[i], cards)?;
+    let busy = card.busy_percent?;
+    let type_rank = u8::from(candidates[i].device_type != wgpu::DeviceType::DiscreteGpu);
+    let key = (busy, type_rank, std::cmp::Reverse(card.free_vram), i);
+    if best.is_none() || key < best_key {
+      best = Some(i);
+      best_key = key;
+    }
+  }
+  best
 }
 
 /// `num/den` of `total`, rounded down. `den` must be positive and `num` must not exceed `den`, so
@@ -843,5 +1043,185 @@ mod tests {
     assert_eq!(min_vram_from_drm_dir(&root, 0x1002, 0x731f), Vram::AtMost(16 << 30));
 
     let _ = std::fs::remove_dir_all(&root);
+  }
+
+  #[test]
+  fn mesa_device_select_override_detection() {
+    use std::ffi::OsStr;
+    assert!(!mesa_override_active(None, None));
+    assert!(!mesa_override_active(Some(OsStr::new("")), Some(OsStr::new(""))));
+    assert!(!mesa_override_active(Some(OsStr::new("  ")), Some(OsStr::new("0"))));
+    assert!(!mesa_override_active(Some(OsStr::new("list")), None));
+    assert!(!mesa_override_active(Some(OsStr::new("LIST")), Some(OsStr::new(" 0 "))));
+    assert!(mesa_override_active(Some(OsStr::new("1002:731f")), None));
+    assert!(mesa_override_active(Some(OsStr::new("1002:731f!")), None));
+    assert!(mesa_override_active(Some(OsStr::new("pci-0000_03_00_0")), None));
+    assert!(mesa_override_active(None, Some(OsStr::new("1"))));
+    assert!(mesa_override_active(Some(OsStr::new("list")), Some(OsStr::new("1"))));
+  }
+
+  #[test]
+  fn read_drm_cards_parses_telemetry_and_skips_connectors() {
+    let root = std::env::temp_dir().join(format!("wavo-drm-util-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let write_file = |rel: &str, text: &str| {
+      let path = root.join(rel);
+      std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+      std::fs::write(path, text).unwrap();
+    };
+    write_file("card0/device/vendor", "0x1002\n");
+    write_file("card0/device/device", "0x15bf\n");
+    write_file("card0/device/gpu_busy_percent", "0\n");
+    write_file("card0/device/mem_info_vram_total", "536870912\n");
+    write_file("card0/device/mem_info_vram_used", "82804736\n");
+    write_file("card0/device/uevent", "DRIVER=amdgpu\nPCI_SLOT_NAME=0000:17:00.0\n");
+    // Connector and render node entries are ignored.
+    write_file("card0-DP-1/device/gpu_busy_percent", "99\n");
+    write_file("renderD128/device/gpu_busy_percent", "88\n");
+    // Out-of-range busy percent yields None instead of corrupting selection.
+    write_file("card1/device/vendor", "0X1002\n");
+    write_file("card1/device/device", "0X731F\n");
+    write_file("card1/device/gpu_busy_percent", "101\n");
+    write_file("card1/device/uevent", "PCI_SLOT_NAME=0000:03:00.0\n");
+    // Unreadable/missing busy file yields None; free VRAM still parses when present.
+    write_file("card2/device/vendor", "0x1002\n");
+    write_file("card2/device/device", "0x731f\n");
+    write_file("card2/device/mem_info_vram_total", "1000\n");
+    write_file("card2/device/mem_info_vram_used", "1500\n");
+
+    let mut cards = read_drm_cards(&root);
+    cards.sort_by(|a, b| a.pci_bus_id.cmp(&b.pci_bus_id));
+    assert_eq!(cards.len(), 3);
+    assert_eq!(
+      cards[0],
+      DrmCard {
+        pci_bus_id: None,
+        vendor: Some(0x1002),
+        device: Some(0x731f),
+        busy_percent: None,
+        free_vram: Some(0),
+      }
+    );
+    assert_eq!(
+      cards[1],
+      DrmCard {
+        pci_bus_id: Some("0000:03:00.0".into()),
+        vendor: Some(0x1002),
+        device: Some(0x731f),
+        busy_percent: None,
+        free_vram: None,
+      }
+    );
+    assert_eq!(
+      cards[2],
+      DrmCard {
+        pci_bus_id: Some("0000:17:00.0".into()),
+        vendor: Some(0x1002),
+        device: Some(0x15bf),
+        busy_percent: Some(0),
+        free_vram: Some(536_870_912 - 82_804_736),
+      }
+    );
+    let _ = std::fs::remove_dir_all(&root);
+  }
+
+  #[test]
+  fn select_least_busy_prefers_lower_util_and_breaks_ties_deterministically() {
+    use wgpu::DeviceType::{Cpu, DiscreteGpu, IntegratedGpu, VirtualGpu};
+    let rx = AdapterCandidate {
+      device_type: DiscreteGpu,
+      vendor: 0x1002,
+      device: 0x731f,
+      device_pci_bus_id: "0000:03:00.0",
+    };
+    let igpu = AdapterCandidate {
+      device_type: IntegratedGpu,
+      vendor: 0x1002,
+      device: 0x15bf,
+      device_pci_bus_id: "0000:17:00.0",
+    };
+    let sw =
+      AdapterCandidate { device_type: Cpu, vendor: 0x10005, device: 0, device_pci_bus_id: "" };
+    let card =
+      |bus: Option<&str>, vendor: u32, device: u32, busy: Option<u8>, free: Option<u64>| DrmCard {
+        pci_bus_id: bus.map(str::to_owned),
+        vendor: Some(vendor),
+        device: Some(device),
+        busy_percent: busy,
+        free_vram: free,
+      };
+
+    // Busy discrete GPU loses to idle integrated GPU; software GPU is ignored.
+    let cards = [
+      card(Some("0000:03:00.0"), 0x1002, 0x731f, Some(15), Some(4 << 30)),
+      card(Some("0000:17:00.0"), 0x1002, 0x15bf, Some(0), Some(400 << 20)),
+    ];
+    assert_eq!(select_least_busy_index(&[rx, igpu, sw], &cards), Some(1));
+
+    // Equal utilization breaks ties in favor of discrete over integrated (even with less free
+    // VRAM).
+    let cards_tied = [
+      card(Some("0000:03:00.0"), 0x1002, 0x731f, Some(0), Some(200 << 20)),
+      card(Some("0000:17:00.0"), 0x1002, 0x15bf, Some(0), Some(400 << 20)),
+    ];
+    assert_eq!(select_least_busy_index(&[igpu, rx, sw], &cards_tied), Some(1));
+
+    // Two identical discrete GPUs match by PCI bus ID and break equal-busy ties by free VRAM.
+    let rx2 = AdapterCandidate { device_pci_bus_id: "0000:08:00.0", ..rx };
+    let cards_dual = [
+      card(Some("0000:03:00.0"), 0x1002, 0x731f, Some(5), Some(1 << 30)),
+      card(Some("0000:08:00.0"), 0x1002, 0x731f, Some(5), Some(6 << 30)),
+    ];
+    assert_eq!(select_least_busy_index(&[rx, rx2], &cards_dual), Some(1));
+
+    // Case-insensitive PCI bus matching.
+    let rx_upper = AdapterCandidate { device_pci_bus_id: "0000:0A:00.0", ..rx };
+    let igpu_upper = AdapterCandidate { device_pci_bus_id: "0000:1B:00.0", ..igpu };
+    let cards_upper = [
+      card(Some("0000:0a:00.0"), 0x1002, 0x731f, Some(40), None),
+      card(Some("0000:1b:00.0"), 0x1002, 0x15bf, Some(10), None),
+    ];
+    assert_eq!(select_least_busy_index(&[rx_upper, igpu_upper], &cards_upper), Some(1));
+
+    // Equal busy, type, and free VRAM preserves original enumeration order.
+    let cards_eq = [
+      card(Some("0000:03:00.0"), 0x1002, 0x731f, Some(0), None),
+      card(Some("0000:08:00.0"), 0x1002, 0x731f, Some(0), None),
+    ];
+    assert_eq!(select_least_busy_index(&[rx2, rx], &cards_eq), Some(0));
+
+    // Single hardware GPU (+ software/virtual GPU) skips telemetry reordering.
+    let vgpu = AdapterCandidate {
+      device_type: VirtualGpu,
+      vendor: 0x1af4,
+      device: 0x1050,
+      device_pci_bus_id: "",
+    };
+    assert_eq!(select_least_busy_index(&[rx, sw, vgpu], &cards), None);
+
+    // Missing telemetry on any hardware GPU falls back cleanly to default order.
+    let cards_partial = [card(Some("0000:17:00.0"), 0x1002, 0x15bf, Some(0), None)];
+    assert_eq!(select_least_busy_index(&[rx, igpu], &cards_partial), None);
+
+    // Non-empty PCI bus ID must not mis-match a different card sharing vendor/device IDs.
+    let rx_other = AdapterCandidate { device_pci_bus_id: "0000:09:00.0", ..rx };
+    let cards_mismatch = [
+      card(Some("0000:03:00.0"), 0x1002, 0x731f, Some(0), None),
+      card(Some("0000:17:00.0"), 0x1002, 0x15bf, Some(10), None),
+    ];
+    assert_eq!(select_least_busy_index(&[rx_other, igpu], &cards_mismatch), None);
+
+    // Empty PCI bus ID falls back to a unique (vendor, device) match...
+    let rx_nobus = AdapterCandidate { device_pci_bus_id: "", ..rx };
+    let igpu_nobus = AdapterCandidate { device_pci_bus_id: "", ..igpu };
+    assert_eq!(select_least_busy_index(&[rx_nobus, igpu_nobus], &cards), Some(1));
+
+    // ...and refuses to guess when multiple cards share the same (vendor, device).
+    let cards_ambiguous = [
+      card(Some("0000:03:00.0"), 0x1002, 0x731f, Some(80), None),
+      card(Some("0000:08:00.0"), 0x1002, 0x731f, Some(0), None),
+      card(Some("0000:17:00.0"), 0x1002, 0x15bf, Some(0), None),
+    ];
+    assert_eq!(select_least_busy_index(&[rx_nobus, igpu_nobus], &cards_ambiguous), None);
   }
 }

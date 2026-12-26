@@ -1036,16 +1036,73 @@ fn adapter() -> Result<wgpu::Adapter> {
 
 /// `adapter()`'s adapter and the instance it came from.
 fn picked() -> Result<(wgpu::Instance, wgpu::Adapter)> {
+  #[cfg(target_os = "linux")]
+  let mesa_override = device::has_mesa_device_select_override();
+  #[cfg(target_os = "linux")]
+  if !mesa_override {
+    let backends = wgpu::Backends::VULKAN | wgpu::Backends::METAL;
+    let instance = instance(backends);
+    let mut all = pollster::block_on(instance.enumerate_adapters(backends));
+    if !all.is_empty() {
+      let infos: Vec<wgpu::AdapterInfo> = all.iter().map(wgpu::Adapter::get_info).collect();
+      if let Some(chosen) = choose_default_linux_adapter(&infos) {
+        return Ok((instance, all.swap_remove(chosen)));
+      }
+      if let Ok(adapter) =
+        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+          power_preference: wgpu::PowerPreference::HighPerformance,
+          ..Default::default()
+        }))
+      {
+        return Ok((instance, adapter));
+      }
+    }
+  }
+  #[cfg(target_os = "linux")]
+  let power_preference = if mesa_override {
+    // Preserve Vulkan enumeration order so Mesa's device-select layer stays authoritative.
+    wgpu::PowerPreference::None
+  } else {
+    wgpu::PowerPreference::HighPerformance
+  };
+  #[cfg(not(target_os = "linux"))]
+  let power_preference = wgpu::PowerPreference::HighPerformance;
   let request = |backends| {
     let instance = instance(backends);
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-      power_preference: wgpu::PowerPreference::HighPerformance,
-      ..Default::default()
-    }))?;
+    let adapter = pollster::block_on(
+      instance
+        .request_adapter(&wgpu::RequestAdapterOptions { power_preference, ..Default::default() }),
+    )?;
     Ok::<_, wgpu::RequestAdapterError>((instance, adapter))
   };
   let primary = request(wgpu::Backends::VULKAN | wgpu::Backends::METAL);
   Ok(primary.or_else(|e| request(wgpu::Backends::DX12).map_err(|_| e))?)
+}
+
+/// On multi-GPU Linux hosts without a `MESA_VK_DEVICE_SELECT` override, picks the least-busy
+/// hardware GPU once per process so `devices()` and `Backend::GpuAt(i)` stay consistent.
+#[cfg(target_os = "linux")]
+fn choose_default_linux_adapter(infos: &[wgpu::AdapterInfo]) -> Option<usize> {
+  static DEFAULT_ADAPTER: std::sync::OnceLock<wgpu::AdapterInfo> = std::sync::OnceLock::new();
+  if let Some(saved) = DEFAULT_ADAPTER.get()
+    && let Some(i) = infos.iter().position(|info| info == saved)
+  {
+    return Some(i);
+  }
+  let hw_count = infos
+    .iter()
+    .filter(|i| {
+      matches!(i.device_type, wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu)
+    })
+    .count();
+  if hw_count < 2 {
+    return None;
+  }
+  let cards = device::read_drm_cards(std::path::Path::new("/sys/class/drm"));
+  let candidates: Vec<_> = infos.iter().map(device::AdapterCandidate::from).collect();
+  let idx = device::select_least_busy_index(&candidates, &cards)?;
+  let _ = DEFAULT_ADAPTER.set(infos[idx].clone());
+  Some(idx)
 }
 
 /// An instance of `backends`, within those wgpu's `WGPU_*` variables allow.
