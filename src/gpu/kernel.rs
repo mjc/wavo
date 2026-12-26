@@ -285,21 +285,34 @@ pub(super) fn elem_bytes(elem: &str) -> Option<u64> {
   }
 }
 
+enum SlotStore {
+  Single(OnceLock<CompileResult<Pipeline>>),
+  Multi {
+    module: OnceLock<CompileResult<wgpu::ShaderModule>>,
+    pipes: Box<[OnceLock<CompileResult<Pipeline>>]>,
+  },
+}
+
 /// Lazy per-variant pipeline cache for one kernel; compiles both the shader module and each
 /// requested specialization once inside wgpu error scopes, keeping typed [`RejectionReason`]s.
+/// Single-variant kernels store their pipeline inline and drop the temporary `ShaderModule`
+/// immediately after pipeline creation.
 pub(super) struct Slots<K: Kernel> {
-  pipes: Box<[OnceLock<CompileResult<Pipeline>>]>,
-  module: OnceLock<CompileResult<wgpu::ShaderModule>>,
+  store: SlotStore,
   _marker: PhantomData<K>,
 }
 
 impl<K: Kernel> Slots<K> {
   pub fn new() -> Self {
-    Self {
-      pipes: (0..K::DEF.variants).map(|_| OnceLock::new()).collect(),
-      module: OnceLock::new(),
-      _marker: PhantomData,
-    }
+    let store = if K::DEF.variants == 1 {
+      SlotStore::Single(OnceLock::new())
+    } else {
+      SlotStore::Multi {
+        module: OnceLock::new(),
+        pipes: (0..K::DEF.variants).map(|_| OnceLock::new()).collect(),
+      }
+    };
+    Self { store, _marker: PhantomData }
   }
 
   pub fn get(
@@ -332,10 +345,19 @@ impl<K: Kernel> Slots<K> {
   ) -> std::result::Result<&Pipeline, (&RejectionReason, bool)> {
     let i = variant.index();
     let mut freshly = false;
-    let res = self.pipes[i].get_or_init(|| {
-      freshly = true;
-      compile_def_cached(device, layout, K::DEF, &self.module, i, cache)
-    });
+    let res = match &self.store {
+      SlotStore::Single(slot) => {
+        debug_assert_eq!(i, 0, "single-variant kernel index must be 0");
+        slot.get_or_init(|| {
+          freshly = true;
+          compile_single(device, layout, K::DEF, i, cache)
+        })
+      }
+      SlotStore::Multi { module, pipes } => pipes[i].get_or_init(|| {
+        freshly = true;
+        compile_def_cached(device, layout, K::DEF, module, i, cache)
+      }),
+    };
     match res {
       Ok(pipe) => Ok(pipe),
       Err(reason) => Err((reason, freshly)),
@@ -344,12 +366,23 @@ impl<K: Kernel> Slots<K> {
 
   #[cfg(test)]
   pub fn is_cached(&self, variant: K::Axis) -> bool {
-    self.pipes[variant.index()].get().is_some()
+    match &self.store {
+      SlotStore::Single(slot) => {
+        debug_assert_eq!(variant.index(), 0, "single-variant kernel index must be 0");
+        slot.get().is_some()
+      }
+      SlotStore::Multi { pipes, .. } => pipes[variant.index()].get().is_some(),
+    }
   }
 
   #[cfg(test)]
   pub fn compiled_count(&self) -> usize {
-    self.pipes.iter().filter(|s| matches!(s.get(), Some(Ok(_)))).count()
+    match &self.store {
+      SlotStore::Single(slot) => usize::from(matches!(slot.get(), Some(Ok(_)))),
+      SlotStore::Multi { pipes, .. } => {
+        pipes.iter().filter(|s| matches!(s.get(), Some(Ok(_)))).count()
+      }
+    }
   }
 }
 
@@ -454,6 +487,43 @@ where
   }
 }
 
+fn compile_shader(device: &wgpu::Device, def: &Def) -> CompileResult<wgpu::ShaderModule> {
+  try_compile(device, || {
+    let desc = wgpu::ShaderModuleDescriptor {
+      label: Some(def.name),
+      source: wgpu::ShaderSource::Wgsl(def.wgsl().into()),
+    };
+    // SAFETY: the bundled kernels only index inside the buffers their callers size for them.
+    unsafe { device.create_shader_module_trusted(desc, wgpu::ShaderRuntimeChecks::unchecked()) }
+  })
+}
+
+fn compile_variant(
+  device: &wgpu::Device,
+  layout: &wgpu::PipelineLayout,
+  def: &Def,
+  shader: &wgpu::ShaderModule,
+  variant: usize,
+  cache: Option<&wgpu::PipelineCache>,
+) -> CompileResult<Pipeline> {
+  let mut constants = Vec::new();
+  (def.constants)(variant, &mut constants);
+  try_compile(device, || {
+    super::pipeline_with_layout(device, shader, def.name, "main", &constants, Some(layout), cache)
+  })
+}
+
+fn compile_single(
+  device: &wgpu::Device,
+  layout: &wgpu::PipelineLayout,
+  def: &Def,
+  variant: usize,
+  cache: Option<&wgpu::PipelineCache>,
+) -> CompileResult<Pipeline> {
+  let shader = compile_shader(device, def)?;
+  compile_variant(device, layout, def, &shader, variant, cache)
+}
+
 pub(super) fn compile_def_cached(
   device: &wgpu::Device,
   layout: &wgpu::PipelineLayout,
@@ -462,22 +532,9 @@ pub(super) fn compile_def_cached(
   variant: usize,
   cache: Option<&wgpu::PipelineCache>,
 ) -> CompileResult<Pipeline> {
-  let compiled_module = module.get_or_init(|| {
-    try_compile(device, || {
-      let desc = wgpu::ShaderModuleDescriptor {
-        label: Some(def.name),
-        source: wgpu::ShaderSource::Wgsl(def.wgsl().into()),
-      };
-      // SAFETY: the bundled kernels only index inside the buffers their callers size for them.
-      unsafe { device.create_shader_module_trusted(desc, wgpu::ShaderRuntimeChecks::unchecked()) }
-    })
-  });
+  let compiled_module = module.get_or_init(|| compile_shader(device, def));
   let shader = compiled_module.as_ref().map_err(Clone::clone)?;
-  let mut constants = Vec::new();
-  (def.constants)(variant, &mut constants);
-  try_compile(device, || {
-    super::pipeline_with_layout(device, shader, def.name, "main", &constants, Some(layout), cache)
-  })
+  compile_variant(device, layout, def, shader, variant, cache)
 }
 
 /// Adapter capabilities and limits inspected by tier rules; built from a device or synthesized in

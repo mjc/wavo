@@ -2345,8 +2345,9 @@ pub(crate) fn kernel_op_tiers_and_slots_on_noop() {
     (32, Some(4), false, false),
   ] {
     let mut g_check = Gpu::from_plan(&adapter, &info, &facts, plan).expect("noop check gpu");
-    g_check.subgroups = [min_sg, 32];
-    g_check.probed_wave = probed;
+    g_check.facts.min_subgroup = min_sg;
+    g_check.facts.max_subgroup = 32;
+    g_check.facts.probed_wave = probed;
     assert_eq!(
       g_check.use_subgroup(crate::gpu::kernels::RED8_MIN_SUBGROUP),
       want_red8,
@@ -3237,7 +3238,7 @@ pub(crate) fn kernel_op_tiers_and_slots_on_noop() {
     let facts = AdapterFacts::from_adapter(&adapter, &info);
     let plan = KernelPlan::Matrix8(Metal8Gemm::Coop);
     let g = Gpu::from_plan_noop_accepted(&adapter, &info, &facts, plan, None).expect("matrix8");
-    assert_eq!(g.probed_wave, Some(32), "Matrix8 probe must record probed_wave = 32");
+    assert_eq!(g.facts.probed_wave, Some(32), "Matrix8 probe must record probed_wave = 32");
     assert!(g.use_subgroup(32), "probed_wave = 32 overrides Metal min_subgroup = 4");
     assert!(g.decoder().flash_causal.is_some(), "flash_causal must activate on probed Metal");
     assert!(g.fast.layer_norm.is_some() && g.fast.conv_glu.is_some());
@@ -3279,7 +3280,7 @@ pub(crate) fn kernel_op_tiers_and_slots_on_noop() {
     let facts = AdapterFacts::from_adapter(&adapter, &info);
     let plan = KernelPlan::Matrix16(m16);
     let g = Gpu::from_plan_noop_accepted(&adapter, &info, &facts, plan, None).expect(name);
-    assert_eq!(g.probed_wave, Some(u32::from(FastTier::Matrix16(m16).wave())));
+    assert_eq!(g.facts.probed_wave, Some(u32::from(FastTier::Matrix16(m16).wave())));
     assert!(g.fast.attention.is_some() && g.fast.relative.is_some());
     dispatch_fast_suite(name, &g, true, false);
     let mut ovf = mk_linear(&g, GemmWeight::F32);

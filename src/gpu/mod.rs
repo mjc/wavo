@@ -723,10 +723,8 @@ pub struct Gpu {
   /// Fallback `[heads][t][t]` scratch buffer allocated only if lazy flash attention fails after
   /// [`Self::scores_len`] returned `1`.
   scores_fallback: ArenaSlot<Buffer>,
-  /// Adapter's `[subgroup_min_size, subgroup_max_size]`.
-  subgroups: [u32; 2],
-  /// Subgroup width proven by a probe dispatch (fixes `wgpu-hal` Metal's hardcoded min size 4).
-  probed_wave: Option<u32>,
+  /// Cached adapter capabilities and subgroup/LDS limits, updated once `probed_wave` is known.
+  facts: kernel::Facts,
   /// Test-only `Backend::Noop` probe-accept mode so CI dispatches fast/F16/compact paths through
   /// `Pass` and `wgpu-core` validation without a physical GPU.
   #[cfg(test)]
@@ -1073,67 +1071,57 @@ impl Gpu {
       Portable::new(&device, &gemm_abi, plan.portable_gemm_mode(), pipe_cache)?;
     let op_facts = kernel::Facts::from_device(adapter_info.backend, &device, facts.subgroups, None);
 
-    // The fast kernels compile on a second thread meanwhile.
-    let (compiled, mut fast_rejected) = std::thread::scope(|s| {
-      s.spawn(|| {
-        let mut rejected = Vec::new();
-        let compiled = match plan {
-          KernelPlan::Portable(_) | KernelPlan::NonCoop { subgroup_attention: false, .. } => {
-            CompiledFast::None
-          }
-          KernelPlan::NonCoop { subgroup_attention: true, .. } => {
-            let mut fl_sk = Vec::new();
-            let flash = kernels::FLASH_SG
-              .choose_cached(&device, &op_facts, pipe_cache, &mut fl_sk)
-              .map(FastAttention::Subgroup);
-            if flash.is_none() {
-              for (_, r) in fl_sk {
-                if let Some(kr) = r.kernel_rejection() {
-                  rejected.push(kr);
-                }
-              }
+    let compiled = match plan {
+      KernelPlan::Portable(_) | KernelPlan::NonCoop { subgroup_attention: false, .. } => {
+        CompiledFast::None
+      }
+      KernelPlan::NonCoop { subgroup_attention: true, .. } => {
+        let mut fl_sk = Vec::new();
+        let flash = kernels::FLASH_SG
+          .choose_cached(&device, &op_facts, pipe_cache, &mut fl_sk)
+          .map(FastAttention::Subgroup);
+        if flash.is_none() {
+          for (_, r) in fl_sk {
+            if let Some(kr) = r.kernel_rejection() {
+              rejected.push(kr);
             }
-            CompiledFast::Subgroup { flash }
           }
-          KernelPlan::Matrix8(gemm) => {
-            let fast = keep_or_reject(
-              compile_fast(&device, FastTier::Matrix8, &op_facts, &kernels.ops, pipe_cache),
-              KernelId::FastMatrix8,
-              &mut rejected,
-            )
-            .map(Box::new);
-            let metal_gemm = match gemm {
-              Metal8Gemm::Coop => None,
-              Metal8Gemm::Tensor => keep_or_reject(
-                compile_tensor(&device, &gemm_abi, pipe_cache).map(MetalGemm::Tensor),
-                KernelId::GemmTensor,
-                &mut rejected,
-              ),
-              Metal8Gemm::Simd => keep_or_reject(
-                compile_simd(&device, &gemm_abi, pipe_cache).map(MetalGemm::Simd),
-                KernelId::GemmSimd,
-                &mut rejected,
-              ),
-            };
-            CompiledFast::Coop { tier: FastTier::Matrix8, fast, metal_gemm }
-          }
-          KernelPlan::Matrix16(m16) => CompiledFast::Coop {
-            tier: FastTier::Matrix16(m16),
-            fast: keep_or_reject(
-              compile_fast(&device, FastTier::Matrix16(m16), &op_facts, &kernels.ops, pipe_cache),
-              KernelId::FastMatrix16,
-              &mut rejected,
-            )
-            .map(Box::new),
-            metal_gemm: None,
-          },
+        }
+        CompiledFast::Subgroup { flash }
+      }
+      KernelPlan::Matrix8(gemm) => {
+        let fast = keep_or_reject(
+          compile_fast(&device, FastTier::Matrix8, &op_facts, &kernels.ops, pipe_cache),
+          KernelId::FastMatrix8,
+          &mut rejected,
+        )
+        .map(Box::new);
+        let metal_gemm = match gemm {
+          Metal8Gemm::Coop => None,
+          Metal8Gemm::Tensor => keep_or_reject(
+            compile_tensor(&device, &gemm_abi, pipe_cache).map(MetalGemm::Tensor),
+            KernelId::GemmTensor,
+            &mut rejected,
+          ),
+          Metal8Gemm::Simd => keep_or_reject(
+            compile_simd(&device, &gemm_abi, pipe_cache).map(MetalGemm::Simd),
+            KernelId::GemmSimd,
+            &mut rejected,
+          ),
         };
-        (compiled, rejected)
-      })
-      .join()
-      .unwrap()
-    });
-    rejected.append(&mut fast_rejected);
+        CompiledFast::Coop { tier: FastTier::Matrix8, fast, metal_gemm }
+      }
+      KernelPlan::Matrix16(m16) => CompiledFast::Coop {
+        tier: FastTier::Matrix16(m16),
+        fast: keep_or_reject(
+          compile_fast(&device, FastTier::Matrix16(m16), &op_facts, &kernels.ops, pipe_cache),
+          KernelId::FastMatrix16,
+          &mut rejected,
+        )
+        .map(Box::new),
+        metal_gemm: None,
+      },
+    };
     let weights = wgpu::BufferUsages::STORAGE
       | if mappable { wgpu::BufferUsages::MAP_WRITE } else { wgpu::BufferUsages::COPY_DST };
     let buffer = |size, usage| {
@@ -1170,8 +1158,7 @@ impl Gpu {
       lazy_rejected: Mutex::new(Vec::new()),
       halves: ArenaSlot::new(),
       scores_fallback: ArenaSlot::new(),
-      subgroups: facts.subgroups,
-      probed_wave: None,
+      facts: op_facts,
       #[cfg(test)]
       accept_noop_probes,
       vram_bytes,
@@ -1186,7 +1173,7 @@ impl Gpu {
         if let Some(fast) = fast {
           gpu.fast = gpu.probe_into(tier, *fast, &mut rejected);
           if gpu.fast.tier.is_some() {
-            gpu.probed_wave = Some(u32::from(tier.wave()));
+            gpu.facts.probed_wave = Some(u32::from(tier.wave()));
           }
         }
         gpu.fast.metal_gemm = metal_gemm;
@@ -1204,7 +1191,7 @@ impl Gpu {
       }
     }
     if matches!(plan, KernelPlan::NonCoop { subgroup_attention: true, .. })
-      && gpu.probed_wave.unwrap_or(facts.subgroups[0]) >= 32
+      && gpu.facts.effective_min_subgroup() >= 32
       && gpu.fast.attention.is_some()
     {
       match gpu.kernels.ops.layer_norm.subgroup.get(
@@ -1231,7 +1218,7 @@ impl Gpu {
         | KernelPlan::Matrix16(_)
         | KernelPlan::NonCoop { subgroup_attention: true, .. }
     ) && facts.features.contains(wgpu::Features::SUBGROUP)
-      && gpu.probed_wave.unwrap_or(facts.subgroups[0]) >= 32
+      && gpu.facts.effective_min_subgroup() >= 32
     {
       gpu.fast.rel_attn_stream = gpu.probe_rel_attn_stream();
     }
@@ -1466,7 +1453,7 @@ impl Gpu {
         self.kernels.gemm = Portable::compile_f32_gemm(&self.gemm_abi, PortableTile::Rows64);
       }
       self.fast.attention = fl;
-      self.probed_wave = probed_wave;
+      self.facts.probed_wave = probed_wave;
     }
     if enable_relative {
       self.fast.relative = Some(FastRelative::new_subgroup());
@@ -1670,14 +1657,8 @@ impl Gpu {
     Some(pair)
   }
 
-  fn op_facts(&self) -> kernel::Facts {
-    let backend = match self.info.api {
-      Api::Metal => wgpu::Backend::Metal,
-      Api::Vulkan => wgpu::Backend::Vulkan,
-      Api::Dx12 => wgpu::Backend::Dx12,
-      Api::CoreMl | Api::Cpu => wgpu::Backend::Noop,
-    };
-    kernel::Facts::from_device(backend, &self.device, self.subgroups, self.probed_wave)
+  const fn op_facts(&self) -> kernel::Facts {
+    self.facts
   }
 
   fn pipeline_cache_ref(&self) -> Option<&wgpu::PipelineCache> {
@@ -1687,7 +1668,7 @@ impl Gpu {
   fn gemm_handled_by_metal(&self, ty: GemmWeight) -> bool {
     match &self.fast.metal_gemm {
       Some(MetalGemm::Tensor(_)) => true,
-      Some(MetalGemm::Simd(_)) => SIMD_WEIGHTS.contains(&ty),
+      Some(MetalGemm::Simd(k)) => k.get(ty).is_some(),
       None => false,
     }
   }
@@ -1717,58 +1698,28 @@ impl Gpu {
     if pending.is_empty() {
       return;
     }
-    let need_f16 = pending.contains(&GemmWeight::F16);
-    let need_packed = pending.iter().any(|&ty| ty != GemmWeight::F16);
-    let (f16_mod, packed_mod) = std::thread::scope(|s| {
-      let f16 = need_f16.then(|| {
-        s.spawn(|| {
-          let mut err = None;
-          let m = g.module_for(&self.device, GemmWeight::F16, |k, r| {
-            err = Some(KernelRejection::new(k, r));
-          });
-          (m, err)
-        })
-      });
-      let packed = need_packed.then(|| {
-        let rep = pending.iter().copied().find(|&ty| ty != GemmWeight::F16).unwrap();
-        let mut err = None;
-        let m = g.module_for(&self.device, rep, |k, r| {
-          err = Some(KernelRejection::new(k, r));
-        });
-        (m, err)
-      });
-      (f16.map(|h| h.join().unwrap()), packed)
-    });
     let cache = self.pipeline_cache_ref();
+    let compile_one = |ty: GemmWeight| {
+      let mut mod_err = None;
+      let Some(shader) = g.module_for(&self.device, ty, |k, r| {
+        mod_err = Some(KernelRejection::new(k, r));
+      }) else {
+        return (ty, None, mod_err);
+      };
+      match g.compile_pair(&self.device, &self.gemm_abi.layout, shader, ty, cache) {
+        Ok(pair) => (ty, Some(pair), None),
+        Err(reason) => (ty, None, Some(KernelRejection::new(KernelId::GemmFast, reason))),
+      }
+    };
     let compiled: Vec<(GemmWeight, Option<GemmPair>, Option<KernelRejection>)> =
-      std::thread::scope(|s| {
-        let handles: Vec<_> = pending
-          .iter()
-          .copied()
-          .map(|ty| {
-            let (shader, mod_err) = match ty {
-              GemmWeight::F16 => (
-                f16_mod.as_ref().and_then(|(m, _)| *m),
-                f16_mod.as_ref().and_then(|(_, e)| e.as_ref()),
-              ),
-              _ => (
-                packed_mod.as_ref().and_then(|(m, _)| *m),
-                packed_mod.as_ref().and_then(|(_, e)| e.as_ref()),
-              ),
-            };
-            s.spawn(move || {
-              let Some(shader) = shader else {
-                return (ty, None, mod_err.cloned());
-              };
-              match g.compile_pair(&self.device, &self.gemm_abi.layout, shader, ty, cache) {
-                Ok(pair) => (ty, Some(pair), None),
-                Err(reason) => (ty, None, Some(KernelRejection::new(KernelId::GemmFast, reason))),
-              }
-            })
-          })
-          .collect();
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
-      });
+      match pending.as_slice() {
+        &[ty] => vec![compile_one(ty)],
+        tys => std::thread::scope(|s| {
+          let handles: Vec<_> =
+            tys.iter().copied().map(|ty| s.spawn(move || compile_one(ty))).collect();
+          handles.into_iter().map(|h| h.join().unwrap()).collect()
+        }),
+      };
     let mut to_probe: Vec<(GemmWeight, GemmPair)> = Vec::new();
     for (ty, pair, err) in compiled {
       match pair {
@@ -2483,8 +2434,7 @@ impl Gpu {
   }
 
   fn use_subgroup(&self, min_wave: u32) -> bool {
-    let min_sg = self.probed_wave.unwrap_or(self.subgroups[0]);
-    self.device.features().contains(wgpu::Features::SUBGROUP) && min_sg >= min_wave
+    self.facts.caps.has(kernel::Caps::SUBGROUP) && self.facts.effective_min_subgroup() >= min_wave
   }
 
   /// Fast GEMM pipeline and dispatch grid for `m` rows of `l`, or `None` for the portable GEMM.
@@ -2783,7 +2733,7 @@ enum CompiledFast {
 
 struct MslCompiled {
   cast: Option<(kernel::Abi<kernels::Cast>, Pipeline)>,
-  gemm: ByWeight<Pipeline>,
+  gemm: ByWeight<Option<Pipeline>>,
 }
 
 /// Compiles `gemm_tensor.metal` from source; returns the error text if it fails.
@@ -2798,6 +2748,9 @@ fn compile_tensor(
     compile_msl(device, gemm_abi, cache, &source, true, &GemmWeight::ALL)?;
   let (cast_abi, cast) =
     cast.ok_or_else(|| RejectionReason::Compile("missing cast pipeline".to_owned()))?;
+  let gemm = gemm
+    .unwrap_all()
+    .ok_or_else(|| RejectionReason::Compile("missing tensor GEMM pipeline".to_owned()))?;
   Ok(TensorGemm { cast_abi, cast, gemm })
 }
 
@@ -2810,7 +2763,7 @@ fn compile_simd(
   device: &wgpu::Device,
   gemm_abi: &kernel::Abi<kernels::Gemm>,
   cache: Option<&wgpu::PipelineCache>,
-) -> CompileResult<ByWeight<Pipeline>> {
+) -> CompileResult<ByWeight<Option<Pipeline>>> {
   let source = kernels::gemm_simd_source(&SIMD_WEIGHTS);
   compile_msl(device, gemm_abi, cache, &source, false, &SIMD_WEIGHTS).map(|c| c.gemm)
 }
@@ -2858,16 +2811,9 @@ fn compile_msl(
       let p = pipeline("cast", &cast_abi.layout);
       (cast_abi, p)
     });
-    // Weight types the source doesn't export keep the first exported kernel (made once, only if
-    // needed): `Pass::gemm` dispatches only the exported ones and falls back for the rest.
-    let mut spare: Option<Pipeline> = None;
-    let gemm = ByWeight::new(|w| {
-      if weights.contains(&w) {
-        return pipeline(w.tensor_entry(), &gemm_abi.layout);
-      }
-      let first = weights.first().copied().unwrap_or(GemmWeight::Q8_0);
-      spare.get_or_insert_with(|| pipeline(first.tensor_entry(), &gemm_abi.layout)).clone()
-    });
+    // Weight types the source doesn't export stay `None`: only exported entries compile once.
+    let gemm =
+      ByWeight::new(|w| weights.contains(&w).then(|| pipeline(w.tensor_entry(), &gemm_abi.layout)));
     MslCompiled { cast, gemm }
   })
 }

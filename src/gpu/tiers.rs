@@ -996,6 +996,16 @@ impl<T> ByWeight<T> {
   }
 }
 
+impl<T> ByWeight<Option<T>> {
+  pub(super) fn unwrap_all(self) -> Option<ByWeight<T>> {
+    let mut out = Vec::with_capacity(WEIGHT_TYPES);
+    for v in self.0 {
+      out.push(v?);
+    }
+    out.try_into().ok().map(ByWeight)
+  }
+}
+
 /// Whether the 16×16 Wave64 cooperative GEMM pairs two row tiles per workgroup.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum RowTiling {
@@ -1238,8 +1248,8 @@ pub(super) enum MetalGemm {
   /// The GEMM on the Metal 4 tensor API, in place of the 8×8 one at any size.
   Tensor(TensorGemm),
   /// `gemm_simd.metal` per weight type, in place of the 8×8 one on Apple GPUs without the tensor
-  /// API.
-  Simd(ByWeight<Pipeline>),
+  /// API (`None` for weight types not exported by `gemm_simd.metal`).
+  Simd(ByWeight<Option<Pipeline>>),
 }
 
 /// `gemm_tensor.metal`: `cast` and per weight type the GEMM.
