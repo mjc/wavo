@@ -49,6 +49,10 @@ pub(crate) struct MergeConfig {
   /// Minimum contiguous normalized n-gram length suppressed as cross-speaker leakage when
   /// overlapping an already-accepted stronger utterance (`0` disables n-gram suppression).
   pub(crate) leak_ngram_len: usize,
+  /// Time tolerance (ms) for suppressing single leaked words duplicated by a weaker speaker
+  /// inside the same retry interval as a stronger accepted speaker (`None` disables unigram
+  /// suppression).
+  pub(crate) unigram_leak_window_ms: Option<u32>,
   /// Minimum fraction of non-boundary-duplicate valid candidate words that must survive
   /// duplicate/leak suppression for an utterance to be emitted.
   pub(crate) min_unique_word_ratio: f32,
@@ -61,9 +65,10 @@ pub(crate) struct MergeConfig {
 impl Default for MergeConfig {
   fn default() -> Self {
     Self {
-      dedup_window_ms: 250,
+      dedup_window_ms: 600,
       boundary_tolerance_ms: 150,
       leak_ngram_len: 2,
+      unigram_leak_window_ms: Some(250),
       min_unique_word_ratio: 0.5,
       min_confidence: 0.5,
       audio_ms: None,
@@ -407,12 +412,34 @@ fn suppress_cross_speaker_leaks(
   accepted: &[AcceptedUtterance],
   cfg: &MergeConfig,
 ) {
-  let n = cfg.leak_ngram_len;
-  if n == 0 || utt.words.len() < n {
+  let mut leaked = vec![false; utt.words.len()];
+
+  if cfg.leak_ngram_len > 0 {
+    mark_leaked_ngrams(utt, accepted, cfg.leak_ngram_len, cfg.dedup_window_ms, false, &mut leaked);
+  }
+  if let Some(window_ms) = cfg.unigram_leak_window_ms {
+    mark_leaked_ngrams(utt, accepted, 1, window_ms, true, &mut leaked);
+  }
+
+  for (w, is_leak) in utt.words.iter_mut().zip(leaked) {
+    if is_leak && w.drop.is_none() {
+      w.drop = Some(DropReason::CrossSpeakerLeak);
+    }
+  }
+}
+
+fn mark_leaked_ngrams(
+  utt: &PreparedUtterance,
+  accepted: &[AcceptedUtterance],
+  n: usize,
+  window_ms: u32,
+  same_interval_only: bool,
+  leaked: &mut [bool],
+) {
+  if utt.words.len() < n {
     return;
   }
 
-  let mut leaked = vec![false; utt.words.len()];
   for i in 0..=utt.words.len() - n {
     let window = &utt.words[i..i + n];
     if window.iter().any(|w| w.drop.is_some()) {
@@ -424,13 +451,19 @@ fn suppress_cross_speaker_leaks(
       if acc.speaker == utt.speaker || acc.words.len() < n {
         return false;
       }
-      if !spans_within(w_start, w_end, acc.start_ms, acc.end_ms, cfg.dedup_window_ms) {
+      if same_interval_only
+        && (acc.interval_start_ms != utt.interval_start_ms
+          || acc.interval_end_ms != utt.interval_end_ms)
+      {
+        return false;
+      }
+      if !spans_within(w_start, w_end, acc.start_ms, acc.end_ms, window_ms) {
         return false;
       }
       acc.words.windows(n).any(|aw| {
         let a_start = aw[0].start_ms;
         let a_end = aw[n - 1].end_ms;
-        spans_within(w_start, w_end, a_start, a_end, cfg.dedup_window_ms)
+        spans_within(w_start, w_end, a_start, a_end, window_ms)
           && window.iter().zip(aw).all(|(cw, pw)| cw.norm == pw.norm)
       })
     });
@@ -438,12 +471,6 @@ fn suppress_cross_speaker_leaks(
       for flag in &mut leaked[i..i + n] {
         *flag = true;
       }
-    }
-  }
-
-  for (w, is_leak) in utt.words.iter_mut().zip(leaked) {
-    if is_leak && w.drop.is_none() {
-      w.drop = Some(DropReason::CrossSpeakerLeak);
     }
   }
 }
@@ -747,5 +774,70 @@ mod tests {
     assert!(res.additions.is_empty());
     assert_eq!(res.dropped.weak_evidence, 4);
     assert_eq!(res.dropped.out_of_bounds, 6);
+  }
+
+  #[test]
+  fn default_dedup_window_handles_interpolated_primary_drift_and_keeps_distinct_repeats() {
+    let cfg = MergeConfig::default();
+    assert_eq!(cfg.dedup_window_ms, 600);
+
+    // Primary timestamp sits 500 ms before the streaming candidate word.
+    let primary = vec![pw(Some(0), 1000, 1200, "Wait"), pw(Some(0), 3000, 3200, "later")];
+    let candidates = vec![
+      // Drifted duplicate of "Wait" (gap 500 ms <= 600 ms): suppressed.
+      utt(1, 1000, Some(2200), Some(0.9), Some(0.7), vec![cw(700, 900, "wait", None)]),
+      // Distinct-time repeat of "Wait" (gap 700 ms > 600 ms): preserved.
+      utt(1, 1500, Some(2500), Some(0.9), Some(0.7), vec![cw(400, 600, "wait", None)]),
+    ];
+
+    let res = merge_candidates(&primary, &candidates, &cfg);
+    assert_eq!(res.dropped.duplicate_of_primary, 1);
+    assert_eq!(res.dropped.weak_evidence, 0);
+    assert_eq!(res.additions.len(), 1);
+    assert_eq!(res.additions[0].start_ms, 1900);
+    assert_eq!(res.additions[0].text, "wait");
+  }
+
+  #[test]
+  fn unigram_cross_speaker_leak_suppressed_only_in_tight_same_interval_window() {
+    let cfg = MergeConfig::default();
+    assert_eq!(cfg.unigram_leak_window_ms, Some(250));
+
+    let same_interval_echo = vec![
+      // Stronger speaker owns "He said no".
+      utt(
+        0,
+        1000,
+        Some(3000),
+        Some(0.9),
+        Some(0.85),
+        vec![cw(100, 260, "He", None), cw(280, 460, "said", None), cw(480, 660, "no", None)],
+      ),
+      // Weaker speaker echoes lone "he" 150 ms away in the same retry interval.
+      utt(1, 1000, Some(3000), Some(0.85), Some(0.40), vec![cw(410, 570, "he", None)]),
+      // Third speaker says "he" 400 ms after stronger speaker's "He" (outside 250 ms window).
+      utt(2, 1000, Some(3000), Some(0.85), Some(0.35), vec![cw(660, 820, "he", None)]),
+      // Fourth speaker overlaps in time but comes from a different retry interval.
+      utt(3, 900, Some(3000), Some(0.85), Some(0.35), vec![cw(200, 360, "he", None)]),
+    ];
+
+    let res = merge_candidates(&[], &same_interval_echo, &cfg);
+    assert_eq!(res.dropped.cross_speaker_leak, 1);
+    assert_eq!(res.dropped.weak_evidence, 0);
+    let kept: Vec<_> = res.additions.iter().map(|a| (a.speaker, a.text.as_str())).collect();
+    assert_eq!(kept, [(3, "he"), (0, "He said no"), (2, "he")]);
+
+    // Unigram suppression works independently when n-gram suppression is disabled.
+    let unigram_only = MergeConfig { leak_ngram_len: 0, ..Default::default() };
+    let res_uni = merge_candidates(&[], &same_interval_echo[..2], &unigram_only);
+    assert_eq!(res_uni.dropped.cross_speaker_leak, 1);
+    assert_eq!(res_uni.additions.len(), 1);
+    assert_eq!(res_uni.additions[0].speaker, 0);
+
+    // Disabling unigram suppression preserves the concurrent lone word.
+    let disabled = MergeConfig { unigram_leak_window_ms: None, ..Default::default() };
+    let res_off = merge_candidates(&[], &same_interval_echo[..2], &disabled);
+    assert_eq!(res_off.dropped.cross_speaker_leak, 0);
+    assert_eq!(res_off.additions.len(), 2);
   }
 }
