@@ -271,10 +271,14 @@ pub(super) struct Portable {
   pub(super) argmax: Pipeline,
   pub(super) argmax_part: Pipeline,
   pub(super) argmax_merge: Pipeline,
+  #[cfg(test)]
+  pub(super) argmax_rows: Pipeline,
   pub(super) mark: Pipeline,
   pub(super) copy_cols: Pipeline,
   #[cfg(test)]
   pub(super) fddt: Pipeline,
+  #[cfg(test)]
+  pub(super) fddt4: Pipeline,
   #[cfg(test)]
   pub(super) add_inplace: Pipeline,
   #[cfg(test)]
@@ -282,7 +286,9 @@ pub(super) struct Portable {
   #[cfg(test)]
   pub(super) scale_rows: Pipeline,
   #[cfg(test)]
-  pub(super) causal_conv_glu: Pipeline,
+  pub(super) causal_conv_glu_p1: Pipeline,
+  #[cfg(test)]
+  pub(super) causal_conv_glu_p2: Pipeline,
   #[cfg(test)]
   pub(super) rel_attn_stream: Pipeline,
   #[cfg(test)]
@@ -485,10 +491,14 @@ impl Portable {
       argmax: pipeline(device, &ops, "argmax", &[]),
       argmax_part: pipeline(device, &ops, "argmax_part", &[]),
       argmax_merge: pipeline(device, &ops, "argmax_merge", &[]),
+      #[cfg(test)]
+      argmax_rows: pipeline(device, &ops, "argmax_rows", &[]),
       mark: pipeline(device, &ops, "mark", &[]),
       copy_cols: pipeline(device, &ops, "copy_cols", &[]),
       #[cfg(test)]
       fddt: pipeline(device, &ops, "fddt", &[]),
+      #[cfg(test)]
+      fddt4: pipeline(device, &ops, "fddt4", &[]),
       #[cfg(test)]
       add_inplace: pipeline(device, &ops, "add_inplace", &[]),
       #[cfg(test)]
@@ -496,7 +506,9 @@ impl Portable {
       #[cfg(test)]
       scale_rows: pipeline(device, &ops, "scale_rows", &[]),
       #[cfg(test)]
-      causal_conv_glu: pipeline(device, &ops, "causal_conv_glu", &[]),
+      causal_conv_glu_p1: pipeline(device, &ops, "causal_conv_glu_p1", &[]),
+      #[cfg(test)]
+      causal_conv_glu_p2: pipeline(device, &ops, "causal_conv_glu_p2", &[]),
       #[cfg(test)]
       rel_attn_stream: pipeline(device, &ops, "rel_attn_stream", &[]),
       #[cfg(test)]
@@ -865,6 +877,13 @@ pub(super) struct Fast {
   pub(super) relative: Option<(AttentionTier, Pipeline)>,
   /// Metal passthrough GEMM (tensor or simdgroup) replacing the 8×8 cooperative one.
   pub(super) metal_gemm: Option<MetalGemm>,
+  /// Subgroup `rel_attn_stream_sg` pipeline for `head_dim = 128` after its alignment probe.
+  #[cfg(test)]
+  pub(super) rel_attn_stream: Option<Pipeline>,
+  /// `ops_source(Reduction::Subgroup)` LayerNorm and LayerNorm-mode `conv_glu` on non-cooperative
+  /// subgroup-capable GPUs (`subgroups[0] >= 32`).
+  pub(super) layer_norm_sg: Option<Pipeline>,
+  pub(super) conv_glu_ln_sg: Option<Pipeline>,
 }
 
 impl Fast {

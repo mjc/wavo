@@ -866,6 +866,25 @@ impl Gpu {
         }
       }
     }
+    if matches!(plan, KernelPlan::NonCoop { subgroup_attention: true, .. })
+      && facts.subgroups[0] >= 32
+      && (gpu.fast.attention.is_some() || gpu.fast.relative.is_some())
+      && let Some(ops_sg) = try_compile(&gpu.device, || Self::ops_sg_module(&gpu.device))
+    {
+      gpu.fast.layer_norm_sg = Some(pipeline(&gpu.device, &ops_sg, "layer_norm", &[]));
+      gpu.fast.conv_glu_ln_sg = Some(pipeline(&gpu.device, &ops_sg, "conv_glu", &[]));
+    }
+    #[cfg(test)]
+    if matches!(
+      plan,
+      KernelPlan::Matrix8(_)
+        | KernelPlan::Matrix16(_)
+        | KernelPlan::NonCoop { subgroup_attention: true, .. }
+    ) && facts.features.contains(wgpu::Features::SUBGROUP)
+      && facts.subgroups[0] >= 32
+    {
+      gpu.fast.rel_attn_stream = gpu.probe_rel_attn_stream();
+    }
 
     // The tensor GEMM runs even when the 8×8 one failed its probe.
     gpu.info.kernels = match gpu.fast.gemm.as_ref().map(|g| g.size) {
@@ -1107,7 +1126,27 @@ impl Gpu {
       attention: attention.filter(|_| ok(attn, 4.0)).map(|k| (attn_tier, k)),
       relative: relative.filter(|_| rel_ok).map(|k| (attn_tier, k)),
       metal_gemm: None,
+      #[cfg(test)]
+      rel_attn_stream: None,
+      layer_norm_sg: None,
+      conv_glu_ln_sg: None,
     }
+  }
+
+  fn ops_sg_module(device: &wgpu::Device) -> wgpu::ShaderModule {
+    module(device, &shader::ops_source(Reduction::Subgroup))
+  }
+
+  #[cfg(test)]
+  fn probe_rel_attn_stream(&self) -> Option<Pipeline> {
+    let pipe =
+      compile_pipeline(&self.device, &shader::rel_attn_stream_sg_source(), "rel_attn_stream_sg")?;
+    let spec = ProbeSpec { pipeline: Some(&pipe), bindings: 5, output: 4, params: 8 };
+    let got = self.run_probes_raw(&[spec])?;
+    let [res] = *got.as_slice() else {
+      return None;
+    };
+    matches!(res, [32.0, 2.0] | [64.0, 1.0]).then_some(pipe)
   }
 
   /// An uninitialized storage buffer of `len` f32s.
@@ -1573,9 +1612,12 @@ impl Gpu {
         && (self.fast.attention.is_some() || self.fast.relative.is_some()))
       .then(|| compile_pipeline(device, &shader::flash_causal_source(), "flash_causal"))
       .flatten();
-      let ops = sg.then(|| module(device, &shader::ops_source(Reduction::Subgroup)));
+      let layer_norm =
+        self.fast.layer_norm_sg.clone().or_else(|| {
+          sg.then(|| pipeline(device, &Self::ops_sg_module(device), "layer_norm", &[]))
+        });
       Decoder {
-        layer_norm: ops.map(|ops| pipeline(device, &ops, "layer_norm", &[])),
+        layer_norm,
         gemvs: GemvCache::new(device, gemm_mod),
         attend: pipeline(device, &decode, "attend", &[]),
         combine: pipeline(device, &decode, "combine", &[]),
@@ -1622,6 +1664,12 @@ impl Gpu {
       (g.short.get(ty), m4)
     };
     Some((k, [cols, row_tiles, 1]))
+  }
+
+  /// Whether `Pass::attend_rows_at` runs the tiled subgroup `flash_causal` kernel for the given
+  /// attention geometry (skipping the `part` scratch buffer when `rows >= 16`).
+  pub(crate) fn flash_causal_supports(&self, heads: usize, group: usize, hd: usize) -> bool {
+    flash_causal_shape_ok(heads, group, hd) && self.decoder().flash_causal.is_some()
   }
 
   /// Whether `attention_batched` can run multiple chunks in one dispatch for `head_dim`.
@@ -2098,6 +2146,10 @@ mod metal_simd_tests {
       .collect();
     assert_eq!(exports, SIMD_WEIGHTS.map(GemmWeight::tensor_entry));
   }
+}
+
+pub(super) const fn flash_causal_shape_ok(heads: usize, group: usize, hd: usize) -> bool {
+  hd <= 128 && hd.is_multiple_of(8) && heads <= 0xffff && group <= 0xff
 }
 
 #[cfg(test)]

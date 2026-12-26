@@ -562,10 +562,12 @@ impl<'a> Pass<'a> {
     let (table, yr, head_dim) = rope.unwrap_or((x, &gpu.spare, 0));
     let params = [rows as u32, cols as u32, head_dim as u32, eps.to_bits()];
     let buffers = [x, &n.w, &n.b, y, table, yr];
-    match &gpu.fast.layer_norm {
-      Some(k) => self.run(k, &buffers, &params, [rows.div_ceil(4), 1, 1]),
-      None => self.run(&gpu.kernels.layer_norm, &buffers, &params, [rows, 1, 1]),
-    }
+    let (k, grid) = match (&gpu.fast.layer_norm, &gpu.fast.layer_norm_sg) {
+      (Some(k), _) => (k, [rows.div_ceil(4), 1, 1]),
+      (None, Some(k)) => (k, [rows, 1, 1]),
+      (None, None) => (&gpu.kernels.layer_norm, [rows, 1, 1]),
+    };
+    self.run(k, &buffers, &params, grid);
   }
 
   /// LayerNorm of one row of `cols` from `x` into `y`: the decoder's, with subgroup sums on the
@@ -907,22 +909,13 @@ impl<'a> Pass<'a> {
     let scale = (1.0 / (hd as f32).sqrt()).to_bits();
     let k = self.gpu.decoder();
     if rows >= 16
-      && hd <= 128
-      && hd.is_multiple_of(8)
+      && super::flash_causal_shape_ok(heads, group, hd)
       && let Some(fc) = &k.flash_causal
     {
       let pos = n - rows;
-      let params = [
-        rows as u32,
-        pos as u32,
-        cols as u32,
-        stride as u32,
-        heads as u32,
-        hd as u32,
-        group as u32,
-        scale,
-        kv_off as u32,
-      ];
+      let shape = (heads as u32) | ((group as u32) << 16) | ((hd as u32) << 24);
+      let params =
+        [rows as u32, pos as u32, cols as u32, stride as u32, shape, scale, kv_off as u32];
       self.run(fc, &[q, kv, o], &params, [rows.div_ceil(32), heads, 1]);
       return;
     }
@@ -1017,10 +1010,12 @@ impl<'a> Pass<'a> {
     let buffers = [h, &dw.w, &dw.b, &n.w, &n.b, y];
     let layer_norm = (norm == ConvNorm::LayerNorm) as u32;
     let params = [t as u32, ch as u32, 0, 0, kernel as u32, layer_norm];
-    match &gpu.fast.conv_glu {
-      Some(k) => self.run(k, &buffers, &params, [t.div_ceil(4), 1, 1]),
-      None => self.run(&gpu.kernels.conv_glu, &buffers, &params, [t, 1, 1]),
-    }
+    let (k, grid) = match (&gpu.fast.conv_glu, norm, &gpu.fast.conv_glu_ln_sg) {
+      (Some(k), _, _) => (k, [t.div_ceil(4), 1, 1]),
+      (None, ConvNorm::LayerNorm, Some(k)) => (k, [t, 1, 1]),
+      (None, _, _) => (&gpu.kernels.conv_glu, [t, 1, 1]),
+    };
+    self.run(k, &buffers, &params, grid);
   }
 
   /// Multi-head attention over `qk` into `o`, the input saying where the value and positions
@@ -1192,6 +1187,24 @@ impl<'a> Pass<'a> {
     self.run(k, &[x, y], &[t, f, ch, row].map(|v| v as u32), [t, 1, 1]);
   }
 
+  /// Batched row-wise argmax over `x[row * stride .. row * stride + n]` for `rows` rows, writing
+  /// each row's lowest-index maximum as `u32` bits into `out[row]`, in a single dispatch.
+  #[cfg(test)]
+  pub(crate) fn argmax_rows(
+    &mut self,
+    x: &Buffer,
+    stride: usize,
+    out: &Buffer,
+    rows: usize,
+    n: usize,
+  ) {
+    if rows == 0 || n == 0 {
+      return;
+    }
+    let params = [n as u32, 0, 0, 0, 0, 0, stride as u32];
+    self.run(&self.gpu.kernels.argmax_rows, &[x, out], &params, [rows, 1, 1]);
+  }
+
   /// Diagonal FDDT in place over `x` `[t][ch]`, using `w` `[4][ch]`, `b` `[4][ch]`, and
   /// `mask` `[4][t]` (`[silence, target, non-target, overlap]`).
   #[cfg(test)]
@@ -1207,12 +1220,12 @@ impl<'a> Pass<'a> {
     if t == 0 || ch == 0 {
       return;
     }
-    self.run(
-      &self.gpu.kernels.fddt,
-      &[x, w, b, mask],
-      &[t as u32, ch as u32],
-      [ch.div_ceil(256), t, 1],
-    );
+    let (pipe, grid) = if ch.is_multiple_of(4) {
+      (&self.gpu.kernels.fddt4, [(ch / 4).div_ceil(64), t.div_ceil(2), 1])
+    } else {
+      (&self.gpu.kernels.fddt, [ch.div_ceil(256), t, 1])
+    };
+    self.run(pipe, &[x, w, b, mask], &[t as u32, ch as u32], grid);
   }
 
   /// Elementwise `dst[i] += src[i]` over `[t][ch]` rows.
@@ -1289,11 +1302,12 @@ impl<'a> Pass<'a> {
     }
     let params = [t as u32, ch as u32, 0, 1e-5f32.to_bits(), kernel as u32];
     self.run(
-      &self.gpu.kernels.causal_conv_glu,
-      &[h, cache_in, dw, &norm.w, &norm.b, y, cache_out],
+      &self.gpu.kernels.causal_conv_glu_p1,
+      &[h, cache_in, dw, y, cache_out],
       &params,
-      [t, 1, 1],
+      [ch.div_ceil(64), t, 1],
     );
+    self.run(&self.gpu.kernels.causal_conv_glu_p2, &[y, &norm.w, &norm.b], &params, [t, 1, 1]);
   }
 
   /// Streaming Transformer-XL relative-position attention over `[cache | new]` keys/values.
@@ -1322,6 +1336,12 @@ impl<'a> Pass<'a> {
       t_cache as u32,
       valid_cache as u32,
     ];
+    if head_dim == 128
+      && let Some(k) = &self.gpu.fast.rel_attn_stream
+    {
+      self.run(k, &[qkv, k_cache, v_cache, pos, out], &params, [t_q.div_ceil(2), heads, 1]);
+      return;
+    }
     self.run(
       &self.gpu.kernels.rel_attn_stream,
       &[qkv, k_cache, v_cache, pos, out],

@@ -15,6 +15,8 @@ mod models;
 mod tests;
 mod tiger;
 
+#[cfg(test)]
+pub(super) use attention::rel_attn_stream_sg_source;
 pub(super) use attention::{
   attention_fast_source, attention_source, flash_causal_source, flash_coop8_source,
   flash_f16_source, flash_sg_source, ops_fast_source, ops_source, relative_16k_source,

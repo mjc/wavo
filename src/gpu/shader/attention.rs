@@ -15,6 +15,8 @@ const FLASH_COOP8_BODY: &str = include_str!("../flash.wgsl");
 const FLASH_F16_BODY: &str = include_str!("../flash_f16.wgsl");
 const FLASH_SG_BODY: &str = include_str!("../flash_sg.wgsl");
 const FLASH_CAUSAL_BODY: &str = include_str!("../flash_causal.wgsl");
+#[cfg(test)]
+const REL_ATTN_STREAM_SG_BODY: &str = include_str!("../rel_attn_stream_sg.wgsl");
 const RELATIVE_F16_BODY: &str = include_str!("../relative_f16.wgsl");
 const RELATIVE_16K_BODY: &str = include_str!("../relative_16k.wgsl");
 const SPATIAL_BODY: &str = include_str!("../spatial.wgsl");
@@ -78,6 +80,11 @@ pub(in crate::gpu) fn flash_causal_source() -> String {
       &pv_fk,
     ],
   )
+}
+
+#[cfg(test)]
+pub(in crate::gpu) fn rel_attn_stream_sg_source() -> String {
+  assemble(&[], &[emit_ops_params(true), REL_ATTN_STREAM_SG_BODY])
 }
 
 pub(in crate::gpu) fn relative_f16_source() -> String {

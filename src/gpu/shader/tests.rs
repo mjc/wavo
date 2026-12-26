@@ -47,6 +47,13 @@ fn assert_naga_valid(
   validator
     .validate(&module)
     .unwrap_or_else(|e| panic!("{label}: naga validation failed:\n{}", e.emit_to_string(src)));
+  let gctx = module.to_ctx();
+  for (_, g) in module.global_variables.iter() {
+    if g.space == wgpu::naga::AddressSpace::Immediate {
+      let bytes = module.types[g.ty].inner.size(gctx);
+      assert!(bytes <= 32, "{label}: immediate struct is {bytes} B (> max_immediate_size 32 B)");
+    }
+  }
   module
 }
 
@@ -115,6 +122,7 @@ fn assembled_shaders_have_unique_fns_and_leading_directives() {
     ("relative_f16", relative_f16_source(), subgroup_caps),
     ("flash_sg", flash_sg_source(), subgroup_caps),
     ("flash_causal", flash_causal_source(), subgroup_caps),
+    ("rel_attn_stream_sg", rel_attn_stream_sg_source(), subgroup_caps),
     ("ops_fast", ops_fast_source(), subgroup_caps),
     ("attention_fast", attention_fast_source(), f32_coop_caps),
     ("flash_coop8", flash_coop8_source(), f32_coop_caps),
