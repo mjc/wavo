@@ -1315,6 +1315,7 @@ dependencies = [
  "hound",
  "httparse",
  "indicatif",
+ "naga",
  "objc2",
  "objc2-core-ml",
  "objc2-foundation",

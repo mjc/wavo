@@ -1,7 +1,17 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
 use std::collections::BTreeSet;
+use std::sync::PoisonError;
+
+use naga::back::{hlsl, msl, pipeline_constants, spv};
+use naga::valid::{Capabilities as Caps, ModuleInfo, ValidationFlags, Validator};
 
 use super::*;
+use crate::gpu::device::{AdapterFacts, COOP, Driver, KernelPlan, Metal8Gemm, Silicon, Vendor};
+use crate::gpu::tiers::{
+  FastTier, Matrix16, Portable, PortableGemm, PortableTile, RowTiling, compile_fast,
+  compile_pipeline, wide_tile,
+};
+use crate::gpu::{GemmWeight, Gpu, compile_simd, compile_tensor, module};
 
 fn top_level_fns(src: &str) -> Vec<&str> {
   let mut names = Vec::new();
@@ -35,44 +45,120 @@ fn assert_valid_module(label: &str, src: &str) {
   }
 }
 
-fn assert_naga_valid(
-  label: &str,
-  src: &str,
-  caps: wgpu::naga::valid::Capabilities,
-) -> wgpu::naga::Module {
-  let module = wgpu::naga::front::wgsl::parse_str(src)
+fn assert_naga_valid(label: &str, src: &str, caps: Caps) -> (naga::Module, ModuleInfo) {
+  let module = naga::front::wgsl::parse_str(src)
     .unwrap_or_else(|e| panic!("{label}: naga parse failed:\n{}", e.emit_to_string(src)));
-  let mut validator =
-    wgpu::naga::valid::Validator::new(wgpu::naga::valid::ValidationFlags::all(), caps);
-  validator
+  let mut validator = Validator::new(ValidationFlags::all(), caps);
+  let info = validator
     .validate(&module)
     .unwrap_or_else(|e| panic!("{label}: naga validation failed:\n{}", e.emit_to_string(src)));
   let gctx = module.to_ctx();
   for (_, g) in module.global_variables.iter() {
-    if g.space == wgpu::naga::AddressSpace::Immediate {
+    if g.space == naga::AddressSpace::Immediate {
       let bytes = module.types[g.ty].inner.size(gctx);
       assert!(bytes <= 32, "{label}: immediate struct is {bytes} B (> max_immediate_size 32 B)");
     }
   }
-  module
+  (module, info)
 }
 
-fn workgroup_bytes(module: &wgpu::naga::Module) -> u32 {
+fn workgroup_bytes(module: &naga::Module) -> u32 {
   let gctx = module.to_ctx();
   module
     .global_variables
     .iter()
-    .filter(|(_, g)| g.space == wgpu::naga::AddressSpace::WorkGroup)
+    .filter(|(_, g)| g.space == naga::AddressSpace::WorkGroup)
     .map(|(_, g)| module.types[g.ty].inner.size(gctx))
     .sum()
 }
 
-#[test]
-fn assembled_shaders_have_unique_fns_and_leading_directives() {
-  use wgpu::naga::valid::Capabilities as Caps;
+fn hlsl_shader_model(caps: Caps) -> hlsl::ShaderModel {
+  if caps.contains(Caps::SHADER_FLOAT16) {
+    hlsl::ShaderModel::V6_2
+  } else if caps.contains(Caps::SUBGROUP) {
+    hlsl::ShaderModel::V6_0
+  } else {
+    hlsl::ShaderModel::V5_0
+  }
+}
 
-  use crate::gpu::tiers::{Matrix16, RowTiling};
+fn panic_text(payload: &(dyn std::any::Any + Send)) -> &str {
+  payload
+    .downcast_ref::<String>()
+    .map(String::as_str)
+    .or_else(|| payload.downcast_ref::<&str>().copied())
+    .unwrap_or("<non-string panic>")
+}
 
+fn translate_all_backends(
+  label: &str,
+  module: &naga::Module,
+  info: &ModuleInfo,
+  caps: Caps,
+  overrides: &[(&str, f64)],
+) {
+  let constants: naga::back::PipelineConstants =
+    overrides.iter().map(|&(k, v)| (k.to_string(), v)).collect();
+  let (module, info) = pipeline_constants::process_overrides(module, info, None, &constants)
+    .unwrap_or_else(|e| panic!("{label}: override processing failed: {e}"));
+
+  let spv_opts = spv::Options { lang_version: (1, 3), ..spv::Options::default() };
+  if label == "attention_fast" {
+    // `naga` 30.0.2's SPIR-V writer panics on Metal-only `attention_fast`'s `coopStoreT` access
+    // chain (`Expression [...] is not cached!`). Keep validating it here so a `naga` upgrade
+    // flags when the workaround can be removed, and still run MSL/HLSL below.
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+      spv::write_vec(&module, &info, &spv_opts, None)
+    }));
+    match res {
+      Err(payload) => assert!(
+        panic_text(&*payload).contains("is not cached!"),
+        "{label}: unexpected SPIR-V panic: {}",
+        panic_text(&*payload)
+      ),
+      Ok(other) => panic!("{label}: naga SPIR-V bug fixed (got {other:?}); remove exception"),
+    }
+  } else {
+    spv::write_vec(&module, &info, &spv_opts, None)
+      .unwrap_or_else(|e| panic!("{label}: SPIR-V translation failed: {e}"));
+  }
+
+  let msl_opts = msl::Options { lang_version: (2, 4), ..msl::Options::default() };
+  msl::write_string(&module, &info, &msl_opts, &msl::PipelineOptions::default())
+    .unwrap_or_else(|e| panic!("{label}: MSL translation failed: {e}"));
+
+  let hlsl_opts = hlsl::Options {
+    shader_model: hlsl_shader_model(caps),
+    immediates_target: Some(hlsl::BindTarget {
+      space: 0,
+      register: 0,
+      binding_array_size: None,
+      dynamic_storage_buffer_offsets_index: None,
+      restrict_indexing: false,
+    }),
+    ..hlsl::Options::default()
+  };
+  let mut hlsl_out = String::new();
+  let hlsl_res = hlsl::Writer::new(&mut hlsl_out, &hlsl_opts, &hlsl::PipelineOptions::default())
+    .write(&module, &info, None);
+  if caps.contains(Caps::COOPERATIVE_MATRIX) {
+    assert!(
+      matches!(hlsl_res, Err(hlsl::Error::Unimplemented(ref msg)) if msg.contains("CooperativeMatrix")),
+      "{label}: expected HLSL CooperativeMatrix unimplemented, got {hlsl_res:?}"
+    );
+  } else {
+    hlsl_res.unwrap_or_else(|e| panic!("{label}: HLSL translation failed: {e}"));
+  }
+}
+
+fn check_shader(label: &str, src: &str, caps: Caps, overrides: &[(&str, f64)]) -> naga::Module {
+  assert_valid_module(label, src);
+  let (module, info) = assert_naga_valid(label, src, caps);
+  translate_all_backends(label, &module, &info, caps, overrides);
+  module
+}
+
+pub(crate) fn assembled_shaders_validate_and_translate_all_backends() {
   let portable_caps = Caps::IMMEDIATES | Caps::SHADER_FLOAT16_IN_FLOAT32;
   let subgroup_caps = portable_caps | Caps::SUBGROUP;
   let f16_caps = portable_caps | Caps::SHADER_FLOAT16;
@@ -82,35 +168,58 @@ fn assembled_shaders_have_unique_fns_and_leading_directives() {
     Reduction::Portable => portable_caps,
     Reduction::Subgroup => subgroup_caps,
   };
-  let m8_prelude = concat!(
-    "enable f16;\n",
-    "enable wgpu_cooperative_matrix;\n",
-    "const F: u32 = 8u;\n",
-    "alias AM = coop_mat8x8<f16, A>;\n",
-    "alias BM = coop_mat8x8<f16, B>;\n",
-    "alias CM = coop_mat8x8<f32, C>;\n",
-  );
+
   for st in [WtStaging::F16, WtStaging::F32] {
     for red in [Reduction::Portable, Reduction::Subgroup] {
       for cpu in [false, true] {
         let label = format!("gemm({st:?},{red:?},{cpu})");
         let src = gemm_source(st, red, cpu);
         assert_valid_module(&label, &src);
-        assert_naga_valid(&label, &src, caps_for(red));
+        let (module, info) = assert_naga_valid(&label, &src, caps_for(red));
+        for w in GemmWeight::ALL {
+          let w_label = format!("{label}[{w:?}]");
+          translate_all_backends(&w_label, &module, &info, caps_for(red), &[("WTYPE", w.wtype())]);
+        }
+        // Compact wide tile (64x32) used on < 24 KiB LDS devices.
+        translate_all_backends(
+          &format!("{label}[64x32]"),
+          &module,
+          &info,
+          caps_for(red),
+          &[
+            ("WTYPE", GemmWeight::F32.wtype()),
+            ("ROWS", 32.0),
+            ("COLS", 64.0),
+            ("AT", 288.0),
+            ("WT", 512.0),
+          ],
+        );
       }
     }
   }
-  for stage in [FastStage::Packed, FastStage::F16] {
-    let label = format!("gemm_fast({stage:?})");
-    let src = gemm_fast_source(m8_prelude, stage);
-    assert_valid_module(&label, &src);
-    assert_naga_valid(&label, &src, coop_caps);
-    let want = match stage {
-      FastStage::Packed => "stage_w_tile(n0, k0, lane);",
-      FastStage::F16 => "stage_wf16_tile(n0, k0, lane);",
-    };
-    assert!(src.contains(want), "missing {want}");
+
+  for tier in [
+    FastTier::Matrix8,
+    FastTier::Matrix16(Matrix16::Wave32),
+    FastTier::Matrix16(Matrix16::Wave64(RowTiling::Single)),
+    FastTier::Matrix16(Matrix16::Wave64(RowTiling::Paired)),
+  ] {
+    let f = f64::from(tier.matrix_size().dim());
+    for stage in [FastStage::Packed, FastStage::F16] {
+      let label = format!("gemm_fast({tier:?},{stage:?})");
+      let src = gemm_fast_source(tier.gemm_prelude(), stage);
+      let want = match stage {
+        FastStage::Packed => "stage_w_tile(n0, k0, lane);",
+        FastStage::F16 => "stage_wf16_tile(n0, k0, lane);",
+      };
+      assert!(src.contains(want), "missing {want}");
+      let mut overrides =
+        vec![("WTYPE", if stage == FastStage::F16 { 1.0 } else { 2.0 }), ("ROWS", 4.0 * f)];
+      overrides.extend_from_slice(tier.gemm_overrides());
+      check_shader(&label, &src, coop_caps, &overrides);
+    }
   }
+
   for (label, src, caps) in [
     ("gemm_f16", gemm_f16_source(), f16_caps),
     ("gemm_f16_compact", gemm_f16_compact_source(), f16_caps),
@@ -135,9 +244,10 @@ fn assembled_shaders_have_unique_fns_and_leading_directives() {
     ("gemma3", gemma3_source(), portable_caps),
     ("tiger", tiger_source(), portable_caps),
   ] {
-    assert_valid_module(label, &src);
-    let module = assert_naga_valid(label, &src, caps);
-    if label == "relative_16k" {
+    let module = check_shader(label, &src, caps, &[]);
+    if label == "gemm_f16" {
+      check_shader("gemm_f16[ROWS=32]", &src, caps, &[("ROWS", 32.0)]);
+    } else if label == "relative_16k" {
       assert_eq!(workgroup_bytes(&module), 2048, "relative_16k LDS changed");
     } else if label == "gemm_f16_compact" {
       assert_eq!(workgroup_bytes(&module), 2052, "gemm_f16_compact LDS changed");
@@ -145,6 +255,7 @@ fn assembled_shaders_have_unique_fns_and_leading_directives() {
       assert_eq!(workgroup_bytes(&module), 4, "gemm_f16_compact_exact LDS changed");
     }
   }
+
   for red in [Reduction::Portable, Reduction::Subgroup] {
     let caps = caps_for(red);
     for (name, src) in [
@@ -157,23 +268,374 @@ fn assembled_shaders_have_unique_fns_and_leading_directives() {
       ("qwen3_batch", qwen3_batch_source(red)),
     ] {
       let label = format!("{name}({red:?})");
-      assert_valid_module(&label, &src);
-      assert_naga_valid(&label, &src, caps);
+      check_shader(&label, &src, caps, &[]);
     }
   }
 }
 
-#[test]
-fn gemm_and_gemm_fast_bodies_share_no_duplicate_helpers() {
+fn coop_matrix(n: u32, scalar: wgpu::CooperativeScalarType) -> wgpu::CooperativeMatrixProperties {
+  wgpu::CooperativeMatrixProperties {
+    m_size: n,
+    n_size: n,
+    k_size: n,
+    ab_type: scalar,
+    cr_type: wgpu::CooperativeScalarType::F32,
+    saturating_accumulation: false,
+  }
+}
+
+fn noop_limits(max_lds: u32, max_inter_stage: u32) -> wgpu::Limits {
+  wgpu::Limits {
+    max_immediate_size: 32,
+    max_compute_workgroup_storage_size: max_lds,
+    max_inter_stage_shader_variables: max_inter_stage,
+    ..wgpu::Limits::default()
+  }
+}
+
+fn noop_adapter(
+  features: wgpu::Features,
+  limits: wgpu::Limits,
+  device_type: wgpu::DeviceType,
+  subgroups: [u32; 2],
+) -> wgpu::Adapter {
+  let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+    backends: wgpu::Backends::NOOP,
+    backend_options: wgpu::BackendOptions {
+      noop: wgpu::NoopBackendOptions {
+        enable: true,
+        limits: Some(limits),
+        features: Some(features),
+        device_type: Some(device_type),
+        subgroup_min_size: Some(subgroups[0]),
+        subgroup_max_size: Some(subgroups[1]),
+      },
+      ..Default::default()
+    },
+    ..wgpu::InstanceDescriptor::new_without_display_handle()
+  });
+  pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+    .expect("noop adapter")
+}
+
+struct NoopTierProfile {
+  name: &'static str,
+  backend: wgpu::Backend,
+  driver: Driver,
+  vendor: Vendor,
+  silicon: Silicon,
+  device_type: wgpu::DeviceType,
+  features: wgpu::Features,
+  subgroups: [u32; 2],
+  matrices: Vec<wgpu::CooperativeMatrixProperties>,
+  limits: wgpu::Limits,
+  fast: bool,
+  expected: KernelPlan,
+  compact_lds: bool,
+}
+
+fn assert_no_failure(label: &str, gpu: &Gpu) {
+  let err = gpu.failure.lock().unwrap_or_else(PoisonError::into_inner).clone();
+  assert!(err.is_none(), "{label}: unexpected wgpu error: {err:?}");
+}
+
+pub(crate) fn noop_tier_plans_construct_cleanly() {
+  use wgpu::{Backend, CooperativeScalarType as Scalar, DeviceType, Features};
+
+  let m8 = vec![coop_matrix(8, Scalar::F32), coop_matrix(8, Scalar::F16)];
+  let m16 = vec![coop_matrix(16, Scalar::F16)];
+  let navi_features =
+    Features::IMMEDIATES | Features::SHADER_F16 | Features::SUBGROUP | Features::SUBGROUP_BARRIER;
+  let profiles = [
+    NoopTierProfile {
+      name: "AMD Radeon RX 5700 XT (RADV NAVI10)",
+      backend: Backend::Vulkan,
+      driver: Driver::Radv,
+      vendor: Vendor::Amd,
+      silicon: Silicon::Generic,
+      device_type: DeviceType::DiscreteGpu,
+      features: navi_features,
+      subgroups: [32, 64],
+      matrices: vec![],
+      limits: noop_limits(65536, 16),
+      fast: true,
+      expected: KernelPlan::NonCoop { f16_gemm: true, subgroup_attention: true },
+      compact_lds: false,
+    },
+    NoopTierProfile {
+      name: "PowerVR BXM-8-256",
+      backend: Backend::Vulkan,
+      driver: Driver::Other,
+      vendor: Vendor::Other(0x1010),
+      silicon: Silicon::Generic,
+      device_type: DeviceType::IntegratedGpu,
+      features: Features::IMMEDIATES | Features::SHADER_F16,
+      subgroups: [128, 128],
+      matrices: vec![],
+      limits: noop_limits(16384, 8),
+      fast: true,
+      expected: KernelPlan::NonCoop { f16_gemm: true, subgroup_attention: false },
+      compact_lds: true,
+    },
+    NoopTierProfile {
+      name: "AMD Radeon 760M (RADV PHOENIX)",
+      backend: Backend::Vulkan,
+      driver: Driver::Radv,
+      vendor: Vendor::Amd,
+      silicon: Silicon::AmdPhoenix,
+      device_type: DeviceType::IntegratedGpu,
+      features: Features::IMMEDIATES | COOP,
+      subgroups: [32, 64],
+      matrices: m16.clone(),
+      limits: noop_limits(65536, 16),
+      fast: true,
+      expected: KernelPlan::Matrix16(Matrix16::Wave64(RowTiling::Paired)),
+      compact_lds: false,
+    },
+    NoopTierProfile {
+      name: "AMD RDNA3 Wave64 (RADV)",
+      backend: Backend::Vulkan,
+      driver: Driver::Radv,
+      vendor: Vendor::Amd,
+      silicon: Silicon::Generic,
+      device_type: DeviceType::DiscreteGpu,
+      features: Features::IMMEDIATES | COOP,
+      subgroups: [32, 64],
+      matrices: m16.clone(),
+      limits: noop_limits(65536, 16),
+      fast: true,
+      expected: KernelPlan::Matrix16(Matrix16::Wave64(RowTiling::Single)),
+      compact_lds: false,
+    },
+    NoopTierProfile {
+      name: "NVIDIA GeForce RTX 4060",
+      backend: Backend::Vulkan,
+      driver: Driver::Nvidia,
+      vendor: Vendor::Nvidia,
+      silicon: Silicon::Generic,
+      device_type: DeviceType::DiscreteGpu,
+      features: Features::IMMEDIATES | COOP,
+      subgroups: [32, 32],
+      matrices: m16,
+      limits: noop_limits(49152, 16),
+      fast: true,
+      expected: KernelPlan::Matrix16(Matrix16::Wave32),
+      compact_lds: false,
+    },
+    NoopTierProfile {
+      name: "Apple M1",
+      backend: Backend::Metal,
+      driver: Driver::Metal,
+      vendor: Vendor::Other(0),
+      silicon: Silicon::Generic,
+      device_type: DeviceType::IntegratedGpu,
+      features: Features::IMMEDIATES | COOP,
+      subgroups: [4, 64],
+      matrices: m8.clone(),
+      limits: noop_limits(32768, 16),
+      fast: true,
+      expected: KernelPlan::Matrix8(Metal8Gemm::Coop),
+      compact_lds: false,
+    },
+    NoopTierProfile {
+      name: "Apple M2",
+      backend: Backend::Metal,
+      driver: Driver::Metal,
+      vendor: Vendor::Other(0),
+      silicon: Silicon::Generic,
+      device_type: DeviceType::IntegratedGpu,
+      features: Features::IMMEDIATES | COOP | Features::PASSTHROUGH_SHADERS,
+      subgroups: [4, 64],
+      matrices: m8.clone(),
+      limits: noop_limits(32768, 16),
+      fast: true,
+      expected: KernelPlan::Matrix8(Metal8Gemm::Simd),
+      compact_lds: false,
+    },
+    NoopTierProfile {
+      name: "Apple M5",
+      backend: Backend::Metal,
+      driver: Driver::Metal,
+      vendor: Vendor::Other(0),
+      silicon: Silicon::AppleM5OrNewer,
+      device_type: DeviceType::IntegratedGpu,
+      features: Features::IMMEDIATES | COOP | Features::PASSTHROUGH_SHADERS,
+      subgroups: [4, 64],
+      matrices: m8,
+      limits: noop_limits(32768, 16),
+      fast: true,
+      expected: KernelPlan::Matrix8(Metal8Gemm::Tensor),
+      compact_lds: false,
+    },
+    NoopTierProfile {
+      name: "DX12 portable fallback",
+      backend: Backend::Dx12,
+      driver: Driver::Dx12,
+      vendor: Vendor::Intel,
+      silicon: Silicon::Generic,
+      device_type: DeviceType::IntegratedGpu,
+      features: Features::IMMEDIATES,
+      subgroups: [32, 32],
+      matrices: vec![],
+      limits: noop_limits(32768, 16),
+      fast: true,
+      expected: KernelPlan::NonCoop { f16_gemm: false, subgroup_attention: false },
+      compact_lds: false,
+    },
+    NoopTierProfile {
+      name: "DX12 portable forced",
+      backend: Backend::Dx12,
+      driver: Driver::Dx12,
+      vendor: Vendor::Intel,
+      silicon: Silicon::Generic,
+      device_type: DeviceType::IntegratedGpu,
+      features: Features::IMMEDIATES,
+      subgroups: [32, 32],
+      matrices: vec![],
+      limits: noop_limits(32768, 16),
+      fast: false,
+      expected: KernelPlan::Portable(PortableTile::Rows64),
+      compact_lds: false,
+    },
+    NoopTierProfile {
+      name: "llvmpipe CPU",
+      backend: Backend::Vulkan,
+      driver: Driver::Llvmpipe,
+      vendor: Vendor::Llvmpipe,
+      silicon: Silicon::Generic,
+      device_type: DeviceType::Cpu,
+      features: Features::IMMEDIATES | Features::SHADER_F16 | Features::SUBGROUP,
+      subgroups: [8, 8],
+      matrices: vec![],
+      limits: noop_limits(32768, 16),
+      fast: true,
+      expected: KernelPlan::Portable(PortableTile::Cpu),
+      compact_lds: false,
+    },
+  ];
+
+  for profile in profiles {
+    let adapter = noop_adapter(
+      profile.features,
+      profile.limits.clone(),
+      profile.device_type,
+      profile.subgroups,
+    );
+    let info = wgpu::AdapterInfo {
+      name: profile.name.into(),
+      backend: profile.backend,
+      device_type: profile.device_type,
+      subgroup_min_size: profile.subgroups[0],
+      subgroup_max_size: profile.subgroups[1],
+      ..wgpu::AdapterInfo::new(profile.device_type, profile.backend)
+    };
+    let facts = AdapterFacts {
+      backend: profile.backend,
+      driver: profile.driver,
+      vendor: profile.vendor,
+      silicon: profile.silicon,
+      device_type: profile.device_type,
+      features: profile.features,
+      subgroups: profile.subgroups,
+      matrices: profile.matrices,
+    };
+    let plan = KernelPlan::resolve(profile.fast, None, &facts, profile.name)
+      .unwrap_or_else(|e| panic!("{}: resolve failed: {e}", profile.name));
+    assert_eq!(plan, profile.expected, "{}: unexpected plan", profile.name);
+
+    let gpu = Gpu::from_plan(&adapter, &info, &facts, plan)
+      .unwrap_or_else(|e| panic!("{}: Gpu::from_plan failed: {e}", profile.name));
+    assert_no_failure(profile.name, &gpu);
+
+    // Lazy decoder module and explicit GemvCache bind-group layout.
+    let _ = gpu.decoder();
+    assert_no_failure(profile.name, &gpu);
+
+    // Re-check fast / compact compilation directly so silent `try_compile` fallbacks cannot hide.
+    match plan {
+      KernelPlan::NonCoop { f16_gemm, subgroup_attention } => {
+        if f16_gemm {
+          let f16 = Portable::compile_f16_gemm(&gpu.device)
+            .unwrap_or_else(|| panic!("{}: compile_f16_gemm failed", profile.name));
+          let is_compact = matches!(f16, PortableGemm::F16 { exact: Some(_), .. });
+          assert_eq!(is_compact, profile.compact_lds, "{}: compact mismatch", profile.name);
+        }
+        if profile.compact_lds {
+          assert!(gpu.compact_ovf.is_some(), "{}: missing compact overflow guard", profile.name);
+          assert!(gpu.kernels.relative.is_some(), "{}: missing relative_16k", profile.name);
+          assert!(gpu.kernels.flash.is_none(), "{}: 16 KiB LDS cannot hold flash", profile.name);
+          let (cols, rows) =
+            wide_tile(PortableTile::Rows64, gpu.device.limits().max_compute_workgroup_storage_size);
+          assert_eq!((cols, rows), (64, 32), "{}: expected compact wide tile", profile.name);
+          let _ = module(&gpu.device, &gemm_source(WtStaging::F32, Reduction::Portable, false));
+        }
+        if subgroup_attention {
+          assert!(
+            compile_pipeline(&gpu.device, &relative_f16_source(), "relative").is_some(),
+            "{}: relative_f16 failed",
+            profile.name
+          );
+          assert!(
+            compile_pipeline(&gpu.device, &flash_sg_source(), "flash").is_some(),
+            "{}: flash_sg failed",
+            profile.name
+          );
+          assert!(
+            compile_pipeline(&gpu.device, &flash_causal_source(), "flash_causal").is_some(),
+            "{}: flash_causal failed",
+            profile.name
+          );
+        }
+      }
+      KernelPlan::Matrix8(gemm) => {
+        assert!(
+          compile_fast(&gpu.device, FastTier::Matrix8).is_some(),
+          "{}: Matrix8 compile_fast failed",
+          profile.name
+        );
+        match gemm {
+          Metal8Gemm::Coop => {}
+          // `wgpu-core` rejects `create_shader_module_passthrough` on `Backend::Noop` with
+          // `NotCompiledForBackend`; `compile_simd`/`compile_tensor` must fail cleanly without
+          // panicking or leaking an uncaptured error.
+          Metal8Gemm::Simd => {
+            assert!(
+              compile_simd(&gpu.device).is_none(),
+              "{}: noop unexpectedly accepted MSL",
+              profile.name
+            );
+          }
+          Metal8Gemm::Tensor => {
+            assert!(
+              compile_tensor(&gpu.device).is_none(),
+              "{}: noop unexpectedly accepted MSL",
+              profile.name
+            );
+          }
+        }
+      }
+      KernelPlan::Matrix16(m16) => {
+        assert!(
+          compile_fast(&gpu.device, FastTier::Matrix16(m16)).is_some(),
+          "{}: Matrix16 compile_fast failed",
+          profile.name
+        );
+      }
+      KernelPlan::Portable(_) => {}
+    }
+    assert_no_failure(profile.name, &gpu);
+  }
+}
+
+pub(crate) fn gemm_and_gemm_fast_bodies_share_no_duplicate_helpers() {
   let a: BTreeSet<&str> = top_level_fns(GEMM_BODY).into_iter().collect();
   let b: BTreeSet<&str> = top_level_fns(GEMM_FAST_BODY).into_iter().collect();
   let overlap: Vec<&str> = a.intersection(&b).copied().collect();
   assert_eq!(overlap, vec!["gemm"], "unexpected duplicated helpers: {overlap:?}");
 }
 
-#[test]
-fn metal_sources_share_helpers_without_duplicates() {
-  let tensor = gemm_tensor_source(&crate::gpu::GemmWeight::ALL);
+pub(crate) fn metal_sources_share_helpers_without_duplicates() {
+  let tensor = gemm_tensor_source(&GemmWeight::ALL);
   let simd = gemm_simd_source();
   for (label, src) in [("gemm_tensor", &tensor), ("gemm_simd", &simd)] {
     for sig in [
@@ -188,14 +650,13 @@ fn metal_sources_share_helpers_without_duplicates() {
     assert!(src.contains("#include <metal_stdlib>"), "{label}: missing metal_stdlib include");
     assert!(src.contains("struct Params {"), "{label}: missing Params struct");
   }
-  for w in crate::gpu::GemmWeight::ALL {
+  for w in GemmWeight::ALL {
     let tag = format!("host_name(\"{}\")", w.tensor_entry());
     assert_eq!(tensor.matches(&tag).count(), 1, "gemm_tensor missing {tag}");
   }
 }
 
-#[test]
-fn reductions_barrier_before_reusing_workgroup_memory() {
+pub(crate) fn reductions_barrier_before_reusing_workgroup_memory() {
   for mode in [PortableGroupSum::PerGroup, PortableGroupSum::WholeGroup] {
     let src = emit_group_sum(mode, Reduction::Portable);
     assert!(src.contains("workgroupBarrier();\n  return r;"), "portable {mode:?} group_sum: {src}");
@@ -214,8 +675,7 @@ fn reductions_barrier_before_reusing_workgroup_memory() {
   );
 }
 
-#[test]
-fn portable_sources_contain_no_subgroup_ops() {
+pub(crate) fn portable_sources_contain_no_subgroup_ops_or_tanh() {
   let subgroup_ops = ["subgroupAdd(", "subgroupMax(", "subgroupShuffleXor(", "subgroupShuffle("];
   for (name, src) in [
     ("gemm", gemm_source(WtStaging::F16, Reduction::Portable, false)),
@@ -239,15 +699,16 @@ fn portable_sources_contain_no_subgroup_ops() {
       assert!(!src.contains(op), "portable {name} contains subgroup op `{op}`");
     }
     assert!(!src.contains("enable f16;"), "portable {name} contains `enable f16;`");
-    if !name.starts_with("gemm") {
-      let has_tanh_call = src.match_indices("tanh(").any(|(i, _)| {
-        !src
+    let has_tanh_call = src.lines().any(|line| {
+      let code = line.split("//").next().unwrap_or("");
+      code.match_indices("tanh(").any(|(i, _)| {
+        !code
           .as_bytes()
           .get(i.wrapping_sub(1))
           .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
-      });
-      assert!(!has_tanh_call, "portable {name} contains FXC-unsafe `tanh(`");
-    }
+      })
+    });
+    assert!(!has_tanh_call, "portable {name} contains FXC-unsafe `tanh(`");
   }
   for (name, src) in [
     ("gemm_f16", gemm_f16_source()),
@@ -260,8 +721,7 @@ fn portable_sources_contain_no_subgroup_ops() {
   }
 }
 
-#[test]
-fn pass3_shared_helpers_and_tiger_templates_are_wired() {
+pub(crate) fn pass3_shared_helpers_and_tiger_templates_are_wired() {
   let ops = ops_source(Reduction::Portable);
   let q35 = qwen35_source(Reduction::Portable);
   for (label, src) in [("ops", &ops), ("qwen35", &q35)] {

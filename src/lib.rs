@@ -331,6 +331,8 @@ mod q5_fixture;
 mod qwen3;
 mod redimnet;
 mod sentencepiece;
+#[cfg(test)]
+mod shader_checks;
 mod sortformer;
 mod speakers;
 mod split;

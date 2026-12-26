@@ -8,8 +8,8 @@ fn store_one(i: u32, v: f32) {
     case 3u: { c[i] += p.alpha * v; }
     case 4u: { c[i] = gelu(v); }
     case 5u: { c[i] += gelu(v); }
-    // tanh(±10) is ±1 in f32; some drivers' tanh overflows to NaN on large inputs.
-    case 6u: { c[i] = tanh(clamp(v, -10.0, 10.0)); }
+    // Portable via exp (FXC/DX12 lacks a tanh intrinsic); clamp in tanh_f avoids overflow/NaN.
+    case 6u: { c[i] = tanh_f(v); }
     case 7u: { c[i] = swish_r(v); }
     case 8u: { c[i] = swish_l(v); }
     default: { c[i] = v; }

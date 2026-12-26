@@ -10,12 +10,13 @@ mod device;
 mod formats;
 mod pipelines;
 mod shader;
-
 pub(crate) use device::Vram;
 pub use device::debug_kernels;
 use device::{AdapterFacts, Forced, KernelPlan, Metal8Gemm, choose_kernels, detect_vram_bytes};
 use formats::{PackedWeight, WeightClass};
 use pipelines::GemvCache;
+#[cfg(test)]
+pub(crate) use shader::tests as shader_checks;
 use shader::{Reduction, WtStaging};
 use wgpu::BindGroup;
 pub use wgpu::Buffer;
