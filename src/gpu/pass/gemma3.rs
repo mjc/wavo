@@ -1,10 +1,11 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
 
-use super::super::{ATTEND_KEYS, Buffer, Channels, Gpu, attend_len, kernels};
+use super::super::{ATTEND_KEYS, Buffer, Channels, Gpu, attend_len};
 use super::Pass;
+use crate::gpu::kernels::gemma3;
 
-fn gemma3(gpu: &Gpu) -> &kernels::Gemma3 {
-  gpu.kernels.gemma3.get_or_init(|| kernels::Gemma3::new(&gpu.device))
+fn gemma3(gpu: &Gpu) -> &gemma3::Gemma3 {
+  gpu.kernels.gemma3.get_or_init(|| gemma3::Gemma3::new(&gpu.device))
 }
 
 /// Parameters for [`Pass::g3_rms_add`].
@@ -52,8 +53,8 @@ impl Pass<'_> {
     let g = gemma3(self.gpu);
     self.run_op_slot_grid(
       &g.geglu,
-      &kernels::G3GegluBind { gl_up: up, gl_gate: gate, gl_out: out },
-      &kernels::G3GegluParams { ch: ch as u32 },
+      &gemma3::G3GegluBind { gl_up: up, gl_gate: gate, gl_out: out },
+      &gemma3::G3GegluParams { ch: ch as u32 },
       [ch.div_ceil(256), rows, 1],
     );
   }
@@ -64,12 +65,8 @@ impl Pass<'_> {
     let g = gemma3(self.gpu);
     self.run_op_slot_grid(
       &g.rms_add,
-      &kernels::G3RmsAddBind { ra_x: x, ra_t: t, ra_w: &w.w },
-      &kernels::G3RmsAddParams {
-        cols: args.cols as u32,
-        offset: args.offset as u32,
-        eps: args.eps,
-      },
+      &gemma3::G3RmsAddBind { ra_x: x, ra_t: t, ra_w: &w.w },
+      &gemma3::G3RmsAddParams { cols: args.cols as u32, offset: args.offset as u32, eps: args.eps },
       [args.rows, 1, 1],
     );
   }
@@ -79,8 +76,8 @@ impl Pass<'_> {
     let g = gemma3(self.gpu);
     self.run_op_slot(
       &g.scale,
-      &kernels::G3ScaleBind { sc_x: x },
-      &kernels::G3ScaleParams { n: n as u32, factor: s, offset: offset as u32 },
+      &gemma3::G3ScaleBind { sc_x: x },
+      &gemma3::G3ScaleParams { n: n as u32, factor: s, offset: offset as u32 },
     );
   }
 
@@ -103,8 +100,8 @@ impl Pass<'_> {
     let g = gemma3(self.gpu);
     self.run_op_slot_grid(
       &g.kv_pack,
-      &kernels::G3KvPackBind { kp_k: k, kp_v: v, kp_kv: cache },
-      &kernels::G3KvPackParams {
+      &gemma3::G3KvPackBind { kp_k: k, kp_v: v, kp_kv: cache },
+      &gemma3::G3KvPackParams {
         kv_heads: args.kv_heads as u32,
         hd: args.hd as u32,
         cols: args.cols as u32,
@@ -134,7 +131,7 @@ impl Pass<'_> {
     for first in (0..rows).step_by(per) {
       let r = per.min(rows - first);
       let keys = n + first + r - rows;
-      let params = kernels::G3AttendParams {
+      let params = gemma3::G3AttendParams {
         keys: keys as u32,
         hd: hd as u32,
         scale,
@@ -146,14 +143,14 @@ impl Pass<'_> {
       };
       self.run_op_slot_grid(
         &g.attend,
-        &kernels::G3AttendBind { at_q: q, at_kv: kv, at_part: part, at_o: o },
+        &gemma3::G3AttendBind { at_q: q, at_kv: kv, at_part: part, at_o: o },
         &params,
         [keys.div_ceil(ATTEND_KEYS), heads, r],
       );
       if keys > ATTEND_KEYS {
         self.run_op_slot_grid(
           &g.combine,
-          &kernels::G3CombineBind { cb_part: part, cb_o: o },
+          &gemma3::G3CombineBind { cb_part: part, cb_o: o },
           &params,
           [heads, r, 1],
         );
@@ -176,7 +173,7 @@ impl Pass<'_> {
     let [lane, stride] = args.query;
     let [heads, hd, group] = args.heads;
     let g = gemma3(self.gpu);
-    let params = kernels::G3AttendParams {
+    let params = gemma3::G3AttendParams {
       keys: n as u32,
       hd: hd as u32,
       scale: 1.0 / (hd as f32).sqrt(),
@@ -188,14 +185,14 @@ impl Pass<'_> {
     };
     self.run_op_slot_grid(
       &g.attend,
-      &kernels::G3AttendBind { at_q: q, at_kv: kv, at_part: part, at_o: o },
+      &gemma3::G3AttendBind { at_q: q, at_kv: kv, at_part: part, at_o: o },
       &params,
       [n.div_ceil(ATTEND_KEYS), heads, 1],
     );
     if n > ATTEND_KEYS {
       self.run_op_slot_grid(
         &g.combine,
-        &kernels::G3CombineBind { cb_part: part, cb_o: o },
+        &gemma3::G3CombineBind { cb_part: part, cb_o: o },
         &params,
         [heads, 1, 1],
       );

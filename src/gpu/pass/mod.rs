@@ -9,6 +9,10 @@ use super::tiers::FastTier;
 use super::{
   Buffer, Channels, ConvNorm, DeviceKind, Gpu, Groups, Kernels, Linear, Pipeline, kernels,
 };
+use crate::gpu::kernels::gemm::{Embed, EmbedBind, GemmParams};
+#[cfg(test)]
+use crate::gpu::kernels::ops_test;
+use crate::gpu::kernels::{LayerNormFastKernel, decode};
 
 mod attention;
 mod cohere;
@@ -502,7 +506,7 @@ impl<'a> Pass<'a> {
     };
     let ops = &gpu.kernels.ops;
     if let Some(k) = &gpu.fast.layer_norm {
-      let grid = kernels::LayerNormFastKernel::grid(&params);
+      let grid = LayerNormFastKernel::grid(&params);
       return self.dispatch_typed_shared::<kernels::LayerNorm>(
         k,
         &ops.layer_norm.abi.bgl,
@@ -579,7 +583,7 @@ impl<'a> Pass<'a> {
     rows: usize,
     offset: usize,
   ) {
-    let params = kernels::GemmParams {
+    let params = GemmParams {
       m: i as u32,
       n: (row * l.k) as u32,
       k: l.k as u32,
@@ -589,7 +593,7 @@ impl<'a> Pass<'a> {
       offset: offset as u32,
       src_k: l.src_k as u32,
     };
-    let bind = kernels::EmbedBind {
+    let bind = EmbedBind {
       a4: pos,
       norm_w4: &l.bias,
       c,
@@ -603,7 +607,7 @@ impl<'a> Pass<'a> {
       .embed
       .get(self.gpu.compile_ctx(), l.weight.kind())
       .unwrap_or_else(|e| panic!("embed failed: {e}"));
-    self.dispatch_typed_shared::<kernels::Embed>(
+    self.dispatch_typed_shared::<Embed>(
       k,
       &dec.gemvs.embed.abi.bgl,
       &bind,
@@ -626,8 +630,8 @@ impl<'a> Pass<'a> {
     let dec = &self.gpu.decoder().decode;
     self.run_op_slot(
       &dec.pack,
-      &kernels::DecodePackBind { pk_x: x, pk_y: y },
-      &kernels::DecodePackParams {
+      &decode::DecodePackBind { pk_x: x, pk_y: y },
+      &decode::DecodePackParams {
         rows: rows as u32,
         dim: d as u32,
         cols: cols as u32,
@@ -682,16 +686,9 @@ impl<'a> Pass<'a> {
       kernels::ConvGluParams { t: t as u32, ch: ch as u32, kernel: kernel as u32, layer_norm };
     let ops = &gpu.kernels.ops;
     if let Some(cg) = &gpu.fast.conv_glu
-      && let Some(k) = cg.get(gpu)
+      && cg.dispatch(self, &bind, &params)
     {
-      let grid = kernels::ConvGluFastKernel::grid(&params);
-      return self.dispatch_typed_shared::<kernels::ConvGlu>(
-        k,
-        &ops.conv_glu.abi.bgl,
-        &bind,
-        &params,
-        grid,
-      );
+      return;
     }
     self.run_pair(
       &ops.conv_glu,
@@ -856,8 +853,8 @@ impl<'a> Pass<'a> {
     let t = self.gpu.kernels.ops_test(&self.gpu.device);
     self.run_op_slot_grid(
       &t.argmax_rows,
-      &kernels::ArgmaxRowsBind { am_x: x, am_out: out },
-      &kernels::ArgmaxRowsParams { t: n as u32, stride: stride as u32 },
+      &ops_test::ArgmaxRowsBind { am_x: x, am_out: out },
+      &ops_test::ArgmaxRowsParams { t: n as u32, stride: stride as u32 },
       [rows, 1, 1],
     );
   }
@@ -878,17 +875,17 @@ impl<'a> Pass<'a> {
       return;
     }
     let ops_test = self.gpu.kernels.ops_test(&self.gpu.device);
-    let params = kernels::FddtParams { t: t as u32, ch: ch as u32 };
+    let params = ops_test::FddtParams { t: t as u32, ch: ch as u32 };
     if ch.is_multiple_of(4) {
       self.run_op_slot(
         &ops_test.fddt4,
-        &kernels::Fddt4Bind { fddt_x4: x, fddt_w4: w, fddt_b4: b, fddt_m: mask },
+        &ops_test::Fddt4Bind { fddt_x4: x, fddt_w4: w, fddt_b4: b, fddt_m: mask },
         &params,
       );
     } else {
       self.run_op_slot(
         &ops_test.fddt,
-        &kernels::FddtBind { fddt_x: x, fddt_w: w, fddt_b: b, fddt_m: mask },
+        &ops_test::FddtBind { fddt_x: x, fddt_w: w, fddt_b: b, fddt_m: mask },
         &params,
       );
     }
@@ -903,8 +900,8 @@ impl<'a> Pass<'a> {
     let ops_test = self.gpu.kernels.ops_test(&self.gpu.device);
     self.run_op_slot(
       &ops_test.add_inplace,
-      &kernels::AddInplaceBind { add_dst: dst, add_src: src },
-      &kernels::FddtParams { t: t as u32, ch: ch as u32 },
+      &ops_test::AddInplaceBind { add_dst: dst, add_src: src },
+      &ops_test::FddtParams { t: t as u32, ch: ch as u32 },
     );
   }
 
@@ -927,8 +924,8 @@ impl<'a> Pass<'a> {
     let ops_test = self.gpu.kernels.ops_test(&self.gpu.device);
     self.run_op_slot(
       &ops_test.causal_conv2d,
-      &kernels::CausalConv2dBind { cc2_x: x, cc2_w: &dw.w, cc2_b: &dw.b, cc2_y: y },
-      &kernels::CausalConv2dParams {
+      &ops_test::CausalConv2dBind { cc2_x: x, cc2_w: &dw.w, cc2_b: &dw.b, cc2_y: y },
+      &ops_test::CausalConv2dParams {
         t: in_t as u32,
         ch: ch as u32,
         head_dim: in_f as u32,
@@ -949,8 +946,8 @@ impl<'a> Pass<'a> {
     let ops_test = self.gpu.kernels.ops_test(&self.gpu.device);
     self.run_op_slot(
       &ops_test.scale_rows,
-      &kernels::ScaleRowsBind { sr_x: x, sr_m: mask, sr_y: y },
-      &kernels::FddtParams { t: t as u32, ch: ch as u32 },
+      &ops_test::ScaleRowsBind { sr_x: x, sr_m: mask, sr_y: y },
+      &ops_test::FddtParams { t: t as u32, ch: ch as u32 },
     );
   }
 
@@ -969,7 +966,7 @@ impl<'a> Pass<'a> {
     if t == 0 || ch == 0 {
       return;
     }
-    let params = kernels::CausalConvGluParams {
+    let params = ops_test::CausalConvGluParams {
       t: t as u32,
       ch: ch as u32,
       scale: 1e-5,
@@ -978,7 +975,7 @@ impl<'a> Pass<'a> {
     let ops_test = self.gpu.kernels.ops_test(&self.gpu.device);
     self.run_op_slot(
       &ops_test.causal_conv_glu_p1,
-      &kernels::CausalConvGluP1Bind {
+      &ops_test::CausalConvGluP1Bind {
         ccg_h: h,
         ccg_cache: cache_in,
         ccg_w: dw,
@@ -989,7 +986,7 @@ impl<'a> Pass<'a> {
     );
     self.run_op_slot(
       &ops_test.causal_conv_glu_p2,
-      &kernels::CausalConvGluP2Bind { ccg_y_p2: y, ccg_g_p2: &norm.w, ccg_beta_p2: &norm.b },
+      &ops_test::CausalConvGluP2Bind { ccg_y_p2: y, ccg_g_p2: &norm.w, ccg_beta_p2: &norm.b },
       &params,
     );
   }
@@ -1009,7 +1006,7 @@ impl<'a> Pass<'a> {
       return;
     }
     let ch = heads * head_dim;
-    let params = kernels::RelAttnStreamParams {
+    let params = ops_test::RelAttnStreamParams {
       t: t_q as u32,
       ch: ch as u32,
       head_dim: head_dim as u32,
@@ -1020,21 +1017,21 @@ impl<'a> Pass<'a> {
     if head_dim == 128
       && let Some((abi, k)) = &self.gpu.fast.rel_attn_stream
     {
-      let bind = kernels::RelAttnStreamSgBind {
+      let bind = ops_test::RelAttnStreamSgBind {
         ra_qkv: qkv,
         ra_kc: k_cache,
         ra_vc: v_cache,
         ra_pos: pos,
         ra_o: out,
       };
-      let grid = kernels::RelAttnStreamSgKernel::grid(&params);
-      self.dispatch_typed_shared::<kernels::RelAttnStreamSg>(k, &abi.bgl, &bind, &params, grid);
+      let grid = ops_test::RelAttnStreamSgKernel::grid(&params);
+      self.dispatch_typed_shared::<ops_test::RelAttnStreamSg>(k, &abi.bgl, &bind, &params, grid);
       return;
     }
     let ops_test = self.gpu.kernels.ops_test(&self.gpu.device);
     self.run_op_slot(
       &ops_test.rel_attn_stream,
-      &kernels::RelAttnStreamBind {
+      &ops_test::RelAttnStreamBind {
         ra_qkv: qkv,
         ra_kc: k_cache,
         ra_vc: v_cache,
@@ -1063,14 +1060,14 @@ impl<'a> Pass<'a> {
     let ops_test = self.gpu.kernels.ops_test(&self.gpu.device);
     self.run_op_slot(
       &ops_test.shift_kv_cache,
-      &kernels::ShiftKvCacheBind {
+      &ops_test::ShiftKvCacheBind {
         sk_qkv: qkv,
         sk_kc: k_cache,
         sk_vc: v_cache,
         sk_ko: k_out,
         sk_vo: v_out,
       },
-      &kernels::ShiftKvCacheParams { t: t_q as u32, ch: ch as u32, stride: t_cache as u32 },
+      &ops_test::ShiftKvCacheParams { t: t_q as u32, ch: ch as u32, stride: t_cache as u32 },
     );
   }
 }

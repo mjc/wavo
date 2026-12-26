@@ -60,3 +60,8 @@ fn spirv_stats_within_bounds() {
 fn dump_kernel_stats() {
   shader_checks::dump_kernel_stats();
 }
+
+#[test]
+fn wgsl_sections() {
+  shader_checks::wgsl_sections();
+}

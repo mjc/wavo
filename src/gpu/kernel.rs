@@ -36,10 +36,118 @@ unsafe impl Scalar for f32 {
   const MSL: &'static str = "float";
 }
 
+/// Select a whole section at compile time. Scan past its end to catch duplicate names.
+/// Keep indentation on the first line and whitespace inside the section.
+pub(crate) const fn wgsl_section(src: &'static str, name: &'static str) -> &'static str {
+  const MARKER: &[u8] = b"// @section ";
+  let bytes = src.as_bytes();
+  let mut offset = 0;
+  let mut found = false;
+  let mut inside = false;
+  let mut start = 0;
+  let mut end = 0;
+  while offset < bytes.len() {
+    let line = offset;
+    while offset < bytes.len() && bytes[offset] != b'\n' {
+      offset += 1;
+    }
+    let stop = if offset > line && bytes[offset - 1] == b'\r' { offset - 1 } else { offset };
+    let mut i = 0;
+    while i < MARKER.len() && line + i < stop && bytes[line + i] == MARKER[i] {
+      i += 1;
+    }
+    if i == MARKER.len() {
+      let at = line + i;
+      inside = stop - at == name.len();
+      let mut j = 0;
+      while inside && j < name.len() {
+        inside = bytes[at + j] == name.as_bytes()[j];
+        j += 1;
+      }
+      if inside {
+        assert!(!found, "duplicate WGSL section");
+        found = true;
+      }
+    } else if inside {
+      let mut first = line;
+      while first < stop && bytes[first].is_ascii_whitespace() {
+        first += 1;
+      }
+      if first == stop {
+        offset += 1;
+        continue;
+      }
+      if end == 0 {
+        start = line;
+      }
+      end = stop;
+    }
+    offset += 1;
+  }
+  assert!(found, "missing WGSL section");
+  // Both offsets fall on line boundaries, so these are UTF-8 boundaries too.
+  src.split_at(end).0.split_at(start).1
+}
+
+/// Retain the original per-file license line in assembled shaders, including cache keys.
+/// Inline fragments (packed accessors, aliases, etc.) have no file header.
+#[derive(Clone, Copy)]
+pub(super) struct Source {
+  pub text: &'static str,
+  header: &'static str,
+  #[cfg(test)]
+  pub section: Option<(&'static str, &'static str)>,
+}
+
+impl Source {
+  pub const fn inline(text: &'static str) -> Self {
+    Self {
+      text,
+      header: "",
+      #[cfg(test)]
+      section: None,
+    }
+  }
+
+  pub const fn section(src: &'static str, _path: &'static str, name: &'static str) -> Self {
+    let mut end = 0;
+    while src.as_bytes()[end] != b'\n' {
+      end += 1;
+    }
+    Self {
+      text: wgsl_section(src, name),
+      header: src.split_at(end + 1).0,
+      #[cfg(test)]
+      section: Some((_path, name)),
+    }
+  }
+
+  fn append(self, out: &mut String) {
+    out.push_str(self.header);
+    out.push_str(self.text);
+    if !self.text.ends_with('\n') {
+      out.push('\n');
+    }
+  }
+}
+
+macro_rules! section {
+  ($file:literal, $name:literal) => {
+    const {
+      crate::gpu::kernel::Source::section(
+        include_str!(concat!("../", $file, ".wgsl")),
+        concat!($file, ".wgsl"),
+        $name,
+      )
+    }
+  };
+}
+pub(super) use section;
+
 /// A WGSL fragment and the fragments it depends on. Stored as a `static`, so its address is its
 /// identity during deduplicated DAG assembly.
 pub(super) struct Frag {
-  pub src: &'static str,
+  pub src: Source,
   pub uses: &'static [&'static Frag],
 }
 
@@ -168,7 +276,7 @@ impl Caps {
 /// Type-erased metadata for a declared kernel, consumed by the compiler and shader checks.
 pub(super) struct Def {
   pub name: &'static str,
-  pub body: &'static str,
+  pub body: Source,
   pub uses: &'static [&'static Frag],
   pub needs: Caps,
   pub wg: u32,
@@ -204,8 +312,8 @@ impl Def {
       visit(frag, &mut frags);
     }
 
-    let frag_bytes: usize = frags.iter().map(|f| f.src.len() + 2).sum();
-    let mut s = String::with_capacity(1024 + self.body.len() + frag_bytes);
+    let frag_bytes: usize = frags.iter().map(|f| f.src.header.len() + f.src.text.len() + 2).sum();
+    let mut s = String::with_capacity(1024 + self.body.text.len() + frag_bytes);
     if self.needs.has(Caps::F16) {
       s += "enable f16;\n";
     }
@@ -229,13 +337,11 @@ impl Def {
     }
     s.push('\n');
     for frag in frags {
-      s += frag.src;
-      if !frag.src.ends_with('\n') {
-        s.push('\n');
-      }
+      frag.src.append(&mut s);
       s.push('\n');
     }
-    s + self.body
+    self.body.append(&mut s);
+    s
   }
 }
 
@@ -615,6 +721,13 @@ pub(super) struct Candidate<I: Interface> {
 }
 
 impl<I: Interface> Candidate<I> {
+  fn check(&self, facts: &Facts) -> Result<(), Rejection> {
+    if !facts.caps.has(self.def.needs) {
+      return Err(Rejection::MissingCaps(facts.caps.missing(self.def.needs)));
+    }
+    (self.fits)(facts).map_err(Rejection::DoesNotFit)
+  }
+
   pub const fn of<K: Kernel<Abi = I>>(
     id: Option<KernelId>,
     fits: fn(&Facts) -> std::result::Result<(), &'static str>,
@@ -640,16 +753,6 @@ impl<I: Interface> ActiveOp<I> {
   /// First compiled tier whose `takes(params)` predicate accepts `params`, with its grid.
   pub fn pick(&self, params: &I::Params) -> Option<(&Selected<I>, [u32; 3])> {
     self.tiers.iter().find(|s| (s.candidate.takes)(params)).map(|s| (s, (s.candidate.grid)(params)))
-  }
-
-  /// Whether any compiled tier accepts `params`.
-  pub fn supports(&self, params: &I::Params) -> bool {
-    self.tiers.iter().any(|s| (s.candidate.takes)(params))
-  }
-
-  /// First compiled pipeline and its shared bind-group layout, for subgroup layout probes.
-  pub fn probe_target(&self) -> (&Pipeline, &wgpu::BindGroupLayout) {
-    (&self.tiers[0].pipeline, &self.abi.bgl)
   }
 
   /// Whether candidate `kernel` was compiled and kept in this active op.
@@ -747,12 +850,8 @@ impl<I: Interface> Op<I> {
     let mut abi = None;
     let mut tiers = Vec::with_capacity(self.0.len());
     for c in self.0 {
-      if !facts.caps.has(c.def.needs) {
-        rejected.push((c.def, Rejection::MissingCaps(facts.caps.missing(c.def.needs))));
-        continue;
-      }
-      if let Err(why) = (c.fits)(facts) {
-        rejected.push((c.def, Rejection::DoesNotFit(why)));
+      if let Err(reason) = c.check(facts) {
+        rejected.push((c.def, reason));
         continue;
       }
       let abi = abi.get_or_insert_with(|| Abi::<I>::new(ctx.device));
@@ -779,6 +878,39 @@ pub(super) struct LazyOp<I: Interface> {
 impl<I: Interface> LazyOp<I> {
   pub fn new(op: &'static Op<I>) -> Self {
     Self { op, abi: OnceLock::new(), pipes: (0..op.0.len()).map(|_| OnceLock::new()).collect() }
+  }
+
+  /// Compile the sole candidate for a batched startup probe, before any shape is known.
+  pub fn prepare(&mut self, ctx: CompileCtx<'_>, facts: &Facts) -> Result<(), Rejection> {
+    let candidate = &self.op.0[0];
+    candidate.check(facts)?;
+    let abi = self.abi.get_or_init(|| Abi::new(ctx.device));
+    let pipe = compile_def_cached(ctx, &abi.layout, candidate.def, &OnceLock::new(), 0)
+      .map_err(|reason| Rejection::Compile { id: candidate.id, reason })?;
+    self.pipes[0] = OnceLock::from(Ok(pipe));
+    Ok(())
+  }
+
+  /// After a successful probe only the shape varies between dispatches.
+  pub fn pick_prepared(
+    &self,
+    params: &I::Params,
+  ) -> Option<(&Pipeline, &wgpu::BindGroupLayout, [u32; 3])> {
+    let candidate = &self.op.0[0];
+    if !(candidate.takes)(params) {
+      return None;
+    }
+    let (pipe, bgl) = self.probe_target();
+    Some((pipe, bgl, (candidate.grid)(params)))
+  }
+
+  pub fn share_abi(&mut self, abi: &Abi<I>) {
+    self.abi = OnceLock::from(abi.clone());
+  }
+
+  pub fn probe_target(&self) -> (&Pipeline, &wgpu::BindGroupLayout) {
+    let pipe = self.pipes[0].get().and_then(|res| res.as_ref().ok()).expect("precompiled probe");
+    (pipe, &self.abi.get().expect("precompiled layout").bgl)
   }
 
   /// Whether any candidate fits `facts` and accepts `params`, without compiling any pipeline.
@@ -815,7 +947,7 @@ impl<I: Interface> LazyOp<I> {
     mut on_reject: impl FnMut(KernelRejection),
   ) -> Option<(&Pipeline, &wgpu::BindGroupLayout, [u32; 3])> {
     for (i, c) in self.op.0.iter().enumerate() {
-      if !facts.caps.has(c.def.needs) || (c.fits)(facts).is_err() || !(c.takes)(params) {
+      if c.check(facts).is_err() || !(c.takes)(params) {
         continue;
       }
       let abi = self.abi.get_or_init(|| Abi::<I>::new(ctx.device));
@@ -941,9 +1073,50 @@ macro_rules! interface {
   };
 }
 
+/// Declare a family's lazy slots and constructor together. Constructor arguments after
+/// the semicolon are stored as fields. An explicit initializer can share a sibling's ABI.
+/// The kernel declarations themselves remain the sole source of the ALL inventory.
+macro_rules! bundle {
+  ($(#[$doc:meta])* $name:ident ($($device:ident)?; $($arg:ident: $ty:ty),* $(,)?) {
+    $(@let $local:ident = $init:expr;)*
+    $($field:ident: $slot:ident<$($kernel:ty),+> $(= $value:expr)? ,)+
+  }) => {
+    $(#[$doc])*
+    pub(in crate::gpu) struct $name {
+      $(pub(in crate::gpu) $arg: $ty,)*
+      $(pub(in crate::gpu) $field: $slot<$($kernel),+>,)+
+    }
+
+    impl $name {
+      pub(in crate::gpu) fn new($($device: &wgpu::Device,)? $($arg: $ty),*) -> Self {
+        $(let device = $device;)?
+        $(let $local = $init;)*
+        Self {
+          $($field: crate::gpu::kernel::bundle!(@init $slot, device $(, $value)?),)+
+          $($arg,)*
+        }
+      }
+    }
+  };
+  (@init Slots, $device:ident) => { Slots::new() };
+  (@init $slot:ident, $device:ident) => { $slot::new($device) };
+  (@init $slot:ident, $device:ident, $value:expr) => { $value };
+}
+pub(super) use bundle;
+
 /// Declares typed [`Kernel`] marker structs (including paired portable/subgroup variants sharing
 /// body, ABI, workgroup size, axis, and grid) and collects every [`Def`] into `ALL`.
 macro_rules! kernels {
+  // Inline interfaces reuse all of interface!'s packing, scalar and binding checks.
+  (@abi $abi:ident, $params:ident $fields:tt, $bind:ident $bindings:tt) => {
+    crate::gpu::kernel::interface!(pub(in crate::gpu) $abi, $params $fields, $bind $bindings);
+  };
+  (@abi $abi:ident, no_params, $bind:ident $bindings:tt) => {
+    crate::gpu::kernel::interface!(pub(in crate::gpu) $abi, no_params, $bind $bindings);
+  };
+  (@abi $abi:ident, $base:ident, $bind:ident $bindings:tt) => {
+    crate::gpu::kernel::interface!(pub(in crate::gpu) $abi, params: $base, $bind $bindings);
+  };
   (@emit $all:ident; $($rest:tt)+) => {
     crate::gpu::kernel::kernels!(@munch $all; []; $($rest)+);
   };
@@ -955,7 +1128,8 @@ macro_rules! kernels {
   };
   (@munch $all:ident; [$($acc:ident),*];
    $(#[$doc:meta])* pair $p_ty:ident = $p_name:literal / $s_ty:ident = $s_name:literal: $abi:ident {
-     body: $body:literal,
+     $(params: $params:ident $({$($fields:tt)*})?, binds: $bind:ident $bindings:tt,)?
+     body: $body:expr,
      uses: [$($frag:ident),* $(,)?],
      portable: [$($p_frag:ident),* $(,)?],
      subgroup: [$($s_frag:ident),* $(,)?],
@@ -963,6 +1137,7 @@ macro_rules! kernels {
      axis: $axis:ty,
      grid: |$p:pat_param| $grid:expr $(,)?
    } $($rest:tt)*) => {
+    $(crate::gpu::kernel::kernels!(@abi $abi, $params $({$($fields)*})?, $bind $bindings);)?
     crate::gpu::kernel::kernels!(@one $(#[$doc])* $p_ty = $p_name: $abi {
       body: $body,
       uses: [$($frag,)* $($p_frag),*],
@@ -983,13 +1158,15 @@ macro_rules! kernels {
   };
   (@munch $all:ident; [$($acc:ident),*];
    $(#[$doc:meta])* $ty:ident = $name:literal: $abi:ident {
-     body: $body:literal,
+     $(params: $params:ident $({$($fields:tt)*})?, binds: $bind:ident $bindings:tt,)?
+     body: $body:expr,
      uses: [$($frag:ident),* $(,)?],
      needs: $needs:expr,
      wg: $wg:literal,
      axis: $axis:ty,
      grid: |$p:pat_param| $grid:expr $(,)?
    } $($rest:tt)*) => {
+    $(crate::gpu::kernel::kernels!(@abi $abi, $params $({$($fields)*})?, $bind $bindings);)?
     crate::gpu::kernel::kernels!(@one $(#[$doc])* $ty = $name: $abi {
       body: $body,
       uses: [$($frag),*],
@@ -1001,7 +1178,7 @@ macro_rules! kernels {
     crate::gpu::kernel::kernels!(@munch $all; [$($acc,)* $ty]; $($rest)*);
   };
   (@one $(#[$doc:meta])* $ty:ident = $name:literal: $abi:ident {
-    body: $body:literal, uses: [$($frag:ident),* $(,)?], needs: $needs:expr, wg: $wg:literal,
+    body: $body:expr, uses: [$($frag:ident),* $(,)?], needs: $needs:expr, wg: $wg:literal,
     axis: $axis:ty, grid: |$p:pat_param| $grid:expr $(,)?
   }) => {
     $(#[$doc])*
@@ -1013,7 +1190,7 @@ macro_rules! kernels {
       type Axis = $axis;
       const DEF: &'static crate::gpu::kernel::Def = &crate::gpu::kernel::Def {
         name: $name,
-        body: include_str!($body),
+        body: $body,
         uses: &[$(&$frag),*],
         needs: $needs,
         wg: $wg,
@@ -1086,10 +1263,10 @@ macro_rules! packed {
 
     $vis static $wgsl: crate::gpu::kernel::Frag = crate::gpu::kernel::Frag {
       uses: &[],
-      src: concat!($(
+      src: crate::gpu::kernel::Source::inline(concat!($(
         "fn ", $prefix, "_", stringify!($f),
         "(x: u32) -> u32 { return extractBits(x, ", $at, "u, ", $end, "u - ", $at, "u); }\n"
-      ),+),
+      ),+)),
     };
   };
 }

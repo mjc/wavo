@@ -1,12 +1,11 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
 //! GEMM, GEMV, embed, compact overflow fallback, and cooperative-matrix GEMM interfaces,
 //! specialization axes, shared fragments, and lazy `Slots<K>` caches.
-
 use super::{ACTIVATIONS, HALF, HALF_PACK4};
 use crate::gpu::formats::GemmWeight;
 use crate::gpu::kernel::{
-  Abi, Axis, Caps, CompileCtx, Frag, Interface, Kernel, OpSlot, SgPair, Slots, interface, kernels,
-  msl_params,
+  Abi, Axis, Caps, CompileCtx, Frag, Interface, Kernel, OpSlot, SgPair, Slots, Source, bundle,
+  interface, kernels, msl_params, section,
 };
 use crate::gpu::tiers::{FastTier, Matrix16, PortableTile, RowTiling};
 use crate::gpu::{KernelRejection, WEIGHT_TYPES};
@@ -14,29 +13,29 @@ use crate::gpu::{KernelRejection, WEIGHT_TYPES};
 // Shared GEMM/GEMV weight-decoder fragments split by family (`dense`, `block32`, `kquant`),
 // with pure/`scales`-only arithmetic separated from `w`-indexed loaders.
 pub(super) static WEIGHTS_DENSE: Frag =
-  Frag { src: include_str!("../wgsl/weights_dense.wgsl"), uses: &[] };
+  Frag { src: section!("wgsl/weights", "weights_dense"), uses: &[] };
 pub(super) static WEIGHTS_BLOCK32_DECODE: Frag =
-  Frag { src: include_str!("../wgsl/weights_block32_decode.wgsl"), uses: &[&WEIGHTS_DENSE] };
+  Frag { src: section!("wgsl/weights", "weights_block32_decode"), uses: &[&WEIGHTS_DENSE] };
 pub(super) static WEIGHTS_BLOCK32: Frag =
-  Frag { src: include_str!("../wgsl/weights_block32.wgsl"), uses: &[&WEIGHTS_BLOCK32_DECODE] };
+  Frag { src: section!("wgsl/weights", "weights_block32"), uses: &[&WEIGHTS_BLOCK32_DECODE] };
 pub(super) static WEIGHTS_KQUANT_DECODE: Frag =
-  Frag { src: include_str!("../wgsl/weights_kquant_decode.wgsl"), uses: &[] };
+  Frag { src: section!("wgsl/weights", "weights_kquant_decode"), uses: &[] };
 pub(super) static WEIGHTS_KQUANT: Frag =
-  Frag { src: include_str!("../wgsl/weights_kquant.wgsl"), uses: &[&WEIGHTS_KQUANT_DECODE] };
+  Frag { src: section!("wgsl/weights", "weights_kquant"), uses: &[&WEIGHTS_KQUANT_DECODE] };
 pub(super) static WEIGHTS: Frag =
-  Frag { src: include_str!("../wgsl/weights.wgsl"), uses: &[&WEIGHTS_BLOCK32, &WEIGHTS_KQUANT] };
+  Frag { src: section!("wgsl/weights", "weights"), uses: &[&WEIGHTS_BLOCK32, &WEIGHTS_KQUANT] };
 pub(in crate::gpu) static GEMM_EPILOGUE: Frag =
-  Frag { src: include_str!("../wgsl/gemm_epilogue.wgsl"), uses: &[&ACTIVATIONS] };
+  Frag { src: section!("kernels/gemm", "gemm_epilogue"), uses: &[&ACTIVATIONS] };
 pub(super) static STAGING_F16: Frag =
-  Frag { src: include_str!("../wgsl/staging_f16.wgsl"), uses: &[&HALF_PACK4] };
+  Frag { src: section!("kernels/gemm", "staging_f16"), uses: &[&HALF_PACK4] };
 pub(super) static STAGING_F32: Frag =
-  Frag { src: include_str!("../wgsl/staging_f32.wgsl"), uses: &[] };
+  Frag { src: section!("kernels/gemm", "staging_f32"), uses: &[] };
 pub(super) static FAST_STAGE_PACKED: Frag = Frag {
-  src: include_str!("../wgsl/fast_stage_packed.wgsl"),
+  src: section!("kernels/gemm_fast", "fast_stage_packed"),
   uses: &[&GEMM_WTYPE, &GEMM_BIND_W, &WEIGHTS],
 };
 pub(super) static FAST_STAGE_F16: Frag =
-  Frag { src: include_str!("../wgsl/fast_stage_f16.wgsl"), uses: &[] };
+  Frag { src: section!("kernels/gemm_fast", "fast_stage_f16"), uses: &[] };
 
 const METAL_COMMON: &str = include_str!("../gemm_common.metal");
 const GEMM_TENSOR_BODY: &str = include_str!("../gemm_tensor.metal");
@@ -99,7 +98,7 @@ pub(in crate::gpu) fn gemm_tensor_source(weights: &[GemmWeight]) -> String {
 pub(in crate::gpu) fn gemm_simd_source(weights: &[GemmWeight]) -> String {
   use std::fmt::Write as _;
   let params = msl_params(Gemm::PARAMS);
-  let consts = msl_gemm_constants(&crate::gpu::SIMD_WEIGHTS);
+  let consts = msl_gemm_constants(&crate::gpu::metal::SIMD_WEIGHTS);
   let mut inst = String::new();
   for &w in weights {
     let _ = writeln!(
@@ -112,96 +111,119 @@ pub(in crate::gpu) fn gemm_simd_source(weights: &[GemmWeight]) -> String {
   assemble_msl(METAL_SIMD_PRELUDE, &[&params, &consts, METAL_COMMON, GEMM_SIMD_BODY, &inst])
 }
 
-pub(super) static GEMM_WTYPE: Frag = Frag { src: "override WTYPE: u32;", uses: &[] };
-pub(super) static GEMM_BIND_A: Frag =
-  Frag { src: "@group(0) @binding(0) var<storage, read> a: array<f32>;", uses: &[] };
-pub(super) static GEMM_BIND_BIAS: Frag =
-  Frag { src: "@group(0) @binding(1) var<storage, read> bias: array<f32>;", uses: &[] };
-pub(super) static GEMM_BIND_W: Frag =
-  Frag { src: "@group(0) @binding(3) var<storage, read> w: array<u32>;", uses: &[] };
+pub(super) static GEMM_WTYPE: Frag =
+  Frag { src: Source::inline("override WTYPE: u32;"), uses: &[] };
+pub(super) static GEMM_BIND_A: Frag = Frag {
+  src: Source::inline("@group(0) @binding(0) var<storage, read> a: array<f32>;"),
+  uses: &[],
+};
+pub(super) static GEMM_BIND_BIAS: Frag = Frag {
+  src: Source::inline("@group(0) @binding(1) var<storage, read> bias: array<f32>;"),
+  uses: &[],
+};
+pub(super) static GEMM_BIND_W: Frag = Frag {
+  src: Source::inline("@group(0) @binding(3) var<storage, read> w: array<u32>;"),
+  uses: &[],
+};
 pub(super) static GEMM_RED256: Frag =
-  Frag { src: "var<workgroup> red: array<f32, 256>;", uses: &[] };
-pub(super) static RED8: Frag = Frag { src: "var<workgroup> red8: array<f32, 8>;", uses: &[] };
-pub(super) static GEMM_DOT_K: Frag = Frag { src: include_str!("gemm_dot_k.wgsl"), uses: &[] };
+  Frag { src: Source::inline("var<workgroup> red: array<f32, 256>;"), uses: &[] };
+pub(super) static RED8: Frag =
+  Frag { src: Source::inline("var<workgroup> red8: array<f32, 8>;"), uses: &[] };
+pub(super) static GEMM_DOT_K: Frag =
+  Frag { src: section!("kernels/gemm", "gemm_dot_k"), uses: &[] };
 pub(super) static GEMM_DOT8: Frag = Frag {
-  src: include_str!("gemm_dot8.wgsl"),
+  src: section!("kernels/gemm", "gemm_dot8"),
   uses: &[&GEMM_WTYPE, &GEMM_BIND_W, &WEIGHTS, &GEMM_DOT_K],
 };
 pub(super) static GEMM_W_WORDS: Frag = Frag {
-  src: include_str!("gemm_w_words.wgsl"),
+  src: section!("kernels/gemm", "gemm_w_words"),
   uses: &[&GEMM_WTYPE, &GEMM_BIND_W, &WEIGHTS, &HALF],
 };
 pub(super) static GEMM_LOAD_W8: Frag = Frag {
-  src: include_str!("gemm_load_w8.wgsl"),
+  src: section!("kernels/gemm", "gemm_load_w8"),
   uses: &[&GEMM_WTYPE, &WEIGHTS_BLOCK32_DECODE, &WEIGHTS_KQUANT_DECODE],
 };
 pub(in crate::gpu) static GEMM_GROUP_SUM: Frag =
-  Frag { src: include_str!("gemm_group_sum.wgsl"), uses: &[&GEMM_RED256] };
+  Frag { src: section!("kernels/gemm", "gemm_group_sum"), uses: &[&GEMM_RED256] };
 pub(in crate::gpu) static GEMM_GROUP_SUM_SG: Frag =
-  Frag { src: include_str!("gemm_group_sum_sg.wgsl"), uses: &[] };
+  Frag { src: section!("kernels/gemm", "gemm_group_sum_sg"), uses: &[] };
 pub(in crate::gpu) static GEMM_SUM64: Frag =
-  Frag { src: include_str!("gemm_sum64.wgsl"), uses: &[&GEMM_RED256] };
+  Frag { src: section!("kernels/gemm", "gemm_sum64"), uses: &[&GEMM_RED256] };
 pub(in crate::gpu) static GEMM_SUM64_SG: Frag =
-  Frag { src: include_str!("gemm_sum64_sg.wgsl"), uses: &[&RED8] };
+  Frag { src: section!("kernels/gemm", "gemm_sum64_sg"), uses: &[&RED8] };
 pub(super) static GEMV_B8_LDS: Frag = Frag {
-  src: concat!(
+  src: Source::inline(concat!(
     "override M_MAX: u32 = 8u;\n",
     "var<workgroup> a_lds: array<vec4<f32>, 64u * M_MAX>;",
-  ),
+  )),
   uses: &[],
 };
 pub(super) static GEMV_B8_Q_RED: Frag =
-  Frag { src: "var<workgroup> q_red: array<f32, 24u>;", uses: &[] };
-pub(super) static GEMV_B8_RMS: Frag =
-  Frag { src: include_str!("gemv_b8_rms_helpers.wgsl"), uses: &[&GEMV_B8_LDS, &GEMV_B8_Q_RED] };
+  Frag { src: Source::inline("var<workgroup> q_red: array<f32, 24u>;"), uses: &[] };
+pub(super) static GEMV_B8_RMS: Frag = Frag {
+  src: section!("kernels/gemv", "gemv_b8_rms_helpers"),
+  uses: &[&GEMV_B8_LDS, &GEMV_B8_Q_RED],
+};
 
 pub(super) static F16_GEMM_HELPERS: Frag =
-  Frag { src: include_str!("f16_gemm_helpers.wgsl"), uses: &[&GEMM_EPILOGUE] };
+  Frag { src: section!("kernels/gemm_f16", "f16_gemm_helpers"), uses: &[&GEMM_EPILOGUE] };
 pub(super) static F16_Q8_HELPERS: Frag =
-  Frag { src: include_str!("f16_q8_helpers.wgsl"), uses: &[&F16_GEMM_HELPERS] };
+  Frag { src: section!("kernels/gemm_f16", "f16_q8_helpers"), uses: &[&F16_GEMM_HELPERS] };
 pub(super) static F16_GEMM_LOAD_F16: Frag = Frag {
-  src: "fn load_w_f16(idx: u32) -> vec4<f16> { return wf16[idx]; }\nfn load_w_exact(idx: u32) -> vec4<f32> { return vec4<f32>(wf16[idx]); }",
+  src: Source::inline(
+    "fn load_w_f16(idx: u32) -> vec4<f16> { return wf16[idx]; }\nfn load_w_exact(idx: u32) -> vec4<f32> { return vec4<f32>(wf16[idx]); }",
+  ),
   uses: &[],
 };
 pub(super) static F16_GEMM_LOAD_F32: Frag = Frag {
-  src: "fn load_w_f16(idx: u32) -> vec4<f16> { return vec4<f16>(wf32[idx]); }\nfn load_w_exact(idx: u32) -> vec4<f32> { return half4(wf32[idx]); }",
+  src: Source::inline(
+    "fn load_w_f16(idx: u32) -> vec4<f16> { return vec4<f16>(wf32[idx]); }\nfn load_w_exact(idx: u32) -> vec4<f32> { return half4(wf32[idx]); }",
+  ),
   uses: &[],
 };
 pub(super) static F16_16K_LOAD_F16: Frag = Frag {
-  src: "fn load_w_f16(idx: u32) -> vec4<f16> { return vec4<f16>(unpack4(w2[idx])); }",
+  src: Source::inline(
+    "fn load_w_f16(idx: u32) -> vec4<f16> { return vec4<f16>(unpack4(w2[idx])); }",
+  ),
   uses: &[&HALF_PACK4],
 };
-pub(super) static F16_16K_LOAD_F32: Frag =
-  Frag { src: "fn load_w_f16(idx: u32) -> vec4<f16> { return vec4<f16>(wf32[idx]); }", uses: &[] };
+pub(super) static F16_16K_LOAD_F32: Frag = Frag {
+  src: Source::inline("fn load_w_f16(idx: u32) -> vec4<f16> { return vec4<f16>(wf32[idx]); }"),
+  uses: &[],
+};
 pub(super) static F16_16K_EXACT_LOAD_F16: Frag = Frag {
-  src: "fn load_w_exact(idx: u32) -> vec4<f32> { return unpack4(w2[idx]); }",
+  src: Source::inline("fn load_w_exact(idx: u32) -> vec4<f32> { return unpack4(w2[idx]); }"),
   uses: &[&HALF_PACK4],
 };
-pub(super) static F16_16K_EXACT_LOAD_F32: Frag =
-  Frag { src: "fn load_w_exact(idx: u32) -> vec4<f32> { return half4(wf32[idx]); }", uses: &[] };
+pub(super) static F16_16K_EXACT_LOAD_F32: Frag = Frag {
+  src: Source::inline("fn load_w_exact(idx: u32) -> vec4<f32> { return half4(wf32[idx]); }"),
+  uses: &[],
+};
 pub(super) static GEMM_F16_TILE: Frag =
-  Frag { src: include_str!("gemm_f16_tile.wgsl"), uses: &[&F16_GEMM_HELPERS] };
+  Frag { src: section!("kernels/gemm_f16", "gemm_f16_tile"), uses: &[&F16_GEMM_HELPERS] };
 pub(super) static GEMM_F16_16K_TILE: Frag =
-  Frag { src: include_str!("gemm_f16_16k_tile.wgsl"), uses: &[&F16_GEMM_HELPERS] };
-pub(super) static GEMM_F16_16K_EXACT_TILE: Frag =
-  Frag { src: include_str!("gemm_f16_16k_exact_tile.wgsl"), uses: &[&F16_GEMM_HELPERS] };
+  Frag { src: section!("kernels/gemm_compact", "gemm_f16_16k_tile"), uses: &[&F16_GEMM_HELPERS] };
+pub(super) static GEMM_F16_16K_EXACT_TILE: Frag = Frag {
+  src: section!("kernels/gemm_compact", "gemm_f16_16k_exact_tile"),
+  uses: &[&F16_GEMM_HELPERS],
+};
 
 pub(super) static COOP8_F16_ALIASES: Frag = Frag {
-  src: concat!(
+  src: Source::inline(concat!(
     "const F: u32 = 8u;\n",
     "alias AM = coop_mat8x8<f16, A>;\n",
     "alias BM = coop_mat8x8<f16, B>;\n",
     "alias CM = coop_mat8x8<f32, C>;",
-  ),
+  )),
   uses: &[],
 };
 pub(super) static COOP16_F16_ALIASES: Frag = Frag {
-  src: concat!(
+  src: Source::inline(concat!(
     "const F: u32 = 16u;\n",
     "alias AM = coop_mat16x16<f16, A>;\n",
     "alias BM = coop_mat16x16<f16, B>;\n",
     "alias CM = coop_mat16x16<f32, C>;",
-  ),
+  )),
   uses: &[],
 };
 
@@ -257,7 +279,7 @@ impl Axis for KQuant {
   }
 }
 
-/// Tile geometry (`cols × rows`) for `gemm_tile.wgsl`.
+/// Tile geometry (`cols × rows`) for `gemm_tile`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::gpu) enum GemmTile {
   Cols128Rows64 = 0,
@@ -351,7 +373,7 @@ impl Axis for BatchCap {
   }
 }
 
-/// Row tile height specialization for `gemm_f16_{q8,f16,f32}.wgsl`.
+/// Row tile height specialization for `gemm_f16_{q8,f16,f32}`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::gpu) enum F16Rows {
   Rows64 = 0,
@@ -517,65 +539,7 @@ impl GemmParams {
 }
 
 interface! {
-  /// 6-binding embedding lookup (`embed.wgsl`): shares `GemmParams`, adds `ids: array<u32>`.
-  pub(in crate::gpu) Embed,
-  params: Gemm,
-  EmbedBind {
-    a4: read vec4<f32>,
-    norm_w4: read vec4<f32>,
-    c: read_write f32,
-    w2: read vec2<u32>,
-    scales: read u32,
-    ids: read u32,
-  },
-}
-
-interface! {
-  /// 6-word, 5-binding interface for `gemm_f16_q8.wgsl`.
-  pub(in crate::gpu) GemmF16Q8,
-  GemmCompactParams {
-    m: u32,
-    n: u32,
-    k: u32,
-    mode: u32,
-    alpha: f32,
-    dual: u32,
-  },
-  GemmF16Q8Bind {
-    a4: read vec4<f32>,
-    bias: read f32,
-    c: read_write f32,
-    w2: read vec2<u32>,
-    scales_u32: read u32,
-  },
-}
-
-interface! {
-  /// 4-binding interface for `gemm_f16_f16.wgsl`.
-  pub(in crate::gpu) GemmF16F16,
-  params: GemmF16Q8,
-  GemmF16F16Bind {
-    a4: read vec4<f32>,
-    bias: read f32,
-    c: read_write f32,
-    wf16: read vec4<f16>,
-  },
-}
-
-interface! {
-  /// 4-binding interface for `gemm_f16_f32.wgsl`.
-  pub(in crate::gpu) GemmF16F32,
-  params: GemmF16Q8,
-  GemmF16F32Bind {
-    a4: read vec4<f32>,
-    bias: read f32,
-    c: read_write f32,
-    wf32: read vec4<f32>,
-  },
-}
-
-interface! {
-  /// 7-binding interface for compact `gemm_f16_16k_*.wgsl` with indirect overflow buffers.
+  /// 7-binding interface for compact `gemm_f16_16k_*` with indirect overflow buffers.
   pub(in crate::gpu) GemmF16Ovf,
   params: GemmF16Q8,
   GemmF16OvfBind {
@@ -590,22 +554,7 @@ interface! {
 }
 
 interface! {
-  /// 7-binding interface for compact F32 `gemm_f16_16k_f32.wgsl` with indirect overflow buffers.
-  pub(in crate::gpu) GemmF16OvfF32,
-  params: GemmF16Q8,
-  GemmF16OvfF32Bind {
-    a4: read vec4<f32>,
-    bias: read f32,
-    c: read_write f32,
-    wf32: read vec4<f32>,
-    scales_u32: read u32,
-    ovf_ind: read_write atomic<u32>,
-    ovf_bits: read_write atomic<u32>,
-  },
-}
-
-interface! {
-  /// 6-binding interface for indirect exact fallback `gemm_f16_16k_exact_*.wgsl`.
+  /// 6-binding interface for indirect exact fallback `gemm_f16_16k_exact_*`.
   pub(in crate::gpu) GemmF16Exact,
   params: GemmF16Q8,
   GemmF16ExactBind {
@@ -618,60 +567,40 @@ interface! {
   },
 }
 
-interface! {
-  /// 6-binding interface for indirect exact fallback `gemm_f16_16k_exact_f32.wgsl`.
-  pub(in crate::gpu) GemmF16ExactF32,
-  params: GemmF16Q8,
-  GemmF16ExactF32Bind {
-    a4: read vec4<f32>,
-    bias: read f32,
-    c: read_write f32,
-    wf32: read vec4<f32>,
-    scales_u32: read u32,
-    ovf_bits: read_write atomic<u32>,
-  },
-}
-
-interface! {
-  /// Parameterless 1-binding reset kernel for compact overflow indirect dispatch args.
-  pub(in crate::gpu) CompactReset,
-  no_params,
-  CompactResetBind {
-    ind: read_write u32,
-  },
-}
-
 kernels! {
-  /// Portable F16-staged tiled GEMM (`gemm_tile.wgsl` + `staging_f16.wgsl`).
+  /// Portable F16-staged tiled GEMM (`gemm_tile` + `staging_f16`).
   GemmKernel = "gemm": Gemm {
-    body: "gemm_tile.wgsl",
+    body: section!("kernels/gemm", "gemm_tile"),
     uses: [GEMM_BIND_BIAS, GEMM_EPILOGUE, GEMM_W_WORDS, HALF, STAGING_F16],
     needs: Caps::PORTABLE,
     wg: 256,
     axis: (GemmWeight, GemmTile),
     grid: |p| [p.n.div_ceil(128), p.m.div_ceil(64), 1],
   }
-  /// Portable F32-staged tiled GEMM (`gemm_tile.wgsl` + `staging_f32.wgsl`, no `pack2x16float`).
+
+  /// Portable F32-staged tiled GEMM (`gemm_tile` + `staging_f32`, no `pack2x16float`).
   GemmWideKernel = "gemm_wide": Gemm {
-    body: "gemm_tile.wgsl",
+    body: section!("kernels/gemm", "gemm_tile"),
     uses: [GEMM_BIND_BIAS, GEMM_EPILOGUE, GEMM_W_WORDS, HALF, STAGING_F32],
     needs: Caps::PORTABLE,
     wg: 256,
     axis: (GemmWeight, GemmTile),
     grid: |p| [p.n.div_ceil(128), p.m.div_ceil(64), 1],
   }
-  /// Portable 64×64 CPU-adapter GEMM (`gemm_cpu.wgsl`).
+
+  /// Portable 64×64 CPU-adapter GEMM.
   GemmCpuKernel = "gemm64": Gemm {
-    body: "gemm_cpu.wgsl",
+    body: section!("kernels/gemm", "gemm_cpu"),
     uses: [GEMM_BIND_A, GEMM_BIND_BIAS, GEMM_EPILOGUE, GEMM_W_WORDS],
     needs: Caps::PORTABLE,
     wg: 256,
     axis: GemmWeight,
     grid: |p| [p.n.div_ceil(64), p.m.div_ceil(64), 1],
   }
-  /// Single-row GEMV (`gemv.wgsl`).
+
+  /// Single-row GEMV.
   pair GemvKernel = "gemv" / GemvSgKernel = "gemv_sg": Gemm {
-    body: "gemv.wgsl",
+    body: section!("kernels/gemv", "gemv"),
     uses: [GEMM_BIND_BIAS, GEMM_DOT8, GEMM_EPILOGUE],
     portable: [GEMM_GROUP_SUM],
     subgroup: [GEMM_GROUP_SUM_SG],
@@ -679,9 +608,10 @@ kernels! {
     axis: GemmWeight,
     grid: |p| [p.n / 8, 1, 1],
   }
-  /// 64-thread small-N GEMV (`gemv_wide.wgsl`).
+
+  /// 64-thread small-N GEMV.
   pair GemvWideKernel = "gemv_wide" / GemvWideSgKernel = "gemv_wide_sg": Gemm {
-    body: "gemv_wide.wgsl",
+    body: section!("kernels/gemv", "gemv_wide"),
     uses: [GEMM_BIND_BIAS, GEMM_DOT8, GEMM_EPILOGUE],
     portable: [GEMM_SUM64],
     subgroup: [GEMM_SUM64_SG],
@@ -689,9 +619,10 @@ kernels! {
     axis: GemmWeight,
     grid: |p| [p.n, 1, 1],
   }
-  /// K-quant GEMV (`gemv_k.wgsl`).
+
+  /// K-quant GEMV.
   pair GemvKKernel = "gemv_k" / GemvKSgKernel = "gemv_k_sg": Gemm {
-    body: "gemv_k.wgsl",
+    body: section!("kernels/gemv", "gemv_k"),
     uses: [GEMM_WTYPE, GEMM_BIND_BIAS, GEMM_BIND_W, WEIGHTS_KQUANT, GEMM_DOT_K, GEMM_EPILOGUE],
     portable: [GEMM_GROUP_SUM],
     subgroup: [GEMM_GROUP_SUM_SG],
@@ -699,9 +630,10 @@ kernels! {
     axis: KQuant,
     grid: |p| [p.n / 32, 1, 1],
   }
-  /// Fused RMSNorm + 64-thread GEMV (`gemv_wide_rms.wgsl`).
+
+  /// Fused RMSNorm + 64-thread GEMV.
   pair GemvWideRmsKernel = "gemv_wide_rms" / GemvWideRmsSgKernel = "gemv_wide_rms_sg": Gemm {
-    body: "gemv_wide_rms.wgsl",
+    body: section!("kernels/gemv", "gemv_wide_rms"),
     uses: [GEMM_DOT8],
     portable: [GEMM_SUM64],
     subgroup: [GEMM_SUM64_SG],
@@ -709,9 +641,10 @@ kernels! {
     axis: GemmWeight,
     grid: |p| [p.n, 1, 1],
   }
-  /// Fused RMSNorm + interleaved SwiGLU GEMV (`gemv_wide_rms_swiglu.wgsl`).
+
+  /// Fused RMSNorm + interleaved SwiGLU GEMV.
   pair GemvWideRmsSwiGluKernel = "gemv_wide_rms_swiglu" / GemvWideRmsSwiGluSgKernel = "gemv_wide_rms_swiglu_sg": Gemm {
-    body: "gemv_wide_rms_swiglu.wgsl",
+    body: section!("kernels/gemv", "gemv_wide_rms_swiglu"),
     uses: [GEMM_DOT8],
     portable: [GEMM_SUM64],
     subgroup: [GEMM_SUM64_SG],
@@ -719,9 +652,10 @@ kernels! {
     axis: GemmWeight,
     grid: |p| [p.n / 2, 1, 1],
   }
-  /// 8-row batched GEMV (`gemv_b8.wgsl`).
+
+  /// 8-row batched GEMV.
   pair GemvB8Kernel = "gemv_b8" / GemvB8SgKernel = "gemv_b8_sg": Gemm {
-    body: "gemv_b8.wgsl",
+    body: section!("kernels/gemv", "gemv_b8"),
     uses: [GEMM_BIND_BIAS, GEMM_LOAD_W8, GEMM_EPILOGUE, GEMV_B8_LDS],
     portable: [GEMM_GROUP_SUM],
     subgroup: [GEMM_GROUP_SUM_SG],
@@ -732,9 +666,10 @@ kernels! {
       [wgs.min(65535), wgs.div_ceil(65535), 1]
     },
   }
-  /// 8-row batched RMSNorm+GEMV (`gemv_b8_rms.wgsl`).
+
+  /// 8-row batched RMSNorm+GEMV.
   pair GemvB8RmsKernel = "gemv_b8_rms" / GemvB8RmsSgKernel = "gemv_b8_rms_sg": Gemm {
-    body: "gemv_b8_rms.wgsl",
+    body: section!("kernels/gemv", "gemv_b8_rms"),
     uses: [GEMM_LOAD_W8, GEMV_B8_RMS],
     portable: [GEMM_GROUP_SUM],
     subgroup: [GEMM_GROUP_SUM_SG],
@@ -745,9 +680,10 @@ kernels! {
       [wgs.min(65535), wgs.div_ceil(65535), 1]
     },
   }
-  /// 8-row batched RMSNorm+SwiGLU GEMV (`gemv_b8_rms_swiglu.wgsl`).
+
+  /// 8-row batched RMSNorm+SwiGLU GEMV.
   pair GemvB8RmsSwiGluKernel = "gemv_b8_rms_swiglu" / GemvB8RmsSwiGluSgKernel = "gemv_b8_rms_swiglu_sg": Gemm {
-    body: "gemv_b8_rms_swiglu.wgsl",
+    body: section!("kernels/gemv", "gemv_b8_rms_swiglu"),
     uses: [GEMM_LOAD_W8, GEMV_B8_RMS],
     portable: [GEMM_GROUP_SUM],
     subgroup: [GEMM_GROUP_SUM_SG],
@@ -758,153 +694,231 @@ kernels! {
       [wgs.min(65535), wgs.div_ceil(65535), 1]
     },
   }
-  /// Portable embedding row lookup (`embed.wgsl`).
+
+  /// 6-binding embedding lookup (`embed`): shares `GemmParams`, adds `ids: array<u32>`.
   EmbedKernel = "embed": Embed {
-    body: "embed.wgsl",
+    params: Gemm,
+    binds: EmbedBind {
+      a4: read vec4<f32>,
+      norm_w4: read vec4<f32>,
+      c: read_write f32,
+      w2: read vec2<u32>,
+      scales: read u32,
+      ids: read u32,
+    },
+    body: section!("kernels/gemm", "embed"),
     uses: [GEMM_WTYPE, GEMM_BIND_A, GEMM_BIND_BIAS, GEMM_BIND_W, WEIGHTS],
     needs: Caps::PORTABLE,
     wg: 256,
     axis: GemmWeight,
     grid: |p| [p.k.div_ceil(256), 1, 1],
   }
-  /// F16-staged Q8_0 GEMM for non-cooperative `shader-f16` GPUs (`gemm_f16_q8.wgsl`).
+
+  /// 6-word, 5-binding interface for `gemm_f16_q8`.
   GemmF16Q8Kernel = "gemm_f16_q8": GemmF16Q8 {
-    body: "gemm_f16_q8.wgsl",
+    params: GemmCompactParams {
+      m: u32,
+      n: u32,
+      k: u32,
+      mode: u32,
+      alpha: f32,
+      dual: u32,
+    },
+    binds: GemmF16Q8Bind {
+      a4: read vec4<f32>,
+      bias: read f32,
+      c: read_write f32,
+      w2: read vec2<u32>,
+      scales_u32: read u32,
+    },
+    body: section!("kernels/gemm_f16", "gemm_f16_q8"),
     uses: [F16_Q8_HELPERS, GEMM_F16_TILE, HALF],
     needs: Caps::F16,
     wg: 256,
     axis: F16Rows,
     grid: |p| [p.n.div_ceil(64), p.m.div_ceil(64), 1],
   }
-  /// F16-staged F16 GEMM for non-cooperative `shader-f16` GPUs (`gemm_f16_dense.wgsl`).
+
+  /// 4-binding interface for `gemm_f16_f16`.
   GemmF16F16Kernel = "gemm_f16_f16": GemmF16F16 {
-    body: "gemm_f16_dense.wgsl",
+    params: GemmF16Q8,
+    binds: GemmF16F16Bind {
+      a4: read vec4<f32>,
+      bias: read f32,
+      c: read_write f32,
+      wf16: read vec4<f16>,
+    },
+    body: section!("kernels/gemm_f16", "gemm_f16_dense"),
     uses: [F16_GEMM_HELPERS, GEMM_F16_TILE, HALF, F16_GEMM_LOAD_F16],
     needs: Caps::F16,
     wg: 256,
     axis: F16Rows,
     grid: |p| [p.n.div_ceil(64), p.m.div_ceil(64), 1],
   }
-  /// F16-staged F32 GEMM for non-cooperative `shader-f16` GPUs (`gemm_f16_dense.wgsl`).
+
+  /// 4-binding interface for `gemm_f16_f32`.
   GemmF16F32Kernel = "gemm_f16_f32": GemmF16F32 {
-    body: "gemm_f16_dense.wgsl",
+    params: GemmF16Q8,
+    binds: GemmF16F32Bind {
+      a4: read vec4<f32>,
+      bias: read f32,
+      c: read_write f32,
+      wf32: read vec4<f32>,
+    },
+    body: section!("kernels/gemm_f16", "gemm_f16_dense"),
     uses: [F16_GEMM_HELPERS, GEMM_F16_TILE, HALF, F16_GEMM_LOAD_F32],
     needs: Caps::F16,
     wg: 256,
     axis: F16Rows,
     grid: |p| [p.n.div_ceil(64), p.m.div_ceil(64), 1],
   }
-  /// Compact 16 KiB LDS F16-staged Q8_0 GEMM (`gemm_f16_16k_q8.wgsl`).
+
+  /// Compact 16 KiB LDS F16-staged Q8_0 GEMM.
   GemmF16CompactQ8Kernel = "gemm_f16_16k_q8": GemmF16Ovf {
-    body: "gemm_f16_16k_q8.wgsl",
+    body: section!("kernels/gemm_compact", "gemm_f16_16k_q8"),
     uses: [F16_GEMM_HELPERS, GEMM_F16_16K_TILE],
     needs: Caps::F16,
     wg: 128,
     axis: (),
     grid: |p| [p.n.div_ceil(64), p.m.div_ceil(64), 1],
   }
-  /// Compact 16 KiB LDS F16-staged F16 GEMM (`gemm_f16_16k_dense.wgsl`).
+
+  /// Compact 16 KiB LDS F16-staged F16 GEMM.
   GemmF16CompactF16Kernel = "gemm_f16_16k_f16": GemmF16Ovf {
-    body: "gemm_f16_16k_dense.wgsl",
+    body: section!("kernels/gemm_compact", "gemm_f16_16k_dense"),
     uses: [F16_GEMM_HELPERS, GEMM_F16_16K_TILE, F16_16K_LOAD_F16],
     needs: Caps::F16,
     wg: 128,
     axis: (),
     grid: |p| [p.n.div_ceil(64), p.m.div_ceil(64), 1],
   }
-  /// Compact 16 KiB LDS F16-staged F32 GEMM (`gemm_f16_16k_dense.wgsl`).
+
+  /// 7-binding interface for compact F32 `gemm_f16_16k_f32` with indirect overflow buffers.
   GemmF16CompactF32Kernel = "gemm_f16_16k_f32": GemmF16OvfF32 {
-    body: "gemm_f16_16k_dense.wgsl",
+    params: GemmF16Q8,
+    binds: GemmF16OvfF32Bind {
+      a4: read vec4<f32>,
+      bias: read f32,
+      c: read_write f32,
+      wf32: read vec4<f32>,
+      scales_u32: read u32,
+      ovf_ind: read_write atomic<u32>,
+      ovf_bits: read_write atomic<u32>,
+    },
+    body: section!("kernels/gemm_compact", "gemm_f16_16k_dense"),
     uses: [F16_GEMM_HELPERS, GEMM_F16_16K_TILE, F16_16K_LOAD_F32],
     needs: Caps::F16,
     wg: 128,
     axis: (),
     grid: |p| [p.n.div_ceil(64), p.m.div_ceil(64), 1],
   }
-  /// Indirect exact F32 fallback for compact Q8_0 GEMM (`gemm_f16_16k_exact_q8.wgsl`).
+
+  /// Indirect exact F32 fallback for compact Q8_0 GEMM.
   GemmF16ExactQ8Kernel = "gemm_f16_16k_exact_q8": GemmF16Exact {
-    body: "gemm_f16_16k_exact_q8.wgsl",
+    body: section!("kernels/gemm_compact", "gemm_f16_16k_exact_q8"),
     uses: [F16_Q8_HELPERS, GEMM_F16_16K_EXACT_TILE, HALF],
     needs: Caps::PORTABLE,
     wg: 128,
     axis: (),
     grid: |p| [p.n.div_ceil(64), p.m.div_ceil(64), 1],
   }
-  /// Indirect exact F32 fallback for compact F16 GEMM (`gemm_f16_16k_exact_dense.wgsl`).
+
+  /// Indirect exact F32 fallback for compact F16 GEMM.
   GemmF16ExactF16Kernel = "gemm_f16_16k_exact_f16": GemmF16Exact {
-    body: "gemm_f16_16k_exact_dense.wgsl",
+    body: section!("kernels/gemm_compact", "gemm_f16_16k_exact_dense"),
     uses: [F16_GEMM_HELPERS, GEMM_F16_16K_EXACT_TILE, HALF, F16_16K_EXACT_LOAD_F16],
     needs: Caps::PORTABLE,
     wg: 128,
     axis: (),
     grid: |p| [p.n.div_ceil(64), p.m.div_ceil(64), 1],
   }
-  /// Indirect exact F32 fallback for compact F32 GEMM (`gemm_f16_16k_exact_dense.wgsl`).
+
+  /// 6-binding interface for indirect exact fallback `gemm_f16_16k_exact_f32`.
   GemmF16ExactF32Kernel = "gemm_f16_16k_exact_f32": GemmF16ExactF32 {
-    body: "gemm_f16_16k_exact_dense.wgsl",
+    params: GemmF16Q8,
+    binds: GemmF16ExactF32Bind {
+      a4: read vec4<f32>,
+      bias: read f32,
+      c: read_write f32,
+      wf32: read vec4<f32>,
+      scales_u32: read u32,
+      ovf_bits: read_write atomic<u32>,
+    },
+    body: section!("kernels/gemm_compact", "gemm_f16_16k_exact_dense"),
     uses: [F16_GEMM_HELPERS, GEMM_F16_16K_EXACT_TILE, HALF, F16_16K_EXACT_LOAD_F32],
     needs: Caps::PORTABLE,
     wg: 128,
     axis: (),
     grid: |p| [p.n.div_ceil(64), p.m.div_ceil(64), 1],
   }
-  /// Resets compact overflow indirect dispatch args (`compact_reset.wgsl`).
+
+  /// Parameterless 1-binding reset kernel for compact overflow indirect dispatch args.
   CompactResetKernel = "compact_reset": CompactReset {
-    body: "compact_reset.wgsl",
+    params: no_params,
+    binds: CompactResetBind {
+      ind: read_write u32,
+    },
+    body: section!("kernels/gemm_compact", "compact_reset"),
     uses: [],
     needs: Caps::PORTABLE,
     wg: 1,
     axis: (),
     grid: |_| [1, 1, 1],
   }
-  /// Cooperative 8×8 packed-weight GEMM (`gemm_fast.wgsl`).
+
+  /// Cooperative 8×8 packed-weight GEMM.
   GemmFastM8PackedKernel = "gemm_fast_m8_packed": Gemm {
-    body: "gemm_fast.wgsl",
+    body: section!("kernels/gemm_fast", "gemm_fast"),
     uses: [COOP8_F16_ALIASES, GEMM_BIND_BIAS, GEMM_EPILOGUE, FAST_STAGE_PACKED],
     needs: Caps::F16.or(Caps::SUBGROUP).or(Caps::COOP),
     wg: 128,
     axis: (GemmWeight, FastRowM8),
     grid: |p| [p.n.div_ceil(64), p.m.div_ceil(32), 1],
   }
-  /// Cooperative 8×8 native F16-weight GEMM (`gemm_fast.wgsl`).
+
+  /// Cooperative 8×8 native F16-weight GEMM.
   GemmFastM8F16Kernel = "gemm_fast_m8_f16": Gemm {
-    body: "gemm_fast.wgsl",
+    body: section!("kernels/gemm_fast", "gemm_fast"),
     uses: [COOP8_F16_ALIASES, GEMM_BIND_BIAS, GEMM_EPILOGUE, FAST_STAGE_F16],
     needs: Caps::F16.or(Caps::SUBGROUP).or(Caps::COOP),
     wg: 128,
     axis: FastRowM8,
     grid: |p| [p.n.div_ceil(64), p.m.div_ceil(32), 1],
   }
-  /// Cooperative 16×16 Wave32 packed-weight GEMM (`gemm_fast.wgsl`).
+
+  /// Cooperative 16×16 Wave32 packed-weight GEMM.
   GemmFastM16W32PackedKernel = "gemm_fast_m16_w32_packed": Gemm {
-    body: "gemm_fast.wgsl",
+    body: section!("kernels/gemm_fast", "gemm_fast"),
     uses: [COOP16_F16_ALIASES, GEMM_BIND_BIAS, GEMM_EPILOGUE, FAST_STAGE_PACKED],
     needs: Caps::F16.or(Caps::SUBGROUP).or(Caps::COOP),
     wg: 128,
     axis: (GemmWeight, FastRowM16),
     grid: |p| [p.n.div_ceil(128), p.m.div_ceil(64), 1],
   }
-  /// Cooperative 16×16 Wave32 native F16-weight GEMM (`gemm_fast.wgsl`).
+
+  /// Cooperative 16×16 Wave32 native F16-weight GEMM.
   GemmFastM16W32F16Kernel = "gemm_fast_m16_w32_f16": Gemm {
-    body: "gemm_fast.wgsl",
+    body: section!("kernels/gemm_fast", "gemm_fast"),
     uses: [COOP16_F16_ALIASES, GEMM_BIND_BIAS, GEMM_EPILOGUE, FAST_STAGE_F16],
     needs: Caps::F16.or(Caps::SUBGROUP).or(Caps::COOP),
     wg: 128,
     axis: FastRowM16,
     grid: |p| [p.n.div_ceil(128), p.m.div_ceil(64), 1],
   }
-  /// Cooperative 16×16 Wave64 packed-weight GEMM (`gemm_fast.wgsl`).
+
+  /// Cooperative 16×16 Wave64 packed-weight GEMM.
   GemmFastM16W64PackedKernel = "gemm_fast_m16_w64_packed": Gemm {
-    body: "gemm_fast.wgsl",
+    body: section!("kernels/gemm_fast", "gemm_fast"),
     uses: [COOP16_F16_ALIASES, GEMM_BIND_BIAS, GEMM_EPILOGUE, FAST_STAGE_PACKED],
     needs: Caps::F16.or(Caps::SUBGROUP).or(Caps::COOP),
     wg: 256,
     axis: (GemmWeight, FastW64Axis),
     grid: |p| [p.n.div_ceil(128), p.m.div_ceil(64), 1],
   }
-  /// Cooperative 16×16 Wave64 native F16-weight GEMM (`gemm_fast.wgsl`).
+
+  /// Cooperative 16×16 Wave64 native F16-weight GEMM.
   GemmFastM16W64F16Kernel = "gemm_fast_m16_w64_f16": Gemm {
-    body: "gemm_fast.wgsl",
+    body: section!("kernels/gemm_fast", "gemm_fast"),
     uses: [COOP16_F16_ALIASES, GEMM_BIND_BIAS, GEMM_EPILOGUE, FAST_STAGE_F16],
     needs: Caps::F16.or(Caps::SUBGROUP).or(Caps::COOP),
     wg: 256,
@@ -955,53 +969,31 @@ pub(in crate::gpu) fn fast_gemm_constants(
   out
 }
 
-/// Lazy per-weight caches for portable `gemm`, `gemm_wide`, and `gemm_cpu` sharing one `Abi<Gemm>`.
-pub(in crate::gpu) struct GemmKernels {
-  pub(in crate::gpu) abi: Abi<Gemm>,
-  pub(in crate::gpu) tile: PortableTile,
-  pub(in crate::gpu) f16_staged: Slots<GemmKernel>,
-  pub(in crate::gpu) f32_staged: Slots<GemmWideKernel>,
-  pub(in crate::gpu) cpu: Slots<GemmCpuKernel>,
-}
-
-impl GemmKernels {
-  pub(in crate::gpu) fn new(abi: Abi<Gemm>, tile: PortableTile) -> Self {
-    Self { abi, tile, f16_staged: Slots::new(), f32_staged: Slots::new(), cpu: Slots::new() }
+bundle! {
+  /// Lazy per-weight caches for portable GEMM variants sharing one `Abi<Gemm>`.
+  GemmKernels(; abi: Abi<Gemm>, tile: PortableTile) {
+    f16_staged: Slots<GemmKernel>,
+    f32_staged: Slots<GemmWideKernel>,
+    cpu: Slots<GemmCpuKernel>,
   }
 }
 
-/// Shared explicit layouts and lazy per-variant [`SgPair`] / [`OpSlot`] caches for GEMV and embed.
-pub(in crate::gpu) struct GemvKernels {
-  pub(in crate::gpu) abi: Abi<Gemm>,
-  pub(in crate::gpu) subgroup: bool,
-  pub(in crate::gpu) plain: SgPair<GemvKernel, GemvSgKernel>,
-  pub(in crate::gpu) wide: SgPair<GemvWideKernel, GemvWideSgKernel>,
-  pub(in crate::gpu) kquant: SgPair<GemvKKernel, GemvKSgKernel>,
-  pub(in crate::gpu) wide_rms: SgPair<GemvWideRmsKernel, GemvWideRmsSgKernel>,
-  pub(in crate::gpu) wide_rms_swiglu: SgPair<GemvWideRmsSwiGluKernel, GemvWideRmsSwiGluSgKernel>,
-  pub(in crate::gpu) b8: SgPair<GemvB8Kernel, GemvB8SgKernel>,
-  pub(in crate::gpu) b8_rms: SgPair<GemvB8RmsKernel, GemvB8RmsSgKernel>,
-  pub(in crate::gpu) b8_rms_swiglu: SgPair<GemvB8RmsSwiGluKernel, GemvB8RmsSwiGluSgKernel>,
-  pub(in crate::gpu) embed: OpSlot<EmbedKernel>,
+bundle! {
+  /// Shared explicit layouts and lazy per-variant [`SgPair`] / [`OpSlot`] caches for GEMV and embed.
+  GemvKernels(device; abi: Abi<Gemm>, subgroup: bool) {
+    plain: SgPair<GemvKernel, GemvSgKernel> = SgPair::with_abi(abi.clone()),
+    wide: SgPair<GemvWideKernel, GemvWideSgKernel> = SgPair::with_abi(abi.clone()),
+    kquant: SgPair<GemvKKernel, GemvKSgKernel> = SgPair::with_abi(abi.clone()),
+    wide_rms: SgPair<GemvWideRmsKernel, GemvWideRmsSgKernel> = SgPair::with_abi(abi.clone()),
+    wide_rms_swiglu: SgPair<GemvWideRmsSwiGluKernel, GemvWideRmsSwiGluSgKernel> = SgPair::with_abi(abi.clone()),
+    b8: SgPair<GemvB8Kernel, GemvB8SgKernel> = SgPair::with_abi(abi.clone()),
+    b8_rms: SgPair<GemvB8RmsKernel, GemvB8RmsSgKernel> = SgPair::with_abi(abi.clone()),
+    b8_rms_swiglu: SgPair<GemvB8RmsSwiGluKernel, GemvB8RmsSwiGluSgKernel> = SgPair::with_abi(abi.clone()),
+    embed: OpSlot<EmbedKernel>,
+  }
 }
 
 impl GemvKernels {
-  pub(in crate::gpu) fn new(device: &wgpu::Device, abi: Abi<Gemm>, subgroup: bool) -> Self {
-    Self {
-      subgroup,
-      plain: SgPair::with_abi(abi.clone()),
-      wide: SgPair::with_abi(abi.clone()),
-      kquant: SgPair::with_abi(abi.clone()),
-      wide_rms: SgPair::with_abi(abi.clone()),
-      wide_rms_swiglu: SgPair::with_abi(abi.clone()),
-      b8: SgPair::with_abi(abi.clone()),
-      b8_rms: SgPair::with_abi(abi.clone()),
-      b8_rms_swiglu: SgPair::with_abi(abi.clone()),
-      embed: OpSlot::new(device),
-      abi,
-    }
-  }
-
   /// Resolves a paired GEMV kernel on its specialization axis, recording any subgroup compile
   /// failure once and falling back cleanly to the portable sibling sharing `self.abi`.
   pub(in crate::gpu) fn get_pair<'a, P, S>(

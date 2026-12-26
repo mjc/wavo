@@ -2,12 +2,13 @@
 
 use super::super::{Buffer, Gpu, kernels};
 use super::{HeadNormMode, Pass};
+use crate::gpu::kernels::cohere;
 
-fn cohere(gpu: &Gpu) -> &kernels::Cohere {
+fn cohere(gpu: &Gpu) -> &cohere::Cohere {
   gpu
     .kernels
     .cohere
-    .get_or_init(|| kernels::Cohere::new(&gpu.device, gpu.use_subgroup(kernels::RED8_MIN_SUBGROUP)))
+    .get_or_init(|| cohere::Cohere::new(&gpu.device, gpu.use_subgroup(kernels::RED8_MIN_SUBGROUP)))
 }
 
 struct HeadNormArgs<'a> {
@@ -164,8 +165,8 @@ impl Pass<'_> {
     self.run_pair_grid(
       &c.head_norm,
       c.sg,
-      &kernels::CohereHeadNormBind { hn_x: x, hn_w: w, hn_t: table },
-      &kernels::CohereHeadNormParams {
+      &cohere::CohereHeadNormBind { hn_x: x, hn_w: w, hn_t: table },
+      &cohere::CohereHeadNormParams {
         stride: stride as u32,
         first: first as u32,
         hd: hd as u32,
@@ -196,8 +197,8 @@ impl Pass<'_> {
     self.run_pair_grid(
       &c.qkv_norm_pack,
       c.sg,
-      &kernels::CohereQkvNormPackBind { hn_x: qkv, hn_w: w, hn_t: table, qp_kv: cache },
-      &kernels::CohereQkvNormPackParams {
+      &cohere::CohereQkvNormPackBind { hn_x: qkv, hn_w: w, hn_t: table, qp_kv: cache },
+      &cohere::CohereQkvNormPackParams {
         heads: heads as u32,
         kv_heads: kv_heads as u32,
         hd: hd as u32,
@@ -226,8 +227,8 @@ impl Pass<'_> {
     self.run_pair_grid(
       &c.qkv_norm_pack,
       c.sg,
-      &kernels::CohereQkvNormPackBind { hn_x: qkv, hn_w: table, hn_t: table, qp_kv: cache },
-      &kernels::CohereQkvNormPackParams {
+      &cohere::CohereQkvNormPackBind { hn_x: qkv, hn_w: table, hn_t: table, qp_kv: cache },
+      &cohere::CohereQkvNormPackParams {
         heads: heads as u32,
         kv_heads: kv_heads as u32,
         hd: hd as u32,
@@ -258,8 +259,8 @@ impl Pass<'_> {
     let c = cohere(self.gpu);
     self.run_op_slot_grid(
       &c.swiglu_rows,
-      &kernels::CohereSwigluRowsBind { sw_h: h, sw_y: y },
-      &kernels::CohereSwigluRowsParams { ch: ch as u32, interleaved: interleaved as u32 },
+      &cohere::CohereSwigluRowsBind { sw_h: h, sw_y: y },
+      &cohere::CohereSwigluRowsParams { ch: ch as u32, interleaved: interleaved as u32 },
       [ch.div_ceil(256), rows, 1],
     );
   }

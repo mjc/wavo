@@ -1,6 +1,7 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
 
 use super::Kernels;
+use super::kernels::attention;
 use super::tiers::{Fast, FastTier, Matrix16, PortableGemmMode, PortableTile, RowTiling};
 use crate::error::{Error, Result};
 
@@ -151,7 +152,7 @@ impl AdapterFacts {
     }
   }
 
-  /// Whether a non-cooperative adapter can run `relative_f16.wgsl` and `flash_sg.wgsl`.
+  /// Whether a non-cooperative adapter can run `relative_f16` and `flash_sg`.
   fn supports_subgroup_attention(&self) -> bool {
     self.device_type != wgpu::DeviceType::Cpu
       && self.backend != wgpu::Backend::Dx12
@@ -449,14 +450,98 @@ pub(super) fn evaluate_all_ops(
   facts: &super::kernel::Facts,
   out: &mut Vec<super::kernel::TierEntry>,
 ) {
-  super::kernels::FLASH_PORTABLE.evaluate("flash", facts, out);
-  super::kernels::RELATIVE_PORTABLE.evaluate("relative", facts, out);
-  super::kernels::FLASH_SG.evaluate("flash_sg", facts, out);
-  super::kernels::RELATIVE_F16.evaluate("relative_f16", facts, out);
-  super::kernels::FLASH_COOP8.evaluate("flash_coop8", facts, out);
-  super::kernels::FLASH_F16.evaluate("flash_f16", facts, out);
-  super::kernels::ATTENTION_FAST.evaluate("attention_fast", facts, out);
+  attention::FLASH_PORTABLE.evaluate("flash", facts, out);
+  attention::RELATIVE_PORTABLE.evaluate("relative", facts, out);
+  attention::FLASH_SG.evaluate("flash_sg", facts, out);
+  attention::RELATIVE_F16.evaluate("relative_f16", facts, out);
+  attention::FLASH_COOP8.evaluate("flash_coop8", facts, out);
+  attention::FLASH_F16.evaluate("flash_f16", facts, out);
+  attention::ATTENTION_FAST.evaluate("attention_fast", facts, out);
   super::kernels::FLASH_CAUSAL.evaluate("flash_causal", facts, out);
+}
+
+#[cfg(test)]
+impl super::Gpu {
+  pub(super) fn rejected(&self) -> Vec<super::KernelRejection> {
+    let mut all = self.info.rejected.clone();
+    all.extend(
+      self.lazy_rejected.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().cloned(),
+    );
+    all
+  }
+
+  /// Typed tier-selection report combining declarative `Op<I>` evaluation with live runtime
+  /// compilation / probe state and any load/lazy rejections recorded on this `Gpu`.
+  pub(super) fn tier_report(&self) -> Vec<super::kernel::TierEntry> {
+    use super::{KernelId, kernel};
+    let facts = self.op_facts();
+    let mut out = Vec::new();
+    evaluate_all_ops(&facts, &mut out);
+    for entry in &mut out {
+      if entry.outcome != kernel::TierOutcome::Eligible {
+        continue;
+      }
+      let next = match entry.op {
+        "flash" => {
+          self.kernels.flash.is_compiled(entry.kernel).then_some(kernel::TierOutcome::Compiled)
+        }
+        "relative" => self
+          .kernels
+          .relative
+          .as_ref()
+          .is_some_and(|op| op.is_compiled(entry.kernel))
+          .then_some(kernel::TierOutcome::Compiled),
+        "flash_sg" | "flash_coop8" | "flash_f16" => {
+          self.fast.attention.as_ref().and_then(|att| att.runtime_state(entry.kernel))
+        }
+        "relative_f16" | "attention_fast" => {
+          self.fast.relative.as_ref().and_then(|rel| rel.runtime_state(entry.kernel))
+        }
+        "flash_causal" => self
+          .kernels
+          .decoder
+          .get()
+          .and_then(|d| d.flash_causal.as_ref())
+          .is_some_and(|op| op.has_compiled(entry.kernel))
+          .then_some(kernel::TierOutcome::Compiled),
+        _ => None,
+      };
+      if let Some(outcome) = next {
+        entry.outcome = outcome;
+      }
+    }
+    for r in self.rejected() {
+      let kernel = match r.kernel {
+        KernelId::GemmF16 => "gemm_f16",
+        KernelId::GemmF16Compact => "gemm_f16_compact",
+        KernelId::Relative16k => "relative_16k",
+        KernelId::RelativeF16 => "relative_f16",
+        KernelId::FlashSg => "flash_sg",
+        KernelId::FastMatrix8 => "fast(matrix8)",
+        KernelId::FastMatrix16 => "fast(matrix16)",
+        KernelId::GemmFast => "gemm_fast",
+        KernelId::GemmTensor => "gemm_tensor",
+        KernelId::GemmSimd => "gemm_simd",
+        KernelId::LayerNormFast => "layer_norm_fast",
+        KernelId::ConvGluFast => "conv_glu_fast",
+        KernelId::FlashFast => "flash_fast",
+        KernelId::RelativeFast => "relative_fast",
+        KernelId::OpsSg => "ops_sg",
+        KernelId::LayerNormSg => "layer_norm_sg",
+        KernelId::ConvGluLnSg => "conv_glu_ln_sg",
+        KernelId::FlashCausal => "flash_causal",
+        KernelId::DecoderLayerNormSg => "decoder.layer_norm_sg",
+        KernelId::NonCoopProbe => "non_coop probe",
+        KernelId::FastProbe => "fast probe",
+      };
+      out.push(kernel::TierEntry {
+        op: "load",
+        kernel,
+        outcome: kernel::TierOutcome::Compile(r.reason.to_string()),
+      });
+    }
+    out
+  }
 }
 
 /// Evaluates every declarative [`super::kernel::Op`] candidate against `adapter`'s capabilities

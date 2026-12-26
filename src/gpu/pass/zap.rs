@@ -2,12 +2,13 @@
 
 use super::super::{Buffer, Channels, Gpu, kernels};
 use super::Pass;
+use crate::gpu::kernels::zap;
 
-fn zap(gpu: &Gpu) -> &kernels::Zap {
+fn zap(gpu: &Gpu) -> &zap::Zap {
   gpu
     .kernels
     .zap
-    .get_or_init(|| kernels::Zap::new(&gpu.device, gpu.use_subgroup(kernels::RED8_MIN_SUBGROUP)))
+    .get_or_init(|| zap::Zap::new(&gpu.device, gpu.use_subgroup(kernels::RED8_MIN_SUBGROUP)))
 }
 
 /// Parameters for [`Pass::im2col2d`].
@@ -63,13 +64,13 @@ impl Pass<'_> {
     let to = (t + pt + pb - 3) / args.stride + 1;
     let fo = (f + 2 * pf - 3) / args.stride + 1;
     let width = (ch * 9).next_multiple_of(32);
-    let pad_flags = kernels::Im2col2dFlags::new(pt, pf, args.transposed as usize, first)
+    let pad_flags = zap::Im2col2dFlags::new(pt, pf, args.transposed as usize, first)
       .expect("im2col2d pad/flag fields out of range");
     let z = zap(self.gpu);
     self.run_op_slot_grid(
       &z.im2col2d,
-      &kernels::ZapIm2col2dBind { ic_x: x, ic_col: col },
-      &kernels::ZapIm2col2dParams {
+      &zap::ZapIm2col2dBind { ic_x: x, ic_col: col },
+      &zap::ZapIm2col2dParams {
         t: t as u32,
         f: f as u32,
         ch: ch as u32,
@@ -90,8 +91,8 @@ impl Pass<'_> {
     let z = zap(self.gpu);
     self.run_op_slot(
       &z.dw2d,
-      &kernels::ZapDw2dBind { dw_x: x, dw_w: &dw.w, dw_b: &dw.b, dw_y: y },
-      &kernels::ZapDw2dParams { t: t as u32, f: f as u32, ch: ch as u32 },
+      &zap::ZapDw2dBind { dw_x: x, dw_w: &dw.w, dw_b: &dw.b, dw_y: y },
+      &zap::ZapDw2dParams { t: t as u32, f: f as u32, ch: ch as u32 },
     );
   }
 
@@ -106,16 +107,13 @@ impl Pass<'_> {
     args: RmsNormArgs,
   ) {
     let z = zap(self.gpu);
-    let params = kernels::ZapRmsNormParams {
-      cols: args.cols as u32,
-      eps: args.eps,
-      copy: copy.is_some() as u32,
-    };
+    let params =
+      zap::ZapRmsNormParams { cols: args.cols as u32, eps: args.eps, copy: copy.is_some() as u32 };
     if copy.is_none() && args.cols.is_multiple_of(4) && args.cols <= 2048 {
       self.run_pair_grid(
         &z.rms_norm_row,
         z.sg,
-        &kernels::ZapRmsNormRowBind { rn_x4: x, rn_w4: &n.w, rn_y4: y },
+        &zap::ZapRmsNormRowBind { rn_x4: x, rn_w4: &n.w, rn_y4: y },
         &params,
         [args.rows, 1, 1],
       );
@@ -125,7 +123,7 @@ impl Pass<'_> {
     self.run_pair_grid(
       &z.rms_norm,
       z.sg,
-      &kernels::ZapRmsNormBind { rn_x: x, rn_w: &n.w, rn_y: y, rn_c: c },
+      &zap::ZapRmsNormBind { rn_x: x, rn_w: &n.w, rn_y: y, rn_c: c },
       &params,
       [args.rows, 1, 1],
     );
@@ -145,8 +143,8 @@ impl Pass<'_> {
     self.run_pair_grid(
       &z.mix_norm,
       z.sg,
-      &kernels::ZapMixNormBind { mx_x: x, mx_y: y, mx_w: &n.w, mx_b: &n.b, mx_byp: bypass },
-      &kernels::ZapMixNormParams { cols: args.cols as u32, alpha: args.alpha },
+      &zap::ZapMixNormBind { mx_x: x, mx_y: y, mx_w: &n.w, mx_b: &n.b, mx_byp: bypass },
+      &zap::ZapMixNormParams { cols: args.cols as u32, alpha: args.alpha },
       [args.rows, 1, 1],
     );
   }
@@ -165,8 +163,8 @@ impl Pass<'_> {
     let z = zap(self.gpu);
     self.run_op_slot_grid(
       &z.gate,
-      &kernels::ZapGateBind { gt_x: x, gt_g: g, gt_o: o },
-      &kernels::ZapGateParams {
+      &zap::ZapGateBind { gt_x: x, gt_g: g, gt_o: o },
+      &zap::ZapGateParams {
         cols: cols as u32,
         sx: sx as u32,
         ox: ox as u32,
@@ -191,8 +189,8 @@ impl Pass<'_> {
     let z = zap(self.gpu);
     self.run_op_slot(
       &z.col_mean,
-      &kernels::ZapColMeanBind { cm_a: a, cm_w: &w.w, cm_m: m },
-      &kernels::ZapColMeanParams { rows: rows as u32, cols: cols as u32, stride: stride as u32 },
+      &zap::ZapColMeanBind { cm_a: a, cm_w: &w.w, cm_m: m },
+      &zap::ZapColMeanParams { rows: rows as u32, cols: cols as u32, stride: stride as u32 },
     );
   }
 
@@ -210,8 +208,8 @@ impl Pass<'_> {
     let z = zap(self.gpu);
     self.run_op_slot(
       &z.conv,
-      &kernels::ZapConvBind { zc_a: a, zc_w: &dw.w, zc_b: &dw.b, zc_m: m, zc_z: out },
-      &kernels::ZapConvParams {
+      &zap::ZapConvBind { zc_a: a, zc_w: &dw.w, zc_b: &dw.b, zc_m: m, zc_z: out },
+      &zap::ZapConvParams {
         t: args.t as u32,
         ch: args.ch as u32,
         kernel: args.kernel as u32,
@@ -225,8 +223,8 @@ impl Pass<'_> {
     let z = zap(self.gpu);
     self.run_op_slot(
       &z.scale2,
-      &kernels::ZapScale2Bind { sc_h: h, sc_x: x },
-      &kernels::ZapScale2Params { n: n as u32, s0, s1 },
+      &zap::ZapScale2Bind { sc_h: h, sc_x: x },
+      &zap::ZapScale2Params { n: n as u32, s0, s1 },
     );
   }
 
@@ -235,8 +233,8 @@ impl Pass<'_> {
     let z = zap(self.gpu);
     self.run_op_slot(
       &z.zero,
-      &kernels::ZapZeroBind { zr_x: x },
-      &kernels::ZapZeroParams { start: start as u32, n: n as u32 },
+      &zap::ZapZeroBind { zr_x: x },
+      &zap::ZapZeroParams { start: start as u32, n: n as u32 },
     );
   }
 
@@ -255,8 +253,8 @@ impl Pass<'_> {
     let z = zap(self.gpu);
     self.run_op_slot_grid(
       &z.rope,
-      &kernels::ZapRopePairsBind { ro_t: table, ro_x: x },
-      &kernels::ZapRopePairsParams { stride: stride as u32, hd: hd as u32, heads: heads as u32 },
+      &zap::ZapRopePairsBind { ro_t: table, ro_x: x },
+      &zap::ZapRopePairsParams { stride: stride as u32, hd: hd as u32, heads: heads as u32 },
       [(heads * hd / 2).div_ceil(256), rows, 1],
     );
   }
