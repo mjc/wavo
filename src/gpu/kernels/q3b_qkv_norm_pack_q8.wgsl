@@ -23,8 +23,9 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
   let sc_lane = phys * 2u * kv_heads * sc_pairs * cols;
 
   let is_v = head >= heads + kv_heads;
+  var need_pack = is_v;
   if (!is_v) {
-    if (!qnp_norm_rope(
+    need_pack = qnp_norm_rope(
       head,
       head >= heads,
       compact,
@@ -37,40 +38,40 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
       rope_first,
       no_norm,
       lid,
-    )) {
-      return;
-    }
+    );
   }
-  let idx = select(head - heads, head - (heads + kv_heads), is_v);
-  let v_src = compact * stride + (heads + kv_heads + idx) * hd;
-  let dst = select(
-    kv_lane + idx * quads * cols + pos,
-    kv_lane + kv_quads * cols + pos * kv_quads + idx * quads,
-    is_v,
-  );
-  let d_stride = select(cols, 1u, is_v);
-  let s_dst = select(
-    sc_lane + idx * sc_pairs * cols + pos,
-    sc_lane + kv_heads * sc_pairs * cols + (pos * kv_heads + idx) * sc_pairs,
-    is_v,
-  );
-  let s_stride = select(cols, 1u, is_v);
-  for (var sp = 0u; sp < sc_pairs; sp++) {
-    let dim0 = sp * 64u;
-    var val = 0.0;
-    if ((dim0 + lid) < hd) {
-      val = select(qnp_tmp[dim0 + lid], qnp_x[v_src + dim0 + lid], is_v);
-    }
-    q8_quantize_pair(val, lid);
-    let q_base = sp * 16u;
-    if (lid < 16u && q_base + lid < quads) {
-      qnp_kv[dst + (q_base + lid) * d_stride] = q8_pack_quad(lid);
-    }
-    if (lid == 0u) {
-      qnp_sc[s_dst + sp * s_stride] = q8_pack_scales(dim0, hd);
-    }
-    if (sp + 1u < sc_pairs) {
-      workgroupBarrier();
+  if (need_pack) {
+    let idx = select(head - heads, head - (heads + kv_heads), is_v);
+    let v_src = compact * stride + (heads + kv_heads + idx) * hd;
+    let dst = select(
+      kv_lane + idx * quads * cols + pos,
+      kv_lane + kv_quads * cols + pos * kv_quads + idx * quads,
+      is_v,
+    );
+    let d_stride = select(cols, 1u, is_v);
+    let s_dst = select(
+      sc_lane + idx * sc_pairs * cols + pos,
+      sc_lane + kv_heads * sc_pairs * cols + (pos * kv_heads + idx) * sc_pairs,
+      is_v,
+    );
+    let s_stride = select(cols, 1u, is_v);
+    for (var sp = 0u; sp < sc_pairs; sp++) {
+      let dim0 = sp * 64u;
+      var val = 0.0;
+      if ((dim0 + lid) < hd) {
+        val = select(qnp_tmp[dim0 + lid], qnp_x[v_src + dim0 + lid], is_v);
+      }
+      q8_quantize_pair(val, lid);
+      let q_base = sp * 16u;
+      if (lid < 16u && q_base + lid < quads) {
+        qnp_kv[dst + (q_base + lid) * d_stride] = q8_pack_quad(lid);
+      }
+      if (lid == 0u) {
+        qnp_sc[s_dst + sp * s_stride] = q8_pack_scales(dim0, hd);
+      }
+      if (sp + 1u < sc_pairs) {
+        workgroupBarrier();
+      }
     }
   }
 }

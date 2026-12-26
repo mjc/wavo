@@ -47,25 +47,24 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
     gr_state[state_base + lid + 32u] = m.y;
     gr_state[state_base + lid + 64u] = m.z;
     gr_state[state_base + lid + 96u] = m.w;
-    return;
-  }
-
-  for (var ri = 0u; ri < rows; ri++) {
-    let r = start_row + ri;
-    let row_qkv = r * conv_dim;
-    let ba_row = r * ba_stride + ba_off;
-    gdn_step_generic(
-      state_base,
-      row_qkv + hk * hd,
-      row_qkv + key_dim + hk * hd,
-      gr_qkv[row_qkv + 2u * key_dim + hv * hd + j],
-      hd,
-      exp(gr_ba[ba_row + hv]),
-      gr_ba[ba_row + num_v_heads + hv],
-      (r * num_v_heads + hv) * hd + j,
-      scale,
-      reset && ri == 0u,
-      lid,
-    );
+  } else {
+    for (var ri = 0u; ri < rows; ri++) {
+      let r = start_row + ri;
+      let row_qkv = r * conv_dim;
+      let ba_row = r * ba_stride + ba_off;
+      gdn_step_generic(
+        state_base,
+        row_qkv + hk * hd,
+        row_qkv + key_dim + hk * hd,
+        gr_qkv[row_qkv + 2u * key_dim + hv * hd + j],
+        hd,
+        exp(gr_ba[ba_row + hv]),
+        gr_ba[ba_row + num_v_heads + hv],
+        (r * num_v_heads + hv) * hd + j,
+        scale,
+        reset && ri == 0u,
+        lid,
+      );
+    }
   }
 }

@@ -19,16 +19,14 @@ fn main(
     for (var i = lid; i < hd; i += 128u) {
       cb_o[out_base + i] = cb_part[base + i] / cb_part[base + hd + 1u];
     }
-    return;
-  }
-  var mc = -3.0e38;
-  var lc = 0.0;
-  if (lid < parts) {
-    let at = base + lid * stride + hd;
-    mc = cb_part[at];
-    lc = cb_part[at + 1u];
-  }
-  if (parts <= 128u) {
+  } else if (parts <= 128u) {
+    var mc = -3.0e38;
+    var lc = 0.0;
+    if (lid < parts) {
+      let at = base + lid * stride + hd;
+      mc = cb_part[at];
+      lc = cb_part[at + 1u];
+    }
     let m = reduce128(mc, lid, true);
     let w = select(0.0, exp(mc - m), lid < parts);
     cb_w[lid] = w;
@@ -40,9 +38,7 @@ fn main(
       }
       cb_o[out_base + i] = o * inv;
     }
-    return;
-  }
-  if (parts > 256u) {
+  } else if (parts > 256u) {
     if (lid == 0u) {
       var m = -3.0e38;
       for (var c = 0u; c < parts; c++) { m = max(m, cb_part[base + c * stride + hd]); }
@@ -65,27 +61,27 @@ fn main(
       }
       cb_o[out_base + i] = o;
     }
-    return;
-  }
-  if (lid == 0u) {
-    var m = -3.0e38;
-    for (var c = 0u; c < parts; c++) { m = max(m, cb_part[base + c * stride + hd]); }
-    var l = 0.0;
-    for (var c = 0u; c < parts; c++) {
-      let at = base + c * stride + hd;
-      let w = exp(cb_part[at] - m);
-      cb_w[c] = w;
-      l += w * cb_part[at + 1u];
+  } else {
+    if (lid == 0u) {
+      var m = -3.0e38;
+      for (var c = 0u; c < parts; c++) { m = max(m, cb_part[base + c * stride + hd]); }
+      var l = 0.0;
+      for (var c = 0u; c < parts; c++) {
+        let at = base + c * stride + hd;
+        let w = exp(cb_part[at] - m);
+        cb_w[c] = w;
+        l += w * cb_part[at + 1u];
+      }
+      let inv = 1.0 / l;
+      for (var c = 0u; c < parts; c++) { cb_w[c] *= inv; }
     }
-    let inv = 1.0 / l;
-    for (var c = 0u; c < parts; c++) { cb_w[c] *= inv; }
-  }
-  workgroupBarrier();
-  for (var i = lid; i < hd; i += 128u) {
-    var o = 0.0;
-    for (var c = 0u; c < parts; c++) {
-      o += cb_w[c] * cb_part[base + c * stride + i];
+    workgroupBarrier();
+    for (var i = lid; i < hd; i += 128u) {
+      var o = 0.0;
+      for (var c = 0u; c < parts; c++) {
+        o += cb_w[c] * cb_part[base + c * stride + i];
+      }
+      cb_o[out_base + i] = o;
     }
-    cb_o[out_base + i] = o;
   }
 }

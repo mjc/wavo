@@ -238,40 +238,39 @@ fn main(
         dw_f32_apply(in_base, out_base, in_len, out_len, c, ch, kernel, stride, pad, bv, 1.0, 0.0, true, do_relu, false);
       }
     }
-    return;
-  }
-
-  let inv_l = 1.0 / f32(max(out_len, 1u));
-  var mv: vec2<f32>;
-  if (c == 256u) {
-    var m_ch = 0.0;
-    var v_ch = 0.0;
-    if (valid) {
-      let bv = select(0.0, dw_b[lid], has_bias);
-      let s = dw_f32_pass1(in_base, in_len, out_len, c, lid, kernel, stride, pad, bv);
-      m_ch = s.x + s.y * inv_l;
-      v_ch = max(s.z - s.y * s.y * inv_l, 0.0);
-    }
-    mv = moments_eq(out_len, m_ch, v_ch, p.eps, lid);
   } else {
-    var t_acc = vec3(0.0);
+    let inv_l = 1.0 / f32(max(out_len, 1u));
+    var mv: vec2<f32>;
+    if (c == 256u) {
+      var m_ch = 0.0;
+      var v_ch = 0.0;
+      if (valid) {
+        let bv = select(0.0, dw_b[lid], has_bias);
+        let s = dw_f32_pass1(in_base, in_len, out_len, c, lid, kernel, stride, pad, bv);
+        m_ch = s.x + s.y * inv_l;
+        v_ch = max(s.z - s.y * s.y * inv_l, 0.0);
+      }
+      mv = moments_eq(out_len, m_ch, v_ch, p.eps, lid);
+    } else {
+      var t_acc = vec3(0.0);
+      if (valid) {
+        for (var ch = lid; ch < c; ch += WG) {
+          let bv = select(0.0, dw_b[ch], has_bias);
+          let s = dw_f32_pass1(in_base, in_len, out_len, c, ch, kernel, stride, pad, bv);
+          t_acc = chan_push_shifted(t_acc, s, out_len, inv_l);
+        }
+      }
+      mv = moments(t_acc.x, t_acc.y, t_acc.z, p.eps, lid);
+    }
     if (valid) {
+      let mean = mv.x;
+      let rstd = mv.y;
       for (var ch = lid; ch < c; ch += WG) {
         let bv = select(0.0, dw_b[ch], has_bias);
-        let s = dw_f32_pass1(in_base, in_len, out_len, c, ch, kernel, stride, pad, bv);
-        t_acc = chan_push_shifted(t_acc, s, out_len, inv_l);
+        let scale = rstd * dw_nw[ch];
+        let bias = dw_nb[ch] - mean * scale;
+        dw_f32_apply(in_base, out_base, in_len, out_len, c, ch, kernel, stride, pad, bv, scale, bias, false, false, do_sig);
       }
-    }
-    mv = moments(t_acc.x, t_acc.y, t_acc.z, p.eps, lid);
-  }
-  if (valid) {
-    let mean = mv.x;
-    let rstd = mv.y;
-    for (var ch = lid; ch < c; ch += WG) {
-      let bv = select(0.0, dw_b[ch], has_bias);
-      let scale = rstd * dw_nw[ch];
-      let bias = dw_nb[ch] - mean * scale;
-      dw_f32_apply(in_base, out_base, in_len, out_len, c, ch, kernel, stride, pad, bv, scale, bias, false, false, do_sig);
     }
   }
 }

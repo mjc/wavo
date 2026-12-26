@@ -45,59 +45,57 @@ fn qnp_norm_rope(
     if (!is_k) {
       qnp_x[base + i0] = r0;
       qnp_x[base + i1] = r1;
-      return false;
-    }
-    qnp_tmp[i0] = r0;
-    qnp_tmp[i1] = r1;
-    workgroupBarrier();
-    return true;
-  }
-
-  var ss = 0.0;
-  for (var i = lid; i < hd; i += 64u) {
-    let v = qnp_x[base + i];
-    qnp_tmp[i] = v;
-    ss += v * v;
-  }
-  let inv = select(inverseSqrt(sum64(ss, lid) / f32(hd) + eps), 1.0, no_norm);
-  workgroupBarrier();
-
-  let half = rope_dim / 2u;
-  let tbl = pos * rope_dim;
-  if (rope_first) {
-    for (var i = lid; i < hd; i += 64u) {
-      qnp_tmp[i] *= inv;
+    } else {
+      qnp_tmp[i0] = r0;
+      qnp_tmp[i1] = r1;
+      workgroupBarrier();
     }
   } else {
+    var ss = 0.0;
     for (var i = lid; i < hd; i += 64u) {
-      qnp_tmp[i] = qnp_tmp[i] * inv * select(qnp_w[w_off + i], 1.0, no_norm);
-    }
-  }
-  workgroupBarrier();
-  for (var i = lid; i < half; i += 64u) {
-    let i0 = select(i, 2u * i, no_norm);
-    let i1 = select(i + half, 2u * i + 1u, no_norm);
-    let rot = rope_rot(qnp_tmp[i0], qnp_tmp[i1], qnp_rope[tbl + i], qnp_rope[tbl + half + i]);
-    qnp_tmp[i0] = rot.x;
-    qnp_tmp[i1] = rot.y;
-  }
-  workgroupBarrier();
-  if (rope_first) {
-    for (var i = lid; i < hd; i += 64u) {
-      let v = qnp_tmp[i] * select(qnp_w[w_off + i], 1.0, no_norm);
+      let v = qnp_x[base + i];
       qnp_tmp[i] = v;
-      if (!is_k) {
-        qnp_x[base + i] = v;
+      ss += v * v;
+    }
+    let inv = select(inverseSqrt(sum64(ss, lid) / f32(hd) + eps), 1.0, no_norm);
+    workgroupBarrier();
+
+    let half = rope_dim / 2u;
+    let tbl = pos * rope_dim;
+    if (rope_first) {
+      for (var i = lid; i < hd; i += 64u) {
+        qnp_tmp[i] *= inv;
+      }
+    } else {
+      for (var i = lid; i < hd; i += 64u) {
+        qnp_tmp[i] = qnp_tmp[i] * inv * select(qnp_w[w_off + i], 1.0, no_norm);
       }
     }
-  } else if (!is_k) {
-    for (var i = lid; i < hd; i += 64u) {
-      qnp_x[base + i] = qnp_tmp[i];
+    workgroupBarrier();
+    for (var i = lid; i < half; i += 64u) {
+      let i0 = select(i, 2u * i, no_norm);
+      let i1 = select(i + half, 2u * i + 1u, no_norm);
+      let rot = rope_rot(qnp_tmp[i0], qnp_tmp[i1], qnp_rope[tbl + i], qnp_rope[tbl + half + i]);
+      qnp_tmp[i0] = rot.x;
+      qnp_tmp[i1] = rot.y;
+    }
+    workgroupBarrier();
+    if (rope_first) {
+      for (var i = lid; i < hd; i += 64u) {
+        let v = qnp_tmp[i] * select(qnp_w[w_off + i], 1.0, no_norm);
+        qnp_tmp[i] = v;
+        if (!is_k) {
+          qnp_x[base + i] = v;
+        }
+      }
+    } else if (!is_k) {
+      for (var i = lid; i < hd; i += 64u) {
+        qnp_x[base + i] = qnp_tmp[i];
+      }
+    }
+    if (is_k) {
+      workgroupBarrier();
     }
   }
-  if (is_k) {
-    workgroupBarrier();
-    return true;
-  }
-  return false;
+  return is_k;
 }

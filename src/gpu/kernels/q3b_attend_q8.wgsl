@@ -254,88 +254,87 @@ fn main(
       at_part[p1 + hd] = m1 * 0.6931471805599453;
       at_part[p1 + hd + 1u] = l1;
     }
-    return;
-  }
-
-  for (var qh = 0u; qh < group; qh++) {
-    let h = kv * group + qh;
-    let qb = lane * stride + h * hd;
-    if (lid < quads) {
-      q0v[lid] = load_q4(qb, lid);
-    }
-    workgroupBarrier();
-    var m = -3.0e38;
-    var l = 0.0;
-    var acc_o = vec4(0.0);
-    for (var t = 0u; t < tpw; t++) {
-      let j0 = part_start + t * KEYS;
-      if (j0 >= keys) {
-        break;
+  } else {
+    for (var qh = 0u; qh < group; qh++) {
+      let h = kv * group + qh;
+      let qb = lane * stride + h * hd;
+      if (lid < quads) {
+        q0v[lid] = load_q4(qb, lid);
       }
-      let n = min(keys - j0, KEYS);
-      var x = -3.0e38;
-      if (lid < n) {
-        let kp = k0 + j0 + lid;
-        let ksp = ks0 + j0 + lid;
-        var acc = 0.0;
-        for (var sp = 0u; sp < sc_pairs; sp++) {
-          let ks = unpack2x16float(at_sc[ksp + sp * cols]);
-          let q_lo = sp * 16u;
-          acc += q8_dot8_single(kp, cols, q_lo) * ks.x;
-          if (q_lo + 8u < quads) {
-            acc += q8_dot8_single(kp, cols, q_lo + 8u) * ks.y;
+      workgroupBarrier();
+      var m = -3.0e38;
+      var l = 0.0;
+      var acc_o = vec4(0.0);
+      for (var t = 0u; t < tpw; t++) {
+        let j0 = part_start + t * KEYS;
+        if (j0 >= keys) {
+          break;
+        }
+        let n = min(keys - j0, KEYS);
+        var x = -3.0e38;
+        if (lid < n) {
+          let kp = k0 + j0 + lid;
+          let ksp = ks0 + j0 + lid;
+          var acc = 0.0;
+          for (var sp = 0u; sp < sc_pairs; sp++) {
+            let ks = unpack2x16float(at_sc[ksp + sp * cols]);
+            let q_lo = sp * 16u;
+            acc += q8_dot8_single(kp, cols, q_lo) * ks.x;
+            if (q_lo + 8u < quads) {
+              acc += q8_dot8_single(kp, cols, q_lo + 8u) * ks.y;
+            }
+          }
+          x = acc * scale;
+          vsc[lid] = load_vsc(vs0, j0 + lid, vs_stride, sc_pairs);
+        }
+        let mt = reduce(x, lid, true);
+        let e = select(0.0, exp2(x - mt), lid < n);
+        att_s[lid] = e;
+        let lt = reduce(e, lid, false);
+        var o = vec4(0.0);
+        if (g < groups) {
+          let vp = v0 + j0 * kv_quads + c;
+          let v_word = blk_v >> 1u;
+          let v_lane = blk_v & 1u;
+          for (var j = g; j < n; j += groups) {
+            let wv = vec4<f32>(unpack4xI8(at_kv[vp + j * kv_quads]));
+            let sc = unpack2x16float(vsc[j][v_word])[v_lane];
+            o += (att_s[j] * sc) * wv;
           }
         }
-        x = acc * scale;
-        vsc[lid] = load_vsc(vs0, j0 + lid, vs_stride, sc_pairs);
-      }
-      let mt = reduce(x, lid, true);
-      let e = select(0.0, exp2(x - mt), lid < n);
-      att_s[lid] = e;
-      let lt = reduce(e, lid, false);
-      var o = vec4(0.0);
-      if (g < groups) {
-        let vp = v0 + j0 * kv_quads + c;
-        let v_word = blk_v >> 1u;
-        let v_lane = blk_v & 1u;
-        for (var j = g; j < n; j += groups) {
-          let wv = vec4<f32>(unpack4xI8(at_kv[vp + j * kv_quads]));
-          let sc = unpack2x16float(vsc[j][v_word])[v_lane];
-          o += (att_s[j] * sc) * wv;
+        if (t == 0u) {
+          m = mt;
+          l = lt;
+          acc_o = o;
+        } else {
+          let mn = online_merge_exp2(m, l, mt, lt);
+          acc_o = acc_o * mn.y + o * mn.z;
+          l = l * mn.y + lt * mn.z;
+          m = mn.x;
+        }
+        if (t + 1u < tpw) {
+          workgroupBarrier();
         }
       }
-      if (t == 0u) {
-        m = mt;
-        l = lt;
-        acc_o = o;
-      } else {
-        let mn = online_merge_exp2(m, l, mt, lt);
-        acc_o = acc_o * mn.y + o * mn.z;
-        l = l * mn.y + lt * mn.z;
-        m = mn.x;
+      rv0q[lid] = acc_o;
+      workgroupBarrier();
+      let part = ((lane * heads + h) * parts + wg.x) * (hd + 2u);
+      if (lid < quads) {
+        var t_sum = vec4(0.0);
+        for (var k = 0u; k < groups; k++) {
+          t_sum += rv0q[k * quads + lid];
+        }
+        if (parts == 1u) {
+          write_head_o4((lane * heads + h) * hd + 4u * lid, t_sum, 1.0 / l);
+        } else {
+          write_head_p4(part + 4u * lid, t_sum);
+        }
       }
-      if (t + 1u < tpw) {
-        workgroupBarrier();
+      if (lid == 0u) {
+        at_part[part + hd] = m * 0.6931471805599453;
+        at_part[part + hd + 1u] = l;
       }
+      workgroupBarrier();
     }
-    rv0q[lid] = acc_o;
-    workgroupBarrier();
-    let part = ((lane * heads + h) * parts + wg.x) * (hd + 2u);
-    if (lid < quads) {
-      var t_sum = vec4(0.0);
-      for (var k = 0u; k < groups; k++) {
-        t_sum += rv0q[k * quads + lid];
-      }
-      if (parts == 1u) {
-        write_head_o4((lane * heads + h) * hd + 4u * lid, t_sum, 1.0 / l);
-      } else {
-        write_head_p4(part + 4u * lid, t_sum);
-      }
-    }
-    if (lid == 0u) {
-      at_part[part + hd] = m * 0.6931471805599453;
-      at_part[part + hd + 1u] = l;
-    }
-    workgroupBarrier();
   }
 }

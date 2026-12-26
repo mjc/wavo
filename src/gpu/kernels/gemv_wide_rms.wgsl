@@ -23,23 +23,23 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
     if (lid == 0u) {
       c[p.offset + row] = t;
     }
-    return;
-  }
-  var sq = 0.0;
-  for (var j = lid; j < nj; j += 64u) {
-    let x0 = a4[2u * j];
-    let x1 = a4[2u * j + 1u];
-    sq += dot(x0, x0) + dot(x1, x1);
-  }
-  let r = inverseSqrt(sum64(sq, lid) / f32(p.k) + p.alpha);
-  var s = 0.0;
-  for (var j = lid; j < nj; j += 64u) {
-    let a0 = a4[2u * j] * r * norm_w4[2u * j];
-    let a1 = a4[2u * j + 1u] * r * norm_w4[2u * j + 1u];
-    s += dot8(row, j, a0, a1);
-  }
-  let t = sum64(s, lid);
-  if (lid == 0u) {
-    c[p.offset + row] = t;
+  } else {
+    var sq = 0.0;
+    for (var j = lid; j < nj; j += 64u) {
+      let x0 = a4[2u * j];
+      let x1 = a4[2u * j + 1u];
+      sq += dot(x0, x0) + dot(x1, x1);
+    }
+    let r = inverseSqrt(sum64(sq, lid) / f32(p.k) + p.alpha);
+    var s = 0.0;
+    for (var j = lid; j < nj; j += 64u) {
+      let a0 = a4[2u * j] * r * norm_w4[2u * j];
+      let a1 = a4[2u * j + 1u] * r * norm_w4[2u * j + 1u];
+      s += dot8(row, j, a0, a1);
+    }
+    let t = sum64(s, lid);
+    if (lid == 0u) {
+      c[p.offset + row] = t;
+    }
   }
 }
