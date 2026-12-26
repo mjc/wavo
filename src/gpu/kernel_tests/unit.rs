@@ -86,15 +86,15 @@ pub(crate) fn kernel_frag_dedup_packed_and_interface() {
     ScoresParams, ValuesParams,
   };
   use crate::gpu::kernels::ops_test::{
-    ArgmaxRowsParams, CausalConv2dParams, CausalConvGluParams, FddtParams, RelAttnStreamParams,
-    RelAttnStreamSg, RelAttnStreamSgKernel, ShiftKvCacheParams,
+    CausalConv2dParams, CausalConvGluParams, FddtParams, RelAttnStreamParams, RelAttnStreamSg,
+    RelAttnStreamSgKernel, ShiftKvCacheParams,
   };
   use crate::gpu::kernels::{
-    ArgmaxMergeParams, ArgmaxParams, ConvGlu, ConvGluFastKernel, ConvGluKernel, ConvGluParams,
-    ConvGluSgKernel, CopyColsParams, DepthwiseParams, FirstDepthwiseParams, FlashCausal,
-    FlashCausalKernel, FlashCausalParams, FlattenParams, GroupNormParams, Im2colParams, LayerNorm,
-    LayerNormFastKernel, LayerNormKernel, LayerNormParams, LayerNormSgKernel, MarkParams,
-    ReluParams, RotaryParams, Shape, SoftmaxParams, SwigluParams,
+    ArgmaxMergeParams, ArgmaxParams, ArgmaxRowsParams, ConvGlu, ConvGluFastKernel, ConvGluKernel,
+    ConvGluParams, ConvGluSgKernel, CopyColsParams, DepthwiseParams, FirstDepthwiseParams,
+    FlashCausal, FlashCausalKernel, FlashCausalParams, FlattenParams, GroupNormParams,
+    Im2colParams, LayerNorm, LayerNormFastKernel, LayerNormKernel, LayerNormParams,
+    LayerNormSgKernel, MarkParams, ReluParams, RotaryParams, Shape, SoftmaxParams, SwigluParams,
   };
 
   // Diamond DAG: shared leaf `A` is referenced via both `B` and `C`, emitted once before both.

@@ -172,6 +172,49 @@ pub(super) fn ensure_separator_configured(path: Option<&Path>) -> Res<()> {
   Ok(())
 }
 
+/// Display name reported in `/health` and alignment responses (basename only, never full path).
+pub(super) fn aligner_display_name(path: &Path) -> String {
+  path
+    .file_name()
+    .and_then(|n| n.to_str())
+    .filter(|n| !n.is_empty())
+    .unwrap_or("qwen3-forced-aligner")
+    .to_string()
+}
+
+/// Rejects alignment requests when the server was not started with `--aligner PATH`.
+pub(super) fn ensure_aligner_configured(path: Option<&Path>) -> Res<()> {
+  if path.is_none() {
+    return Err(fail(
+      503,
+      "forced alignment is not configured: start wavo serve with --aligner PATH",
+    ));
+  }
+  Ok(())
+}
+
+/// Validates `--aligner PATH` at startup: must be an existing file with architecture
+/// `qwen3_forced_aligner`.
+pub(super) fn validate_aligner_path(path: &Path) -> Result<()> {
+  let display = path.display();
+  let meta = match std::fs::metadata(path) {
+    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+      bail!("--aligner {display}: no such file")
+    }
+    meta => meta.with_context(|| format!("--aligner {display}"))?,
+  };
+  if !meta.is_file() {
+    bail!("--aligner {display}: not a file");
+  }
+  match models::architecture(path).as_deref() {
+    Some(wavo::_ALIGNER_ARCH) => Ok(()),
+    Some(arch) => {
+      bail!("--aligner {display}: expected a qwen3_forced_aligner model, got {arch:?}")
+    }
+    None => bail!("--aligner {display}: not a qwen3_forced_aligner GGUF model"),
+  }
+}
+
 /// Validates `--separator PATH` at startup: must be an existing file with role `Separation`.
 pub(super) fn validate_separator_path(path: &Path) -> Result<()> {
   let display = path.display();
@@ -262,6 +305,20 @@ impl Server {
       crate::load_separator(path, self.backend)
         .map(Arc::new)
         .map_err(|e| fail(500, format!("{e:#}")))
+    })
+  }
+
+  /// Rejects alignment requests early when the server was not started with `--aligner PATH`.
+  pub(super) fn ensure_aligner_configured(&self) -> Res<()> {
+    ensure_aligner_configured(self.aligner_path.as_deref())
+  }
+
+  /// Loads the configured forced aligner lazily; 503 when `--aligner` was not provided.
+  pub(super) fn aligner(&self) -> Res<Arc<wavo::Aligner>> {
+    ensure_aligner_configured(self.aligner_path.as_deref())?;
+    let path = self.aligner_path.as_deref().expect("checked above");
+    self.aligner.get_or_load(|| {
+      crate::load_aligner(path, self.backend).map(Arc::new).map_err(|e| fail(500, format!("{e:#}")))
     })
   }
 

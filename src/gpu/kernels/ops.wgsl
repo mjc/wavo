@@ -507,6 +507,18 @@ fn main(@builtin(local_invocation_index) lid: u32) {
   }
 }
 
+// @section argmax_rows
+// One workgroup per row: argmax over am_x[row * p.stride .. + p.t] into am_out[row] as u32 bits,
+// with lowest-index tie-breaking. Grid: (rows, 1, 1).
+
+@compute @workgroup_size(WG)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+  argmax_scan(wg.x * p.stride, lid, 256u, lid);
+  if (lid == 0u) {
+    am_out[wg.x] = select(0u, am_i[0], am_i[0] != 0xffffffffu);
+  }
+}
+
 // @section mark
 // Writes the call's number p.call to slot p.slot of mk_marks once mk_after (bound only to order
 // this after its last writer) is written: proof that a submission ran to its end.

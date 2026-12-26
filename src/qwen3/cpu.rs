@@ -253,7 +253,6 @@ impl Lm {
 
   /// Single-layer KV cache for one-shot causal prefill (`rows_norm_at`), avoiding allocating
   /// `layers - 1` unused layers of KV memory.
-  #[cfg(test)]
   pub(crate) fn prefill_cache(&self, cols: usize) -> Cache {
     let n = self.cfg.kv_heads;
     let len = cols * self.cfg.hd;
@@ -536,7 +535,6 @@ impl Lm {
 
   /// Runs [`rows`](Self::rows) without computing vocabulary logits and returns the final-norm
   /// hidden vectors at the requested `ts_rows` (`[ts_rows.len()][d]`).
-  #[cfg(test)]
   pub(crate) fn rows_norm_at(
     &self,
     c: &mut Cache,

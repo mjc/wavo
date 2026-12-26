@@ -299,6 +299,18 @@ kernels! {
     grid: |_| [1, 1, 1],
   }
 
+  /// Batched row-wise argmax over `am_x[row * stride .. + t]`.
+  ArgmaxRowsKernel = "argmax_rows": ArgmaxRows {
+    params: ArgmaxRowsParams { t: u32, stride: u32 },
+    binds: ArgmaxRowsBind { am_x: read f32, am_out: read_write u32 },
+    body: section!("kernels/ops", "argmax_rows"),
+    uses: [ARGMAX, ARGMAX_SCAN],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |_| [1, 1, 1],
+  }
+
   /// Writes submission completion mark `call` into `mk_marks[slot]` after `mk_after`.
   MarkKernel = "mark": Mark {
     params: MarkParams { slot: u32, call: u32 },
@@ -426,6 +438,7 @@ bundle! {
     argmax: OpSlot<ArgmaxKernel> = OpSlot::with_abi(argmax_abi.clone()),
     argmax_part: OpSlot<ArgmaxPartKernel> = OpSlot::with_abi(argmax_abi),
     argmax_merge: OpSlot<ArgmaxMergeKernel>,
+    argmax_rows: OpSlot<ArgmaxRowsKernel>,
     mark: OpSlot<MarkKernel>,
     copy_cols: OpSlot<CopyColsKernel>,
     depthwise: OpSlot<DepthwiseKernel>,

@@ -196,6 +196,8 @@ Options:
                                CPU with redimnet2-plus for diarized requests
   --separator PATH             dbs_tiger separator GGUF for separate=true
                                (loaded lazily on first request)
+  --aligner PATH               qwen3_forced_aligner GGUF for
+                               POST /v1/audio/alignments (loaded lazily)
   --translate-model MODEL      translator for POST /asr?task=translate
                                (index-translate-2b; loaded on first request)
   --backend auto|gpu|ane|cpu   where the encoder runs, as in wavo run
@@ -246,7 +248,15 @@ includes match (voice_id, cosine, second_cosine, margin, abstain_reason,
 character_id, name, association_status), top-level proposed_updates lists
 conservative enrollment proposals, and proposed_associations lists conservative
 character-name proposals from self-introductions without modifying the input
-dictionary.";
+dictionary.
+
+POST /v1/audio/alignments requires --aligner PATH and takes multipart fields
+language=en, words (JSON array of original whitespace-delimited tokens, max 512,
+sent before file), and file (mono 16 kHz PCM16 WAV, <= 60 s). It returns
+{\"model\": \"<basename>\", \"words\": [{\"word\": \"...\", \"start_ms\": 0,
+\"end_ms\": 300}, ...]} in request order with clip-relative times (or empty
+words on silence). GET /health includes \"aligner\": \"<basename>\" when
+--aligner is configured.";
 
 const PULL_HELP: &str = "\
 Usage: wavo pull MODEL...
@@ -1285,6 +1295,13 @@ fn load_separator(path: &Path, on: Backend) -> Result<wavo::Separator> {
   wavo::Separator::load_with(path, on).with_context(|| format!("loading {}", path.display()))
 }
 
+/// The forced aligner at `path`, on the GPU `on` names (falling back from ANE to GPU) or on the
+/// CPU.
+fn load_aligner(path: &Path, on: Backend) -> Result<wavo::Aligner> {
+  let on = if on == Backend::NeuralEngine { Backend::Gpu } else { on };
+  wavo::Aligner::load_with(path, on).with_context(|| format!("loading {}", path.display()))
+}
+
 /// A model by name or link, for the commands that manage the cache: one of `MODELS`, a custom
 /// model in the cache, or with `hub`, one a link gives, from the Hub; with the key `Hub::find`
 /// takes for its file, `arg` or the link of the commit read.
@@ -2078,5 +2095,38 @@ mod tests {
     let help_text = help(Some("serve")).unwrap();
     assert!(help_text.contains("--separator PATH"), "{help_text}");
     assert!(help_text.contains("separate"), "{help_text}");
+  }
+
+  #[test]
+  fn serve_aligner_flag_parses_validates_and_is_documented() {
+    let missing = "--aligner takes a path to a qwen3_forced_aligner .gguf file";
+    assert_eq!(error("serve --aligner"), missing);
+    assert_eq!(cli(&["serve", "--aligner", ""]).unwrap_err().to_string(), missing);
+    assert_eq!(
+      error("serve --aligner /no/such/aligner.gguf"),
+      "--aligner /no/such/aligner.gguf: no such file"
+    );
+    let err = error("serve --aligner Cargo.toml");
+    assert_eq!(err, "--aligner Cargo.toml: not a qwen3_forced_aligner GGUF model");
+
+    let wrong_path =
+      std::env::temp_dir().join(format!("wavo-serve-align-wrong-{}.gguf", std::process::id()));
+    let mut gguf = b"GGUF\x03\0\0\0".to_vec();
+    gguf.extend(0u64.to_le_bytes());
+    gguf.extend(1u64.to_le_bytes());
+    gguf.extend(20u64.to_le_bytes());
+    gguf.extend(b"general.architecture");
+    gguf.extend(8u32.to_le_bytes());
+    gguf.extend(7u64.to_le_bytes());
+    gguf.extend(b"whisper");
+    std::fs::write(&wrong_path, &gguf).unwrap();
+    let e =
+      format!("{:#}", cli(&["serve", "--aligner", wrong_path.to_str().unwrap()]).unwrap_err());
+    std::fs::remove_file(&wrong_path).unwrap();
+    assert!(e.contains("expected a qwen3_forced_aligner model, got \"whisper\""), "{e}");
+
+    let help_text = help(Some("serve")).unwrap();
+    assert!(help_text.contains("--aligner PATH"), "{help_text}");
+    assert!(help_text.contains("/v1/audio/alignments"), "{help_text}");
   }
 }

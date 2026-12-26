@@ -368,6 +368,46 @@ pub use redimnet::SpanReservoir;
 /// Not part of wavo's public API.
 #[doc(hidden)]
 pub const _SPEAKER_EMB_DIM: usize = redimnet::EMB_DIM;
+/// GGUF `general.architecture` of the forced aligner used by `wavo serve --aligner`.
+/// Not part of wavo's public API.
+#[doc(hidden)]
+pub const _ALIGNER_ARCH: &str = qwen3::ALIGNER_ARCH;
+/// Normalizes one whitespace-delimited token into a single aligner unit.
+/// Not part of wavo's public API.
+#[doc(hidden)]
+pub fn _normalize_align_token(token: &str) -> String {
+  qwen3::normalize_token(token)
+}
+/// Forced word alignment model loaded from a local `qwen3_forced_aligner` GGUF file, for
+/// `wavo serve --aligner`. Not part of wavo's public API.
+#[doc(hidden)]
+pub struct Aligner(Box<qwen3::ForcedAligner>);
+
+impl Aligner {
+  /// Loads a `qwen3_forced_aligner` GGUF file on `backend`.
+  pub fn load_with(path: impl AsRef<Path>, backend: Backend) -> Result<Self> {
+    let target = ComputeTarget::resolve(backend, "the forced aligner runs")?;
+    let g = gguf::Gguf::open(path.as_ref())?;
+    Ok(Self(Box::new(qwen3::ForcedAligner::load(&g, target.into())?)))
+  }
+
+  /// Aligns pre-normalized `units` against 16 kHz mono `pcm` in one bounded pass (at most 60 s).
+  /// Returns an empty vector for silence; otherwise returns one `(start_ms, end_ms)` pair per
+  /// unit.
+  pub fn align_units(
+    &self,
+    pcm: &[f32],
+    units: &[String],
+    language: &str,
+  ) -> Result<Vec<(u32, u32)>> {
+    self.0.align_units(pcm, units, language, &qwen3::AlignLimits::default())
+  }
+
+  /// The GPU or CPU the aligner runs on, as [`Model::device`] reports it.
+  pub fn device(&self) -> &Device {
+    self.0.device()
+  }
+}
 pub use redimnet::{SpeakerEmbedder, SpeakerMember, SpeakerProfile};
 pub use speakers::{AcousticEvent, Turn, Utterance};
 pub use split::split;
@@ -2183,6 +2223,7 @@ mod tests {
   fn model_and_device_are_send_and_sync() {
     fn check<T: Send + Sync>() {}
     check::<super::Model>();
+    check::<super::Aligner>();
     check::<super::Diarizer>();
     check::<super::Separator>();
     check::<super::Translator>();

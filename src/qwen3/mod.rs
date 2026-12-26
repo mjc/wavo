@@ -9,8 +9,8 @@
 //! (`transcribe-repetition-guard.h`). The audio goes in one pass, up to the context of 65 536
 //! tokens (83 minutes); the text has no timestamps.
 
-#[cfg(test)]
 mod aligner;
+pub(crate) use aligner::{ALIGNER_ARCH, AlignLimits, ForcedAligner, normalize_token};
 pub(crate) mod cpu;
 mod encoder;
 pub(crate) mod lm;

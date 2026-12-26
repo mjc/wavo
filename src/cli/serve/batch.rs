@@ -50,7 +50,8 @@ pub(super) enum JobWork {
 /// A request waiting in a [`ShortBatcher`]'s lane.
 pub(super) struct ShortJob {
   /// The model it runs, which batching groups by: its whole identity, not just its name.
-  pub(super) model: &'static ModelInfo,
+  /// `None` marks an exclusive non-catalog task (such as forced alignment) that never batches.
+  pub(super) model: Option<&'static ModelInfo>,
   /// Compatibility key for multi-input GPU batching (`None` for single-request tasks).
   pub(super) key: Option<BatchKey>,
   /// Its audio length in samples, which batching groups by.
@@ -98,7 +99,7 @@ impl ShortBatcher {
       let id = self.batches.fetch_add(1, Ordering::Relaxed);
       return call(task, id);
     }
-    self.enqueue_or_run(model, None, samples, JobWork::Task(Box::new(task)))
+    self.enqueue_or_run(Some(model), None, samples, JobWork::Task(Box::new(task)))
   }
 
   /// Runs `task` on the lane as [`Self::run`] does, returning its value after the lane is
@@ -123,6 +124,35 @@ impl ShortBatcher {
       .unwrap_or_else(|| Err(fail(500, "wavo panicked")))
   }
 
+  /// Runs a non-catalog task alone on the lane when batching is enabled (never grouped with
+  /// speech clips), or directly on the caller's thread when batching is disabled.
+  pub(super) fn run_exclusive_value<T: Send + 'static>(
+    self: &Arc<Self>,
+    samples: usize,
+    task: impl FnOnce() -> Res<T> + Send + 'static,
+  ) -> Res<T> {
+    let out = Arc::new(Mutex::new(None));
+    let slot = Arc::clone(&out);
+    let work = JobWork::Task(Box::new(move |_| {
+      let res = task();
+      *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(res);
+      Ok(Reply { content_type: TEXT, body: String::new(), note: String::new() })
+    }));
+    let _ = if !self.enabled {
+      match work {
+        JobWork::Task(t) => call(t, self.batches.fetch_add(1, Ordering::Relaxed)),
+        JobWork::Clip(_) => unreachable!("exclusive task is always JobWork::Task"),
+      }
+    } else {
+      self.enqueue_or_run(None, None, samples, work)
+    }?;
+    out
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .take()
+      .unwrap_or_else(|| Err(fail(500, "wavo panicked")))
+  }
+
   /// Runs a batchable single-window clip immediately when the lane is free, else queues it so
   /// compatible clips run together in one `_transcribe_batch` call.
   pub(super) fn run_clip(self: &Arc<Self>, clip: ClipJob) -> Res<Reply> {
@@ -136,12 +166,12 @@ impl ShortBatcher {
       language: clip.options.language.clone(),
       hotwords: clip.options.hotwords.clone(),
     });
-    self.enqueue_or_run(model, key, samples, JobWork::Clip(Box::new(clip)))
+    self.enqueue_or_run(Some(model), key, samples, JobWork::Clip(Box::new(clip)))
   }
 
   fn enqueue_or_run(
     self: &Arc<Self>,
-    model: &'static ModelInfo,
+    model: Option<&'static ModelInfo>,
     key: Option<BatchKey>,
     samples: usize,
     work: JobWork,
@@ -342,7 +372,7 @@ pub(super) fn batch_short(value: Option<&str>) -> bool {
 pub(super) fn take_batch(queue: &mut VecDeque<ShortJob>) -> Vec<ShortJob> {
   let Some(first) = queue.pop_front() else { return Vec::new() };
   let mut batch = vec![first];
-  if batch[0].samples > SHORT_MAX {
+  if batch[0].model.is_none() || batch[0].samples > SHORT_MAX {
     return batch;
   }
   let model = batch[0].model;

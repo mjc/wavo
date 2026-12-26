@@ -24,7 +24,6 @@ const PART: usize = 1 << 24;
 enum KvAlloc {
   F16,
   Q8,
-  #[cfg(test)]
   Prefill,
 }
 
@@ -209,7 +208,6 @@ impl Lm {
 
   /// Loads a Qwen3 LM without uploading `dec.token_embd.weight` to the GPU (for untied callers
   /// that embed prompt rows on the CPU, saving the embedding table's VRAM and upload time).
-  #[cfg(test)]
   pub(crate) fn load_without_embed(gpu: &Gpu, g: &Gguf, cfg: Config, vocab: usize) -> Result<Self> {
     let names =
       TensorNames { embed: "dec.token_embd.weight", head: None, norm: "dec.output_norm.weight" };
@@ -300,7 +298,6 @@ impl Lm {
   /// two KV cache buffers across layers so consecutive layers in one GPU submission avoid
   /// write-after-read stalls while saving `(layers - 2) / layers` KV memory, and shrinks
   /// decode-only buffers (`logits`, `arg_scratch`, `stack_*`) to 1 element.
-  #[cfg(test)]
   pub(crate) fn prefill_buffers(
     &self,
     gpu: &Gpu,
@@ -356,7 +353,6 @@ impl Lm {
     let q8 = matches!(mode, KvAlloc::Q8);
     let decode = match mode {
       KvAlloc::F16 | KvAlloc::Q8 => true,
-      #[cfg(test)]
       KvAlloc::Prefill => false,
     };
     // All rows' attention at once up to 64 MB, else in groups that fit it. When `flash_causal`
@@ -451,7 +447,6 @@ impl Lm {
   /// Copies `ts_rows` from `b.x` into `ts_x`, applies the final RMS norm into `ts_y`, projects
   /// through `head` into `ts_logits`, and writes each row's argmax over `0..classes` as float bits
   /// into `out_ids`.
-  #[cfg(test)]
   pub(crate) fn record_classify(
     &self,
     p: &mut Pass,

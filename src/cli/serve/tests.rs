@@ -1048,23 +1048,30 @@ fn speakers_request_variants_and_order_rules() {
 
 #[test]
 fn health_reports_max_concurrency() {
-  let reply = health("Test GPU", &["whisper-tiny"], None, None);
+  let reply = health("Test GPU", &["whisper-tiny"], None, None, None);
   assert_eq!(reply.content_type, JSON);
   assert_eq!(
     reply.body,
     "{\"status\": \"ok\", \"device\": \"Test GPU\", \"models\": [\"whisper-tiny\"], \"warnings\": [], \"max_concurrency\": 1, \"streaming_multichannel\": true}\n"
   );
 
-  let with_warning = health("llvmpipe", &[], Some("software GPU"), None);
+  let with_warning = health("llvmpipe", &[], Some("software GPU"), None, None);
   assert_eq!(
     with_warning.body,
     "{\"status\": \"ok\", \"device\": \"llvmpipe\", \"models\": [], \"warnings\": [\"software GPU\"], \"max_concurrency\": 1, \"streaming_multichannel\": true}\n"
   );
 
-  let with_sep = health("Test GPU", &["whisper-tiny"], None, Some("dbs-tiger-dnr-F16.gguf"));
+  let with_sep = health("Test GPU", &["whisper-tiny"], None, Some("dbs-tiger-dnr-F16.gguf"), None);
   assert_eq!(
     with_sep.body,
     "{\"status\": \"ok\", \"device\": \"Test GPU\", \"models\": [\"whisper-tiny\"], \"warnings\": [], \"max_concurrency\": 1, \"streaming_multichannel\": true, \"separator\": \"dbs-tiger-dnr-F16.gguf\"}\n"
+  );
+
+  let with_aligner =
+    health("Test GPU", &["whisper-tiny"], None, None, Some("Qwen3-ForcedAligner-0.6B-Q8_0.gguf"));
+  assert_eq!(
+    with_aligner.body,
+    "{\"status\": \"ok\", \"device\": \"Test GPU\", \"models\": [\"whisper-tiny\"], \"warnings\": [], \"max_concurrency\": 1, \"streaming_multichannel\": true, \"aligner\": \"Qwen3-ForcedAligner-0.6B-Q8_0.gguf\"}\n"
   );
 }
 
@@ -1510,6 +1517,35 @@ fn resolves_separate_and_validates_separator_path() {
 }
 
 #[test]
+fn validates_aligner_path_and_unconfigured_error() {
+  let ok_path =
+    std::env::temp_dir().join(format!("wavo-serve-align-ok-{}.gguf", std::process::id()));
+  let mut gguf = b"GGUF\x03\0\0\0".to_vec();
+  gguf.extend(0u64.to_le_bytes()); // tensors
+  gguf.extend(1u64.to_le_bytes()); // keys
+  gguf.extend(20u64.to_le_bytes());
+  gguf.extend(b"general.architecture");
+  gguf.extend(8u32.to_le_bytes());
+  gguf.extend((wavo::_ALIGNER_ARCH.len() as u64).to_le_bytes());
+  gguf.extend(wavo::_ALIGNER_ARCH.as_bytes());
+  std::fs::write(&ok_path, &gguf).unwrap();
+  let res = validate_aligner_path(&ok_path);
+  let arch = models::architecture(&ok_path);
+  std::fs::remove_file(&ok_path).unwrap();
+  res.unwrap();
+  assert_eq!(arch.as_deref(), Some(wavo::_ALIGNER_ARCH));
+  assert_eq!(
+    aligner_display_name(std::path::Path::new("/models/Qwen3-ForcedAligner-0.6B-Q8_0.gguf")),
+    "Qwen3-ForcedAligner-0.6B-Q8_0.gguf"
+  );
+
+  let err = ensure_aligner_configured(None).unwrap_err();
+  assert_eq!(err.status, 503);
+  assert!(err.message.contains("--aligner PATH"), "{}", err.message);
+  assert!(ensure_aligner_configured(Some(std::path::Path::new("/x.gguf"))).is_ok());
+}
+
+#[test]
 fn stream_form_audio_returns_selection_only_for_auto_center() {
   let mut wav = std::io::Cursor::new(Vec::new());
   let spec = hound::WavSpec {
@@ -1679,7 +1715,7 @@ fn short_model() -> &'static ModelInfo {
 fn short_job(model: &'static ModelInfo, samples: usize) -> (ShortJob, mpsc::Receiver<Res<Reply>>) {
   let (done, reply) = mpsc::sync_channel(1);
   let job = ShortJob {
-    model,
+    model: Some(model),
     key: None,
     samples,
     work: JobWork::Task(Box::new(|_| Ok(short_reply("")))),
@@ -1780,7 +1816,7 @@ fn a_batch_shares_its_number() {
         Ok(short_reply(""))
       });
       lane.queue.push_back(ShortJob {
-        model: short_model(),
+        model: Some(short_model()),
         key: None,
         samples,
         work: JobWork::Task(task),
@@ -1844,7 +1880,7 @@ fn batch_spread_checks_min_to_max() {
   for samples in [3 * 16_000, 16_000, 5 * 16_000] {
     let (done, _) = std::sync::mpsc::sync_channel(1);
     queue.push_back(ShortJob {
-      model,
+      model: Some(model),
       key: None,
       samples,
       work: JobWork::Task(Box::new(|_| Ok(short_reply("ok")))),
@@ -1903,7 +1939,13 @@ fn batch_separates_mismatched_language_or_hotwords() {
   let model = hub::lookup("moss-transcribe").unwrap();
   let mk = |key, samples| {
     let (done, _) = mpsc::sync_channel(1);
-    ShortJob { model, key, samples, work: JobWork::Task(Box::new(|_| Ok(short_reply("")))), done }
+    ShortJob {
+      model: Some(model),
+      key,
+      samples,
+      work: JobWork::Task(Box::new(|_| Ok(short_reply("")))),
+      done,
+    }
   };
   let mut queue: VecDeque<_> = [
     mk(clip_key(Some("en"), &[]), 16_000),
@@ -1917,6 +1959,27 @@ fn batch_separates_mismatched_language_or_hotwords() {
   let lens: Vec<usize> = batch.iter().map(|j| j.samples).collect();
   assert_eq!(lens, vec![16_000, 17_000]);
   assert_eq!(queue.len(), 3, "mismatched lang, hotwords, and untagged task wait");
+}
+
+#[test]
+fn exclusive_jobs_never_batch_with_speech_clips() {
+  let (speech, _) = short_job(short_model(), 16_000);
+  let (done, _) = mpsc::sync_channel(1);
+  let exclusive = ShortJob {
+    model: None,
+    key: None,
+    samples: 16_000,
+    work: JobWork::Task(Box::new(|_| Ok(short_reply("")))),
+    done,
+  };
+  let mut queue: VecDeque<_> = [exclusive, speech].into();
+  let first = take_batch(&mut queue);
+  assert_eq!(first.len(), 1);
+  assert!(first[0].model.is_none());
+  let second = take_batch(&mut queue);
+  assert_eq!(second.len(), 1);
+  assert_eq!(second[0].model, Some(short_model()));
+  assert!(queue.is_empty());
 }
 
 /// `run_group` calls the batch executor once for 2+ items and uses the single path for 1 item.

@@ -25,7 +25,7 @@ use crate::transformer::{self, rope_table};
 use crate::whisper::frontend::{Frontend, HOP, N_FFT};
 use crate::whisper::tokenizer::{self, Merges, Tokenizer};
 
-const ARCH: &str = "qwen3_forced_aligner";
+pub(crate) const ALIGNER_ARCH: &str = "qwen3_forced_aligner";
 /// The longest encoder chunk a file may set, in mel frames (30 s); Qwen3-ForcedAligner's are 100.
 const MAX_CHUNK: usize = 3000;
 /// Maximum `<timestamp>` rows classified per GPU pass (256 × 5056 × 4 B ≈ 5.2 MB logits).
@@ -87,6 +87,7 @@ impl AlignLimits {
 }
 
 /// Raw aligned unit emitted by [`ForcedAligner::align_window`].
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct WordSpan {
   pub word: String,
@@ -95,6 +96,7 @@ pub(crate) struct WordSpan {
 }
 
 /// Caller word record refined in place without ever changing `text` or `speaker`.
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TimedWord {
   pub text: String,
@@ -104,6 +106,7 @@ pub(crate) struct TimedWord {
 }
 
 /// One bounded alignment window covering a subset of `TimedWord` indices from one speaker track.
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AlignWindow {
   pub start_ms: u32,
@@ -147,6 +150,7 @@ struct Arena {
 
 pub(crate) struct ForcedAligner {
   frontend: Frontend,
+  #[cfg(test)]
   tok: Tokenizer,
   merges: Merges,
   languages: Vec<String>,
@@ -174,8 +178,8 @@ struct Forward<'a> {
 
 impl ForcedAligner {
   pub(crate) fn load(g: &Gguf, target: Target) -> Result<Self> {
-    g.check("general.architecture", &[ARCH])?;
-    let key = |name: &str| format!("stt.{ARCH}.{name}");
+    g.check("general.architecture", &[ALIGNER_ARCH])?;
+    let key = |name: &str| format!("stt.{ALIGNER_ARCH}.{name}");
     let u = |name: &str| g.get::<u32>(&key(name)).map(|v| v as usize);
     for (name, want) in [
       ("stt.frontend.type", "mel"),
@@ -322,6 +326,7 @@ impl ForcedAligner {
     });
     Ok(Self {
       frontend,
+      #[cfg(test)]
       tok,
       merges: merges?,
       languages,
@@ -348,6 +353,7 @@ impl ForcedAligner {
   }
 
   /// Aligns `text` against `pcm` (16 kHz mono) in one bounded forward pass.
+  #[cfg(test)]
   pub(crate) fn align_window(
     &self,
     pcm: &[f32],
@@ -609,6 +615,7 @@ fn is_silent(pcm: &[f32], threshold_rms: f32) -> bool {
 }
 
 /// CJK Unified Ideographs ranges matching `Qwen3ForceAlignProcessor.is_cjk_char`.
+#[cfg(test)]
 fn is_cjk_char(c: char) -> bool {
   let k = c as u32;
   matches!(
@@ -628,8 +635,14 @@ fn is_kept_char(c: char) -> bool {
   c == '\'' || tokenizer::is_letter(c) || c.is_numeric()
 }
 
+/// Normalizes one caller-supplied whitespace-delimited token into a single aligner unit.
+pub(crate) fn normalize_token(token: &str) -> String {
+  token.chars().filter(|&c| is_kept_char(c)).collect()
+}
+
 /// Splits transcript text into Qwen3-ForcedAligner word units: whitespace split, clean punctuation
 /// without breaking hyphenated words, and explode CJK ideographs one character per unit.
+#[cfg(test)]
 fn split_align_words(text: &str) -> Vec<String> {
   let mut words = Vec::new();
   for seg in text.split_whitespace() {
@@ -667,10 +680,10 @@ fn build_align_tokens(
   let mut ts_rows = Vec::with_capacity(words.len() * 2);
   suffix.push(audio_end);
   let base = 1 + t_enc;
-  for w in words {
+  for (i, w) in words.iter().enumerate() {
     let ids = encode(w);
     if ids.is_empty() {
-      bail!("aligner word {w:?} encoded to zero tokens");
+      bail!("aligner word at index {i} encoded to zero tokens");
     }
     suffix.extend(ids);
     ts_rows.push(base + suffix.len());
@@ -749,6 +762,7 @@ fn fix_timestamp_ms(raw_ms: &[i64]) -> Vec<i64> {
 
 /// Conservative upper bound on prompt tokens for a window before running BPE: 1 start + audio rows
 /// (`ceil(ms / 80) + 13` padding margin) + 1 end + per-word bytes + 2 timestamp slots per word.
+#[cfg(test)]
 fn estimate_prompt_tokens(window_ms: u32, unit_bytes: usize, unit_count: usize) -> usize {
   let audio_rows = (window_ms as usize).div_ceil(80) + 13;
   2 + audio_rows + unit_bytes + 2 * unit_count
@@ -756,6 +770,7 @@ fn estimate_prompt_tokens(window_ms: u32, unit_bytes: usize, unit_count: usize) 
 
 /// Groups uncertain word indices into bounded windows separated by speaker track so overlapping
 /// concurrent speakers are never forced into one monotonic pass.
+#[cfg(test)]
 fn plan_windows(
   words: &[TimedWord],
   uncertain: &[bool],
@@ -869,6 +884,7 @@ fn plan_windows(
 /// words untouched, runs `align_fn(window_pcm, &window.units)` on each bounded window, clamps
 /// returned timestamps to `[window.start_ms, window.end_ms]`, and retains original timings on any
 /// error, count mismatch, or invalid/empty span.
+#[cfg(test)]
 fn refine_words(
   pcm: &[f32],
   words: &[TimedWord],
@@ -929,7 +945,7 @@ mod tests {
     head_cols: usize,
   ) -> Vec<u8> {
     let mut b = Builder::default()
-      .str("general.architecture", ARCH)
+      .str("general.architecture", ALIGNER_ARCH)
       .strs("general.languages", langs)
       .str("stt.frontend.type", "mel")
       .str("stt.frontend.window", "hann_periodic")

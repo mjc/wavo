@@ -838,7 +838,6 @@ impl<'a> Pass<'a> {
 
   /// Batched row-wise argmax over `x[row * stride .. row * stride + n]` for `rows` rows, writing
   /// each row's lowest-index maximum as `u32` bits into `out[row]`, in a single dispatch.
-  #[cfg(test)]
   pub(crate) fn argmax_rows(
     &mut self,
     x: &Buffer,
@@ -850,11 +849,11 @@ impl<'a> Pass<'a> {
     if rows == 0 || n == 0 {
       return;
     }
-    let t = self.gpu.kernels.ops_test(&self.gpu.device);
+    let ops = &self.gpu.kernels.ops;
     self.run_op_slot_grid(
-      &t.argmax_rows,
-      &ops_test::ArgmaxRowsBind { am_x: x, am_out: out },
-      &ops_test::ArgmaxRowsParams { t: n as u32, stride: stride as u32 },
+      &ops.argmax_rows,
+      &kernels::ArgmaxRowsBind { am_x: x, am_out: out },
+      &kernels::ArgmaxRowsParams { t: n as u32, stride: stride as u32 },
       [rows, 1, 1],
     );
   }

@@ -2,22 +2,10 @@
 //! Test-only row-wise, streaming, and FDDT kernels gated behind `#[cfg(test)]` so production
 //! builds compile none of them, while registering every entry in `kernels::ALL` for validation.
 use super::gemm::GEMM_RED256;
-use super::{ACTIVATIONS, ARGMAX, ARGMAX_SCAN, REDUCE_WG, ROW1024};
+use super::{ACTIVATIONS, REDUCE_WG, ROW1024};
 use crate::gpu::kernel::{Caps, OpSlot, bundle, kernels, section};
 
 kernels! {
-  /// Batched row-wise argmax over `am_x[row * stride .. + t]`.
-  ArgmaxRowsKernel = "argmax_rows": ArgmaxRows {
-    params: ArgmaxRowsParams { t: u32, stride: u32 },
-    binds: ArgmaxRowsBind { am_x: read f32, am_out: read_write u32 },
-    body: section!("kernels/ops_test", "argmax_rows"),
-    uses: [ARGMAX, ARGMAX_SCAN],
-    needs: Caps::PORTABLE,
-    wg: 256,
-    axis: (),
-    grid: |_| [1, 1, 1],
-  }
-
   /// Frame-level diagonal FDDT over `[t][ch]` (also reused by `add_inplace` and `scale_rows`).
   FddtKernel = "fddt": Fddt {
     params: FddtParams { t: u32, ch: u32 },
@@ -200,7 +188,6 @@ kernels! {
 bundle! {
   /// Shared explicit layouts and lazy pipeline caches for test-only `ops_test` kernels.
   OpsTest(device;) {
-    argmax_rows: OpSlot<ArgmaxRowsKernel>,
     fddt: OpSlot<FddtKernel>,
     fddt4: OpSlot<Fddt4Kernel>,
     add_inplace: OpSlot<AddInplaceKernel>,

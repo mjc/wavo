@@ -15,6 +15,7 @@
 //! `WAVO_BATCH_SHORT` lets short requests that queue behind a running one run as one batch;
 //! without it they run one at a time.
 
+mod align;
 mod batch;
 mod options;
 mod reply;
@@ -44,8 +45,8 @@ use self::batch::{SHORT_BATCH, ShortBatcher, batch_short};
 use self::options::{Window, duration, extension};
 use self::route::{is_speech_model, openai_models_json, translate_name, wavo_models_json};
 use self::slots::{
-  Extra, Given, Loaded, Slot, free_entry, load, load_diarizer, separator_display_name,
-  validate_separator_path,
+  Extra, Given, Loaded, Slot, aligner_display_name, free_entry, load, load_diarizer,
+  separator_display_name, validate_aligner_path, validate_separator_path,
 };
 use self::upload::{stream_audio_into, stream_form_audio};
 use crate::http::{self, Fail, Head, Res, fail};
@@ -54,7 +55,7 @@ use crate::{Download, audio, lid, models};
 
 const USAGE: &str = "usage: wavo serve [MODEL...] [--host ADDR] [--port PORT] [--api-key KEY] \
                      [--hotwords TERMS|@FILE] [--clean] [--vad] [--separator PATH] \
-                     [--translate-model MODEL] [--backend B] [--device D] \
+                     [--aligner PATH] [--translate-model MODEL] [--backend B] [--device D] \
                      [--unload-after DURATION] [-y]";
 /// The form field of a request's hotwords.
 pub const HOTWORDS_FIELD: &str = "hotwords";
@@ -118,6 +119,10 @@ struct Server {
   separator: Slot<wavo::Separator>,
   /// Validated path to `--separator`, if configured.
   separator_path: Option<PathBuf>,
+  /// The forced aligner, loaded lazily on first `POST /v1/audio/alignments` request.
+  aligner: Slot<wavo::Aligner>,
+  /// Validated path to `--aligner`, if configured.
+  aligner_path: Option<PathBuf>,
   /// `--vad`: default VAD setting for requests without a `vad` field.
   vad_default: bool,
   /// `--cluster-speakers`: merge returning speaker IDs across scenes on diarized requests.
@@ -173,6 +178,7 @@ pub fn serve(args: &[&str]) -> Result<()> {
     (Vec::new(), Vec::new(), false, false, false);
   let mut translate_model = models::DEFAULT_TRANSLATOR.to_string();
   let mut separator_path: Option<PathBuf> = None;
+  let mut aligner_path: Option<PathBuf> = None;
 
   let mut args = args.iter().copied();
   while let Some(arg) = args.next() {
@@ -184,6 +190,14 @@ pub fn serve(args: &[&str]) -> Result<()> {
           bail!("--separator takes a path to a dbs_tiger .gguf file");
         }
         separator_path = Some(PathBuf::from(p));
+      }
+      "--aligner" => {
+        let p =
+          args.next().context("--aligner takes a path to a qwen3_forced_aligner .gguf file")?;
+        if p.is_empty() {
+          bail!("--aligner takes a path to a qwen3_forced_aligner .gguf file");
+        }
+        aligner_path = Some(PathBuf::from(p));
       }
       "--translate-model" => {
         translate_model =
@@ -209,6 +223,9 @@ pub fn serve(args: &[&str]) -> Result<()> {
 
   if let Some(path) = separator_path.as_deref() {
     validate_separator_path(path)?;
+  }
+  if let Some(path) = aligner_path.as_deref() {
+    validate_aligner_path(path)?;
   }
 
   // A link not downloaded yet is read from the Hub when it may be downloaded.
@@ -310,7 +327,14 @@ pub fn serve(args: &[&str]) -> Result<()> {
   let sep_note =
     if separator_path.is_some() { format!(", separator {sep_name} (lazy)") } else { String::new() };
   let separator = Slot::new(sep_name, None);
-  eprintln!("{} on {device}{sep_note}\nlistening on http://{addr}", names.join(", "));
+  let aln_name: Cow<'static, str> = match aligner_path.as_deref() {
+    Some(path) => Cow::Owned(aligner_display_name(path)),
+    None => Cow::Borrowed("qwen3-forced-aligner"),
+  };
+  let aln_note =
+    if aligner_path.is_some() { format!(", aligner {aln_name} (lazy)") } else { String::new() };
+  let aligner = Slot::new(aln_name, None);
+  eprintln!("{} on {device}{sep_note}{aln_note}\nlistening on http://{addr}", names.join(", "));
 
   let models = models.into_iter().zip(paths).map(|(m, path)| {
     let info = m.info;
@@ -343,6 +367,8 @@ pub fn serve(args: &[&str]) -> Result<()> {
     translate_model,
     separator,
     separator_path,
+    aligner,
+    aligner_path,
     vad_default: vad,
     cluster_default: cluster_speakers,
     backend: on,
@@ -375,6 +401,7 @@ pub fn serve(args: &[&str]) -> Result<()> {
           server.clusterer.free_idle(after);
           server.translator.free_idle(after);
           server.separator.free_idle(after);
+          server.aligner.free_idle(after);
         }
       });
     }
@@ -516,6 +543,7 @@ impl Server {
       ("GET", "/models") => Ok(self.models()),
       ("GET", "/v1/models") => Ok(self.list()),
       ("POST", "/v1/audio/transcriptions") => self.transcribe_with_deadline(head, r, w, unlimited),
+      ("POST", "/v1/audio/alignments") => self.align(head, r, w),
       ("POST", "/asr") => self.asr(head, r, w),
       ("POST", "/detect-language") => self.detect(head, r, w),
       ("POST", "/translate") => self.translate_http(head, r, w),
@@ -536,6 +564,7 @@ impl Server {
     let clusterer = self.clusterer.loaded_name();
     let translator = self.translator.loaded_name();
     let separator_loaded = self.separator.loaded_name();
+    let aligner_loaded = self.aligner.loaded_name();
     let names: Vec<&str> = given
       .chain(extra_names)
       .chain(speakers)
@@ -543,10 +572,12 @@ impl Server {
       .chain(clusterer)
       .chain(translator)
       .chain(separator_loaded)
+      .chain(aligner_loaded)
       .collect();
     let warning = device.warning();
     let separator = self.separator_path.is_some().then_some(self.separator.name.as_ref());
-    health(&device.to_string(), &names, warning.as_deref(), separator)
+    let aligner = self.aligner_path.is_some().then_some(self.aligner.name.as_ref());
+    health(&device.to_string(), &names, warning.as_deref(), separator, aligner)
   }
 
   /// The downloaded models in OpenAI's list format, the ones given on the command line first.
@@ -735,14 +766,21 @@ fn authorized(key: Option<&str>, header: Option<&str>) -> bool {
 }
 
 /// Formats the `GET /health` response.
-fn health(device: &str, models: &[&str], warning: Option<&str>, separator: Option<&str>) -> Reply {
+fn health(
+  device: &str,
+  models: &[&str],
+  warning: Option<&str>,
+  separator: Option<&str>,
+  aligner: Option<&str>,
+) -> Reply {
   let names: Vec<String> = models.iter().copied().map(quote).collect();
   let warning = warning.map(quote).unwrap_or_default();
   let (device, names) = (quote(device), names.join(", "));
   let sep = separator.map(|s| format!(", \"separator\": {}", quote(s))).unwrap_or_default();
+  let aln = aligner.map(|a| format!(", \"aligner\": {}", quote(a))).unwrap_or_default();
   let fields = format!("\"device\": {device}, \"models\": [{names}], \"warnings\": [{warning}]");
   let body = format!(
-    "{{\"status\": \"ok\", {fields}, \"max_concurrency\": {MAX_CONCURRENCY}, \"streaming_multichannel\": true{sep}}}\n"
+    "{{\"status\": \"ok\", {fields}, \"max_concurrency\": {MAX_CONCURRENCY}, \"streaming_multichannel\": true{sep}{aln}}}\n"
   );
   Reply { content_type: JSON, body, note: String::new() }
 }
