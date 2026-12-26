@@ -1,12 +1,9 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
 //! GigaAM Zapformer kernel interfaces, packed flags, and lazy pipeline slots.
 
-use super::{
-  ZapColMeanKernel, ZapConvKernel, ZapDw2dKernel, ZapGateKernel, ZapIm2col2dKernel,
-  ZapMixNormKernel, ZapMixNormSgKernel, ZapRmsNormKernel, ZapRmsNormRowKernel,
-  ZapRmsNormRowSgKernel, ZapRmsNormSgKernel, ZapRopePairsKernel, ZapScale2Kernel, ZapZeroKernel,
-};
-use crate::gpu::kernel::{Abi, Slots, interface, packed};
+use super::gemm::{GEMM_SUM64, GEMM_SUM64_SG};
+use super::{ACTIVATIONS, REDUCE256, REDUCE256_SG, ROPE};
+use crate::gpu::kernel::{Caps, OpSlot, SgPair, interface, kernels, packed};
 
 packed!(
   /// Packed `im2col2d` padding and image flags (`pt: 0..8`, `pf: 8..15`, `transposed: 15..16`,
@@ -186,34 +183,128 @@ interface! {
   },
 }
 
+kernels! {
+  /// Portable Zapformer 3×3 2D im2col (`zap_im2col2d.wgsl`).
+  ZapIm2col2dKernel = "zap_im2col2d": ZapIm2col2d {
+    body: "zap_im2col2d.wgsl",
+    uses: [IM2COL2D_FLAGS],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |p| [(p.fo * p.width).div_ceil(256), 1, 1],
+  }
+  /// Portable Zapformer causal depthwise 3×3 ConvNeXt conv (`zap_dw2d.wgsl`).
+  ZapDw2dKernel = "zap_dw2d": ZapDw2d {
+    body: "zap_dw2d.wgsl",
+    uses: [],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |p| [(p.f * p.ch).div_ceil(256), p.t, 1],
+  }
+  /// Zapformer row RMS norm (`zap_rms_norm.wgsl`).
+  pair ZapRmsNormKernel = "zap_rms_norm" / ZapRmsNormSgKernel = "zap_rms_norm_sg": ZapRmsNorm {
+    body: "zap_rms_norm.wgsl",
+    uses: [],
+    portable: [REDUCE256],
+    subgroup: [REDUCE256_SG],
+    wg: 256,
+    axis: (),
+    grid: |_| [1, 1, 1],
+  }
+  /// Zapformer single-wave vec4 RMS norm (`zap_rms_norm_row.wgsl`).
+  pair ZapRmsNormRowKernel = "zap_rms_norm_row" / ZapRmsNormRowSgKernel = "zap_rms_norm_row_sg": ZapRmsNormRow {
+    body: "zap_rms_norm_row.wgsl",
+    uses: [],
+    portable: [GEMM_SUM64],
+    subgroup: [GEMM_SUM64_SG],
+    wg: 64,
+    axis: (),
+    grid: |_| [1, 1, 1],
+  }
+  /// Zapformer layer-end mix norm (`zap_mix_norm.wgsl`).
+  pair ZapMixNormKernel = "zap_mix_norm" / ZapMixNormSgKernel = "zap_mix_norm_sg": ZapMixNorm {
+    body: "zap_mix_norm.wgsl",
+    uses: [],
+    portable: [REDUCE256],
+    subgroup: [REDUCE256_SG],
+    wg: 256,
+    axis: (),
+    grid: |_| [1, 1, 1],
+  }
+  /// Portable Zapformer strided sigmoid gate (`zap_gate.wgsl`).
+  ZapGateKernel = "zap_gate": ZapGate {
+    body: "zap_gate.wgsl",
+    uses: [ACTIVATIONS],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |p| [p.cols.div_ceil(256), 1, 1],
+  }
+  /// Portable Zapformer conv-module weighted column mean (`zap_col_mean.wgsl`).
+  ZapColMeanKernel = "zap_col_mean": ZapColMean {
+    body: "zap_col_mean.wgsl",
+    uses: [],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |p| [p.cols.div_ceil(64), 1, 1],
+  }
+  /// Portable Zapformer depthwise conv module (`zap_conv.wgsl`).
+  ZapConvKernel = "zap_conv": ZapConv {
+    body: "zap_conv.wgsl",
+    uses: [ACTIVATIONS],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |p| [p.ch.div_ceil(256), p.t, 1],
+  }
+  /// Portable Zapformer split stack input scaling (`zap_scale2.wgsl`).
+  ZapScale2Kernel = "zap_scale2": ZapScale2 {
+    body: "zap_scale2.wgsl",
+    uses: [],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |p| {
+      let groups = p.n.div_ceil(256);
+      [groups.min(65535), groups.div_ceil(65535), 1]
+    },
+  }
+  /// Portable Zapformer range zero fill (`zap_zero.wgsl`).
+  ZapZeroKernel = "zap_zero": ZapZero {
+    body: "zap_zero.wgsl",
+    uses: [],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |p| [p.n.div_ceil(256).max(1), 1, 1],
+  }
+  /// Portable Zapformer interleaved rotary embedding (`zap_rope_pairs.wgsl`).
+  ZapRopePairsKernel = "zap_rope_pairs": ZapRopePairs {
+    body: "zap_rope_pairs.wgsl",
+    uses: [ROPE],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |p| [(p.heads * p.hd / 2).div_ceil(256), 1, 1],
+  }
+}
+
 /// Shared explicit layouts and lazy pipeline caches for GigaAM Zapformer kernels.
 pub(in crate::gpu) struct Zap {
   pub(in crate::gpu) sg: bool,
-  pub(in crate::gpu) im2col2d_abi: Abi<ZapIm2col2d>,
-  pub(in crate::gpu) im2col2d: Slots<ZapIm2col2dKernel>,
-  pub(in crate::gpu) dw2d_abi: Abi<ZapDw2d>,
-  pub(in crate::gpu) dw2d: Slots<ZapDw2dKernel>,
-  pub(in crate::gpu) rms_norm_abi: Abi<ZapRmsNorm>,
-  pub(in crate::gpu) rms_norm: Slots<ZapRmsNormKernel>,
-  pub(in crate::gpu) rms_norm_sg: Slots<ZapRmsNormSgKernel>,
-  pub(in crate::gpu) rms_norm_row_abi: Abi<ZapRmsNormRow>,
-  pub(in crate::gpu) rms_norm_row: Slots<ZapRmsNormRowKernel>,
-  pub(in crate::gpu) rms_norm_row_sg: Slots<ZapRmsNormRowSgKernel>,
-  pub(in crate::gpu) mix_norm_abi: Abi<ZapMixNorm>,
-  pub(in crate::gpu) mix_norm: Slots<ZapMixNormKernel>,
-  pub(in crate::gpu) mix_norm_sg: Slots<ZapMixNormSgKernel>,
-  pub(in crate::gpu) gate_abi: Abi<ZapGate>,
-  pub(in crate::gpu) gate: Slots<ZapGateKernel>,
-  pub(in crate::gpu) col_mean_abi: Abi<ZapColMean>,
-  pub(in crate::gpu) col_mean: Slots<ZapColMeanKernel>,
-  pub(in crate::gpu) conv_abi: Abi<ZapConv>,
-  pub(in crate::gpu) conv: Slots<ZapConvKernel>,
-  pub(in crate::gpu) scale2_abi: Abi<ZapScale2>,
-  pub(in crate::gpu) scale2: Slots<ZapScale2Kernel>,
-  pub(in crate::gpu) zero_abi: Abi<ZapZero>,
-  pub(in crate::gpu) zero: Slots<ZapZeroKernel>,
-  pub(in crate::gpu) rope_abi: Abi<ZapRopePairs>,
-  pub(in crate::gpu) rope: Slots<ZapRopePairsKernel>,
+  pub(in crate::gpu) im2col2d: OpSlot<ZapIm2col2dKernel>,
+  pub(in crate::gpu) dw2d: OpSlot<ZapDw2dKernel>,
+  pub(in crate::gpu) rms_norm: SgPair<ZapRmsNormKernel, ZapRmsNormSgKernel>,
+  pub(in crate::gpu) rms_norm_row: SgPair<ZapRmsNormRowKernel, ZapRmsNormRowSgKernel>,
+  pub(in crate::gpu) mix_norm: SgPair<ZapMixNormKernel, ZapMixNormSgKernel>,
+  pub(in crate::gpu) gate: OpSlot<ZapGateKernel>,
+  pub(in crate::gpu) col_mean: OpSlot<ZapColMeanKernel>,
+  pub(in crate::gpu) conv: OpSlot<ZapConvKernel>,
+  pub(in crate::gpu) scale2: OpSlot<ZapScale2Kernel>,
+  pub(in crate::gpu) zero: OpSlot<ZapZeroKernel>,
+  pub(in crate::gpu) rope: OpSlot<ZapRopePairsKernel>,
 }
 
 impl Zap {
@@ -221,31 +312,17 @@ impl Zap {
   pub(in crate::gpu) fn new(device: &wgpu::Device, sg: bool) -> Self {
     Self {
       sg,
-      im2col2d_abi: Abi::new(device),
-      im2col2d: Slots::new(),
-      dw2d_abi: Abi::new(device),
-      dw2d: Slots::new(),
-      rms_norm_abi: Abi::new(device),
-      rms_norm: Slots::new(),
-      rms_norm_sg: Slots::new(),
-      rms_norm_row_abi: Abi::new(device),
-      rms_norm_row: Slots::new(),
-      rms_norm_row_sg: Slots::new(),
-      mix_norm_abi: Abi::new(device),
-      mix_norm: Slots::new(),
-      mix_norm_sg: Slots::new(),
-      gate_abi: Abi::new(device),
-      gate: Slots::new(),
-      col_mean_abi: Abi::new(device),
-      col_mean: Slots::new(),
-      conv_abi: Abi::new(device),
-      conv: Slots::new(),
-      scale2_abi: Abi::new(device),
-      scale2: Slots::new(),
-      zero_abi: Abi::new(device),
-      zero: Slots::new(),
-      rope_abi: Abi::new(device),
-      rope: Slots::new(),
+      im2col2d: OpSlot::new(device),
+      dw2d: OpSlot::new(device),
+      rms_norm: SgPair::new(device),
+      rms_norm_row: SgPair::new(device),
+      mix_norm: SgPair::new(device),
+      gate: OpSlot::new(device),
+      col_mean: OpSlot::new(device),
+      conv: OpSlot::new(device),
+      scale2: OpSlot::new(device),
+      zero: OpSlot::new(device),
+      rope: OpSlot::new(device),
     }
   }
 }

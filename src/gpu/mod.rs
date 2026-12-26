@@ -1207,15 +1207,19 @@ impl Gpu {
       && gpu.probed_wave.unwrap_or(facts.subgroups[0]) >= 32
       && gpu.fast.attention.is_some()
     {
-      match gpu.kernels.ops.layer_norm_sg.get(
+      match gpu.kernels.ops.layer_norm.subgroup.get(
         &gpu.device,
-        &gpu.kernels.ops.layer_norm_abi.layout,
+        &gpu.kernels.ops.layer_norm.abi.layout,
         (),
       ) {
         Ok(_) => gpu.fast.layer_norm_sg = true,
         Err(reason) => rejected.push(KernelRejection::new(KernelId::LayerNormSg, reason.clone())),
       }
-      match gpu.kernels.ops.conv_glu_sg.get(&gpu.device, &gpu.kernels.ops.conv_glu_abi.layout, ()) {
+      match gpu.kernels.ops.conv_glu.subgroup.get(
+        &gpu.device,
+        &gpu.kernels.ops.conv_glu.abi.layout,
+        (),
+      ) {
         Ok(_) => gpu.fast.conv_glu_ln_sg = true,
         Err(reason) => rejected.push(KernelRejection::new(KernelId::ConvGluLnSg, reason.clone())),
       }
@@ -1551,7 +1555,7 @@ impl Gpu {
     };
     let specs = [
       ProbeSpec::of_interface_out::<kernels::LayerNorm>(
-        layer_norm.as_ref().map(|p| (p, &ops.layer_norm_abi.bgl)),
+        layer_norm.as_ref().map(|p| (p, &ops.layer_norm.abi.bgl)),
         3,
       ),
       flash_spec,
@@ -2443,9 +2447,9 @@ impl Gpu {
         .flatten();
       let layer_norm_sg = self.fast.layer_norm_sg
         || (sg
-          && match self.kernels.ops.layer_norm_sg.get(
+          && match self.kernels.ops.layer_norm.subgroup.get(
             device,
-            &self.kernels.ops.layer_norm_abi.layout,
+            &self.kernels.ops.layer_norm.abi.layout,
             (),
           ) {
             Ok(_) => true,

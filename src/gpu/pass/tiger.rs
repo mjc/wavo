@@ -187,9 +187,7 @@ impl Pass<'_> {
     args: TigerGlobLnArgs,
   ) {
     let t = tiger(self.gpu);
-    self.run_portable(
-      kernels::TigerGlobLnKernel,
-      &t.glob_ln_abi,
+    self.run_op_slot(
       &t.glob_ln,
       &kernels::TigerGlobLnBind { gln_x: x, gln_w: nw, gln_b: nb },
       &glob_ln_params(args),
@@ -207,9 +205,7 @@ impl Pass<'_> {
     args: TigerGlobLnArgs,
   ) {
     let t = tiger(self.gpu);
-    self.run_portable(
-      kernels::TigerGlobLnToHKernel,
-      &t.glob_ln_to_h_abi,
+    self.run_op_slot(
       &t.glob_ln_to_h,
       &kernels::TigerGlobLnToHBind { gh_x: x, gh_w: nw, gh_b: nb, gh_out: out_h },
       &glob_ln_params(args),
@@ -230,9 +226,7 @@ impl Pass<'_> {
     let b_buf = dw_b.unwrap_or(&self.gpu.spare);
     let (nw, nb) = norm.unwrap_or((&self.gpu.spare, &self.gpu.spare));
     let t = tiger(self.gpu);
-    self.run_portable(
-      kernels::TigerDwConvNormKernel,
-      &t.dw_conv_abi,
+    self.run_op_slot(
       &t.dw_conv_norm,
       &kernels::TigerDwConvBind { dw_x: x, dw_w, dw_b: b_buf, dw_nw: nw, dw_nb: nb, dw_out: out },
       &dw_conv_params(args, dw_b.is_some(), norm.is_some()),
@@ -251,9 +245,7 @@ impl Pass<'_> {
   ) {
     let b_buf = dw_b.unwrap_or(&self.gpu.spare);
     let t = tiger(self.gpu);
-    self.run_portable(
-      kernels::TigerDwConvNormHKernel,
-      &t.dw_conv_h_abi,
+    self.run_op_slot(
       &t.dw_conv_norm_h,
       &kernels::TigerDwConvHBind {
         dw_x: x_h,
@@ -277,9 +269,7 @@ impl Pass<'_> {
     args: TigerConvDims,
   ) {
     let t = tiger(self.gpu);
-    self.run_portable(
-      kernels::TigerDwConvNormPairKernel,
-      &t.dw_pair_abi,
+    self.run_op_slot(
       &t.dw_conv_norm_pair,
       &kernels::TigerDwPairBind { gp_x: x, gp_p: params_buf, gp_gv: out_gv },
       &pair_conv_params(args),
@@ -296,9 +286,7 @@ impl Pass<'_> {
     args: TigerConvDims,
   ) {
     let t = tiger(self.gpu);
-    self.run_portable(
-      kernels::TigerDwConvNormPairHKernel,
-      &t.dw_pair_h_abi,
+    self.run_op_slot(
       &t.dw_conv_norm_pair_h,
       &kernels::TigerDwPairHBind { gph_x: x_h, gph_p: params_buf, gph_gv: out_gv },
       &pair_conv_params(args),
@@ -329,9 +317,7 @@ impl Pass<'_> {
     };
     let t = tiger(self.gpu);
     if out_f32 {
-      self.run_portable(
-        kernels::TigerDwConvNormImsF32Kernel,
-        &t.dw_ims_f32_abi,
+      self.run_op_slot(
         &t.dw_conv_norm_ims_f32,
         &kernels::TigerDwImsF32Bind {
           dw_x: local_h,
@@ -344,9 +330,7 @@ impl Pass<'_> {
         &params,
       );
     } else {
-      self.run_portable(
-        kernels::TigerDwConvNormImsHKernel,
-        &t.dw_ims_h_abi,
+      self.run_op_slot(
         &t.dw_conv_norm_ims_h,
         &kernels::TigerDwImsHBind {
           dw_x: local_h,
@@ -372,9 +356,7 @@ impl Pass<'_> {
     dst_len: usize,
   ) {
     let t = tiger(self.gpu);
-    self.run_portable(
-      kernels::TigerAvgPool5HKernel,
-      &t.avg_pool5_h_abi,
+    self.run_op_slot(
       &t.avg_pool5_h,
       &kernels::TigerAvgPool5HBind {
         aph_s0: levels[0],
@@ -405,9 +387,7 @@ impl Pass<'_> {
     args: TigerAvgPoolArgs,
   ) {
     let t = tiger(self.gpu);
-    self.run_portable(
-      kernels::TigerAvgPoolAddHKernel,
-      &t.avg_pool_add_h_abi,
+    self.run_op_slot(
       &t.avg_pool_add_h,
       &kernels::TigerAvgPoolAddHBind { apa_src: src_h, apa_out: out },
       &kernels::TigerAvgPoolAddHParams {
@@ -434,9 +414,7 @@ impl Pass<'_> {
       None => (&self.gpu.spare, &self.gpu.spare, 0u32, 0.0),
     };
     let t = tiger(self.gpu);
-    self.run_portable(
-      kernels::TigerConcatTransposeKernel,
-      &t.concat_transpose_abi,
+    self.run_op_slot(
       &t.concat_transpose,
       &kernels::TigerConcatTransposeBind {
         ct_mix: mixture,
@@ -466,9 +444,7 @@ impl Pass<'_> {
     dims: TigerPackDims,
   ) {
     let t = tiger(self.gpu);
-    self.run_portable(
-      kernels::TigerAddPackResKernel,
-      &t.add_pack_res_abi,
+    self.run_op_slot(
       &t.add_pack_res,
       &kernels::TigerAddPackResBind { ap_src: src, ap_res: res, ap_dst: dst },
       &kernels::TigerAddPackResParams {
@@ -509,15 +485,9 @@ impl Pass<'_> {
     };
     let t = tiger(self.gpu);
     if 2 * args.hc + args.vh <= 48 && args.hc <= 16 && args.vh <= 48 {
-      self.run_portable(
-        kernels::TigerQkvPostTiledKernel,
-        &t.qkv_post_abi,
-        &t.qkv_post_tiled,
-        &bind,
-        &params,
-      );
+      self.run_op_slot(&t.qkv_post_tiled, &bind, &params);
     } else {
-      self.run_portable(kernels::TigerQkvPostKernel, &t.qkv_post_abi, &t.qkv_post, &bind, &params);
+      self.run_op_slot(&t.qkv_post, &bind, &params);
     }
   }
 
@@ -531,9 +501,7 @@ impl Pass<'_> {
     scale: f32,
   ) {
     let t = tiger(self.gpu);
-    self.run_portable(
-      kernels::TigerSoftmaxRowsKernel,
-      &t.softmax_rows_abi,
+    self.run_op_slot(
       &t.softmax_rows,
       &kernels::TigerSoftmaxRowsBind { sm_s: scores },
       &kernels::TigerSoftmaxRowsParams {
@@ -555,9 +523,7 @@ impl Pass<'_> {
     let head_flag = kernels::TigerScatterFlag::new(args.head_idx * args.vh, args.is_last as usize)
       .expect("tiger scatter_ctx head_flag out of range");
     let t = tiger(self.gpu);
-    self.run_portable(
-      kernels::TigerScatterCtxKernel,
-      &t.scatter_ctx_abi,
+    self.run_op_slot(
       &t.scatter_ctx,
       &kernels::TigerScatterCtxBind { sc_ctx: ctx, sc_out: concat },
       &kernels::TigerScatterCtxParams {
@@ -583,9 +549,7 @@ impl Pass<'_> {
     prelu: f32,
   ) {
     let t = tiger(self.gpu);
-    self.run_portable(
-      kernels::TigerOutProjPostKernel,
-      &t.out_proj_post_abi,
+    self.run_op_slot(
       &t.out_proj_post,
       &kernels::TigerOutProjPostBind { ln_src: src, ln_nw: nw, ln_nb: nb, ln_dst: dst },
       &kernels::TigerOutProjPostParams {
@@ -609,9 +573,7 @@ impl Pass<'_> {
     dims: TigerTransposeDims,
   ) {
     let t = tiger(self.gpu);
-    self.run_portable(
-      kernels::TigerLnAddResTransposeKernel,
-      &t.ln_add_res_transpose_abi,
+    self.run_op_slot(
       &t.ln_add_res_transpose,
       &kernels::TigerLnAddResTransposeBind {
         ln_src: src,
@@ -639,9 +601,7 @@ impl Pass<'_> {
     dims: TigerLnResDims,
   ) {
     let t = tiger(self.gpu);
-    self.run_portable(
-      kernels::TigerLnAddResInplaceKernel,
-      &t.ln_add_res_inplace_abi,
+    self.run_op_slot(
       &t.ln_add_res_inplace,
       &kernels::TigerLnAddResInplaceBind { ln_src: src, ln_nw: nw, ln_nb: nb, ln_dst: dst },
       &kernels::TigerLnResParams { rows: dims.rows as u32, d: dims.d as u32, d_k: dims.d_k as u32 },
@@ -659,9 +619,7 @@ impl Pass<'_> {
     dims: TigerLnResDims,
   ) {
     let t = tiger(self.gpu);
-    self.run_portable(
-      kernels::TigerLnAddResPackKernel,
-      &t.ln_add_res_pack_abi,
+    self.run_op_slot(
       &t.ln_add_res_pack,
       &kernels::TigerLnAddResPackBind {
         ln_src: src,

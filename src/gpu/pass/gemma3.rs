@@ -50,9 +50,7 @@ impl Pass<'_> {
     ch: usize,
   ) {
     let g = gemma3(self.gpu);
-    self.run_portable_grid(
-      kernels::G3GegluKernel,
-      &g.geglu_abi,
+    self.run_op_slot_grid(
       &g.geglu,
       &kernels::G3GegluBind { gl_up: up, gl_gate: gate, gl_out: out },
       &kernels::G3GegluParams { ch: ch as u32 },
@@ -64,9 +62,7 @@ impl Pass<'_> {
   /// on `x`.
   pub(crate) fn g3_rms_add(&mut self, x: &Buffer, t: &Buffer, w: &Channels, args: G3RmsAddArgs) {
     let g = gemma3(self.gpu);
-    self.run_portable_grid(
-      kernels::G3RmsAddKernel,
-      &g.rms_add_abi,
+    self.run_op_slot_grid(
       &g.rms_add,
       &kernels::G3RmsAddBind { ra_x: x, ra_t: t, ra_w: &w.w },
       &kernels::G3RmsAddParams {
@@ -81,9 +77,7 @@ impl Pass<'_> {
   /// `x[offset..offset + n] *= s`.
   pub(crate) fn g3_scale(&mut self, x: &Buffer, offset: usize, n: usize, s: f32) {
     let g = gemma3(self.gpu);
-    self.run_portable(
-      kernels::G3ScaleKernel,
-      &g.scale_abi,
+    self.run_op_slot(
       &g.scale,
       &kernels::G3ScaleBind { sc_x: x },
       &kernels::G3ScaleParams { n: n as u32, factor: s, offset: offset as u32 },
@@ -107,9 +101,7 @@ impl Pass<'_> {
     src_row: usize,
   ) {
     let g = gemma3(self.gpu);
-    self.run_portable_grid(
-      kernels::G3KvPackKernel,
-      &g.kv_pack_abi,
+    self.run_op_slot_grid(
       &g.kv_pack,
       &kernels::G3KvPackBind { kp_k: k, kp_v: v, kp_kv: cache },
       &kernels::G3KvPackParams {
@@ -152,18 +144,14 @@ impl Pass<'_> {
         stride: stride as u32,
         window: args.window as u32,
       };
-      self.run_portable_grid(
-        kernels::G3AttendKernel,
-        &g.attend_abi,
+      self.run_op_slot_grid(
         &g.attend,
         &kernels::G3AttendBind { at_q: q, at_kv: kv, at_part: part, at_o: o },
         &params,
         [keys.div_ceil(ATTEND_KEYS), heads, r],
       );
       if keys > ATTEND_KEYS {
-        self.run_portable_grid(
-          kernels::G3CombineKernel,
-          &g.combine_abi,
+        self.run_op_slot_grid(
           &g.combine,
           &kernels::G3CombineBind { cb_part: part, cb_o: o },
           &params,
@@ -198,18 +186,14 @@ impl Pass<'_> {
       stride: stride as u32,
       window: args.window as u32,
     };
-    self.run_portable_grid(
-      kernels::G3AttendKernel,
-      &g.attend_abi,
+    self.run_op_slot_grid(
       &g.attend,
       &kernels::G3AttendBind { at_q: q, at_kv: kv, at_part: part, at_o: o },
       &params,
       [n.div_ceil(ATTEND_KEYS), heads, 1],
     );
     if n > ATTEND_KEYS {
-      self.run_portable_grid(
-        kernels::G3CombineKernel,
-        &g.combine_abi,
+      self.run_op_slot_grid(
         &g.combine,
         &kernels::G3CombineBind { cb_part: part, cb_o: o },
         &params,

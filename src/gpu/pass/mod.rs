@@ -4,11 +4,11 @@ use std::mem::MaybeUninit;
 
 use wgpu::BindGroup;
 
-use super::kernel::{Abi, ActiveOp, Facts, Interface, Kernel, LazyOp, Slots};
+use super::kernel::{ActiveOp, Facts, Interface, Kernel, LazyOp, OpSlot, SgPair};
 use super::tiers::{FastTier, MetalGemm};
 use super::{
   ATTEND_KEYS, Buffer, Channels, ConvNorm, DeviceKind, Epilogue, Gpu, Groups, Kernels, Linear,
-  Pipeline, RejectionReason, SIMD_WEIGHTS, StackedLinear, attend_len, kernels,
+  Pipeline, SIMD_WEIGHTS, StackedLinear, attend_len, kernels,
 };
 
 mod cohere;
@@ -294,9 +294,7 @@ impl<'a> Pass<'a> {
   /// Cached in `groups` by `(pipeline, buffers)` like every other dispatch.
   pub(super) fn mark(&mut self, after: &Buffer) {
     let ops = &self.gpu.kernels.ops;
-    self.run_portable(
-      kernels::MarkKernel,
-      &ops.mark_abi,
+    self.run_op_slot(
       &ops.mark,
       &kernels::MarkBind { mk_after: after, mk_marks: &self.gpu.marks },
       &kernels::MarkParams { slot: self.marked, call: self.call },
@@ -336,77 +334,69 @@ impl<'a> Pass<'a> {
     self.last_pipeline = None;
   }
 
-  /// Dispatches a typed [`Kernel`] through its shared [`Abi`] layout and lazy [`Slots`].
-  pub(super) fn run_typed<K: Kernel>(
+  /// Dispatches a portable [`OpSlot`] using its kernel's default `grid`.
+  pub(super) fn run_op_slot<K: Kernel<Axis = ()>>(
     &mut self,
-    _: K,
-    abi: &Abi<K::Abi>,
-    slots: &Slots<K>,
-    variant: K::Axis,
-    bind: &<K::Abi as Interface>::Bind<'_>,
-    params: &<K::Abi as Interface>::Params,
-  ) -> std::result::Result<(), RejectionReason> {
-    let pipe = slots.get(&self.gpu.device, &abi.layout, variant).map_err(Clone::clone)?;
-    let bytes = bytemuck::bytes_of(params);
-    let grid = K::grid(params);
-    K::Abi::with_buffers(bind, |buffers| {
-      self.run_with_bytes(pipe, &abi.bgl, buffers, bytes, grid);
-    });
-    Ok(())
-  }
-
-  /// Dispatches a portable [`Kernel`] whose compilation is expected to succeed on every adapter.
-  fn run_portable<K: Kernel<Axis = ()>>(
-    &mut self,
-    kernel: K,
-    abi: &Abi<K::Abi>,
-    slots: &Slots<K>,
+    op: &OpSlot<K>,
     bind: &<K::Abi as Interface>::Bind<'_>,
     params: &<K::Abi as Interface>::Params,
   ) {
-    self
-      .run_typed(kernel, abi, slots, (), bind, params)
+    let pipe = op
+      .get(&self.gpu.device, ())
       .unwrap_or_else(|e| panic!("portable {} failed: {e}", K::DEF.name));
+    self.dispatch_typed_shared::<K::Abi>(pipe, &op.abi.bgl, bind, params, K::grid(params));
   }
 
-  /// Dispatches a portable [`Kernel`] with an explicit dispatch grid via its shared [`Abi`].
-  fn run_portable_grid<K: Kernel<Axis = ()>>(
+  /// Dispatches a portable [`OpSlot`] with an explicit external dispatch grid.
+  fn run_op_slot_grid<K: Kernel<Axis = ()>>(
     &mut self,
-    _: K,
-    abi: &Abi<K::Abi>,
-    slots: &Slots<K>,
+    op: &OpSlot<K>,
     bind: &<K::Abi as Interface>::Bind<'_>,
     params: &<K::Abi as Interface>::Params,
     grid: [usize; 3],
   ) {
-    let pipe = slots
-      .get(&self.gpu.device, &abi.layout, ())
+    let pipe = op
+      .get(&self.gpu.device, ())
       .unwrap_or_else(|e| panic!("portable {} failed: {e}", K::DEF.name));
-    self.dispatch_typed_shared::<K::Abi>(pipe, &abi.bgl, bind, params, grid.map(|v| v as u32));
+    self.dispatch_typed_shared::<K::Abi>(pipe, &op.abi.bgl, bind, params, grid.map(|v| v as u32));
   }
 
-  /// Dispatches a subgroup [`Kernel`] when `sg` is `Some` and it compiles cleanly, otherwise
-  /// falls back to the portable sibling sharing the same [`Abi`].
-  fn run_sg_or_portable<I, S, P>(
+  /// Dispatches a [`SgPair`] using `P::grid(params)`, recording any subgroup compile failure once
+  /// and falling back cleanly to its portable sibling sharing the same [`Abi`].
+  fn run_pair<P, S>(
     &mut self,
-    abi: &Abi<I>,
-    sg: Option<&Slots<S>>,
-    portable: &Slots<P>,
-    bind: &I::Bind<'_>,
-    params: &I::Params,
+    pair: &SgPair<P, S>,
+    use_sg: bool,
+    bind: &<P::Abi as Interface>::Bind<'_>,
+    params: &<P::Abi as Interface>::Params,
+  ) where
+    P: Kernel<Axis = ()>,
+    S: Kernel<Abi = P::Abi, Axis = ()>,
+  {
+    let pipe = pair.get_or_panic(&self.gpu.device, use_sg, (), |r| {
+      self.gpu.record_lazy_rejected(r);
+    });
+    self.dispatch_typed_shared::<P::Abi>(pipe, &pair.abi.bgl, bind, params, P::grid(params));
+  }
+
+  /// Dispatches a [`SgPair`] with an explicit external dispatch grid, recording any subgroup
+  /// compile failure once and falling back cleanly to its portable sibling sharing the same
+  /// [`Abi`].
+  fn run_pair_grid<P, S>(
+    &mut self,
+    pair: &SgPair<P, S>,
+    use_sg: bool,
+    bind: &<P::Abi as Interface>::Bind<'_>,
+    params: &<P::Abi as Interface>::Params,
     grid: [usize; 3],
   ) where
-    I: Interface,
-    S: Kernel<Abi = I, Axis = ()>,
-    P: Kernel<Abi = I, Axis = ()>,
+    P: Kernel<Axis = ()>,
+    S: Kernel<Abi = P::Abi, Axis = ()>,
   {
-    let pipe =
-      sg.and_then(|s| s.get(&self.gpu.device, &abi.layout, ()).ok()).unwrap_or_else(|| {
-        portable
-          .get(&self.gpu.device, &abi.layout, ())
-          .unwrap_or_else(|e| panic!("portable {} failed: {e}", P::DEF.name))
-      });
-    self.dispatch_typed_shared::<I>(pipe, &abi.bgl, bind, params, grid.map(|v| v as u32));
+    let pipe = pair.get_or_panic(&self.gpu.device, use_sg, (), |r| {
+      self.gpu.record_lazy_rejected(r);
+    });
+    self.dispatch_typed_shared::<P::Abi>(pipe, &pair.abi.bgl, bind, params, grid.map(|v| v as u32));
   }
 
   /// Dispatches the first compiled candidate in `op` that accepts `params`.
@@ -745,32 +735,13 @@ impl<'a> Pass<'a> {
       let grid = kernels::LayerNormFastKernel::grid(&params);
       return self.dispatch_typed_shared::<kernels::LayerNorm>(
         k,
-        &ops.layer_norm_abi.bgl,
+        &ops.layer_norm.abi.bgl,
         &bind,
         &params,
         grid,
       );
     }
-    if gpu.fast.layer_norm_sg {
-      self
-        .run_typed(
-          kernels::LayerNormSgKernel,
-          &ops.layer_norm_abi,
-          &ops.layer_norm_sg,
-          (),
-          &bind,
-          &params,
-        )
-        .unwrap_or_else(|e| panic!("layer_norm_sg failed: {e}"));
-    } else {
-      self.run_portable(
-        kernels::LayerNormKernel,
-        &ops.layer_norm_abi,
-        &ops.layer_norm,
-        &bind,
-        &params,
-      );
-    }
+    self.run_pair(&ops.layer_norm, gpu.fast.layer_norm_sg, &bind, &params);
   }
 
   /// LayerNorm of one row of `cols` from `x` into `y`: the decoder's, with subgroup sums on the
@@ -787,16 +758,7 @@ impl<'a> Pass<'a> {
         norm_yr: &self.gpu.spare,
       };
       let params = kernels::LayerNormParams { t: 1, ch: cols as u32, head_dim: 0, scale: 1e-5 };
-      self
-        .run_typed(
-          kernels::LayerNormSgKernel,
-          &ops.layer_norm_abi,
-          &ops.layer_norm_sg,
-          (),
-          &bind,
-          &params,
-        )
-        .unwrap_or_else(|e| panic!("layer_norm_sg failed: {e}"));
+      self.run_pair(&ops.layer_norm, true, &bind, &params);
     } else {
       self.layer_norm(x, n, y, 1, cols, None);
     }
@@ -824,13 +786,24 @@ impl<'a> Pass<'a> {
     };
     let dec = self.gpu.decoder();
     let kind = l.weight.kind();
+    let on_reject = |r| self.gpu.record_lazy_rejected(r);
     let (k, grid) =
       if kind.is_kquant() && l.k.is_multiple_of(256) && l.cols.is_multiple_of(32) && l.src_k == 0 {
-        (dec.gemvs.kquant(&self.gpu.device, kind), [l.cols as u32 / 32, 1, 1])
+        let kq = kernels::KQuant::from_weight(kind);
+        (
+          dec.gemvs.get_pair(&self.gpu.device, &dec.gemvs.kquant, kq, on_reject),
+          [l.cols as u32 / 32, 1, 1],
+        )
       } else if l.cols <= 8192 && l.k >= 512 {
-        (dec.gemvs.wide(&self.gpu.device, kind), [l.cols as u32, 1, 1])
+        (
+          dec.gemvs.get_pair(&self.gpu.device, &dec.gemvs.wide, kind, on_reject),
+          [l.cols as u32, 1, 1],
+        )
       } else {
-        (dec.gemvs.plain(&self.gpu.device, kind), [l.cols as u32 / 8, 1, 1])
+        (
+          dec.gemvs.get_pair(&self.gpu.device, &dec.gemvs.plain, kind, on_reject),
+          [l.cols as u32 / 8, 1, 1],
+        )
       };
     self.dispatch_typed_shared::<kernels::Gemm>(k, &dec.gemvs.abi.bgl, &bind, &params, grid);
   }
@@ -843,9 +816,7 @@ impl<'a> Pass<'a> {
       return;
     }
     let ops = &self.gpu.kernels.ops;
-    self.run_portable(
-      kernels::CopyColsKernel,
-      &ops.copy_cols_abi,
+    self.run_op_slot(
       &ops.copy_cols,
       &kernels::CopyColsBind { cc_src: src, cc_dst: dst },
       &kernels::CopyColsParams {
@@ -974,27 +945,28 @@ impl<'a> Pass<'a> {
   /// Dispatches one of the 8-row `gemv_b8*` kernels across `m` rows in chunks of up to 8,
   /// selecting the tightest `M_MAX` specialization (`2`, `4`, or `8`) for each chunk and splitting
   /// wide grids across `wg.y` above 65,535 workgroups.
-  fn dispatch_gemv_batch<'b>(
+  fn dispatch_gemv_batch<P, S>(
     &mut self,
     bind: &kernels::GemmBind<'_>,
     l: &Linear,
     args: GemvBatchArgs,
-    pick: impl Fn(
-      &'b kernels::GemvKernels,
-      &wgpu::Device,
-      super::GemmWeight,
-      kernels::BatchCap,
-    ) -> &'b Pipeline,
+    select: impl FnOnce(&kernels::GemvKernels) -> &SgPair<P, S>,
   ) where
-    'a: 'b,
+    P: Kernel<Abi = kernels::Gemm, Axis = (super::GemmWeight, kernels::BatchCap)>,
+    S: Kernel<Abi = kernels::Gemm, Axis = (super::GemmWeight, kernels::BatchCap)>,
   {
     let dec = self.gpu.decoder();
+    let pair = select(&dec.gemvs);
     let gx = args.wgs.min(65535) as u32;
     let gy = args.wgs.div_ceil(65535) as u32;
     for r0 in (0..args.m).step_by(8) {
       let take = 8.min(args.m - r0);
-      let k =
-        pick(&dec.gemvs, &self.gpu.device, l.weight.kind(), kernels::BatchCap::for_rows(take));
+      let k = dec.gemvs.get_pair(
+        &self.gpu.device,
+        pair,
+        (l.weight.kind(), kernels::BatchCap::for_rows(take)),
+        |r| self.gpu.record_lazy_rejected(r),
+      );
       let params = kernels::GemmParams {
         m: take as u32,
         n: args.out_n as u32,
@@ -1042,7 +1014,7 @@ impl<'a> Pass<'a> {
       mode,
       alpha: f32::from_bits(alpha_bits),
     };
-    self.dispatch_gemv_batch(&bind, l, args, kernels::GemvKernels::b8);
+    self.dispatch_gemv_batch(&bind, l, args, |g| &g.b8);
   }
 
   /// Single-pass fused `RMSNorm(x, n, args.eps) · Wᵀ` for `m` rows and a biasless `Linear`. With
@@ -1075,9 +1047,9 @@ impl<'a> Pass<'a> {
     };
     let args = GemvBatchArgs { m, out_n, wgs, mode: 0, alpha: eps };
     if swiglu {
-      self.dispatch_gemv_batch(&bind, l, args, kernels::GemvKernels::b8_rms_swiglu);
+      self.dispatch_gemv_batch(&bind, l, args, |g| &g.b8_rms_swiglu);
     } else {
-      self.dispatch_gemv_batch(&bind, l, args, kernels::GemvKernels::b8_rms);
+      self.dispatch_gemv_batch(&bind, l, args, |g| &g.b8_rms);
     }
   }
 
@@ -1112,10 +1084,22 @@ impl<'a> Pass<'a> {
       scales: l.weight.scales().unwrap_or(&l.bias),
     };
     let dec = self.gpu.decoder();
+    let on_reject = |r| self.gpu.record_lazy_rejected(r);
     let (k, grid) = if swiglu {
-      (dec.gemvs.wide_rms_swiglu(&self.gpu.device, l.weight.kind()), [l.cols as u32 / 2, 1, 1])
+      (
+        dec.gemvs.get_pair(
+          &self.gpu.device,
+          &dec.gemvs.wide_rms_swiglu,
+          l.weight.kind(),
+          on_reject,
+        ),
+        [l.cols as u32 / 2, 1, 1],
+      )
     } else {
-      (dec.gemvs.wide_rms(&self.gpu.device, l.weight.kind()), [l.cols as u32, 1, 1])
+      (
+        dec.gemvs.get_pair(&self.gpu.device, &dec.gemvs.wide_rms, l.weight.kind(), on_reject),
+        [l.cols as u32, 1, 1],
+      )
     };
     self.dispatch_typed_shared::<kernels::Gemm>(k, &dec.gemvs.abi.bgl, &bind, &params, grid);
   }
@@ -1163,10 +1147,14 @@ impl<'a> Pass<'a> {
       ids,
     };
     let dec = self.gpu.decoder();
-    let k = dec.gemvs.embed(&self.gpu.device, l.weight.kind());
+    let k = dec
+      .gemvs
+      .embed
+      .get(&self.gpu.device, l.weight.kind())
+      .unwrap_or_else(|e| panic!("embed failed: {e}"));
     self.dispatch_typed_shared::<kernels::Embed>(
       k,
-      &dec.gemvs.embed_abi.bgl,
+      &dec.gemvs.embed.abi.bgl,
       &bind,
       &params,
       [l.k.div_ceil(256) as u32, rows as u32, 1],
@@ -1249,20 +1237,18 @@ impl<'a> Pass<'a> {
         stride: stride as u32,
         kv_off: kv_off as u32,
       };
-      self.run_sg_or_portable(
-        &dec.attend_abi,
-        dec.sg.then_some(&dec.attend_sg),
+      self.run_pair_grid(
         &dec.attend,
+        dec.sg,
         &kernels::DecodeAttendBind { at_q: q, at_kv: kv, at_part: part, at_o: o },
         &params,
         [keys.div_ceil(ATTEND_KEYS), heads, r],
       );
       // With one part per head `attend` writes o.
       if keys > ATTEND_KEYS {
-        self.run_sg_or_portable(
-          &dec.combine_abi,
-          dec.sg.then_some(&dec.combine_sg),
+        self.run_pair_grid(
           &dec.combine,
+          dec.sg,
           &kernels::DecodeCombineBind { cb_part: part, cb_o: o },
           &params,
           [heads, r, 1],
@@ -1298,19 +1284,17 @@ impl<'a> Pass<'a> {
       stride: stride as u32,
       kv_off: kv_off as u32,
     };
-    self.run_sg_or_portable(
-      &dec.attend_abi,
-      dec.sg.then_some(&dec.attend_sg),
+    self.run_pair_grid(
       &dec.attend,
+      dec.sg,
       &kernels::DecodeAttendBind { at_q: q, at_kv: kv, at_part: part, at_o: o },
       &params,
       [n.div_ceil(ATTEND_KEYS), heads, 1],
     );
     if n > ATTEND_KEYS {
-      self.run_sg_or_portable(
-        &dec.combine_abi,
-        dec.sg.then_some(&dec.combine_sg),
+      self.run_pair_grid(
         &dec.combine,
+        dec.sg,
         &kernels::DecodeCombineBind { cb_part: part, cb_o: o },
         &params,
         [heads, 1, 1],
@@ -1330,9 +1314,7 @@ impl<'a> Pass<'a> {
   pub(crate) fn pack_at(&mut self, x: &Buffer, (y, kv_off): (&Buffer, usize), args: PackArgs) {
     let PackArgs { src: [src, stride], rows, d, cache: [cols, col] } = args;
     let dec = &self.gpu.decoder().decode;
-    self.run_portable(
-      kernels::DecodePackKernel,
-      &dec.pack_abi,
+    self.run_op_slot(
       &dec.pack,
       &kernels::DecodePackBind { pk_x: x, pk_y: y },
       &kernels::DecodePackParams {
@@ -1352,9 +1334,7 @@ impl<'a> Pass<'a> {
   pub fn im2col(&mut self, x: &Buffer, col: &Buffer, t: usize, ch: usize, conv: [usize; 3]) {
     let [kernel, stride, pad] = conv;
     let ops = &self.gpu.kernels.ops;
-    self.run_portable(
-      kernels::Im2colKernel,
-      &ops.im2col_abi,
+    self.run_op_slot(
       &ops.im2col,
       &kernels::Im2colBind { col_x: x, col_y: col },
       &kernels::Im2colParams {
@@ -1397,26 +1377,18 @@ impl<'a> Pass<'a> {
       let grid = kernels::ConvGluFastKernel::grid(&params);
       return self.dispatch_typed_shared::<kernels::ConvGlu>(
         k,
-        &ops.conv_glu_abi.bgl,
+        &ops.conv_glu.abi.bgl,
         &bind,
         &params,
         grid,
       );
     }
-    if norm == ConvNorm::LayerNorm && gpu.fast.conv_glu_ln_sg {
-      self
-        .run_typed(
-          kernels::ConvGluSgKernel,
-          &ops.conv_glu_abi,
-          &ops.conv_glu_sg,
-          (),
-          &bind,
-          &params,
-        )
-        .unwrap_or_else(|e| panic!("conv_glu_sg failed: {e}"));
-    } else {
-      self.run_portable(kernels::ConvGluKernel, &ops.conv_glu_abi, &ops.conv_glu, &bind, &params);
-    }
+    self.run_pair(
+      &ops.conv_glu,
+      norm == ConvNorm::LayerNorm && gpu.fast.conv_glu_ln_sg,
+      &bind,
+      &params,
+    );
   }
 
   /// Multi-head attention over `qk` into `o`, the input saying where the value and positions
@@ -1498,9 +1470,7 @@ impl<'a> Pass<'a> {
       fallback = self.gpu.scores_fallback(needed);
       &fallback
     };
-    self.run_portable(
-      kernels::ScoresKernel,
-      &k.scores_abi,
+    self.run_op_slot(
       &k.scores,
       &kernels::ScoresBind { sc_qk: qk, sc_pos: pos, sc_s: s },
       &kernels::ScoresParams {
@@ -1512,16 +1482,12 @@ impl<'a> Pass<'a> {
         relative,
       },
     );
-    self.run_portable(
-      kernels::SoftmaxKernel,
-      &k.softmax_abi,
+    self.run_op_slot(
       &k.softmax,
       &kernels::SoftmaxBind { s },
       &kernels::SoftmaxParams { t: t as u32, heads: heads as u32 },
     );
-    self.run_portable(
-      kernels::ValuesKernel,
-      &k.values_abi,
+    self.run_op_slot(
       &k.values,
       &kernels::ValuesBind { va_s: s, va_v: v, va_o: o },
       &kernels::ValuesParams { t: t as u32, ch, head_dim: head_dim as u32, v_stride, v_offset },
@@ -1586,16 +1552,12 @@ impl<'a> Pass<'a> {
     let ops = &self.gpu.kernels.ops;
     let [t, f, ch] = image.map(|v| v as u32);
     match first {
-      None => self.run_portable(
-        kernels::DepthwiseKernel,
-        &ops.depthwise_abi,
+      None => self.run_op_slot(
         &ops.depthwise,
         &kernels::DepthwiseBind { x, w: &dw.w, b: &dw.b, y },
         &kernels::DepthwiseParams { t, f, ch, t0: t0 as u32, rows: rows as u32 },
       ),
-      Some((c, silu)) => self.run_portable(
-        kernels::FirstDepthwiseKernel,
-        &ops.first_depthwise_abi,
+      Some((c, silu)) => self.run_op_slot(
         &ops.first_depthwise,
         &kernels::FirstDepthwiseBind { x, w: &dw.w, b: &dw.b, y, w0: &c.w, b0: &c.b },
         &kernels::FirstDepthwiseParams {
@@ -1625,9 +1587,7 @@ impl<'a> Pass<'a> {
   ) {
     let [heads, hd, rot] = shape;
     let ops = &self.gpu.kernels.ops;
-    self.run_portable(
-      kernels::RotaryKernel,
-      &ops.rotary_abi,
+    self.run_op_slot(
       &ops.rotary,
       &kernels::RotaryBind { rp_table: table, rp_x: qkv },
       &kernels::RotaryParams {
@@ -1646,9 +1606,7 @@ impl<'a> Pass<'a> {
   /// times `n.w` and plus `n.b` per channel.
   pub fn group_norm(&mut self, x: &Buffer, n: &Channels, t: usize, ch: usize, eps: f32) {
     let ops = &self.gpu.kernels.ops;
-    self.run_portable(
-      kernels::GroupNormKernel,
-      &ops.group_norm_abi,
+    self.run_op_slot(
       &ops.group_norm,
       &kernels::GroupNormBind { gn_x: x, gn_w: &n.w, gn_b: &n.b },
       &kernels::GroupNormParams { t: t as u32, ch: ch as u32, eps },
@@ -1658,9 +1616,7 @@ impl<'a> Pass<'a> {
   /// SwiGLU in place over one row `h` `[x | gate]` of 2·`ch`: `h[..ch]` = SiLU(gate) · x.
   pub fn swiglu(&mut self, h: &Buffer, ch: usize) {
     let ops = &self.gpu.kernels.ops;
-    self.run_portable(
-      kernels::SwigluKernel,
-      &ops.swiglu_abi,
+    self.run_op_slot(
       &ops.swiglu,
       &kernels::SwigluBind { sw_h: h },
       &kernels::SwigluParams { ch: ch as u32 },
@@ -1670,9 +1626,7 @@ impl<'a> Pass<'a> {
   /// ReLU in place over `x[..n]`.
   pub fn relu(&mut self, x: &Buffer, n: usize) {
     let ops = &self.gpu.kernels.ops;
-    self.run_portable(
-      kernels::ReluKernel,
-      &ops.relu_abi,
+    self.run_op_slot(
       &ops.relu,
       &kernels::ReluBind { rl_x: x },
       &kernels::ReluParams { n: n as u32 },
@@ -1689,24 +1643,18 @@ impl<'a> Pass<'a> {
     let ops = &self.gpu.kernels.ops;
     if n > 4096 {
       let part = &self.gpu.argmax_part;
-      self.run_portable(
-        kernels::ArgmaxPartKernel,
-        &ops.argmax_abi,
+      self.run_op_slot(
         &ops.argmax_part,
         &kernels::ArgmaxBind { am_x: x, am_out: part },
         &kernels::ArgmaxParams { t: n as u32, out_idx: 0, offset: offset as u32 },
       );
-      self.run_portable(
-        kernels::ArgmaxMergeKernel,
-        &ops.argmax_merge_abi,
+      self.run_op_slot(
         &ops.argmax_merge,
         &kernels::ArgmaxMergeBind { amm_part: part, am_out: out },
         &kernels::ArgmaxMergeParams { out_idx: i as u32 },
       );
     } else {
-      self.run_portable(
-        kernels::ArgmaxKernel,
-        &ops.argmax_abi,
+      self.run_op_slot(
         &ops.argmax,
         &kernels::ArgmaxBind { am_x: x, am_out: out },
         &kernels::ArgmaxParams { t: n as u32, out_idx: i as u32, offset: offset as u32 },
@@ -1717,9 +1665,7 @@ impl<'a> Pass<'a> {
   /// `x` `[t][f][ch]` to `y` `[t][ch · f]` from row `row` on, channel-major.
   pub fn flatten(&mut self, x: &Buffer, (y, row): (&Buffer, usize), t: usize, f: usize, ch: usize) {
     let ops = &self.gpu.kernels.ops;
-    self.run_portable(
-      kernels::FlattenKernel,
-      &ops.flatten_abi,
+    self.run_op_slot(
       &ops.flatten,
       &kernels::FlattenBind { fl_x: x, fl_y: y },
       &kernels::FlattenParams { t: t as u32, f: f as u32, ch: ch as u32, t0: row as u32 },
@@ -1741,9 +1687,7 @@ impl<'a> Pass<'a> {
       return;
     }
     let t = self.gpu.kernels.ops_test(&self.gpu.device);
-    self.run_portable_grid(
-      kernels::ArgmaxRowsKernel,
-      &t.argmax_rows_abi,
+    self.run_op_slot_grid(
       &t.argmax_rows,
       &kernels::ArgmaxRowsBind { am_x: x, am_out: out },
       &kernels::ArgmaxRowsParams { t: n as u32, stride: stride as u32 },
@@ -1769,17 +1713,13 @@ impl<'a> Pass<'a> {
     let ops_test = self.gpu.kernels.ops_test(&self.gpu.device);
     let params = kernels::FddtParams { t: t as u32, ch: ch as u32 };
     if ch.is_multiple_of(4) {
-      self.run_portable(
-        kernels::Fddt4Kernel,
-        &ops_test.fddt4_abi,
+      self.run_op_slot(
         &ops_test.fddt4,
         &kernels::Fddt4Bind { fddt_x4: x, fddt_w4: w, fddt_b4: b, fddt_m: mask },
         &params,
       );
     } else {
-      self.run_portable(
-        kernels::FddtKernel,
-        &ops_test.fddt_abi,
+      self.run_op_slot(
         &ops_test.fddt,
         &kernels::FddtBind { fddt_x: x, fddt_w: w, fddt_b: b, fddt_m: mask },
         &params,
@@ -1794,9 +1734,7 @@ impl<'a> Pass<'a> {
       return;
     }
     let ops_test = self.gpu.kernels.ops_test(&self.gpu.device);
-    self.run_portable(
-      kernels::AddInplaceKernel,
-      &ops_test.add_inplace_abi,
+    self.run_op_slot(
       &ops_test.add_inplace,
       &kernels::AddInplaceBind { add_dst: dst, add_src: src },
       &kernels::FddtParams { t: t as u32, ch: ch as u32 },
@@ -1820,9 +1758,7 @@ impl<'a> Pass<'a> {
       return;
     }
     let ops_test = self.gpu.kernels.ops_test(&self.gpu.device);
-    self.run_portable(
-      kernels::CausalConv2dKernel,
-      &ops_test.causal_conv2d_abi,
+    self.run_op_slot(
       &ops_test.causal_conv2d,
       &kernels::CausalConv2dBind { cc2_x: x, cc2_w: &dw.w, cc2_b: &dw.b, cc2_y: y },
       &kernels::CausalConv2dParams {
@@ -1844,9 +1780,7 @@ impl<'a> Pass<'a> {
       return;
     }
     let ops_test = self.gpu.kernels.ops_test(&self.gpu.device);
-    self.run_portable(
-      kernels::ScaleRowsKernel,
-      &ops_test.scale_rows_abi,
+    self.run_op_slot(
       &ops_test.scale_rows,
       &kernels::ScaleRowsBind { sr_x: x, sr_m: mask, sr_y: y },
       &kernels::FddtParams { t: t as u32, ch: ch as u32 },
@@ -1875,9 +1809,7 @@ impl<'a> Pass<'a> {
       kernel: kernel as u32,
     };
     let ops_test = self.gpu.kernels.ops_test(&self.gpu.device);
-    self.run_portable(
-      kernels::CausalConvGluP1Kernel,
-      &ops_test.causal_conv_glu_p1_abi,
+    self.run_op_slot(
       &ops_test.causal_conv_glu_p1,
       &kernels::CausalConvGluP1Bind {
         ccg_h: h,
@@ -1888,9 +1820,7 @@ impl<'a> Pass<'a> {
       },
       &params,
     );
-    self.run_portable(
-      kernels::CausalConvGluP2Kernel,
-      &ops_test.causal_conv_glu_p2_abi,
+    self.run_op_slot(
       &ops_test.causal_conv_glu_p2,
       &kernels::CausalConvGluP2Bind { ccg_y_p2: y, ccg_g_p2: &norm.w, ccg_beta_p2: &norm.b },
       &params,
@@ -1935,9 +1865,7 @@ impl<'a> Pass<'a> {
       return;
     }
     let ops_test = self.gpu.kernels.ops_test(&self.gpu.device);
-    self.run_portable(
-      kernels::RelAttnStreamKernel,
-      &ops_test.rel_attn_stream_abi,
+    self.run_op_slot(
       &ops_test.rel_attn_stream,
       &kernels::RelAttnStreamBind {
         ra_qkv: qkv,
@@ -1966,9 +1894,7 @@ impl<'a> Pass<'a> {
       return;
     }
     let ops_test = self.gpu.kernels.ops_test(&self.gpu.device);
-    self.run_portable(
-      kernels::ShiftKvCacheKernel,
-      &ops_test.shift_kv_cache_abi,
+    self.run_op_slot(
       &ops_test.shift_kv_cache,
       &kernels::ShiftKvCacheBind {
         sk_qkv: qkv,

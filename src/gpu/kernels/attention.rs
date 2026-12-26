@@ -1,13 +1,9 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
 //! Attention kernel interfaces, shared fragments, LDS constants, and `Op<I>` tier chains.
 
-use super::{
-  AttentionFastKernel, FLASH_SG_TILE, FlashCoop8Kernel, FlashF16W32Kernel, FlashF16W64Kernel,
-  FlashPortableKernel, FlashSgKernel, HALF_PACK4, LANE_REDUCE8, PV_OUT, Relative16kKernel,
-  RelativeF16Kernel, RelativePortableKernel, STORE_FP,
-};
+use super::{FLASH_SG_TILE, HALF_PACK4, LANE_REDUCE8, PV_OUT, STORE_FP};
 use crate::gpu::KernelId;
-use crate::gpu::kernel::{Candidate, Facts, Frag, Op, interface};
+use crate::gpu::kernel::{Candidate, Caps, Facts, Frag, Op, interface, kernels};
 use crate::gpu::tiers::F16_COMPACT_LDS;
 
 /// Cooperative 8×8 F32 matrix aliases shared by `flash_coop8` and `attention_fast`.
@@ -341,6 +337,108 @@ fn attention_fast_fits(f: &Facts) -> std::result::Result<(), &'static str> {
 
 fn attention_fast_takes(p: &FlashParams) -> bool {
   p.head_dim >= 8 && p.head_dim <= 128 && p.head_dim.is_multiple_of(8)
+}
+
+kernels! {
+  /// Portable attention scores (`scale * q·k`, optional relative-position term).
+  ScoresKernel = "scores": Scores {
+    body: "scores.wgsl",
+    uses: [],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |p| [p.t.div_ceil(16), p.t.div_ceil(16), p.ch / p.head_dim],
+  }
+  /// Portable attention value multiply (`s·v`).
+  ValuesKernel = "values": Values {
+    body: "values.wgsl",
+    uses: [],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |p| [p.t.div_ceil(16), p.ch / p.head_dim, 1],
+  }
+  /// Portable fused flash attention (`head_dim <= 64`, multiple of 4).
+  FlashPortableKernel = "flash_portable": FlashVec4 {
+    body: "flash_portable.wgsl",
+    uses: [ONLINE_SOFTMAX_FX, STORE_FP, PV_ACC_FK_F32],
+    needs: Caps::PORTABLE,
+    wg: 128,
+    axis: (),
+    grid: |p| [p.t.div_ceil(32), p.ch / p.head_dim, 1],
+  }
+  /// Portable fused relative attention (`head_dim <= 128`, multiple of 4).
+  RelativePortableKernel = "relative_portable": RelativeVec4 {
+    body: "relative_portable.wgsl",
+    uses: [ONLINE_SOFTMAX_FX, STORE_FP, PV_ACC_RQ],
+    needs: Caps::PORTABLE,
+    wg: 128,
+    axis: (),
+    grid: |p| [p.t.div_ceil(32), p.ch / p.head_dim, 1],
+  }
+  /// Compact f16 relative attention for `< 24 KiB` workgroup storage (2 KiB LDS).
+  Relative16kKernel = "relative_16k": RelativeVec4 {
+    body: "relative_16k.wgsl",
+    uses: [],
+    needs: Caps::F16,
+    wg: 128,
+    axis: (),
+    grid: |p| [p.t.div_ceil(16), p.ch / p.head_dim, 1],
+  }
+  /// Subgroup f16-packed flash attention (`head_dim <= 64`, multiple of 4).
+  FlashSgKernel = "flash_sg": FlashVec4 {
+    body: "flash_sg.wgsl",
+    uses: [HALF_PACK4, LANE_REDUCE8, FLASH_SG_TILE, STORE_FP, PV_ACC_FK_32],
+    needs: Caps::SUBGROUP,
+    wg: 128,
+    axis: (),
+    grid: |p| [p.t.div_ceil(32), p.ch / p.head_dim, 1],
+  }
+  /// Subgroup f16-packed relative attention (`head_dim <= 128`, multiple of 4).
+  RelativeF16Kernel = "relative_f16": RelativeF16 {
+    body: "relative_f16.wgsl",
+    uses: [HALF_PACK4, LANE_REDUCE8, STORE_FP, PV_ACC_RR2],
+    needs: Caps::SUBGROUP,
+    wg: 128,
+    axis: (),
+    grid: |p| [p.t.div_ceil(32), p.ch / p.head_dim, 1],
+  }
+  /// 8×8 F32 cooperative-matrix flash attention (Apple GPUs).
+  FlashCoop8Kernel = "flash_coop8": FlashCoop8 {
+    body: "flash_coop8.wgsl",
+    uses: [COOP8_F32_ALIASES],
+    needs: Caps::SUBGROUP.or(Caps::COOP),
+    wg: 128,
+    axis: (),
+    grid: |p| [p.t.div_ceil(64), p.ch / p.head_dim, p.head_dim.div_ceil(64)],
+  }
+  /// 16×16 F16 cooperative-matrix flash attention (Wave32).
+  FlashF16W32Kernel = "flash_f16_w32": FlashF16 {
+    body: "flash_f16.wgsl",
+    uses: [],
+    needs: Caps::F16.or(Caps::SUBGROUP).or(Caps::COOP),
+    wg: 128,
+    axis: (),
+    grid: |p| [p.t.div_ceil(64), p.ch / p.head_dim, p.head_dim.div_ceil(64)],
+  }
+  /// 16×16 F16 cooperative-matrix flash attention (Wave64).
+  FlashF16W64Kernel = "flash_f16_w64": FlashF16 {
+    body: "flash_f16.wgsl",
+    uses: [],
+    needs: Caps::F16.or(Caps::SUBGROUP).or(Caps::COOP),
+    wg: 256,
+    axis: (),
+    grid: |p| [p.t.div_ceil(64), p.ch / p.head_dim, p.head_dim.div_ceil(64)],
+  }
+  /// 8×8 F32 cooperative-matrix relative attention (Apple GPUs).
+  AttentionFastKernel = "attention_fast": AttentionFast {
+    body: "attention_fast.wgsl",
+    uses: [COOP8_F32_ALIASES],
+    needs: Caps::SUBGROUP.or(Caps::COOP),
+    wg: 32,
+    axis: (),
+    grid: |p| [p.t.div_ceil(16), p.ch / p.head_dim, 1],
+  }
 }
 
 /// Portable tier chain for non-relative flash attention (`flash_portable`).

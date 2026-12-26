@@ -1,15 +1,9 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
 //! DBS-TIGER-DnR portable FXC-safe kernel interfaces, packed flags, and lazy pipeline slots.
 
-use super::{
-  TigerAddPackResKernel, TigerAvgPool5HKernel, TigerAvgPoolAddHKernel, TigerConcatTransposeKernel,
-  TigerDwConvNormHKernel, TigerDwConvNormImsF32Kernel, TigerDwConvNormImsHKernel,
-  TigerDwConvNormKernel, TigerDwConvNormPairHKernel, TigerDwConvNormPairKernel, TigerGlobLnKernel,
-  TigerGlobLnToHKernel, TigerLnAddResInplaceKernel, TigerLnAddResPackKernel,
-  TigerLnAddResTransposeKernel, TigerOutProjPostKernel, TigerQkvPostKernel,
-  TigerQkvPostTiledKernel, TigerScatterCtxKernel, TigerSoftmaxRowsKernel,
-};
-use crate::gpu::kernel::{Abi, Frag, Slots, interface, packed};
+use super::REDUCE256;
+use super::gemm::{GEMM_RED256, GEMM_SUM64};
+use crate::gpu::kernel::{Abi, Caps, Frag, OpSlot, interface, kernels, packed};
 
 /// Shared Tiger scalar/vec2 helpers (Chan merge, safe sigmoid, PReLU, F16x2 pack).
 pub(super) static TIGER_COMMON: Frag =
@@ -29,7 +23,7 @@ pub(super) static TIGER_QKV_COMMON: Frag =
 /// Shared 64-thread LayerNorm4D(eps=1e-5) moments helper for Tiger residual kernels.
 pub(super) static TIGER_LN_STATS: Frag = Frag {
   src: include_str!("tiger_ln_stats.wgsl"),
-  uses: &[&TIGER_COMMON, &super::GEMM_RED256, &super::GEMM_SUM64],
+  uses: &[&TIGER_COMMON, &GEMM_RED256, &GEMM_SUM64],
 };
 /// Shared packed F16x2 depthwise Conv1d stats and apply passes.
 pub(super) static TIGER_DW_H_CONV: Frag =
@@ -399,92 +393,238 @@ interface! {
   },
 }
 
+kernels! {
+  /// Portable Tiger per-sequence `GlobLN` + optional `PReLU` (`tiger_glob_ln.wgsl`).
+  TigerGlobLnKernel = "tiger_glob_ln": TigerGlobLn {
+    body: "tiger_glob_ln.wgsl",
+    uses: [TIGER_MOMENTS],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |p| tiger_grid_2d(p.other_len),
+  }
+  /// Portable Tiger F32 -> packed F16x2 `GlobLN` + optional `PReLU` (`tiger_glob_ln_to_h.wgsl`).
+  TigerGlobLnToHKernel = "tiger_glob_ln_to_h": TigerGlobLnToH {
+    body: "tiger_glob_ln_to_h.wgsl",
+    uses: [TIGER_MOMENTS],
+    needs: Caps::PORTABLE,
+    wg: 128,
+    axis: (),
+    grid: |p| tiger_grid_2d(p.other_len),
+  }
+  /// Portable Tiger 5-level packed F16x2 adaptive average pool (`tiger_avg_pool5_h.wgsl`).
+  TigerAvgPool5HKernel = "tiger_avg_pool5_h": TigerAvgPool5H {
+    body: "tiger_avg_pool5_h.wgsl",
+    uses: [TIGER_AVG_POOL],
+    needs: Caps::PORTABLE,
+    wg: 128,
+    axis: (),
+    grid: |p| [(p.c / 2).div_ceil(128), p.dst_len, p.other_len],
+  }
+  /// Portable Tiger single-level packed F16x2 adaptive average pool add (`tiger_avg_pool_add_h.wgsl`).
+  TigerAvgPoolAddHKernel = "tiger_avg_pool_add_h": TigerAvgPoolAddH {
+    body: "tiger_avg_pool_add_h.wgsl",
+    uses: [TIGER_AVG_POOL],
+    needs: Caps::PORTABLE,
+    wg: 128,
+    axis: (),
+    grid: |p| [(p.c / 2).div_ceil(128), p.dst_len, p.other_len],
+  }
+  /// Portable Tiger fused `concat_block` + transpose (`tiger_concat_transpose.wgsl`).
+  TigerConcatTransposeKernel = "tiger_concat_transpose": TigerConcatTranspose {
+    body: "tiger_concat_transpose.wgsl",
+    uses: [TIGER_COMMON],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |p| [p.d1.div_ceil(4), p.d0, 1],
+  }
+  /// Portable Tiger residual add + stride pack (`tiger_add_pack_res.wgsl`).
+  TigerAddPackResKernel = "tiger_add_pack_res": TigerAddPackRes {
+    body: "tiger_add_pack_res.wgsl",
+    uses: [],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |p| tiger_grid_2d(p.rows.div_ceil(4)),
+  }
+  /// Portable Tiger tiled Q/K/V `PReLU` + `LayerNorm4D` (`tiger_qkv_post_tiled.wgsl`).
+  TigerQkvPostTiledKernel = "tiger_qkv_post_tiled": TigerQkvPost {
+    body: "tiger_qkv_post_tiled.wgsl",
+    uses: [TIGER_COMMON, TIGER_QKV_COMMON],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |p| [p.seq_len.div_ceil(32), p.other_len, 1],
+  }
+  /// Portable Tiger generic Q/K/V `PReLU` + `LayerNorm4D` (`tiger_qkv_post.wgsl`).
+  TigerQkvPostKernel = "tiger_qkv_post": TigerQkvPost {
+    body: "tiger_qkv_post.wgsl",
+    uses: [TIGER_COMMON, TIGER_QKV_COMMON],
+    needs: Caps::PORTABLE,
+    wg: 64,
+    axis: (),
+    grid: |p| tiger_grid_2d((p.other_len * p.seq_len).div_ceil(64)),
+  }
+  /// Portable Tiger row softmax (`tiger_softmax_rows.wgsl`).
+  TigerSoftmaxRowsKernel = "tiger_softmax_rows": TigerSoftmaxRows {
+    body: "tiger_softmax_rows.wgsl",
+    uses: [REDUCE256],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |p| [p.seq_len, 1, 1],
+  }
+  /// Portable Tiger attention context scatter (`tiger_scatter_ctx.wgsl`).
+  TigerScatterCtxKernel = "tiger_scatter_ctx": TigerScatterCtx {
+    body: "tiger_scatter_ctx.wgsl",
+    uses: [TIGER_SCATTER_FLAG],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |p| [p.seq_len.div_ceil(4), p.other_len, 1],
+  }
+  /// Portable Tiger F32 depthwise Conv1d + optional `GlobLN` (`tiger_dw_conv_norm.wgsl`).
+  TigerDwConvNormKernel = "tiger_dw_conv_norm": TigerDwConv {
+    body: "tiger_dw_conv_norm.wgsl",
+    uses: [TIGER_DW_CONV_FLAGS, TIGER_MOMENTS],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |p| tiger_grid_2d(p.other_len),
+  }
+  /// Portable Tiger packed F16x2 depthwise Conv1d + `GlobLN` (`tiger_dw_conv_norm_h.wgsl`).
+  TigerDwConvNormHKernel = "tiger_dw_conv_norm_h": TigerDwConvH {
+    body: "tiger_dw_conv_norm_h.wgsl",
+    uses: [TIGER_DW_CONV_FLAGS, TIGER_MOMENTS, TIGER_DW_H_CONV],
+    needs: Caps::PORTABLE,
+    wg: 128,
+    axis: (),
+    grid: |p| tiger_grid_2d(p.other_len),
+  }
+  /// Portable Tiger F32 fused IMS gate+val depthwise conv (`tiger_dw_conv_norm_pair.wgsl`).
+  TigerDwConvNormPairKernel = "tiger_dw_conv_norm_pair": TigerDwPair {
+    body: "tiger_dw_conv_norm_pair.wgsl",
+    uses: [TIGER_MOMENTS_PAIR],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (),
+    grid: |p| tiger_grid_2d(p.other_len),
+  }
+  /// Portable Tiger packed F16x2 fused IMS gate+val depthwise conv (`tiger_dw_conv_norm_pair_h.wgsl`).
+  TigerDwConvNormPairHKernel = "tiger_dw_conv_norm_pair_h": TigerDwPairH {
+    body: "tiger_dw_conv_norm_pair_h.wgsl",
+    uses: [TIGER_MOMENTS_PAIR],
+    needs: Caps::PORTABLE,
+    wg: 128,
+    axis: (),
+    grid: |p| tiger_grid_2d(p.other_len),
+  }
+  /// Portable Tiger fused `InjectionMultiSum` writing packed F16x2 (`tiger_dw_conv_norm_ims_h.wgsl`).
+  TigerDwConvNormImsHKernel = "tiger_dw_conv_norm_ims_h": TigerDwImsH {
+    body: "tiger_dw_conv_norm_ims_h.wgsl",
+    uses: [TIGER_MOMENTS, TIGER_DW_H_CONV, TIGER_IMS_STORE_H],
+    needs: Caps::PORTABLE,
+    wg: 128,
+    axis: (),
+    grid: |p| tiger_grid_2d(p.other_len),
+  }
+  /// Portable Tiger fused `InjectionMultiSum` writing F32 (`tiger_dw_conv_norm_ims_h.wgsl`).
+  TigerDwConvNormImsF32Kernel = "tiger_dw_conv_norm_ims_h_f32": TigerDwImsF32 {
+    body: "tiger_dw_conv_norm_ims_h.wgsl",
+    uses: [TIGER_MOMENTS, TIGER_DW_H_CONV, TIGER_IMS_STORE_F32],
+    needs: Caps::PORTABLE,
+    wg: 128,
+    axis: (),
+    grid: |p| tiger_grid_2d(p.other_len),
+  }
+  /// Portable Tiger `out_proj` `PReLU` + `LayerNorm4D` + residual (`tiger_out_proj_post.wgsl`).
+  TigerOutProjPostKernel = "tiger_out_proj_post": TigerOutProjPost {
+    body: "tiger_out_proj_post.wgsl",
+    uses: [TIGER_LN_STATS],
+    needs: Caps::PORTABLE,
+    wg: 64,
+    axis: (),
+    grid: |p| tiger_grid_2d(p.rows),
+  }
+  /// Portable Tiger `LayerNorm4D` + residual + transpose (`tiger_ln_add_res_transpose.wgsl`).
+  TigerLnAddResTransposeKernel = "tiger_ln_add_res_transpose": TigerLnAddResTranspose {
+    body: "tiger_ln_add_res_transpose.wgsl",
+    uses: [TIGER_LN_STATS],
+    needs: Caps::PORTABLE,
+    wg: 64,
+    axis: (),
+    grid: |p| [p.d1, p.d0, 1],
+  }
+  /// Portable Tiger in-place `LayerNorm4D` + residual (`tiger_ln_add_res_inplace.wgsl`).
+  TigerLnAddResInplaceKernel = "tiger_ln_add_res_inplace": TigerLnAddResInplace {
+    body: "tiger_ln_add_res_inplace.wgsl",
+    uses: [TIGER_LN_STATS],
+    needs: Caps::PORTABLE,
+    wg: 64,
+    axis: (),
+    grid: |p| tiger_grid_2d(p.rows),
+  }
+  /// Portable Tiger packed `LayerNorm4D` + residual (`tiger_ln_add_res_pack.wgsl`).
+  TigerLnAddResPackKernel = "tiger_ln_add_res_pack": TigerLnAddResPack {
+    body: "tiger_ln_add_res_pack.wgsl",
+    uses: [TIGER_LN_STATS],
+    needs: Caps::PORTABLE,
+    wg: 64,
+    axis: (),
+    grid: |p| tiger_grid_2d(p.rows),
+  }
+}
+
 /// Shared explicit layouts and lazy pipeline caches for DBS-TIGER-DnR kernels.
 pub(in crate::gpu) struct Tiger {
-  pub(in crate::gpu) glob_ln_abi: Abi<TigerGlobLn>,
-  pub(in crate::gpu) glob_ln: Slots<TigerGlobLnKernel>,
-  pub(in crate::gpu) glob_ln_to_h_abi: Abi<TigerGlobLnToH>,
-  pub(in crate::gpu) glob_ln_to_h: Slots<TigerGlobLnToHKernel>,
-  pub(in crate::gpu) dw_conv_abi: Abi<TigerDwConv>,
-  pub(in crate::gpu) dw_conv_norm: Slots<TigerDwConvNormKernel>,
-  pub(in crate::gpu) dw_conv_h_abi: Abi<TigerDwConvH>,
-  pub(in crate::gpu) dw_conv_norm_h: Slots<TigerDwConvNormHKernel>,
-  pub(in crate::gpu) dw_pair_abi: Abi<TigerDwPair>,
-  pub(in crate::gpu) dw_conv_norm_pair: Slots<TigerDwConvNormPairKernel>,
-  pub(in crate::gpu) dw_pair_h_abi: Abi<TigerDwPairH>,
-  pub(in crate::gpu) dw_conv_norm_pair_h: Slots<TigerDwConvNormPairHKernel>,
-  pub(in crate::gpu) dw_ims_h_abi: Abi<TigerDwImsH>,
-  pub(in crate::gpu) dw_conv_norm_ims_h: Slots<TigerDwConvNormImsHKernel>,
-  pub(in crate::gpu) dw_ims_f32_abi: Abi<TigerDwImsF32>,
-  pub(in crate::gpu) dw_conv_norm_ims_f32: Slots<TigerDwConvNormImsF32Kernel>,
-  pub(in crate::gpu) avg_pool5_h_abi: Abi<TigerAvgPool5H>,
-  pub(in crate::gpu) avg_pool5_h: Slots<TigerAvgPool5HKernel>,
-  pub(in crate::gpu) avg_pool_add_h_abi: Abi<TigerAvgPoolAddH>,
-  pub(in crate::gpu) avg_pool_add_h: Slots<TigerAvgPoolAddHKernel>,
-  pub(in crate::gpu) concat_transpose_abi: Abi<TigerConcatTranspose>,
-  pub(in crate::gpu) concat_transpose: Slots<TigerConcatTransposeKernel>,
-  pub(in crate::gpu) add_pack_res_abi: Abi<TigerAddPackRes>,
-  pub(in crate::gpu) add_pack_res: Slots<TigerAddPackResKernel>,
-  pub(in crate::gpu) qkv_post_abi: Abi<TigerQkvPost>,
-  pub(in crate::gpu) qkv_post: Slots<TigerQkvPostKernel>,
-  pub(in crate::gpu) qkv_post_tiled: Slots<TigerQkvPostTiledKernel>,
-  pub(in crate::gpu) softmax_rows_abi: Abi<TigerSoftmaxRows>,
-  pub(in crate::gpu) softmax_rows: Slots<TigerSoftmaxRowsKernel>,
-  pub(in crate::gpu) scatter_ctx_abi: Abi<TigerScatterCtx>,
-  pub(in crate::gpu) scatter_ctx: Slots<TigerScatterCtxKernel>,
-  pub(in crate::gpu) out_proj_post_abi: Abi<TigerOutProjPost>,
-  pub(in crate::gpu) out_proj_post: Slots<TigerOutProjPostKernel>,
-  pub(in crate::gpu) ln_add_res_transpose_abi: Abi<TigerLnAddResTranspose>,
-  pub(in crate::gpu) ln_add_res_transpose: Slots<TigerLnAddResTransposeKernel>,
-  pub(in crate::gpu) ln_add_res_inplace_abi: Abi<TigerLnAddResInplace>,
-  pub(in crate::gpu) ln_add_res_inplace: Slots<TigerLnAddResInplaceKernel>,
-  pub(in crate::gpu) ln_add_res_pack_abi: Abi<TigerLnAddResPack>,
-  pub(in crate::gpu) ln_add_res_pack: Slots<TigerLnAddResPackKernel>,
+  pub(in crate::gpu) glob_ln: OpSlot<TigerGlobLnKernel>,
+  pub(in crate::gpu) glob_ln_to_h: OpSlot<TigerGlobLnToHKernel>,
+  pub(in crate::gpu) dw_conv_norm: OpSlot<TigerDwConvNormKernel>,
+  pub(in crate::gpu) dw_conv_norm_h: OpSlot<TigerDwConvNormHKernel>,
+  pub(in crate::gpu) dw_conv_norm_pair: OpSlot<TigerDwConvNormPairKernel>,
+  pub(in crate::gpu) dw_conv_norm_pair_h: OpSlot<TigerDwConvNormPairHKernel>,
+  pub(in crate::gpu) dw_conv_norm_ims_h: OpSlot<TigerDwConvNormImsHKernel>,
+  pub(in crate::gpu) dw_conv_norm_ims_f32: OpSlot<TigerDwConvNormImsF32Kernel>,
+  pub(in crate::gpu) avg_pool5_h: OpSlot<TigerAvgPool5HKernel>,
+  pub(in crate::gpu) avg_pool_add_h: OpSlot<TigerAvgPoolAddHKernel>,
+  pub(in crate::gpu) concat_transpose: OpSlot<TigerConcatTransposeKernel>,
+  pub(in crate::gpu) add_pack_res: OpSlot<TigerAddPackResKernel>,
+  pub(in crate::gpu) qkv_post: OpSlot<TigerQkvPostKernel>,
+  pub(in crate::gpu) qkv_post_tiled: OpSlot<TigerQkvPostTiledKernel>,
+  pub(in crate::gpu) softmax_rows: OpSlot<TigerSoftmaxRowsKernel>,
+  pub(in crate::gpu) scatter_ctx: OpSlot<TigerScatterCtxKernel>,
+  pub(in crate::gpu) out_proj_post: OpSlot<TigerOutProjPostKernel>,
+  pub(in crate::gpu) ln_add_res_transpose: OpSlot<TigerLnAddResTransposeKernel>,
+  pub(in crate::gpu) ln_add_res_inplace: OpSlot<TigerLnAddResInplaceKernel>,
+  pub(in crate::gpu) ln_add_res_pack: OpSlot<TigerLnAddResPackKernel>,
 }
 
 impl Tiger {
   /// Allocates explicit layouts without compiling shaders; pipelines compile lazily on first use.
   pub(in crate::gpu) fn new(device: &wgpu::Device) -> Self {
+    let qkv_post_abi = Abi::new(device);
     Self {
-      glob_ln_abi: Abi::new(device),
-      glob_ln: Slots::new(),
-      glob_ln_to_h_abi: Abi::new(device),
-      glob_ln_to_h: Slots::new(),
-      dw_conv_abi: Abi::new(device),
-      dw_conv_norm: Slots::new(),
-      dw_conv_h_abi: Abi::new(device),
-      dw_conv_norm_h: Slots::new(),
-      dw_pair_abi: Abi::new(device),
-      dw_conv_norm_pair: Slots::new(),
-      dw_pair_h_abi: Abi::new(device),
-      dw_conv_norm_pair_h: Slots::new(),
-      dw_ims_h_abi: Abi::new(device),
-      dw_conv_norm_ims_h: Slots::new(),
-      dw_ims_f32_abi: Abi::new(device),
-      dw_conv_norm_ims_f32: Slots::new(),
-      avg_pool5_h_abi: Abi::new(device),
-      avg_pool5_h: Slots::new(),
-      avg_pool_add_h_abi: Abi::new(device),
-      avg_pool_add_h: Slots::new(),
-      concat_transpose_abi: Abi::new(device),
-      concat_transpose: Slots::new(),
-      add_pack_res_abi: Abi::new(device),
-      add_pack_res: Slots::new(),
-      qkv_post_abi: Abi::new(device),
-      qkv_post: Slots::new(),
-      qkv_post_tiled: Slots::new(),
-      softmax_rows_abi: Abi::new(device),
-      softmax_rows: Slots::new(),
-      scatter_ctx_abi: Abi::new(device),
-      scatter_ctx: Slots::new(),
-      out_proj_post_abi: Abi::new(device),
-      out_proj_post: Slots::new(),
-      ln_add_res_transpose_abi: Abi::new(device),
-      ln_add_res_transpose: Slots::new(),
-      ln_add_res_inplace_abi: Abi::new(device),
-      ln_add_res_inplace: Slots::new(),
-      ln_add_res_pack_abi: Abi::new(device),
-      ln_add_res_pack: Slots::new(),
+      glob_ln: OpSlot::new(device),
+      glob_ln_to_h: OpSlot::new(device),
+      dw_conv_norm: OpSlot::new(device),
+      dw_conv_norm_h: OpSlot::new(device),
+      dw_conv_norm_pair: OpSlot::new(device),
+      dw_conv_norm_pair_h: OpSlot::new(device),
+      dw_conv_norm_ims_h: OpSlot::new(device),
+      dw_conv_norm_ims_f32: OpSlot::new(device),
+      avg_pool5_h: OpSlot::new(device),
+      avg_pool_add_h: OpSlot::new(device),
+      concat_transpose: OpSlot::new(device),
+      add_pack_res: OpSlot::new(device),
+      qkv_post: OpSlot::with_abi(qkv_post_abi.clone()),
+      qkv_post_tiled: OpSlot::with_abi(qkv_post_abi),
+      softmax_rows: OpSlot::new(device),
+      scatter_ctx: OpSlot::new(device),
+      out_proj_post: OpSlot::new(device),
+      ln_add_res_transpose: OpSlot::new(device),
+      ln_add_res_inplace: OpSlot::new(device),
+      ln_add_res_pack: OpSlot::new(device),
     }
   }
 }

@@ -3,10 +3,12 @@
 //! specialization axes, shared fragments, and lazy `Slots<K>` caches.
 
 use super::{ACTIVATIONS, HALF, HALF_PACK4};
-use crate::gpu::WEIGHT_TYPES;
 use crate::gpu::formats::GemmWeight;
-use crate::gpu::kernel::{Abi, Axis, Frag, Interface, Slots, interface, msl_params};
+use crate::gpu::kernel::{
+  Abi, Axis, Caps, Frag, Interface, Kernel, OpSlot, SgPair, Slots, interface, kernels, msl_params,
+};
 use crate::gpu::tiers::{FastTier, Matrix16, PortableTile, RowTiling};
+use crate::gpu::{KernelRejection, WEIGHT_TYPES};
 
 // Shared GEMM/GEMV weight-decoder fragments split by family (`dense`, `block32`, `kquant`).
 pub(super) static WEIGHTS_DENSE: Frag =
@@ -607,20 +609,291 @@ interface! {
   },
 }
 
+kernels! {
+  /// Portable F16-staged tiled GEMM (`gemm_tile.wgsl` + `staging_f16.wgsl`).
+  GemmKernel = "gemm": Gemm {
+    body: "gemm_tile.wgsl",
+    uses: [GEMM_BIND_BIAS, GEMM_EPILOGUE, GEMM_W_WORDS, HALF, STAGING_F16],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (GemmWeight, GemmTile),
+    grid: |p| [p.n.div_ceil(128), p.m.div_ceil(64), 1],
+  }
+  /// Portable F32-staged tiled GEMM (`gemm_tile.wgsl` + `staging_f32.wgsl`, no `pack2x16float`).
+  GemmWideKernel = "gemm_wide": Gemm {
+    body: "gemm_tile.wgsl",
+    uses: [GEMM_BIND_BIAS, GEMM_EPILOGUE, GEMM_W_WORDS, HALF, STAGING_F32],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: (GemmWeight, GemmTile),
+    grid: |p| [p.n.div_ceil(128), p.m.div_ceil(64), 1],
+  }
+  /// Portable 64×64 CPU-adapter GEMM (`gemm_cpu.wgsl`).
+  GemmCpuKernel = "gemm64": Gemm {
+    body: "gemm_cpu.wgsl",
+    uses: [GEMM_BIND_A, GEMM_BIND_BIAS, GEMM_EPILOGUE, GEMM_W_WORDS],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: GemmWeight,
+    grid: |p| [p.n.div_ceil(64), p.m.div_ceil(64), 1],
+  }
+  /// Single-row GEMV (`gemv.wgsl`).
+  pair GemvKernel = "gemv" / GemvSgKernel = "gemv_sg": Gemm {
+    body: "gemv.wgsl",
+    uses: [GEMM_BIND_BIAS, GEMM_DOT8, GEMM_EPILOGUE],
+    portable: [GEMM_GROUP_SUM],
+    subgroup: [GEMM_GROUP_SUM_SG],
+    wg: 256,
+    axis: GemmWeight,
+    grid: |p| [p.n / 8, 1, 1],
+  }
+  /// 64-thread small-N GEMV (`gemv_wide.wgsl`).
+  pair GemvWideKernel = "gemv_wide" / GemvWideSgKernel = "gemv_wide_sg": Gemm {
+    body: "gemv_wide.wgsl",
+    uses: [GEMM_BIND_BIAS, GEMM_DOT8, GEMM_EPILOGUE],
+    portable: [GEMM_SUM64],
+    subgroup: [GEMM_SUM64_SG],
+    wg: 64,
+    axis: GemmWeight,
+    grid: |p| [p.n, 1, 1],
+  }
+  /// K-quant GEMV (`gemv_k.wgsl`).
+  pair GemvKKernel = "gemv_k" / GemvKSgKernel = "gemv_k_sg": Gemm {
+    body: "gemv_k.wgsl",
+    uses: [GEMM_WTYPE, GEMM_BIND_BIAS, GEMM_BIND_W, WEIGHTS_KQUANT, GEMM_DOT_K, GEMM_EPILOGUE],
+    portable: [GEMM_GROUP_SUM],
+    subgroup: [GEMM_GROUP_SUM_SG],
+    wg: 256,
+    axis: KQuant,
+    grid: |p| [p.n / 32, 1, 1],
+  }
+  /// Fused RMSNorm + 64-thread GEMV (`gemv_wide_rms.wgsl`).
+  pair GemvWideRmsKernel = "gemv_wide_rms" / GemvWideRmsSgKernel = "gemv_wide_rms_sg": Gemm {
+    body: "gemv_wide_rms.wgsl",
+    uses: [GEMM_DOT8],
+    portable: [GEMM_SUM64],
+    subgroup: [GEMM_SUM64_SG],
+    wg: 64,
+    axis: GemmWeight,
+    grid: |p| [p.n, 1, 1],
+  }
+  /// Fused RMSNorm + interleaved SwiGLU GEMV (`gemv_wide_rms_swiglu.wgsl`).
+  pair GemvWideRmsSwiGluKernel = "gemv_wide_rms_swiglu" / GemvWideRmsSwiGluSgKernel = "gemv_wide_rms_swiglu_sg": Gemm {
+    body: "gemv_wide_rms_swiglu.wgsl",
+    uses: [GEMM_DOT8],
+    portable: [GEMM_SUM64],
+    subgroup: [GEMM_SUM64_SG],
+    wg: 64,
+    axis: GemmWeight,
+    grid: |p| [p.n / 2, 1, 1],
+  }
+  /// 8-row batched GEMV (`gemv_b8.wgsl`).
+  pair GemvB8Kernel = "gemv_b8" / GemvB8SgKernel = "gemv_b8_sg": Gemm {
+    body: "gemv_b8.wgsl",
+    uses: [GEMM_BIND_BIAS, GEMM_LOAD_W8, GEMM_EPILOGUE, GEMV_B8_LDS],
+    portable: [GEMM_GROUP_SUM],
+    subgroup: [GEMM_GROUP_SUM_SG],
+    wg: 128,
+    axis: (GemmWeight, BatchCap),
+    grid: |p| {
+      let wgs = p.n.div_ceil(8);
+      [wgs.min(65535), wgs.div_ceil(65535), 1]
+    },
+  }
+  /// 8-row batched RMSNorm+GEMV (`gemv_b8_rms.wgsl`).
+  pair GemvB8RmsKernel = "gemv_b8_rms" / GemvB8RmsSgKernel = "gemv_b8_rms_sg": Gemm {
+    body: "gemv_b8_rms.wgsl",
+    uses: [GEMM_LOAD_W8, GEMV_B8_LDS, GEMV_B8_Q_RED],
+    portable: [GEMM_GROUP_SUM],
+    subgroup: [GEMM_GROUP_SUM_SG],
+    wg: 128,
+    axis: (GemmWeight, BatchCap),
+    grid: |p| {
+      let wgs = p.n.div_ceil(8);
+      [wgs.min(65535), wgs.div_ceil(65535), 1]
+    },
+  }
+  /// 8-row batched RMSNorm+SwiGLU GEMV (`gemv_b8_rms_swiglu.wgsl`).
+  pair GemvB8RmsSwiGluKernel = "gemv_b8_rms_swiglu" / GemvB8RmsSwiGluSgKernel = "gemv_b8_rms_swiglu_sg": Gemm {
+    body: "gemv_b8_rms_swiglu.wgsl",
+    uses: [GEMM_LOAD_W8, GEMV_B8_LDS, GEMV_B8_Q_RED],
+    portable: [GEMM_GROUP_SUM],
+    subgroup: [GEMM_GROUP_SUM_SG],
+    wg: 128,
+    axis: (GemmWeight, BatchCap),
+    grid: |p| {
+      let wgs = p.n.div_ceil(4);
+      [wgs.min(65535), wgs.div_ceil(65535), 1]
+    },
+  }
+  /// Portable embedding row lookup (`embed.wgsl`).
+  EmbedKernel = "embed": Embed {
+    body: "embed.wgsl",
+    uses: [GEMM_WTYPE, GEMM_BIND_A, GEMM_BIND_BIAS, GEMM_BIND_W, WEIGHTS],
+    needs: Caps::PORTABLE,
+    wg: 256,
+    axis: GemmWeight,
+    grid: |p| [p.k.div_ceil(256), 1, 1],
+  }
+  /// F16-staged Q8_0 GEMM for non-cooperative `shader-f16` GPUs (`gemm_f16_q8.wgsl`).
+  GemmF16Q8Kernel = "gemm_f16_q8": GemmF16Q8 {
+    body: "gemm_f16_q8.wgsl",
+    uses: [F16_Q8_HELPERS, GEMM_F16_TILE, HALF],
+    needs: Caps::F16,
+    wg: 256,
+    axis: F16Rows,
+    grid: |p| [p.n.div_ceil(64), p.m.div_ceil(64), 1],
+  }
+  /// F16-staged F16 GEMM for non-cooperative `shader-f16` GPUs (`gemm_f16_f16.wgsl`).
+  GemmF16F16Kernel = "gemm_f16_f16": GemmF16F16 {
+    body: "gemm_f16_f16.wgsl",
+    uses: [F16_GEMM_HELPERS, GEMM_F16_TILE, HALF],
+    needs: Caps::F16,
+    wg: 256,
+    axis: F16Rows,
+    grid: |p| [p.n.div_ceil(64), p.m.div_ceil(64), 1],
+  }
+  /// F16-staged F32 GEMM for non-cooperative `shader-f16` GPUs (`gemm_f16_f32.wgsl`).
+  GemmF16F32Kernel = "gemm_f16_f32": GemmF16F32 {
+    body: "gemm_f16_f32.wgsl",
+    uses: [F16_GEMM_HELPERS, GEMM_F16_TILE, HALF],
+    needs: Caps::F16,
+    wg: 256,
+    axis: F16Rows,
+    grid: |p| [p.n.div_ceil(64), p.m.div_ceil(64), 1],
+  }
+  /// Compact 16 KiB LDS F16-staged Q8_0 GEMM (`gemm_f16_16k_q8.wgsl`).
+  GemmF16CompactQ8Kernel = "gemm_f16_16k_q8": GemmF16Ovf {
+    body: "gemm_f16_16k_q8.wgsl",
+    uses: [F16_GEMM_HELPERS, GEMM_F16_16K_TILE],
+    needs: Caps::F16,
+    wg: 128,
+    axis: (),
+    grid: |p| [p.n.div_ceil(64), p.m.div_ceil(64), 1],
+  }
+  /// Compact 16 KiB LDS F16-staged F16 GEMM (`gemm_f16_16k_f16.wgsl`).
+  GemmF16CompactF16Kernel = "gemm_f16_16k_f16": GemmF16Ovf {
+    body: "gemm_f16_16k_f16.wgsl",
+    uses: [F16_GEMM_HELPERS, GEMM_F16_16K_TILE, HALF_PACK4],
+    needs: Caps::F16,
+    wg: 128,
+    axis: (),
+    grid: |p| [p.n.div_ceil(64), p.m.div_ceil(64), 1],
+  }
+  /// Compact 16 KiB LDS F16-staged F32 GEMM (`gemm_f16_16k_f32.wgsl`).
+  GemmF16CompactF32Kernel = "gemm_f16_16k_f32": GemmF16OvfF32 {
+    body: "gemm_f16_16k_f32.wgsl",
+    uses: [F16_GEMM_HELPERS, GEMM_F16_16K_TILE],
+    needs: Caps::F16,
+    wg: 128,
+    axis: (),
+    grid: |p| [p.n.div_ceil(64), p.m.div_ceil(64), 1],
+  }
+  /// Indirect exact F32 fallback for compact Q8_0 GEMM (`gemm_f16_16k_exact_q8.wgsl`).
+  GemmF16ExactQ8Kernel = "gemm_f16_16k_exact_q8": GemmF16Exact {
+    body: "gemm_f16_16k_exact_q8.wgsl",
+    uses: [F16_Q8_HELPERS, GEMM_F16_16K_EXACT_TILE, HALF],
+    needs: Caps::PORTABLE,
+    wg: 128,
+    axis: (),
+    grid: |p| [p.n.div_ceil(64), p.m.div_ceil(64), 1],
+  }
+  /// Indirect exact F32 fallback for compact F16 GEMM (`gemm_f16_16k_exact_f16.wgsl`).
+  GemmF16ExactF16Kernel = "gemm_f16_16k_exact_f16": GemmF16Exact {
+    body: "gemm_f16_16k_exact_f16.wgsl",
+    uses: [F16_GEMM_HELPERS, GEMM_F16_16K_EXACT_TILE, HALF, HALF_PACK4],
+    needs: Caps::PORTABLE,
+    wg: 128,
+    axis: (),
+    grid: |p| [p.n.div_ceil(64), p.m.div_ceil(64), 1],
+  }
+  /// Indirect exact F32 fallback for compact F32 GEMM (`gemm_f16_16k_exact_f32.wgsl`).
+  GemmF16ExactF32Kernel = "gemm_f16_16k_exact_f32": GemmF16ExactF32 {
+    body: "gemm_f16_16k_exact_f32.wgsl",
+    uses: [F16_GEMM_HELPERS, GEMM_F16_16K_EXACT_TILE, HALF],
+    needs: Caps::PORTABLE,
+    wg: 128,
+    axis: (),
+    grid: |p| [p.n.div_ceil(64), p.m.div_ceil(64), 1],
+  }
+  /// Resets compact overflow indirect dispatch args (`compact_reset.wgsl`).
+  CompactResetKernel = "compact_reset": CompactReset {
+    body: "compact_reset.wgsl",
+    uses: [],
+    needs: Caps::PORTABLE,
+    wg: 1,
+    axis: (),
+    grid: |_| [1, 1, 1],
+  }
+  /// Cooperative 8×8 packed-weight GEMM (`gemm_fast.wgsl`).
+  GemmFastM8PackedKernel = "gemm_fast_m8_packed": Gemm {
+    body: "gemm_fast.wgsl",
+    uses: [COOP8_F16_ALIASES, GEMM_BIND_BIAS, GEMM_EPILOGUE, FAST_STAGE_PACKED],
+    needs: Caps::F16.or(Caps::SUBGROUP).or(Caps::COOP),
+    wg: 128,
+    axis: (GemmWeight, FastRowM8),
+    grid: |p| [p.n.div_ceil(64), p.m.div_ceil(32), 1],
+  }
+  /// Cooperative 8×8 native F16-weight GEMM (`gemm_fast.wgsl`).
+  GemmFastM8F16Kernel = "gemm_fast_m8_f16": Gemm {
+    body: "gemm_fast.wgsl",
+    uses: [COOP8_F16_ALIASES, GEMM_BIND_BIAS, GEMM_EPILOGUE, FAST_STAGE_F16],
+    needs: Caps::F16.or(Caps::SUBGROUP).or(Caps::COOP),
+    wg: 128,
+    axis: FastRowM8,
+    grid: |p| [p.n.div_ceil(64), p.m.div_ceil(32), 1],
+  }
+  /// Cooperative 16×16 Wave32 packed-weight GEMM (`gemm_fast.wgsl`).
+  GemmFastM16W32PackedKernel = "gemm_fast_m16_w32_packed": Gemm {
+    body: "gemm_fast.wgsl",
+    uses: [COOP16_F16_ALIASES, GEMM_BIND_BIAS, GEMM_EPILOGUE, FAST_STAGE_PACKED],
+    needs: Caps::F16.or(Caps::SUBGROUP).or(Caps::COOP),
+    wg: 128,
+    axis: (GemmWeight, FastRowM16),
+    grid: |p| [p.n.div_ceil(128), p.m.div_ceil(64), 1],
+  }
+  /// Cooperative 16×16 Wave32 native F16-weight GEMM (`gemm_fast.wgsl`).
+  GemmFastM16W32F16Kernel = "gemm_fast_m16_w32_f16": Gemm {
+    body: "gemm_fast.wgsl",
+    uses: [COOP16_F16_ALIASES, GEMM_BIND_BIAS, GEMM_EPILOGUE, FAST_STAGE_F16],
+    needs: Caps::F16.or(Caps::SUBGROUP).or(Caps::COOP),
+    wg: 128,
+    axis: FastRowM16,
+    grid: |p| [p.n.div_ceil(128), p.m.div_ceil(64), 1],
+  }
+  /// Cooperative 16×16 Wave64 packed-weight GEMM (`gemm_fast.wgsl`).
+  GemmFastM16W64PackedKernel = "gemm_fast_m16_w64_packed": Gemm {
+    body: "gemm_fast.wgsl",
+    uses: [COOP16_F16_ALIASES, GEMM_BIND_BIAS, GEMM_EPILOGUE, FAST_STAGE_PACKED],
+    needs: Caps::F16.or(Caps::SUBGROUP).or(Caps::COOP),
+    wg: 256,
+    axis: (GemmWeight, FastW64Axis),
+    grid: |p| [p.n.div_ceil(128), p.m.div_ceil(64), 1],
+  }
+  /// Cooperative 16×16 Wave64 native F16-weight GEMM (`gemm_fast.wgsl`).
+  GemmFastM16W64F16Kernel = "gemm_fast_m16_w64_f16": Gemm {
+    body: "gemm_fast.wgsl",
+    uses: [COOP16_F16_ALIASES, GEMM_BIND_BIAS, GEMM_EPILOGUE, FAST_STAGE_F16],
+    needs: Caps::F16.or(Caps::SUBGROUP).or(Caps::COOP),
+    wg: 256,
+    axis: FastW64Axis,
+    grid: |p| [p.n.div_ceil(128), p.m.div_ceil(64), 1],
+  }
+}
+
 /// Returns the `Def` for a cooperative-matrix [`FastTier`] and weight type.
 pub(in crate::gpu) const fn fast_gemm_def(
   tier: FastTier,
   ty: GemmWeight,
 ) -> &'static crate::gpu::kernel::Def {
-  use crate::gpu::kernel::Kernel;
   let f16 = matches!(ty, GemmWeight::F16);
   match (tier, f16) {
-    (FastTier::Matrix8, false) => super::GemmFastM8PackedKernel::DEF,
-    (FastTier::Matrix8, true) => super::GemmFastM8F16Kernel::DEF,
-    (FastTier::Matrix16(Matrix16::Wave32), false) => super::GemmFastM16W32PackedKernel::DEF,
-    (FastTier::Matrix16(Matrix16::Wave32), true) => super::GemmFastM16W32F16Kernel::DEF,
-    (FastTier::Matrix16(Matrix16::Wave64(_)), false) => super::GemmFastM16W64PackedKernel::DEF,
-    (FastTier::Matrix16(Matrix16::Wave64(_)), true) => super::GemmFastM16W64F16Kernel::DEF,
+    (FastTier::Matrix8, false) => GemmFastM8PackedKernel::DEF,
+    (FastTier::Matrix8, true) => GemmFastM8F16Kernel::DEF,
+    (FastTier::Matrix16(Matrix16::Wave32), false) => GemmFastM16W32PackedKernel::DEF,
+    (FastTier::Matrix16(Matrix16::Wave32), true) => GemmFastM16W32F16Kernel::DEF,
+    (FastTier::Matrix16(Matrix16::Wave64(_)), false) => GemmFastM16W64PackedKernel::DEF,
+    (FastTier::Matrix16(Matrix16::Wave64(_)), true) => GemmFastM16W64F16Kernel::DEF,
   }
 }
 
@@ -654,9 +927,9 @@ pub(in crate::gpu) fn fast_gemm_constants(
 pub(in crate::gpu) struct GemmKernels {
   pub(in crate::gpu) abi: Abi<Gemm>,
   pub(in crate::gpu) tile: PortableTile,
-  pub(in crate::gpu) f16_staged: Slots<super::GemmKernel>,
-  pub(in crate::gpu) f32_staged: Slots<super::GemmWideKernel>,
-  pub(in crate::gpu) cpu: Slots<super::GemmCpuKernel>,
+  pub(in crate::gpu) f16_staged: Slots<GemmKernel>,
+  pub(in crate::gpu) f32_staged: Slots<GemmWideKernel>,
+  pub(in crate::gpu) cpu: Slots<GemmCpuKernel>,
 }
 
 impl GemmKernels {
@@ -665,184 +938,64 @@ impl GemmKernels {
   }
 }
 
-/// Shared explicit layouts and lazy per-variant `Slots<K>` replacing `GemvCache`.
+/// Shared explicit layouts and lazy per-variant [`SgPair`] / [`OpSlot`] caches for GEMV and embed.
 pub(in crate::gpu) struct GemvKernels {
   pub(in crate::gpu) abi: Abi<Gemm>,
-  pub(in crate::gpu) embed_abi: Abi<Embed>,
-  subgroup: bool,
-  plain: Slots<super::GemvKernel>,
-  plain_sg: Slots<super::GemvSgKernel>,
-  wide: Slots<super::GemvWideKernel>,
-  wide_sg: Slots<super::GemvWideSgKernel>,
-  kquant: Slots<super::GemvKKernel>,
-  kquant_sg: Slots<super::GemvKSgKernel>,
-  wide_rms: Slots<super::GemvWideRmsKernel>,
-  wide_rms_sg: Slots<super::GemvWideRmsSgKernel>,
-  wide_rms_swiglu: Slots<super::GemvWideRmsSwiGluKernel>,
-  wide_rms_swiglu_sg: Slots<super::GemvWideRmsSwiGluSgKernel>,
-  b8: Slots<super::GemvB8Kernel>,
-  b8_sg: Slots<super::GemvB8SgKernel>,
-  b8_rms: Slots<super::GemvB8RmsKernel>,
-  b8_rms_sg: Slots<super::GemvB8RmsSgKernel>,
-  b8_rms_swiglu: Slots<super::GemvB8RmsSwiGluKernel>,
-  b8_rms_swiglu_sg: Slots<super::GemvB8RmsSwiGluSgKernel>,
-  embed: Slots<super::EmbedKernel>,
-  #[cfg(test)]
-  compiled: std::sync::atomic::AtomicUsize,
+  pub(in crate::gpu) subgroup: bool,
+  pub(in crate::gpu) plain: SgPair<GemvKernel, GemvSgKernel>,
+  pub(in crate::gpu) wide: SgPair<GemvWideKernel, GemvWideSgKernel>,
+  pub(in crate::gpu) kquant: SgPair<GemvKKernel, GemvKSgKernel>,
+  pub(in crate::gpu) wide_rms: SgPair<GemvWideRmsKernel, GemvWideRmsSgKernel>,
+  pub(in crate::gpu) wide_rms_swiglu: SgPair<GemvWideRmsSwiGluKernel, GemvWideRmsSwiGluSgKernel>,
+  pub(in crate::gpu) b8: SgPair<GemvB8Kernel, GemvB8SgKernel>,
+  pub(in crate::gpu) b8_rms: SgPair<GemvB8RmsKernel, GemvB8RmsSgKernel>,
+  pub(in crate::gpu) b8_rms_swiglu: SgPair<GemvB8RmsSwiGluKernel, GemvB8RmsSwiGluSgKernel>,
+  pub(in crate::gpu) embed: OpSlot<EmbedKernel>,
 }
 
 impl GemvKernels {
   pub(in crate::gpu) fn new(device: &wgpu::Device, abi: Abi<Gemm>, subgroup: bool) -> Self {
     Self {
-      abi,
-      embed_abi: Abi::new(device),
       subgroup,
-      plain: Slots::new(),
-      plain_sg: Slots::new(),
-      wide: Slots::new(),
-      wide_sg: Slots::new(),
-      kquant: Slots::new(),
-      kquant_sg: Slots::new(),
-      wide_rms: Slots::new(),
-      wide_rms_sg: Slots::new(),
-      wide_rms_swiglu: Slots::new(),
-      wide_rms_swiglu_sg: Slots::new(),
-      b8: Slots::new(),
-      b8_sg: Slots::new(),
-      b8_rms: Slots::new(),
-      b8_rms_sg: Slots::new(),
-      b8_rms_swiglu: Slots::new(),
-      b8_rms_swiglu_sg: Slots::new(),
-      embed: Slots::new(),
-      #[cfg(test)]
-      compiled: std::sync::atomic::AtomicUsize::new(0),
+      plain: SgPair::with_abi(abi.clone()),
+      wide: SgPair::with_abi(abi.clone()),
+      kquant: SgPair::with_abi(abi.clone()),
+      wide_rms: SgPair::with_abi(abi.clone()),
+      wide_rms_swiglu: SgPair::with_abi(abi.clone()),
+      b8: SgPair::with_abi(abi.clone()),
+      b8_rms: SgPair::with_abi(abi.clone()),
+      b8_rms_swiglu: SgPair::with_abi(abi.clone()),
+      embed: OpSlot::new(device),
+      abi,
     }
   }
 
-  fn get_slot<'a, K: crate::gpu::kernel::Kernel>(
+  /// Resolves a paired GEMV kernel on its specialization axis, recording any subgroup compile
+  /// failure once and falling back cleanly to the portable sibling sharing `self.abi`.
+  pub(in crate::gpu) fn get_pair<'a, P, S>(
     &'a self,
     device: &wgpu::Device,
-    layout: &wgpu::PipelineLayout,
-    slots: &'a Slots<K>,
-    variant: K::Axis,
-  ) -> &'a crate::gpu::Pipeline {
-    #[cfg(test)]
-    let was_present = slots.is_cached(variant);
-    let pipe =
-      slots.get(device, layout, variant).unwrap_or_else(|e| panic!("{} failed: {e}", K::DEF.name));
-    #[cfg(test)]
-    if !was_present {
-      self.compiled.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    }
-    pipe
-  }
-
-  pub(in crate::gpu) fn plain(
-    &self,
-    device: &wgpu::Device,
-    w: GemmWeight,
-  ) -> &crate::gpu::Pipeline {
-    if self.subgroup {
-      self.get_slot(device, &self.abi.layout, &self.plain_sg, w)
-    } else {
-      self.get_slot(device, &self.abi.layout, &self.plain, w)
-    }
-  }
-
-  pub(in crate::gpu) fn wide(&self, device: &wgpu::Device, w: GemmWeight) -> &crate::gpu::Pipeline {
-    if self.subgroup {
-      self.get_slot(device, &self.abi.layout, &self.wide_sg, w)
-    } else {
-      self.get_slot(device, &self.abi.layout, &self.wide, w)
-    }
-  }
-
-  pub(in crate::gpu) fn kquant(
-    &self,
-    device: &wgpu::Device,
-    w: GemmWeight,
-  ) -> &crate::gpu::Pipeline {
-    let kq = KQuant::from_weight(w);
-    if self.subgroup {
-      self.get_slot(device, &self.abi.layout, &self.kquant_sg, kq)
-    } else {
-      self.get_slot(device, &self.abi.layout, &self.kquant, kq)
-    }
-  }
-
-  pub(in crate::gpu) fn wide_rms(
-    &self,
-    device: &wgpu::Device,
-    w: GemmWeight,
-  ) -> &crate::gpu::Pipeline {
-    if self.subgroup {
-      self.get_slot(device, &self.abi.layout, &self.wide_rms_sg, w)
-    } else {
-      self.get_slot(device, &self.abi.layout, &self.wide_rms, w)
-    }
-  }
-
-  pub(in crate::gpu) fn wide_rms_swiglu(
-    &self,
-    device: &wgpu::Device,
-    w: GemmWeight,
-  ) -> &crate::gpu::Pipeline {
-    if self.subgroup {
-      self.get_slot(device, &self.abi.layout, &self.wide_rms_swiglu_sg, w)
-    } else {
-      self.get_slot(device, &self.abi.layout, &self.wide_rms_swiglu, w)
-    }
-  }
-
-  pub(in crate::gpu) fn b8(
-    &self,
-    device: &wgpu::Device,
-    w: GemmWeight,
-    cap: BatchCap,
-  ) -> &crate::gpu::Pipeline {
-    if self.subgroup {
-      self.get_slot(device, &self.abi.layout, &self.b8_sg, (w, cap))
-    } else {
-      self.get_slot(device, &self.abi.layout, &self.b8, (w, cap))
-    }
-  }
-
-  pub(in crate::gpu) fn b8_rms(
-    &self,
-    device: &wgpu::Device,
-    w: GemmWeight,
-    cap: BatchCap,
-  ) -> &crate::gpu::Pipeline {
-    if self.subgroup {
-      self.get_slot(device, &self.abi.layout, &self.b8_rms_sg, (w, cap))
-    } else {
-      self.get_slot(device, &self.abi.layout, &self.b8_rms, (w, cap))
-    }
-  }
-
-  pub(in crate::gpu) fn b8_rms_swiglu(
-    &self,
-    device: &wgpu::Device,
-    w: GemmWeight,
-    cap: BatchCap,
-  ) -> &crate::gpu::Pipeline {
-    if self.subgroup {
-      self.get_slot(device, &self.abi.layout, &self.b8_rms_swiglu_sg, (w, cap))
-    } else {
-      self.get_slot(device, &self.abi.layout, &self.b8_rms_swiglu, (w, cap))
-    }
-  }
-
-  pub(in crate::gpu) fn embed(
-    &self,
-    device: &wgpu::Device,
-    w: GemmWeight,
-  ) -> &crate::gpu::Pipeline {
-    self.get_slot(device, &self.embed_abi.layout, &self.embed, w)
+    pair: &'a SgPair<P, S>,
+    variant: P::Axis,
+    on_reject: impl FnOnce(KernelRejection),
+  ) -> &'a crate::gpu::Pipeline
+  where
+    P: Kernel<Abi = Gemm>,
+    S: Kernel<Abi = Gemm, Axis = P::Axis>,
+  {
+    pair.get_or_panic(device, self.subgroup, variant, on_reject)
   }
 
   #[cfg(test)]
   pub(in crate::gpu) fn compiled_count(&self) -> usize {
-    self.compiled.load(std::sync::atomic::Ordering::Relaxed)
+    self.plain.compiled_count()
+      + self.wide.compiled_count()
+      + self.kquant.compiled_count()
+      + self.wide_rms.compiled_count()
+      + self.wide_rms_swiglu.compiled_count()
+      + self.b8.compiled_count()
+      + self.b8_rms.compiled_count()
+      + self.b8_rms_swiglu.compiled_count()
+      + self.embed.compiled_count()
   }
 }

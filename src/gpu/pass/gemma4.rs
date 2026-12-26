@@ -52,9 +52,7 @@ impl Pass<'_> {
     (stride, off): (usize, usize),
   ) {
     let g = gemma4(self.gpu);
-    self.run_portable_grid(
-      kernels::G4GeluMulKernel,
-      &g.gelu_mul_abi,
+    self.run_op_slot_grid(
       &g.gelu_mul,
       &kernels::G4GeluMulBind { g4_a: a, g4_b: b, g4_o: o },
       &kernels::G4GeluMulParams { cols: n as u32, b_stride: stride as u32, b_off: off as u32 },
@@ -72,9 +70,7 @@ impl Pass<'_> {
     (tok_scale, scale): (f32, f32),
   ) {
     let g = gemma4(self.gpu);
-    self.run_portable(
-      kernels::G4PleKernel,
-      &g.ple_abi,
+    self.run_op_slot(
       &g.ple,
       &kernels::G4PleBind { g4_ctx: ctx, g4_tok: tok, g4_o: o },
       &kernels::G4PleParams { n: n as u32, tok_scale, scale },
@@ -92,10 +88,9 @@ impl Pass<'_> {
     args: G4RmsAddArgs,
   ) {
     let g = gemma4(self.gpu);
-    self.run_sg_or_portable(
-      &g.rms_add_scale_abi,
-      g.sg.then_some(&g.rms_add_scale_sg),
+    self.run_pair_grid(
       &g.rms_add_scale,
+      g.sg,
       &kernels::G4RmsAddScaleBind { g4_out: out, g4_w: &n.w, g4_x: x, g4_dst: dst },
       &kernels::G4RmsAddScaleParams { cols: args.cols as u32, scale: args.scale, eps: args.eps },
       [args.rows, 1, 1],
@@ -107,9 +102,7 @@ impl Pass<'_> {
   pub(crate) fn g4_pack(&mut self, src: &Buffer, dst: &Buffer, len: usize, rows: usize, at: usize) {
     let pairs = len / 2;
     let g = gemma4(self.gpu);
-    self.run_portable_grid(
-      kernels::G4PackKernel,
-      &g.pack_abi,
+    self.run_op_slot_grid(
       &g.pack,
       &kernels::G4PackBind { g4_src: src, g4_dst: dst },
       &kernels::G4PackParams { pairs: pairs as u32, src_stride: len as u32, dst_row: at as u32 },
@@ -130,9 +123,7 @@ impl Pass<'_> {
   ) {
     let pairs = len / 2;
     let g = gemma4(self.gpu);
-    self.run_portable_grid(
-      kernels::G4PackRowsKernel,
-      &g.pack_rows_abi,
+    self.run_op_slot_grid(
       &g.pack_rows,
       &kernels::G4PackRowsBind { g4_src: src, g4_dst: dst, g4_pos: pos },
       &kernels::G4PackParams {
@@ -157,10 +148,9 @@ impl Pass<'_> {
   ) {
     let [stride, first, heads, hd] = args.dims;
     let g = gemma4(self.gpu);
-    self.run_sg_or_portable(
-      &g.head_norm_rows_abi,
-      g.sg.then_some(&g.head_norm_rows_sg),
+    self.run_pair_grid(
       &g.head_norm_rows,
+      g.sg,
       &kernels::G4HeadNormRowsBind { g4_x: x, g4_w: w, g4_table: table, g4_pos: pos },
       &kernels::G4HeadNormRowsParams {
         stride: stride as u32,
@@ -202,10 +192,9 @@ impl Pass<'_> {
     let [heads, kv_heads, hd] = args.dims;
     assert!(hd <= G4_MAX_HEAD, "g4_attend_rows supports head_dim <= {G4_MAX_HEAD}, got {hd}");
     let g = gemma4(self.gpu);
-    self.run_sg_or_portable(
-      &g.attend_abi,
-      g.sg.then_some(&g.attend_sg),
+    self.run_pair_grid(
       &g.attend,
+      g.sg,
       &kernels::G4AttendBind { g4_q: q, g4_k: k, g4_v: v, g4_o: o },
       &kernels::G4AttendParams {
         head_dim: hd as u32,
@@ -233,10 +222,9 @@ impl Pass<'_> {
     let [heads, kv_heads, hd] = args.dims;
     assert!(hd <= G4_MAX_HEAD, "g4_attend_rows supports head_dim <= {G4_MAX_HEAD}, got {hd}");
     let g = gemma4(self.gpu);
-    self.run_sg_or_portable(
-      &g.attend_pos_abi,
-      g.sg.then_some(&g.attend_pos_sg),
+    self.run_pair_grid(
       &g.attend_pos,
+      g.sg,
       &kernels::G4AttendPosBind { g4_q: q, g4_k: k, g4_v: v, g4_o: o, g4_pos: pos },
       &kernels::G4AttendParams {
         head_dim: hd as u32,
