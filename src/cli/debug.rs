@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use wavo::hub::Hub;
-use wavo::{Device, DeviceKind};
+use wavo::{Device, DeviceKind, KernelRejection};
 use wgpu::{CooperativeMatrixProperties as Matrix, CooperativeScalarType as Scalar, Features};
 
 /// How long a system command (sysctl, ioreg, lscpu, PowerShell) may take.
@@ -153,8 +153,12 @@ fn facts(a: &wgpu::Adapter) -> Vec<(&'static str, String)> {
 
 /// One `rejected` row per tier or pipeline rejection, collapsed onto a single line; empty when
 /// none occurred.
-fn rejected_rows(rejected: &[String]) -> impl Iterator<Item = (&'static str, String)> + '_ {
-  rejected.iter().map(|r| ("rejected", r.split_whitespace().collect::<Vec<_>>().join(" ")))
+fn rejected_rows(
+  rejected: &[KernelRejection],
+) -> impl Iterator<Item = (&'static str, String)> + '_ {
+  rejected
+    .iter()
+    .map(|r| ("rejected", r.to_string().split_whitespace().collect::<Vec<_>>().join(" ")))
 }
 
 /// `8x8x8 f16>f32, ...`: M×N×K, the type of A and B, then of C.
@@ -455,17 +459,42 @@ mod tests {
 
   #[test]
   fn rejected_lines() {
+    use wavo::{KernelId, ProbeFloat, RejectionReason, SubgroupLayout};
     assert_eq!(rejected_rows(&[]).count(), 0);
     let rows: Vec<_> = rejected_rows(&[
-      "gemm_simd: backend rejected\n  passthrough shader".into(),
-      "relative_f16: subgroup layout [0.0, 0.0]".into(),
+      KernelRejection::new(
+        KernelId::GemmSimd,
+        RejectionReason::Compile("backend rejected\n  passthrough shader".into()),
+      ),
+      KernelRejection::new(
+        KernelId::RelativeF16,
+        RejectionReason::ProbeLayout { got: SubgroupLayout::from([0.0, 0.0]), expected: None },
+      ),
+      KernelRejection::new(
+        KernelId::GemmFast,
+        RejectionReason::ProbeLayout {
+          got: SubgroupLayout::new(64.0, 2.0),
+          expected: Some(SubgroupLayout::new(32.0, 4.0)),
+        },
+      ),
+      KernelRejection::new(
+        KernelId::GemmF16,
+        RejectionReason::ProbeValues {
+          got: [f32::NAN, 2.0].map(ProbeFloat::new),
+          expected: [65536.0, 2.0].map(ProbeFloat::new),
+        },
+      ),
+      KernelRejection::new(KernelId::GemmTensor, RejectionReason::ProbeOutputMismatch),
     ])
     .collect();
     assert_eq!(
       rows,
       [
         ("rejected", "gemm_simd: backend rejected passthrough shader".into()),
-        ("rejected", "relative_f16: subgroup layout [0.0, 0.0]".into()),
+        ("rejected", "relative_f16: probe: subgroup layout [0.0, 0.0]".into()),
+        ("rejected", "gemm_fast: probe: got [64.0, 2.0], expected [32.0, 4.0]".into()),
+        ("rejected", "gemm_f16: probe: got [NaN, 2.0], expected [65536.0, 2.0]".into()),
+        ("rejected", "gemm_tensor: probe output mismatch".into()),
       ]
     );
   }

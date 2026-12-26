@@ -6,7 +6,10 @@ pub(super) use super::formats::GemmWeight;
 use super::pass::{Cohere, Gemma3, Gemma4, Qwen3Batch, Qwen35, Tiger, Zap};
 use super::pipelines::{GemvCache, LazyByWeight};
 use super::shader::{self, FastStage, Reduction, WtStaging};
-use super::{Buffer, Linear, Pipeline, WEIGHT_TYPES, module, pipeline};
+use super::{
+  Buffer, KernelId, KernelRejection, Linear, Pipeline, RejectionReason, WEIGHT_TYPES, module,
+  pipeline,
+};
 
 /// Valid `gemm.wgsl` / `gemm_cpu.wgsl` tile geometries (`cols × rows`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -458,7 +461,10 @@ impl Portable {
     )
   }
 
-  pub(super) fn new(device: &wgpu::Device, gemm_mode: PortableGemmMode) -> (Self, Vec<String>) {
+  pub(super) fn new(
+    device: &wgpu::Device,
+    gemm_mode: PortableGemmMode,
+  ) -> (Self, Vec<KernelRejection>) {
     let max_lds = device.limits().max_compute_workgroup_storage_size;
     let ops = module(device, &shader::ops_source(Reduction::Portable));
     let attention = module(device, &shader::attention_source());
@@ -467,9 +473,10 @@ impl Portable {
     let (gemm_module, gemm) = match gemm_mode {
       PortableGemmMode::F16 => match Self::compile_f16_gemm(device) {
         Ok(gemm) => (None, gemm),
-        Err(err) => {
-          let label = if max_lds < F16_COMPACT_LDS { "gemm_f16_compact" } else { "gemm_f16" };
-          rejected.push(format!("{label}: {err}"));
+        Err(reason) => {
+          let kernel =
+            if max_lds < F16_COMPACT_LDS { KernelId::GemmF16Compact } else { KernelId::GemmF16 };
+          rejected.push(KernelRejection::new(kernel, reason));
           let (m, gemm) = Self::compile_f32_gemm(device, PortableTile::Rows64);
           (Some(m), gemm)
         }
@@ -486,7 +493,7 @@ impl Portable {
     {
       match keep_or_reject(
         compile_pipeline(device, &shader::relative_16k_source(), "relative"),
-        "relative_16k",
+        KernelId::Relative16k,
         &mut rejected,
       ) {
         Some(p) => (Some(p), 16),
@@ -569,7 +576,7 @@ pub(super) struct FastPipelines {
   pub(super) conv_glu: Option<Pipeline>,
   pub(super) attention: Option<Pipeline>,
   pub(super) relative: Option<Pipeline>,
-  pub(super) relative_error: Option<String>,
+  pub(super) relative_error: Option<RejectionReason>,
 }
 
 /// Cooperative-matrix tile edge length for fast kernels.
@@ -705,26 +712,26 @@ impl FastTier {
   }
 }
 
-/// Result of compiling or probing a GPU kernel/tier, carrying joined error text on failure.
-pub(super) type CompileResult<T> = std::result::Result<T, String>;
+/// Result of compiling or probing a GPU kernel/tier, carrying a typed [`RejectionReason`].
+pub(super) type CompileResult<T> = std::result::Result<T, RejectionReason>;
 
-/// Keeps `Ok(value)` or pushes `"<label>: <err>"` onto `rejected` and returns `None`.
+/// Keeps `Ok(value)` or pushes a [`KernelRejection`] onto `rejected` and returns `None`.
 pub(super) fn keep_or_reject<T>(
   result: CompileResult<T>,
-  label: &str,
-  rejected: &mut Vec<String>,
+  kernel: KernelId,
+  rejected: &mut Vec<KernelRejection>,
 ) -> Option<T> {
   match result {
     Ok(v) => Some(v),
-    Err(err) => {
-      rejected.push(format!("{label}: {err}"));
+    Err(reason) => {
+      rejected.push(KernelRejection::new(kernel, reason));
       None
     }
   }
 }
 
-/// Runs `build` inside wgpu's per-thread internal and validation error scopes; returns the joined
-/// error text if any error fired.
+/// Runs `build` inside wgpu's per-thread internal and validation error scopes; returns
+/// [`RejectionReason::Compile`] with joined error text if any error fired.
 pub(super) fn try_compile<T>(device: &wgpu::Device, build: impl FnOnce() -> T) -> CompileResult<T> {
   // Error scopes are per thread and pop in LIFO order.
   let scopes = [wgpu::ErrorFilter::Internal, wgpu::ErrorFilter::Validation]
@@ -740,7 +747,7 @@ pub(super) fn try_compile<T>(device: &wgpu::Device, build: impl FnOnce() -> T) -
       if trimmed.is_empty() { format!("{e:?}") } else { trimmed.to_owned() }
     })
     .collect();
-  if errors.is_empty() { Ok(out) } else { Err(errors.join("; ")) }
+  if errors.is_empty() { Ok(out) } else { Err(RejectionReason::Compile(errors.join("; "))) }
 }
 
 /// Compiles the fast kernels for `tier`; returns the error text if the core cooperative kernels
@@ -792,7 +799,7 @@ pub(super) fn compile_fast(device: &wgpu::Device, tier: FastTier) -> CompileResu
     // Isolated error scope so a `relative_f16` failure never disables `gemm_fast` / `flash_f16`.
     match compile_pipeline(device, &shader::relative_f16_source(), "relative") {
       Ok(pipe) => fast.relative = Some(pipe),
-      Err(err) => fast.relative_error = Some(err),
+      Err(reason) => fast.relative_error = Some(reason),
     }
   }
   Ok(fast)
