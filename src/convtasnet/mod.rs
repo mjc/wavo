@@ -306,6 +306,18 @@ impl TargetSpeakerExtractor {
     turns: &[Turn],
     target: Turn,
   ) -> Result<Option<Vec<f32>>> {
+    self.extract_with(voices, pcm, turns, target, |voice, _| voice.to_vec())
+  }
+
+  // The replay needs both stems. Normal extraction copies only the target.
+  fn extract_with<T>(
+    &self,
+    voices: &SpeakerEmbedder,
+    pcm: &[f32],
+    turns: &[Turn],
+    target: Turn,
+    take: impl FnOnce(&[f32], &[f32]) -> T,
+  ) -> Result<Option<T>> {
     let Some(Window { audio, region, power, reference, competitor }) = prepare(pcm, turns, target)?
     else {
       return Ok(None);
@@ -345,9 +357,11 @@ impl TargetSpeakerExtractor {
     };
     let selected =
       choose(voice, timing, rival).filter(|&i| !weak_energy_match(i, voice, levels, power));
-    Ok(selected.map(|i| stems[i][region].to_vec()))
+    Ok(selected.map(|i| take(&stems[i][region.clone()], &stems[1 - i][region])))
   }
 }
 
+#[cfg(all(test, feature = "hub"))]
+mod selector;
 #[cfg(test)]
 mod tests;

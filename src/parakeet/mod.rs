@@ -124,20 +124,36 @@ impl Parakeet {
   }
 
   pub fn transcribe(&self, pcm: &[f32], boost: Option<&Boost>) -> Result<Transcript> {
+    let Some((enc, width)) = self.encode(pcm)? else {
+      return Ok(Transcript::default());
+    };
+    Ok(self.transcribe_encoded(&enc, width, boost))
+  }
+
+  /// Runs frontend and encoder once, returning `None` when the audio yields no mel frames.
+  pub(crate) fn encode(&self, pcm: &[f32]) -> Result<Option<(Vec<f32>, usize)>> {
     let mel = self.frontend.compute(pcm);
     if mel.is_empty() {
-      return Ok(Transcript::default());
+      return Ok(None);
     }
     // kestrel also masks the subsampling at its valid length, pcm.len() / HOP: all but the last.
     let valid = mel.len() / MELS - self.kestrel as usize;
-    let (enc, width) = match &self.backend {
+    let out = match &self.backend {
       Backend::Gpu(gpu) => gpu.1.run(&gpu.0, &mel, valid)?,
       Backend::Ane(model) => ane::run(model, &mel, valid)?,
       Backend::Cpu(encoder) => encoder.run(&mel, valid),
     };
+    Ok(Some(out))
+  }
 
+  pub(crate) fn transcribe_encoded(
+    &self,
+    enc: &[f32],
+    width: usize,
+    boost: Option<&Boost>,
+  ) -> Transcript {
     let (ids, frames): (Vec<usize>, Vec<u32>) =
-      (self.decoder.decode(&enc, width, boost).into_iter())
+      (self.decoder.decode(enc, width, boost).into_iter())
         .filter(|&(id, _)| !self.special[id as usize])
         .map(|(id, frame)| (id as usize, frame))
         .unzip();
@@ -147,7 +163,13 @@ impl Parakeet {
     let text = tokens.iter().map(|t| t.piece.as_str()).collect::<String>().replace('▁', " ");
     // Runs of spaces collapse to one, and the ends are trimmed.
     let text = text.split(' ').filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
-    Ok(Transcript { text, tokens, language: None, ..Default::default() })
+    Transcript { text, tokens, language: None, ..Default::default() }
+  }
+
+  #[cfg(all(test, feature = "hub"))]
+  pub(crate) fn score_encoded(&self, enc: &[f32], width: usize, tokens: &[Token]) -> f64 {
+    let ids: Vec<u32> = tokens.iter().map(|t| t.id).collect();
+    self.decoder.score(enc, width, &ids)
   }
 }
 
