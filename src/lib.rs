@@ -507,6 +507,17 @@ pub fn cli_user_initiated_qos() {
   cpu::cli_user_initiated_qos();
 }
 
+/// Request low global Vulkan queue priority for subsequent Linux RADV devices created by this
+/// process (intended for background `wavo serve` inference).
+///
+/// Leaves CPU scheduling, I/O priority, and device selection untouched, and falls back to normal
+/// priority on unsupported platforms, drivers, extensions, or permissions. Not part of wavo's
+/// public API.
+#[doc(hidden)]
+pub fn _set_background_gpu_priority(enabled: bool) {
+  gpu::set_background_gpu_priority(enabled);
+}
+
 /// A speech-to-text model loaded on the GPU or the Neural Engine.
 ///
 /// Load it once with [`Model::load`], then call [`Model::transcribe`] for each recording. It is
