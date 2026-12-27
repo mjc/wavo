@@ -8,7 +8,10 @@
 //! diarization model (or native speakers on MOSS), given on the command line or loaded from the
 //! cache on first use. With `--unload-after`, a model idle that long is freed, and its next
 //! request loads it again from the cache. Every model runs on the device `--backend` and `--device`
-//! chose at start. `--hotwords`, `--clean` and `--vad` set defaults for requests that omit
+//! chose at start unless the host opts into GPU reservations.
+//! On Linux, set `WAVO_GPU_RESERVATION_DIR` to a cgroup v2 directory to use the integrated GPU
+//! while any child is populated and for 60s afterward. An explicit GPU selection takes precedence.
+//! `--hotwords`, `--clean` and `--vad` set defaults for requests that omit
 //! `hotwords`, `clean` or `vad`; `window_ms` (or `segment` in seconds; `0` for one pass) overrides
 //! the window length. `POST /asr` also accepts `output=verbose_json|diarized_json` and query
 //! params `model`, `hotwords`, `clean`, `vad`, `diarize`, `window_ms` and `segment`.
@@ -20,6 +23,7 @@ mod batch;
 mod options;
 mod recovery;
 mod reply;
+mod reservation;
 mod route;
 mod slots;
 mod speaker_context;
@@ -262,6 +266,8 @@ pub fn serve(args: &[&str]) -> Result<()> {
   }
   names.retain(|(m, _)| is_speech_model(m));
   let on = crate::target(on, gpu)?;
+  let mut reservation = reservation::Reservation::configured(on)?;
+  let on = reservation.as_mut().map_or(on, reservation::Reservation::target);
   let key = key.or_else(|| std::env::var("WAVO_API_KEY").ok()).filter(|k| !k.is_empty());
   if names.is_empty() {
     names.push((hub::lookup(models::DEFAULT)?, models::DEFAULT.into()));
@@ -384,49 +390,67 @@ pub fn serve(args: &[&str]) -> Result<()> {
     batch,
   };
 
-  std::thread::scope(|s| {
-    if let Some(after) = unload {
-      let server = &server;
-      s.spawn(move || {
-        loop {
-          std::thread::sleep(Duration::from_secs(1));
-          for g in &server.models {
-            g.slot.free_idle(after);
-          }
-
-          let mut extra = server.extra.lock().unwrap_or_else(PoisonError::into_inner);
-          if let Some(name) = extra.last.as_ref().map(|e| e.item.info.name) {
-            free_entry(&mut extra.last, name, after);
-          }
-          drop(extra);
-          server.speakers.free_idle(after);
-          server.detector.free_idle(after);
-          server.clusterer.free_idle(after);
-          server.translator.free_idle(after);
-          server.separator.free_idle(after);
-          server.aligner.free_idle(after);
-        }
-      });
-    }
-
-    for stream in listener.incoming() {
-      let Ok(stream) = stream else {
-        std::thread::sleep(Duration::from_millis(100)); // out of file handles: let some close
-        continue;
-      };
-      let (open, conn) = (server.open.fetch_add(1, Ordering::Relaxed), Conn(&server.open));
-      if open >= 2 * MAX_CONNECTIONS {
-        continue;
-      }
-
-      let server = &server;
-      let thread = std::thread::Builder::new();
-      if let Err(e) = thread.spawn_scoped(s, move || server.connection(stream, open, conn)) {
-        eprintln!("starting a thread: {e}");
-      }
-    }
-  });
+  if let Some(policy) = reservation {
+    return policy.run(listener, server, unload);
+  }
+  server.serve_connections(unload, || Some(listener.accept().map(|(stream, _)| stream)));
   Ok(())
+}
+
+impl Server {
+  fn free_idle(&self, after: Duration) {
+    for g in &self.models {
+      g.slot.free_idle(after);
+    }
+
+    let mut extra = self.extra.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(name) = extra.last.as_ref().map(|e| e.item.info.name) {
+      free_entry(&mut extra.last, name, after);
+    }
+    drop(extra);
+    self.speakers.free_idle(after);
+    self.detector.free_idle(after);
+    self.clusterer.free_idle(after);
+    self.translator.free_idle(after);
+    self.separator.free_idle(after);
+    self.aligner.free_idle(after);
+  }
+
+  /// Closing admission joins the clients, including any streaming upload, before
+  /// returning exclusive access to the server to the caller.
+  fn serve_connections(
+    &self,
+    unload: Option<Duration>,
+    mut next: impl FnMut() -> Option<io::Result<TcpStream>>,
+  ) {
+    std::thread::scope(|s| {
+      let (_stop, stopped) = std::sync::mpsc::channel::<()>();
+      if let Some(after) = unload {
+        s.spawn(move || {
+          while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+            stopped.recv_timeout(Duration::from_secs(1))
+          {
+            self.free_idle(after);
+          }
+        });
+      }
+      while let Some(stream) = next() {
+        let Ok(stream) = stream else {
+          std::thread::sleep(Duration::from_millis(100)); // out of file handles: let some close
+          continue;
+        };
+        let (open, conn) = (self.open.fetch_add(1, Ordering::Relaxed), Conn(&self.open));
+        if open >= 2 * MAX_CONNECTIONS {
+          continue;
+        }
+
+        let thread = std::thread::Builder::new();
+        if let Err(e) = thread.spawn_scoped(s, move || self.connection(stream, open, conn)) {
+          eprintln!("starting a thread: {e}");
+        }
+      }
+    });
+  }
 }
 
 /// A client's socket whose reads and writes wait up to `TIMEOUT` each and fail past `until`

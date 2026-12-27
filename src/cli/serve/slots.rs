@@ -58,6 +58,10 @@ impl<T> Slot<T> {
     Ok(item)
   }
 
+  pub(super) fn clear(&self) {
+    *self.inner.lock().unwrap_or_else(PoisonError::into_inner) = None;
+  }
+
   pub(super) fn free_idle(&self, after: Duration) {
     let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
     free_entry(&mut guard, &self.name, after);
