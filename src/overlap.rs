@@ -10,7 +10,7 @@ use crate::gpu::Gpu;
 use crate::parakeet::multitalker::{
   ChunkScratch, Diarization, MaskOptions, MultiTalkerModel, align_sortformer_10ms_to_80ms,
 };
-use crate::speakers::uncertain::{UncertaintyConfig, detect_overlap_from_probs};
+use crate::speakers::overlap::{OverlapConfig, detect_overlap_from_probs};
 use crate::whisper::dicow::{DiCoW, StnoMask};
 use crate::{Backend, Diarizer, Transcript, Utterance};
 
@@ -73,13 +73,8 @@ impl Decoder {
   pub fn candidates(&self, diarizer: &Diarizer, pcm: &[f32]) -> Result<Vec<Utterance>> {
     let probs = diarizer.0.probabilities(pcm)?;
     let n = diarizer.0.speakers();
-    let intervals = detect_overlap_from_probs(
-      &probs,
-      n,
-      (pcm.len() / 16) as u32,
-      10,
-      &UncertaintyConfig::default(),
-    )?;
+    let intervals =
+      detect_overlap_from_probs(&probs, n, (pcm.len() / 16) as u32, 10, &OverlapConfig::default())?;
     let mut out = Vec::new();
     for interval in intervals {
       let start = interval.start_ms as usize;

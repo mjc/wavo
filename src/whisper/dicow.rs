@@ -38,8 +38,6 @@ use crate::gguf::Gguf;
 use crate::gpu::{AttentionArgs, Buffer, Epilogue, Gpu, Groups, Pass, Recorded};
 #[cfg(test)]
 use crate::speakers::Turn;
-#[cfg(test)]
-use crate::speakers::uncertain::ScoredTurn;
 use crate::transformer::{Decoder, StepArgs, Steps};
 use crate::{Token, Transcript, text};
 
@@ -152,44 +150,14 @@ impl StnoMask {
     start_ms: u32,
     frames: usize,
   ) -> Result<Self> {
-    Self::from_turn_iter(turns.iter().map(|&turn| (turn, 1.0)), target_speaker, start_ms, frames)
-  }
-
-  /// Builds an STNO mask from `ScoredTurn` intervals, using `confidence.unwrap_or(1.0)` as soft
-  /// frame activity (taking the max across overlapping turns of the same speaker).
-  #[cfg(test)]
-  pub(crate) fn from_scored_turns(
-    turns: &[ScoredTurn],
-    target_speaker: u32,
-    start_ms: u32,
-    frames: usize,
-  ) -> Result<Self> {
-    Self::from_turn_iter(
-      turns.iter().map(|st| (st.turn, st.confidence.unwrap_or(1.0))),
-      target_speaker,
-      start_ms,
-      frames,
-    )
-  }
-
-  #[cfg(test)]
-  fn from_turn_iter(
-    turns: impl Iterator<Item = (Turn, f32)>,
-    target_speaker: u32,
-    start_ms: u32,
-    frames: usize,
-  ) -> Result<Self> {
     if frames == 0 {
       bail!("stno mask has 0 frames");
     }
     let mut by_speaker: BTreeMap<u32, Vec<f32>> = BTreeMap::new();
     let base_f = start_ms as f64 / FRAME_MS;
-    for (t, conf) in turns {
+    for t in turns {
       if t.end_ms <= t.start_ms {
         continue;
-      }
-      if !conf.is_finite() || !(0.0..=1.0).contains(&conf) {
-        bail!("turn confidence {conf} must be finite and in [0.0, 1.0]");
       }
       let raw_s = (t.start_ms as f64 / FRAME_MS - base_f).round_ties_even();
       let raw_e = (t.end_ms as f64 / FRAME_MS - base_f).round_ties_even();
@@ -199,9 +167,7 @@ impl StnoMask {
         continue;
       }
       let row = by_speaker.entry(t.speaker).or_insert_with(|| vec![0.0f32; frames]);
-      for v in &mut row[lo..hi] {
-        *v = v.max(conf);
-      }
+      row[lo..hi].fill(1.0);
     }
     let mut target_idx = None;
     let mut activity = Vec::with_capacity(by_speaker.len());
@@ -1088,7 +1054,7 @@ mod tests {
   }
 
   #[test]
-  fn stno_mask_from_turns_and_scored_turns_aligns_50hz_frames() {
+  fn stno_mask_from_turns_aligns_50hz_frames() {
     // Frame width is 20 ms: 0..40 -> [0, 2), 20..80 -> [1, 4).
     let turns =
       [Turn { speaker: 0, start_ms: 0, end_ms: 40 }, Turn { speaker: 1, start_ms: 20, end_ms: 80 }];
@@ -1110,17 +1076,13 @@ mod tests {
     assert_eq!(shifted.channel(2), &[0.0, 1.0, 1.0, 0.0]);
     assert_eq!(shifted.channel(0), &[0.0, 0.0, 0.0, 1.0]);
 
-    // ScoredTurn confidence weights feed the product formula directly.
-    let scored = [
-      ScoredTurn { turn: Turn { speaker: 0, start_ms: 0, end_ms: 40 }, confidence: Some(0.5) },
-      ScoredTurn { turn: Turn { speaker: 1, start_ms: 20, end_ms: 60 }, confidence: Some(0.8) },
-    ];
-    let sm = StnoMask::from_scored_turns(&scored, 0, 0, 3).unwrap();
+    let sm =
+      StnoMask::from_activity(&[vec![0.5, 0.5, 0.], vec![0., 0.8, 0.8]], 3, Some(0)).unwrap();
     assert_close(
       &[sm.channel(0)[1], sm.channel(1)[1], sm.channel(2)[1], sm.channel(3)[1]],
       &[0.1, 0.1, 0.4, 0.4],
       1e-6,
-      "scored stno frame 1",
+      "soft stno frame 1",
     );
   }
 
@@ -1189,9 +1151,7 @@ mod tests {
     assert!(StnoMask::new(1, vec![f32::NAN, 0.0, 0.0, 0.0]).is_err());
     assert!(StnoMask::from_activity(&[vec![0.0; 2]], 3, Some(0)).is_err());
     assert!(StnoMask::from_activity(&[vec![0.0; 2]], 2, Some(1)).is_err());
-    let bad_scored =
-      [ScoredTurn { turn: Turn { speaker: 0, start_ms: 0, end_ms: 20 }, confidence: Some(1.5) }];
-    assert!(StnoMask::from_scored_turns(&bad_scored, 0, 0, 2).is_err());
+    assert!(StnoMask::from_activity(&[vec![1.5, 0.]], 2, Some(0)).is_err());
   }
 
   #[test]

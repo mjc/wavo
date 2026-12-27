@@ -495,36 +495,6 @@ pub(crate) fn chunk_is_active(
   spk_raw[begin..end].iter().any(|&p| p > threshold)
 }
 
-/// Target-speaker diarizer probability summary over a decoded token or utterance span.
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[cfg(test)]
-pub(crate) struct ActivityScore {
-  /// Mean target-speaker probability over overlapping 80 ms frames.
-  pub mean: f32,
-  /// Maximum target-speaker probability over overlapping 80 ms frames.
-  pub max: f32,
-  /// Number of valid 80 ms frames covered by the span.
-  pub frames: usize,
-}
-
-/// Decoded token paired with its target-speaker probability over `[start_ms, start_ms + FRAME_MS)`.
-#[derive(Clone, Debug, PartialEq)]
-#[cfg(test)]
-pub(crate) struct ScoredToken {
-  pub token: Token,
-  pub activity: Option<ActivityScore>,
-}
-
-/// Transcript paired with per-token and utterance-level target-speaker activity scores so
-/// additive merge callers can rank speakers when suppressing cross-speaker leakage.
-#[derive(Clone, Debug, PartialEq)]
-#[cfg(test)]
-pub(crate) struct ScoredTranscript {
-  pub transcript: Transcript,
-  pub tokens: Vec<ScoredToken>,
-  pub activity: Option<ActivityScore>,
-}
-
 /// Returns the slice of 80 ms frames in `spk_raw` overlapping `[start_ms - margin_ms,
 /// end_ms + margin_ms)`.
 fn span_frame_slice(spk_raw: &[f32], start_ms: u32, end_ms: u32, margin_ms: u32) -> Option<&[f32]> {
@@ -538,60 +508,6 @@ fn span_frame_slice(spk_raw: &[f32], start_ms: u32, end_ms: u32, margin_ms: u32)
   (f0 < f1).then(|| &spk_raw[f0..f1])
 }
 
-/// Summarizes `spk_raw` probabilities over the 80 ms encoder frames overlapping `[start_ms,
-/// end_ms)`. Returns `None` when the span is empty or falls outside `spk_raw`.
-#[cfg(test)]
-pub(crate) fn score_span_activity(
-  spk_raw: &[f32],
-  start_ms: u32,
-  end_ms: u32,
-) -> Option<ActivityScore> {
-  let slice = span_frame_slice(spk_raw, start_ms, end_ms, 0)?;
-  let mut sum = 0.0f64;
-  let mut max = f32::NEG_INFINITY;
-  for &p in slice {
-    sum += p as f64;
-    max = max.max(p);
-  }
-  let frames = slice.len();
-  Some(ActivityScore { mean: (sum / frames as f64) as f32, max, frames })
-}
-
-#[cfg(test)]
-fn score_tokens_with_bounds(
-  tokens: &[Token],
-  spk_raw: &[f32],
-) -> (Vec<ScoredToken>, Option<(u32, u32)>) {
-  let mut scored = Vec::with_capacity(tokens.len());
-  let mut bounds: Option<(u32, u32)> = None;
-  for tok in tokens {
-    bounds = Some(match bounds {
-      None => (tok.start_ms, tok.start_ms),
-      Some((lo, hi)) => (lo.min(tok.start_ms), hi.max(tok.start_ms)),
-    });
-    scored.push(ScoredToken {
-      token: tok.clone(),
-      activity: score_span_activity(spk_raw, tok.start_ms, tok.start_ms.saturating_add(FRAME_MS)),
-    });
-  }
-  (scored, bounds)
-}
-
-/// Attaches target-speaker activity scores over `[start_ms, start_ms + FRAME_MS)` to each token.
-#[cfg(test)]
-pub(crate) fn score_tokens(tokens: &[Token], spk_raw: &[f32]) -> Vec<ScoredToken> {
-  score_tokens_with_bounds(tokens, spk_raw).0
-}
-
-/// Attaches per-token and utterance-level target-speaker activity scores to `transcript`.
-#[cfg(test)]
-pub(crate) fn score_transcript(transcript: Transcript, spk_raw: &[f32]) -> ScoredTranscript {
-  let (tokens, bounds) = score_tokens_with_bounds(&transcript.tokens, spk_raw);
-  let activity =
-    bounds.and_then(|(lo, hi)| score_span_activity(spk_raw, lo, hi.saturating_add(FRAME_MS)));
-  ScoredTranscript { transcript, tokens, activity }
-}
-
 /// Returns `true` when `frame`'s `[start_ms, start_ms + FRAME_MS)` span, expanded by `margin_ms`
 /// on both sides, overlaps at least one frame in `spk_raw` with `p > threshold`.
 fn frame_is_active(frame: u32, spk_raw: &[f32], threshold: f32, margin_ms: u32) -> bool {
@@ -601,25 +517,6 @@ fn frame_is_active(frame: u32, spk_raw: &[f32], threshold: f32, margin_ms: u32) 
   let end_ms = start_ms.saturating_add(FRAME_MS);
   span_frame_slice(spk_raw, start_ms, end_ms, margin_ms)
     .is_some_and(|slice| slice.iter().any(|&p| p > threshold))
-}
-
-/// Filters `(token_id, enc_frame)` pairs to those whose `[start_ms, start_ms + FRAME_MS)` span,
-/// expanded by `margin_ms` on both sides, overlaps at least one frame with `p > threshold`.
-#[cfg(test)]
-pub(crate) fn filter_inactive_tokens(
-  raw: &[(u32, u32)],
-  spk_raw: &[f32],
-  threshold: f32,
-  margin_ms: u32,
-) -> Result<Vec<(u32, u32)>> {
-  validate_activity_threshold(threshold)?;
-  Ok(
-    raw
-      .iter()
-      .copied()
-      .filter(|&(_, frame)| frame_is_active(frame, spk_raw, threshold, margin_ms))
-      .collect(),
-  )
 }
 
 /// Groups consecutive SentencePiece subword tokens into words (starting a new word on `▁` or a
@@ -2306,7 +2203,6 @@ mod tests {
       let bad_diar = Diarization { probs_80ms: &[0.4, 0.2], t_diar: 1, n_spk: 2 };
       assert!(build_speaker_supervision(bad_diar.probs_80ms, 1, 2, &[0], 0, bad_thr).is_err());
       assert!(SpeakerMask::from_diar(bad_diar, &[0], 0, bad_thr).is_err());
-      assert!(filter_inactive_tokens(&[(1, 0)], &[0.4], bad_thr, 0).is_err());
       assert!(filter_inactive_words(&[(1, 0)], &["▁hi".into()], &[0.4], bad_thr, 0).is_err());
       let opts = MaskOptions { activity_threshold: bad_thr, inactive_token_margin_ms: None };
       assert!(opts.validate().is_err());
@@ -2359,57 +2255,7 @@ mod tests {
   }
 
   #[test]
-  fn speaker_activity_scoring_ranks_owner_above_leaked_background() {
-    let target_probs = [0.92, 0.88, 0.05, 0.02, 0.40, 0.80];
-    let other_probs = [0.08, 0.12, 0.95, 0.98, 0.60, 0.20];
-
-    let tok_owned = Token { id: 1, piece: "yes".into(), start_ms: 0 };
-    let tok_leaked = Token { id: 2, piece: "wait".into(), start_ms: 160 };
-    let tok_partial = Token { id: 3, piece: "ok".into(), start_ms: 360 };
-    let tok_oob = Token { id: 4, piece: "tail".into(), start_ms: 800 };
-
-    let tr = Transcript {
-      text: "yes wait".into(),
-      tokens: vec![tok_owned.clone(), tok_leaked.clone()],
-      language: None,
-      ..Default::default()
-    };
-    let scored_target = score_transcript(tr.clone(), &target_probs);
-    let scored_other = score_transcript(tr, &other_probs);
-
-    // Token 0 covers frame 0 only.
-    assert!((scored_target.tokens[0].activity.unwrap().mean - 0.92).abs() < 1e-6);
-    assert!((scored_target.tokens[0].activity.unwrap().max - 0.92).abs() < 1e-6);
-    assert_eq!(scored_target.tokens[0].activity.unwrap().frames, 1);
-    assert!((scored_other.tokens[0].activity.unwrap().mean - 0.08).abs() < 1e-6);
-
-    // Token 1 (start_ms=160) covers frame 2 only: target is silent, other owns it.
-    assert!((scored_target.tokens[1].activity.unwrap().mean - 0.05).abs() < 1e-6);
-    assert!((scored_other.tokens[1].activity.unwrap().mean - 0.95).abs() < 1e-6);
-
-    // Utterance span covers frames 0..3 ([0, 240)).
-    let target_utt = scored_target.activity.unwrap();
-    assert_eq!(target_utt.frames, 3);
-    assert!((target_utt.mean - ((0.92 + 0.88 + 0.05) / 3.0)).abs() < 1e-6);
-    assert!((target_utt.max - 0.92).abs() < 1e-6);
-
-    // Half-frame offset token [360, 440) spans frames 4 and 5.
-    let partial = score_tokens(&[tok_partial, tok_oob], &target_probs);
-    let ps = partial[0].activity.unwrap();
-    assert_eq!(ps.frames, 2);
-    assert!((ps.mean - 0.60).abs() < 1e-6);
-    assert!((ps.max - 0.80).abs() < 1e-6);
-    assert_eq!(partial[1].activity, None);
-
-    // Empty transcript / empty probabilities / inverted spans return None.
-    assert_eq!(score_transcript(Transcript::default(), &target_probs).activity, None);
-    assert_eq!(score_span_activity(&[], 0, 80), None);
-    assert_eq!(score_span_activity(&target_probs, 160, 160), None);
-    assert_eq!(score_span_activity(&target_probs, 240, 160), None);
-  }
-
-  #[test]
-  fn filter_inactive_tokens_respects_threshold_and_boundary_margin() {
+  fn filter_inactive_words_respects_threshold_and_boundary_margin() {
     // Active for target only at frame 5 ([400, 480), p=0.45 > 0.30).
     let mut probs = vec![0.05f32; 12];
     probs[5] = 0.45;
@@ -2423,20 +2269,27 @@ mod tests {
     // u32::MAX: frame * FRAME_MS overflow guard.
     let raw = vec![(10, 1), (11, 4), (12, 5), (13, 7), (14, 8), (15, 10), (16, 20), (17, u32::MAX)];
 
+    let pieces = vec!["▁word".to_owned(); raw.len()];
     // Zero margin keeps only the strictly active frame.
-    let strict = filter_inactive_tokens(&raw, &probs, OVERLAP_ACTIVITY_THRESHOLD, 0).unwrap();
+    let strict =
+      filter_inactive_words(&raw, &pieces, &probs, OVERLAP_ACTIVITY_THRESHOLD, 0).unwrap();
     assert_eq!(strict, [(12, 5)]);
 
     // 160 ms margin keeps boundary tokens within 160 ms while dropping distant leaks.
-    let margined = filter_inactive_tokens(&raw, &probs, OVERLAP_ACTIVITY_THRESHOLD, 160).unwrap();
+    let margined =
+      filter_inactive_words(&raw, &pieces, &probs, OVERLAP_ACTIVITY_THRESHOLD, 160).unwrap();
     assert_eq!(margined, [(11, 4), (12, 5), (13, 7)]);
 
     // Higher threshold (0.50) drops everything since peak is 0.45.
-    let high = filter_inactive_tokens(&raw, &probs, ACTIVITY_THRESHOLD, 160).unwrap();
+    let high = filter_inactive_words(&raw, &pieces, &probs, ACTIVITY_THRESHOLD, 160).unwrap();
     assert!(high.is_empty());
 
     // Empty probability vector drops all tokens safely.
-    assert!(filter_inactive_tokens(&raw, &[], OVERLAP_ACTIVITY_THRESHOLD, 160).unwrap().is_empty());
+    assert!(
+      filter_inactive_words(&raw, &pieces, &[], OVERLAP_ACTIVITY_THRESHOLD, 160)
+        .unwrap()
+        .is_empty()
+    );
   }
 
   #[test]
@@ -2456,10 +2309,6 @@ mod tests {
       .into_iter()
       .map(String::from)
       .collect();
-
-    // Token-level gating truncates both trailing subwords ("es" and "y").
-    let tok_kept = filter_inactive_tokens(&raw, &probs, OVERLAP_ACTIVITY_THRESHOLD, 160).unwrap();
-    assert_eq!(tok_kept, [(2, 5), (4, 7), (5, 8)]);
 
     // Word-level gating keeps whole words when any subword overlaps an active frame,
     // while dropping distant fully-inactive words completely.

@@ -205,12 +205,8 @@ pub(crate) fn apply_speaker_map_slice(
 }
 
 pub(crate) mod activity;
-#[cfg(test)]
-pub(crate) mod merge;
-#[cfg(test)]
-pub(crate) mod retry;
 #[cfg(any(test, feature = "cli"))]
-pub(crate) mod uncertain;
+pub(crate) mod overlap;
 
 /// Per speaker, the milliseconds of `turns` that overlap `start..end`, in first-seen order:
 /// speakers with no overlap are left out.
