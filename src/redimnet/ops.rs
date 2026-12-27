@@ -15,19 +15,19 @@ pub(super) fn span_3(k: usize, f: usize) -> (usize, usize, usize) {
   }
 }
 
-/// Computes `dst[fr][d] = sum_j st_agg[j][d] * outs[j][fr][d]` across frame bands, avoiding a
+/// Aggregates skip outputs for a band starting at full-rate frame `start`, avoiding a
 /// separate zero-fill pass by initializing from `outs[0]`.
 pub(super) fn aggregate_stages(
   outs: &[&[f32]],
   weights: &[f32],
-  t: usize,
+  start: usize,
   cf: usize,
   dst: &mut [f32],
   parallel: bool,
 ) {
-  let band = (t / (cpu::threads() * 2)).clamp(4, 64);
+  let band = (dst.len() / cf / (cpu::threads() * 2)).clamp(4, 64);
   let run = |(bi, dst_band): (usize, &mut [f32])| {
-    let fr0 = bi * band;
+    let fr0 = start + bi * band;
     let rows = dst_band.len() / cf;
     let w0 = &weights[..cf];
     let s0 = &outs[0][fr0 * cf..][..rows * cf];
@@ -42,7 +42,7 @@ pub(super) fn aggregate_stages(
       let w = &weights[j * cf..(j + 1) * cf];
       // Read the original row for each nearest-neighbor repeat instead of storing
       // full-rate copies of the downsampled stages for the entire clip.
-      let stride = t * cf / prev.len();
+      let stride = outs[0].len() / prev.len();
       for r in 0..rows {
         let drow = &mut dst_band[r * cf..(r + 1) * cf];
         let src = (fr0 + r) / stride;

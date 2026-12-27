@@ -172,18 +172,45 @@ fn frames(n: usize) -> usize {
   (raw / TIME_STRIDE).max(1) * TIME_STRIDE
 }
 
+struct StageWorkspace {
+  band: usize,
+  work: usize,
+  hidden: usize,
+}
+
+impl Stage {
+  fn workspace(&self, t: usize, cf: usize, parallel: bool) -> StageWorkspace {
+    let rows = t / self.kt;
+    let width = self.out_f * self.hc;
+    // Split only the wide projections when several speakers run at once. Two
+    // bands bring their peak below the pooling head's on six-second clips.
+    // A minimum band size keeps short clips whole and scratch growth monotonic.
+    let band = if !parallel && self.proj.is_some() && width > self.kt * cf {
+      rows.div_ceil(2).max(128).min(rows)
+    } else {
+      rows
+    };
+    // At most two bands, so each has at most one interior edge. Each block
+    // needs two neighboring frames there (two 3x3 depthwise convolutions).
+    let input = (band + 2 * self.blocks.len()).min(rows);
+    let hidden = if self.proj.is_some() { input * width } else { 0 };
+    let work = (rows * cf).max(input * self.kt * cf).max(hidden);
+    StageWorkspace { band, work, hidden }
+  }
+}
+
 impl SpeakerEmbedder {
   /// Each stage keeps its output for later skip connections. Its convolution and
   /// residual temporaries occupy the unused tail until the next stage starts.
-  fn activation_len(&self, t: usize) -> usize {
+  pub(super) fn activation_len(&self, t: usize, parallel: bool) -> usize {
     let full = t * self.cf;
     let mut retained = full;
     let mut peak = 0;
     for st in &self.stages {
       let rows = t / st.kt;
       retained += rows * self.cf;
-      let hidden = rows * st.out_f * st.hc;
-      peak = peak.max(retained + full.max(hidden) + hidden);
+      let size = st.workspace(t, self.cf, parallel);
+      peak = peak.max(retained + size.work + size.hidden);
     }
     let head = t * self.pool_dim;
     peak.max(retained + full.max(head) + head)
@@ -192,7 +219,7 @@ impl SpeakerEmbedder {
   /// Limit concurrent backbone storage. Short clips still use all available cores.
   pub(super) fn embedding_workers(&self, samples: usize) -> usize {
     const BUDGET: usize = (512 << 20) / size_of::<f32>();
-    (BUDGET / self.activation_len(frames(samples))).clamp(1, cpu::threads())
+    (BUDGET / self.activation_len(frames(samples), false)).clamp(1, cpu::threads())
   }
 
   /// Extracts a 192-dimensional L2-normalized speaker embedding from 16 kHz mono PCM.
@@ -218,7 +245,7 @@ impl SpeakerEmbedder {
     }
     let t = self.frontend(pcm, sc);
     let tcf = t * self.cf;
-    let len = self.activation_len(t);
+    let len = self.activation_len(t, parallel);
     if sc.activations.len() < len {
       sc.activations.resize(len, 0.0);
     }
@@ -236,28 +263,43 @@ impl SpeakerEmbedder {
     outs.push(stem);
     for st in &self.stages {
       let t_out = t / st.kt;
-      let h_len = t_out * st.out_f * st.hc;
       let (out, tail) = free.split_at_mut(t_out * self.cf);
       free = tail;
-      let (work, hidden) = free.split_at_mut(tcf.max(h_len));
-      aggregate_stages(&outs, &st.agg, t, self.cf, &mut work[..tcf], parallel);
-      // Without a projection the convolution writes the stage output directly.
-      let h = if st.proj.is_some() { &mut hidden[..h_len] } else { &mut out[..] };
-      conv2d_down(&work[..tcf], t_out, st, h, &mut sc.patch, parallel);
-      for blk in &st.blocks {
-        run_resblock(
-          h,
-          &mut work[..h_len],
-          FrameGrid { t: t_out, f: st.out_f },
-          blk,
-          &mut sc.patch,
-          &mut sc.tmp,
-          parallel,
-        );
+      let size = st.workspace(t, self.cf, parallel);
+      let (work, hidden) = free.split_at_mut(size.work);
+      let width = st.out_f * st.hc;
+      let halo = 2 * st.blocks.len();
+      for start in (0..t_out).step_by(size.band) {
+        let end = (start + size.band).min(t_out);
+        let first = start.saturating_sub(halo);
+        let last = (end + halo).min(t_out);
+        let rows = last - first;
+        let input = &mut work[..rows * st.kt * self.cf];
+        aggregate_stages(&outs, &st.agg, first * st.kt, self.cf, input, parallel);
+        let h = if st.proj.is_some() { &mut hidden[..rows * width] } else { &mut out[..] };
+        conv2d_down(input, rows, st, h, &mut sc.patch, parallel);
+        for (i, blk) in st.blocks.iter().enumerate() {
+          // Each block consumes two frames of overlap. Keep real clip edges
+          // intact so padding is applied only at the original boundaries.
+          let margin = halo - 2 * i;
+          let lo = start.saturating_sub(margin) - first;
+          let hi = (end + margin).min(t_out) - first;
+          run_resblock(
+            &mut h[lo * width..hi * width],
+            &mut work[..(hi - lo) * width],
+            FrameGrid { t: hi - lo, f: st.out_f },
+            blk,
+            &mut sc.patch,
+            &mut sc.tmp,
+            parallel,
+          );
+        }
+        if let Some(lin) = &st.proj {
+          let core = &hidden[(start - first) * width..(end - first) * width];
+          linear_seq_into(core, lin, &mut out[start * self.cf..end * self.cf], parallel);
+        }
       }
-      if let Some(lin) = &st.proj {
-        linear_seq_into(&hidden[..h_len], lin, out, parallel);
-      }
+      // Attention sees the entire clip, including both sides of the split.
       run_tc(out, t_out, &st.tc, &mut sc.tc, &mut work[..t_out * self.cf], parallel);
       outs.push(out);
     }
@@ -265,7 +307,7 @@ impl SpeakerEmbedder {
     let pooled_len = t * self.pool_dim;
     let (work, head) = free.split_at_mut(tcf.max(pooled_len));
     let head = &mut head[..pooled_len];
-    aggregate_stages(&outs, &self.fin_agg, t, self.cf, &mut work[..tcf], parallel);
+    aggregate_stages(&outs, &self.fin_agg, 0, self.cf, &mut work[..tcf], parallel);
     linear_seq_into(&work[..tcf], &self.head, head, parallel);
     let pooled = &mut work[..pooled_len];
     to1d_into(head, t, self.final_f, HEAD_OUT, pooled);

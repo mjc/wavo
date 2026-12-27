@@ -1555,3 +1555,19 @@ the clustering test process, excluding the transcription server and GPU.
   187 MiB after pass two, 28.0/27.8 s. The baseline rerun immediately afterward took
   27.7 s. Host load varied. All runs produced identical remapped utterances, membership
   and raw and merged embeddings.
+
+### ReDimNet2+ projected convolution bands (2026-12-27)
+
+Same Ryzen 5 8600G, six workers, F32 model and 133-ID reservoir as above. Split the
+two widest projected stages into at most two bands. Each residual block consumes two
+overlap frames at the inner edge. Attention and pooling still see the entire clip.
+
+- Hot Lap with heaptrack, two consecutive passes per build. Peak live heap fell from
+  716.8 MB (`f1bad9fe`) to 580.8 MB. The workers' activation buffers accounted for
+  527.3 MB and 391.4 MB respectively. RSS after pass two stayed near 191 MiB.
+- Unprofiled baseline / bands / baseline, one full replay each. Peak process RSS was
+  693 / 564 / 693 MiB and elapsed time was 21.33 / 21.60 / 21.28 s. Remapped utterances,
+  speaker membership and raw and merged embeddings matched byte for byte.
+- Single speaker, ten warm calls per build, median (minimum) in ms. 264 (255) /
+  262 (256) / 264 (254). The 12-ID baseline medians drifted by 23% and by 10% on
+  repeat, so those runs could not establish a timing difference.

@@ -308,7 +308,7 @@ fn det_tc(seed: &mut u64, cf: usize, tc_h: usize) -> TimeContext {
 
 fn synthetic_embedder() -> SpeakerEmbedder {
   let mut seed = 0x5eed_cafe_1234_5678u64;
-  let base_c = 1;
+  let base_c = 2; // A single channel would make the normalized stem constant.
   let base_f = N_MELS;
   let cf = base_c * base_f;
   let stem = Stem {
@@ -665,7 +665,10 @@ fn aggregate_reads_each_stage_at_its_own_frame_rate() {
   let weights = [1., 2., 3., 4., 5., 6.];
   for parallel in [false, true] {
     let mut out = vec![f32::NAN; frames * 2];
-    ops::aggregate_stages(&[&stem, &half, &quarter], &weights, frames, 2, &mut out, parallel);
+    ops::aggregate_stages(&[&stem, &half, &quarter], &weights, 0, 2, &mut out, parallel);
+    let mut part = vec![f32::NAN; 10];
+    ops::aggregate_stages(&[&stem, &half, &quarter], &weights, 3, 2, &mut part, parallel);
+    assert_eq!(part, out[6..16]);
     for t in 0..frames {
       for c in 0..2 {
         let want = stem[t * 2 + c] * weights[c]
@@ -674,5 +677,48 @@ fn aggregate_reads_each_stage_at_its_own_frame_rate() {
         assert_eq!(out[t * 2 + c], want);
       }
     }
+  }
+}
+
+fn det_resblock(seed: &mut u64, hc: usize) -> ResBlock {
+  ResBlock {
+    hc,
+    dw1: det_vec(seed, 9 * hc, 0.25),
+    pw1: det_linear(seed, hc, hc),
+    bn1_scale: det_vec(seed, hc, 0.2).into_iter().map(|v| 1.0 + v).collect(),
+    bn1_shift: det_vec(seed, hc, 0.1),
+    dw2: det_vec(seed, 9 * hc, 0.25),
+    pw2: det_linear(seed, hc, hc),
+  }
+}
+
+#[test]
+fn projected_stages_match_unbanded_across_band_boundaries() {
+  let mut model = synthetic_embedder();
+  let mut seed = 0xbaad_f00d_cafe_babe;
+  let stage = &mut model.stages[0];
+  stage.hc = 16;
+  stage.down_b = det_vec(&mut seed, stage.hc, 0.05);
+  stage.kf = 1;
+  stage.out_f = stage.in_f;
+  let k = stage.kt * stage.in_c;
+  stage.down_w =
+    pack_down_w(&det_vec(&mut seed, k * stage.hc, 0.15), stage.in_c, stage.hc, stage.kt);
+  stage.blocks = (0..3).map(|_| det_resblock(&mut seed, stage.hc)).collect();
+  stage.proj = Some(det_linear(&mut seed, stage.hc, stage.in_c));
+
+  assert!(model.activation_len(540, false) < model.activation_len(540, true));
+
+  // 130 output rows leave just two rows after the first band. The second
+  // band's overlap also tests padding close to the real end of the clip.
+  let mut sc = EmbedScratch::default();
+  for frames in [540, 260, 252] {
+    let pcm = det_vec(&mut seed, frames * model::HOP_LEN + WIN_LEN, 0.5);
+    let expected = model.embed(&pcm).unwrap();
+    let got = model.embed_with_scratch(&pcm, &mut sc).unwrap();
+    assert_eq!(
+      got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+      expected.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+    );
   }
 }
