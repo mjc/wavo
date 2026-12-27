@@ -17,15 +17,18 @@
 //! - Standard Whisper decoder with optional EOT at position 0
 //!   (`WhisperTimeStampLogitsProcessorCustom`).
 
+#[cfg(test)]
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+#[cfg(test)]
+use super::SAMPLES;
 use super::cpu::Encoder as CpuEncoder;
 use super::encoder::{self, Encoder};
 use super::frontend::Frontend;
 use super::search::{self, Ids};
 use super::tokenizer::{self, Tokenizer};
-use super::{FRAMES, LOGPROB, NO_SPEECH, SAMPLES};
+use super::{FRAMES, LOGPROB, NO_SPEECH};
 use crate::ane::{Compute, Target};
 use crate::cpu::gemm::gemm as cpu_gemm;
 use crate::cpu::ops::{attention as cpu_attention, im2col as cpu_im2col, layer_norm as cpu_ln};
@@ -33,7 +36,9 @@ use crate::cpu::transformer::{self as on_cpu, Cache};
 use crate::error::{Result, bail};
 use crate::gguf::Gguf;
 use crate::gpu::{AttentionArgs, Buffer, Epilogue, Gpu, Groups, Pass, Recorded};
+#[cfg(test)]
 use crate::speakers::Turn;
+#[cfg(test)]
 use crate::speakers::uncertain::ScoredTurn;
 use crate::transformer::{Decoder, StepArgs, Steps};
 use crate::{Token, Transcript, text};
@@ -43,6 +48,7 @@ pub(crate) const STNO_CHANNELS: usize = 4;
 /// Encoder / STNO frame rate in Hz (20 ms per frame).
 pub(crate) const FRAME_RATE_HZ: usize = 50;
 /// Duration of one STNO / Whisper encoder frame in milliseconds.
+#[cfg(test)]
 const FRAME_MS: f64 = 1000.0 / FRAME_RATE_HZ as f64;
 
 /// 4-channel STNO mask `[4][frames]` stored channel-major:
@@ -55,6 +61,7 @@ pub(crate) struct StnoMask {
 
 impl StnoMask {
   /// Constructs and validates a `[4][frames]` STNO mask.
+  #[cfg(test)]
   pub(crate) fn new(frames: usize, data: Vec<f32>) -> Result<Self> {
     if frames == 0 {
       bail!("stno mask has 0 frames");
@@ -72,16 +79,19 @@ impl StnoMask {
   }
 
   /// Frame count at 50 Hz.
+  #[cfg(test)]
   pub(crate) fn frames(&self) -> usize {
     self.frames
   }
 
   /// Slice of one channel (`0 = S, 1 = T, 2 = N, 3 = O`).
+  #[cfg(test)]
   pub(crate) fn channel(&self, ch: usize) -> &[f32] {
     &self.data[ch * self.frames..(ch + 1) * self.frames]
   }
 
   /// Raw `[4][frames]` buffer.
+  #[cfg(test)]
   pub(crate) fn as_slice(&self) -> &[f32] {
     &self.data
   }
@@ -135,6 +145,7 @@ impl StnoMask {
 
   /// Builds a binary STNO mask over `[start_ms, start_ms + frames * 20 ms)` from `Turn`
   /// intervals. Uses `round_ties_even` on `ms / 20.0` to match Python `round(t * 50)`.
+  #[cfg(test)]
   pub(crate) fn from_turns(
     turns: &[Turn],
     target_speaker: u32,
@@ -146,6 +157,7 @@ impl StnoMask {
 
   /// Builds an STNO mask from `ScoredTurn` intervals, using `confidence.unwrap_or(1.0)` as soft
   /// frame activity (taking the max across overlapping turns of the same speaker).
+  #[cfg(test)]
   pub(crate) fn from_scored_turns(
     turns: &[ScoredTurn],
     target_speaker: u32,
@@ -160,6 +172,7 @@ impl StnoMask {
     )
   }
 
+  #[cfg(test)]
   fn from_turn_iter(
     turns: impl Iterator<Item = (Turn, f32)>,
     target_speaker: u32,
@@ -204,6 +217,7 @@ impl StnoMask {
   /// Slices a window starting at `seek_mel_frame` (10 ms mel frames, must be even) for
   /// `window_frames` encoder frames (20 ms), padding any trailing frames with silence (`S = 1.0`),
   /// matching `generation.py:prepare_kwargs_for_generate`.
+  #[cfg(test)]
   pub(crate) fn slice_window(&self, seek_mel_frame: usize, window_frames: usize) -> Result<Self> {
     let mut data = vec![0.0f32; STNO_CHANNELS * window_frames];
     self.slice_window_into(seek_mel_frame, window_frames, &mut data)?;
@@ -370,7 +384,9 @@ struct Arena {
   dec: Steps,
   ids: Buffer,
   read: Buffer,
+  #[cfg(test)]
   enc_read: Option<Buffer>,
+  #[cfg(test)]
   chunk: Vec<f32>,
   win_mask: Vec<f32>,
   window: Groups,
@@ -426,7 +442,9 @@ impl DiCoW {
         dec,
         ids: gpu.buffer(2),
         read: gpu.readback(m.vocab),
+        #[cfg(test)]
         enc_read: None,
+        #[cfg(test)]
         chunk: vec![0.0; 2 * FRAMES * m.mels],
         win_mask: vec![0.0; STNO_CHANNELS * FRAMES],
         window: Groups::new(),
@@ -479,6 +497,7 @@ impl DiCoW {
   /// Transcribes `pcm` conditioned on `mask` (50 Hz STNO mask aligned to sample 0 of `pcm`).
   /// Windows with zero target and zero overlap activity are skipped without running the encoder or
   /// decoder.
+  #[cfg(test)]
   pub(crate) fn transcribe(
     &self,
     pcm: &[f32],
@@ -626,6 +645,7 @@ impl DiCoW {
   }
 
   /// Convenience wrapper constructing a binary STNO mask from `turns` for `target_speaker`.
+  #[cfg(test)]
   pub(crate) fn transcribe_speaker(
     &self,
     pcm: &[f32],
@@ -639,6 +659,7 @@ impl DiCoW {
   }
 
   /// Returns encoder output `[FRAMES][d]` for direct comparison against PyTorch reference dumps.
+  #[cfg(test)]
   pub(crate) fn encode_window(&self, pcm: &[f32], mask: &StnoMask) -> Result<Vec<f32>> {
     let (mels, window) = (self.mels, 2 * FRAMES);
     let mel = self.frontend.compute(&pcm[..pcm.len().min(SAMPLES)]);

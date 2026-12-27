@@ -246,6 +246,17 @@ impl Gpu {
     Ok(gpu)
   }
 
+  #[cfg(feature = "cli")]
+  pub(crate) fn prepare_streaming_attention(&mut self) {
+    if self.fast.attention.is_some()
+      && self.device.features().contains(wgpu::Features::SUBGROUP)
+      && self.facts.effective_min_subgroup() >= 32
+      && self.fast.rel_attn_stream.is_none()
+    {
+      self.fast.rel_attn_stream = self.probe_rel_attn_stream();
+    }
+  }
+
   #[cfg(test)]
   fn from_plan(
     adapter: &wgpu::Adapter,

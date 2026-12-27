@@ -324,6 +324,9 @@ mod lanes;
 mod meta;
 mod moonshine;
 mod moss;
+#[cfg(feature = "cli")]
+#[doc(hidden)]
+pub mod overlap;
 mod parakeet;
 #[cfg(all(test, feature = "hub"))]
 mod q4_fixture;

@@ -8,10 +8,12 @@ use std::sync::Arc;
 use wavo::{Transcript, Turn, Utterance};
 
 use super::Server;
+use super::options::SecondPass;
 use super::slots::Loaded;
 use super::transcribe::transcribe_error;
 use crate::audio::TempSpool;
 use crate::http::{Fail, Res, fail};
+use crate::output::Overlap;
 
 const WINDOW: usize = 300 * 16_000;
 
@@ -38,21 +40,73 @@ struct Recovery {
 impl Server {
   pub(super) fn recover_recording(
     &self,
+    pass: SecondPass,
     spool: Option<TempSpool>,
     total: usize,
     transcript: &mut Transcript,
-  ) -> Res<()> {
-    let spool =
-      spool.ok_or_else(|| fail(400, "send speaker_recovery before file for streaming audio"))?;
-    self.recover(spool.rewind().map_err(spool_error)?, total, transcript)
+  ) -> Res<Option<Overlap>> {
+    if total == 0 {
+      return Ok(match pass {
+        SecondPass::Recover => None,
+        SecondPass::Candidates(model) => Some(Overlap { model, rows: vec![] }),
+      });
+    }
+    let spool = spool
+      .ok_or_else(|| fail(400, format!("send {} before file for streaming audio", pass.field())))?;
+    self.second_pass(pass, spool.rewind().map_err(spool_error)?, total, transcript)
   }
 
-  pub(super) fn recover(
+  pub(super) fn second_pass(
     &self,
+    pass: SecondPass,
     mut audio: impl Read,
     total: usize,
     transcript: &mut Transcript,
-  ) -> Res<()> {
+  ) -> Res<Option<Overlap>> {
+    let SecondPass::Candidates(model) = pass else {
+      self.recover(audio, total, transcript)?;
+      return Ok(None);
+    };
+    let path = model.cached_path();
+    if !path.is_file() {
+      return Err(fail(
+        503,
+        format!(
+          "overlap_model={} requires its converted Q8_0 weights in the server cache",
+          model.name()
+        ),
+      ));
+    }
+    let diarizer = self.speakers()?;
+    let backend = self.backend;
+    let mut rows = Vec::new();
+    let mut decoder = None;
+    for start in (0..total).step_by(WINDOW) {
+      let mut pcm = vec![0f32; WINDOW.min(total - start)];
+      audio.read_exact(bytemuck::cast_slice_mut(&mut pcm)).map_err(|e| spool_error(e.into()))?;
+      let diarizer = diarizer.clone();
+      let path = path.clone();
+      // Keep the weights only for this request. Load and decode in the same lane as ASR.
+      let (loaded, mut candidates) = self.batch.run_exclusive_value(pcm.len(), move || {
+        let loaded = match decoder {
+          Some(d) => d,
+          None => wavo::overlap::Decoder::load(model, &path, backend).map_err(transcribe_error)?,
+        };
+        let candidates = loaded.candidates(&diarizer, &pcm).map_err(transcribe_error)?;
+        Ok((loaded, candidates))
+      })?;
+      decoder = Some(loaded);
+      let base = (start / 16) as u32;
+      for row in &mut candidates {
+        row.start_ms += base;
+        row.end_ms += base;
+      }
+      rows.extend(candidates);
+    }
+    Ok(Some(Overlap { model, rows }))
+  }
+
+  fn recover(&self, mut audio: impl Read, total: usize, transcript: &mut Transcript) -> Res<()> {
     let path = std::env::var_os("WAVO_TARGET_SEPARATOR")
       .ok_or_else(|| fail(503, "speaker_recovery requires WAVO_TARGET_SEPARATOR on the server"))?;
     let recovery = Arc::new(Recovery {
@@ -231,11 +285,12 @@ mod tests {
 
   #[test]
   fn opt_in_requires_english_diarized_json() {
-    let query = |q| TranscribeRequest::from_query(q, RequestDefaults::default());
-    assert!(!query("").unwrap().speaker_recovery);
-    assert!(!query("speaker_recovery=false").unwrap().speaker_recovery);
+    let query = |q: &str| TranscribeRequest::from_query(q, RequestDefaults::default());
+    assert!(query("").unwrap().second_pass.is_none());
+    assert!(query("speaker_recovery=false").unwrap().second_pass.is_none());
     assert!(
-      query("speaker_recovery=true&output=diarized_json&language=en").unwrap().speaker_recovery
+      query("speaker_recovery=true&output=diarized_json&language=en").unwrap().second_pass
+        == Some(SecondPass::Recover)
     );
     for q in [
       "speaker_recovery=true&language=en",
@@ -251,7 +306,34 @@ mod tests {
     assert_eq!(form(&fields).unwrap_err().status, 400);
     fields.push(("language".into(), b"en".to_vec()));
     fields.push(("response_format".into(), b"diarized_json".to_vec()));
-    assert!(form(&fields).unwrap().speaker_recovery);
+    assert_eq!(form(&fields).unwrap().second_pass, Some(SecondPass::Recover));
+  }
+
+  #[test]
+  fn overlap_is_explicit_and_never_combines_with_recovery() {
+    use wavo::overlap::Model;
+    let query = |q: &str| TranscribeRequest::from_query(q, RequestDefaults::default());
+    for model in [Model::MultiTalker, Model::DiCoW] {
+      let expected = Some(SecondPass::Candidates(model));
+      let q = format!("overlap_model={}&language=en&output=diarized_json", model.name());
+      assert_eq!(query(&q).unwrap().second_pass, expected);
+      assert_eq!(query(&format!("{q}&speaker_recovery=true")).unwrap_err().status, 400);
+      let fields = [
+        ("overlap_model".into(), model.name().as_bytes().to_vec()),
+        ("language".into(), b"en".to_vec()),
+        ("response_format".into(), b"diarized_json".to_vec()),
+      ];
+      let req =
+        TranscribeRequest::from_form(&fields, RequestDefaults::default(), false, false).unwrap();
+      assert_eq!(req.second_pass, expected);
+    }
+    for q in [
+      "overlap_model=multitalker&language=en",
+      "overlap_model=dicow&output=diarized_json&language=es",
+      "overlap_model=/tmp/model.gguf&output=diarized_json&language=en",
+    ] {
+      assert_eq!(query(q).unwrap_err().status, 400);
+    }
   }
 
   #[test]

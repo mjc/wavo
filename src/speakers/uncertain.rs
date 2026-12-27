@@ -4,8 +4,11 @@
 
 use std::ops::{BitOr, BitOrAssign};
 
-use super::activity::{ActiveSpan, active_spans};
+use super::activity::ActiveSpan;
+#[cfg(test)]
+use super::activity::active_spans;
 use crate::error::{Result, bail};
+#[cfg(test)]
 use crate::{Transcript, Turn};
 
 /// Typed bitmask of reasons a passage was flagged for retry.
@@ -15,14 +18,19 @@ pub(crate) struct UncertaintyReasons(u8);
 impl UncertaintyReasons {
   pub(crate) const NONE: Self = Self(0);
   pub(crate) const OVERLAP: Self = Self(1 << 0);
+  #[cfg(test)]
   pub(crate) const WEAK_TIMING: Self = Self(1 << 1);
+  #[cfg(test)]
   pub(crate) const SPEECH_GAP: Self = Self(1 << 2);
+  #[cfg(test)]
   pub(crate) const LOW_CONFIDENCE: Self = Self(1 << 3);
 
+  #[cfg(test)]
   pub(crate) const fn is_empty(self) -> bool {
     self.0 == 0
   }
 
+  #[cfg(test)]
   pub(crate) const fn contains(self, other: Self) -> bool {
     (self.0 & other.0) == other.0
   }
@@ -31,6 +39,7 @@ impl UncertaintyReasons {
     Self(self.0 | other.0)
   }
 
+  #[cfg(test)]
   pub(crate) const fn bits(self) -> u8 {
     self.0
   }
@@ -53,11 +62,13 @@ impl BitOrAssign for UncertaintyReasons {
 /// Diarizer turn paired with an optional confidence score in `[0.0, 1.0]`.
 /// `None` is neutral (neither low nor high evidence).
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg(test)]
 pub(crate) struct ScoredTurn {
   pub(crate) turn: Turn,
   pub(crate) confidence: Option<f32>,
 }
 
+#[cfg(test)]
 impl From<Turn> for ScoredTurn {
   fn from(turn: Turn) -> Self {
     Self { turn, confidence: None }
@@ -67,6 +78,7 @@ impl From<Turn> for ScoredTurn {
 /// Transcript unit (word or utterance) with optional confidence score in `[0.0, 1.0]`.
 /// `None` is neutral (neither low nor high evidence).
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg(test)]
 pub(crate) struct TimedUnit {
   pub(crate) start_ms: u32,
   pub(crate) end_ms: u32,
@@ -76,6 +88,7 @@ pub(crate) struct TimedUnit {
 
 /// All diarizer evidence overlapping a word span before reducing it to one speaker.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg(test)]
 pub(crate) struct WordTurnEvidence {
   pub(crate) primary: Option<u32>,
   pub(crate) speaker_overlaps: Vec<(u32, u32)>,
@@ -91,6 +104,7 @@ pub(crate) struct RetryInterval {
   pub(crate) speakers: Vec<u32>,
 }
 
+#[cfg(test)]
 impl RetryInterval {
   pub(crate) const fn duration_ms(&self) -> u32 {
     self.end_ms.saturating_sub(self.start_ms)
@@ -152,6 +166,7 @@ struct RawInterval {
 
 /// Maximal continuous spans where at least two distinct speakers talk simultaneously for at least
 /// `min_overlap_ms` (or any positive duration when `min_overlap_ms == 0`).
+#[cfg(test)]
 pub(crate) fn concurrent_overlaps(turns: &[Turn], min_overlap_ms: u32) -> Vec<ActiveSpan> {
   let runs = concurrent_overlap_runs(turns, min_overlap_ms);
   runs
@@ -172,6 +187,7 @@ pub(crate) fn concurrent_overlaps(turns: &[Turn], min_overlap_ms: u32) -> Vec<Ac
 
 /// Groups touching multi-speaker active spans whose combined duration meets `min_overlap_ms`,
 /// keeping per-sub-span speaker sets intact so split retry chunks retain exact speakers.
+#[cfg(test)]
 fn concurrent_overlap_runs(turns: &[Turn], min_overlap_ms: u32) -> Vec<Vec<ActiveSpan>> {
   overlap_runs_from_spans(active_spans(turns), min_overlap_ms)
 }
@@ -299,6 +315,7 @@ fn frame_to_ms(frame_idx: usize, frame_ms: u32) -> u32 {
 
 /// Retains all per-speaker overlap totals and simultaneous multi-speaker spans intersecting
 /// `start_ms..end_ms` alongside the single-speaker selection from `super::speaker_from_overlaps`.
+#[cfg(test)]
 pub(crate) fn word_evidence(turns: &[Turn], start_ms: u32, end_ms: u32) -> WordTurnEvidence {
   let speaker_overlaps = super::overlaps(turns, start_ms, end_ms);
   let primary = super::speaker_from_overlaps(turns, &speaker_overlaps, start_ms, end_ms);
@@ -321,6 +338,7 @@ pub(crate) fn word_evidence(turns: &[Turn], start_ms: u32, end_ms: u32) -> WordT
 
 /// Detects overlapping and uncertain retry intervals from a `Transcript` and raw `Turn`s.
 /// Missing confidence scores are treated as neutral (`None`).
+#[cfg(test)]
 pub(crate) fn detect_from_transcript(
   transcript: &Transcript,
   turns: &[Turn],
@@ -376,6 +394,7 @@ pub(crate) fn detect_from_transcript(
 
 /// Detects overlapping and uncertain retry intervals from timed units and scored diarizer turns.
 /// `confidence: None` is always neutral (neither low nor high evidence).
+#[cfg(test)]
 pub(crate) fn detect_passages(
   units: &[TimedUnit],
   turns: &[ScoredTurn],
@@ -388,6 +407,7 @@ pub(crate) fn detect_passages(
   detect_inner(units, turns, audio_ms, config, Vec::new())
 }
 
+#[cfg(test)]
 fn detect_inner(
   units: &[TimedUnit],
   turns: &[ScoredTurn],
@@ -435,6 +455,7 @@ fn detect_inner(
   finalize_intervals(raw, audio_ms, config)
 }
 
+#[cfg(test)]
 fn collect_valid_turns(
   turns: &[ScoredTurn],
   audio_ms: u32,
@@ -491,6 +512,7 @@ fn collect_valid_turns(
   valid
 }
 
+#[cfg(test)]
 fn collect_valid_units(
   units: &[TimedUnit],
   audio_ms: u32,
@@ -578,6 +600,7 @@ fn collect_valid_units(
   valid
 }
 
+#[cfg(test)]
 fn push_speech_gap_subspans(
   spans: &[ActiveSpan],
   start_ms: u32,
@@ -600,6 +623,7 @@ fn push_speech_gap_subspans(
   }
 }
 
+#[cfg(test)]
 fn flag_speech_gaps(
   valid_turns: &[Turn],
   spans: &[ActiveSpan],
@@ -743,10 +767,12 @@ fn finalize_intervals(
   out
 }
 
+#[cfg(test)]
 fn is_low_confidence(confidence: Option<f32>, threshold: f32) -> bool {
   confidence.is_some_and(|score| !score.is_finite() || score < threshold)
 }
 
+#[cfg(test)]
 fn push_weak(raw: &mut Vec<RawInterval>, span: (u32, u32), speakers: Vec<u32>) {
   raw.push(RawInterval {
     start_ms: span.0,
@@ -756,21 +782,25 @@ fn push_weak(raw: &mut Vec<RawInterval>, span: (u32, u32), speakers: Vec<u32>) {
   });
 }
 
+#[cfg(test)]
 fn tail_span(audio_ms: u32) -> (u32, u32) {
   (audio_ms.saturating_sub(1), audio_ms)
 }
 
+#[cfg(test)]
 fn point_span(ms: u32, audio_ms: u32) -> (u32, u32) {
   let start = ms.min(audio_ms.saturating_sub(1));
   (start, start.saturating_add(1).min(audio_ms))
 }
 
+#[cfg(test)]
 fn clamp_or_tail(start_ms: u32, end_ms: u32, audio_ms: u32) -> (u32, u32) {
   let s = start_ms.min(audio_ms);
   let e = end_ms.min(audio_ms);
   if e > s { (s, e) } else { point_span(s, audio_ms) }
 }
 
+#[cfg(test)]
 fn merge_ranges(ranges: impl Iterator<Item = (u32, u32)>) -> Vec<(u32, u32)> {
   let mut sorted: Vec<(u32, u32)> = ranges.filter(|&(s, e)| e > s).collect();
   if sorted.is_empty() {
@@ -787,11 +817,13 @@ fn merge_ranges(ranges: impl Iterator<Item = (u32, u32)>) -> Vec<(u32, u32)> {
   out
 }
 
+#[cfg(test)]
 fn has_overlap(merged: &[(u32, u32)], start_ms: u32, end_ms: u32) -> bool {
   let idx = merged.partition_point(|&(_, end)| end <= start_ms);
   idx < merged.len() && merged[idx].0 < end_ms
 }
 
+#[cfg(test)]
 fn nearest_gap(merged: &[(u32, u32)], start_ms: u32, end_ms: u32) -> Option<u32> {
   if merged.is_empty() {
     return None;
@@ -810,6 +842,7 @@ fn nearest_gap(merged: &[(u32, u32)], start_ms: u32, end_ms: u32) -> Option<u32>
   }
 }
 
+#[cfg(test)]
 fn speakers_in_range(spans: &[ActiveSpan], start_ms: u32, end_ms: u32) -> Vec<u32> {
   let mut out = Vec::new();
   let mut idx = spans.partition_point(|s| s.end_ms <= start_ms);

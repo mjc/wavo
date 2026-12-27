@@ -5,8 +5,8 @@
 //! where the last segment closed, as transcribe.cpp does for every input length.
 
 mod cpu;
-#[cfg(test)]
-mod dicow;
+#[cfg(any(test, feature = "cli"))]
+pub(crate) mod dicow;
 mod encoder;
 pub(crate) mod frontend;
 mod search;

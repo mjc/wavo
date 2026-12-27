@@ -12,7 +12,7 @@ pub(super) mod decode;
 pub(super) mod gemm;
 pub(super) mod gemma3;
 pub(super) mod gemma4;
-#[cfg(test)]
+#[cfg(any(test, feature = "cli"))]
 pub(super) mod ops_test;
 pub(super) mod qwen35;
 pub(super) mod qwen3_batch;

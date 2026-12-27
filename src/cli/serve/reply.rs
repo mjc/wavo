@@ -23,6 +23,7 @@ pub(super) struct Translation<'a> {
 pub(super) struct Report<'a> {
   pub(super) model: &'a Loaded,
   pub(super) transcript: wavo::Transcript,
+  pub(super) overlap: Option<output::Overlap>,
   pub(super) starts: &'a [usize],
   pub(super) ms: u32,
   pub(super) options: &'a wavo::Options,
@@ -47,6 +48,7 @@ impl<'a> Report<'a> {
     Self {
       model,
       transcript,
+      overlap: None,
       starts,
       ms,
       options,
@@ -141,6 +143,7 @@ impl<'a> Report<'a> {
           _ => None,
         };
         let body = output::diarized_json(&Diarized {
+          overlap: self.overlap.as_ref(),
           text,
           utterances,
           events: &t.events,

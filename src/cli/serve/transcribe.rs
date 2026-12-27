@@ -10,9 +10,9 @@ use wavo::hub::{self, Hub};
 
 use super::batch::{ClipJob, SHORT_MAX};
 use super::options::{
-  ResponseFormat, SpeakerCluster, Speakers, TranscribeRequest, Window, extension, parse_channel,
-  parse_form_channel, parse_form_separate, query_value, resolve_channel, resolve_separate,
-  stream_options, upload_needs_full_audio,
+  ResponseFormat, SecondPass, SpeakerCluster, Speakers, TranscribeRequest, Window, extension,
+  parse_channel, parse_form_channel, parse_form_separate, query_value, resolve_channel,
+  resolve_separate, stream_options, upload_needs_full_audio,
 };
 use super::recovery::record;
 use super::reply::{Report, finish_reply};
@@ -66,9 +66,9 @@ fn stream_multi_error(e: anyhow::Error) -> Fail {
   }
 }
 
-fn check_recovery_model(model: &Loaded) -> Res<()> {
+fn check_recovery_model(model: &Loaded, pass: SecondPass) -> Res<()> {
   if model.info.family != "MOSS" {
-    return Err(fail(400, "speaker_recovery requires a MOSS model"));
+    return Err(fail(400, format!("{} requires a MOSS model", pass.field())));
   }
   Ok(())
 }
@@ -375,7 +375,7 @@ impl<M, S> Upload<M, S> {
 struct ShortConfig {
   window: Window,
   format: ResponseFormat,
-  speaker_recovery: bool,
+  second_pass: Option<SecondPass>,
   speakers: Speakers,
   channel_selection: Option<audio::ChannelSelection>,
   separator: Option<(Arc<wavo::Separator>, Cow<'static, str>)>,
@@ -638,10 +638,12 @@ impl Server {
           langs,
           &req,
         )?;
-        if req.speaker_recovery {
-          check_recovery_model(&rolled.model)?;
-          self.recover_recording(recording, rolled.total, &mut rolled.transcript)?;
-        }
+        let overlap = if let Some(pass) = req.second_pass {
+          check_recovery_model(&rolled.model, pass)?;
+          self.recover_recording(pass, recording, rolled.total, &mut rolled.transcript)?
+        } else {
+          None
+        };
         let mut options = wavo::Options::default();
         options.language = req.language;
         let profiles = match (
@@ -664,6 +666,7 @@ impl Server {
         return Ok(
           Report {
             diarize,
+            overlap,
             profiles: profiles.as_deref(),
             matches: matches.as_deref(),
             speaker_context: speaker_context.as_deref(),
@@ -715,7 +718,7 @@ impl Server {
       pcm,
       options,
       ShortConfig {
-        speaker_recovery: req.speaker_recovery,
+        second_pass: req.second_pass,
         window: req.window,
         format: req.format,
         speakers,
@@ -732,10 +735,9 @@ impl Server {
     options: wavo::Options,
     cfg: ShortConfig,
   ) -> Res<Reply> {
-    let ShortConfig { window, format, speaker_recovery, speakers, channel_selection, separator } =
-      cfg;
-    if speaker_recovery {
-      check_recovery_model(&model)?;
+    let ShortConfig { window, format, second_pass, speakers, channel_selection, separator } = cfg;
+    if let Some(pass) = second_pass {
+      check_recovery_model(&model, pass)?;
     }
     let samples = if separator.is_some() {
       ((pcm.len() as u64).saturating_mul(16_000) / SEPARATION_SAMPLE_RATE as u64) as usize
@@ -743,7 +745,7 @@ impl Server {
       pcm.len()
     };
     if self.batch.enabled
-      && !speaker_recovery
+      && second_pass.is_none()
       && separator.is_none()
       && samples <= SHORT_MAX
       && model.model._supports_batch()
@@ -774,11 +776,14 @@ impl Server {
         let (t, starts) = transcribe_pcm(&model, &pcm, &options, window)?;
         Ok((pcm, separation, turns, t, starts, model, options))
       })?;
-    if speaker_recovery {
-      self.recover(bytemuck::cast_slice(&pcm), pcm.len(), &mut t)?;
-    }
+    let overlap = if let Some(pass) = second_pass {
+      self.second_pass(pass, bytemuck::cast_slice(&pcm), pcm.len(), &mut t)?
+    } else {
+      None
+    };
     // CPU clustering and profile matching run after the lane is released.
     let report = Report {
+      overlap,
       turns: turns.as_deref(),
       channel_selection: channel_selection.as_ref(),
       separation: separation.as_ref(),
@@ -817,11 +822,11 @@ impl Server {
     let diarize = req.speakers.is_diarized();
     let include_embeddings = req.speakers.include_embeddings();
     let model = self.select(&req.model, req.language.as_deref(), diarize)?;
-    if req.speaker_recovery {
+    if let Some(pass) = req.second_pass {
       if translate_to.is_some() {
-        return Err(fail(400, "speaker_recovery requires task=transcribe"));
+        return Err(fail(400, format!("{} requires task=transcribe", pass.field())));
       }
-      check_recovery_model(&model)?;
+      check_recovery_model(&model, pass)?;
     }
     // Fail before reading the upload when the translation model isn't there.
     if translate_to.is_some() {
@@ -853,7 +858,7 @@ impl Server {
       let mut recording = None;
       let form_audio = FormAudio { field: "audio_file", raw, channel: req.channel };
       stream_form_audio_into(r, w, head, form_audio, &mut fields, |samples| {
-        if req.speaker_recovery
+        if req.second_pass.is_some()
           && let Err(e) = record(&mut recording, samples)
         {
           failure = Some(e);
@@ -874,9 +879,11 @@ impl Server {
       let ms = (total / 16) as u32;
       let (mut t, starts, reservoir) =
         stream._finish_with_reservoir(&model.model).map_err(transcribe_error)?;
-      if req.speaker_recovery && total > 0 {
-        self.recover_recording(recording, total, &mut t)?;
-      }
+      let overlap = if let Some(pass) = req.second_pass {
+        self.recover_recording(pass, recording, total, &mut t)?
+      } else {
+        None
+      };
       let asr_ms = t_asr.elapsed().as_millis();
       let profiles = match (want_cluster, reservoir.as_ref()) {
         (true, Some(reservoir)) => {
@@ -886,6 +893,7 @@ impl Server {
         _ => None,
       };
       let report = Report {
+        overlap,
         diarize,
         profiles: profiles.as_deref(),
         ..Report::new(&model, t, &starts, ms, &options)
@@ -943,7 +951,7 @@ impl Server {
         pcm,
         options,
         ShortConfig {
-          speaker_recovery: req.speaker_recovery,
+          second_pass: req.second_pass,
           window: req.window,
           format: req.format,
           speakers,
@@ -993,7 +1001,7 @@ impl Server {
     allow_multichannel: bool,
     validated_ctx: &Option<Arc<wavo::ValidatedDictionary>>,
   ) -> ControlFlow<()> {
-    if pre.speaker_recovery {
+    if pre.second_pass.is_some() {
       // Start the recording exactly when the rolling stream takes ownership of pending PCM.
       let result = match upload {
         Upload::Buffering { pending, cap: Some(cap), .. }
@@ -1078,8 +1086,8 @@ impl Server {
     };
     let has_context = validated_context.is_some();
     let model = self.select(&pre.model, options.language.as_deref(), diarize)?;
-    if pre.speaker_recovery {
-      check_recovery_model(&model)?;
+    if let Some(pass) = pre.second_pass {
+      check_recovery_model(&model, pass)?;
     }
     if !model.model.has_speakers() && (diarize || explicit_embeddings || has_context) {
       return Ok(UploadStart::Buffer(validated_context));

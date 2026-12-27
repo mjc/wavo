@@ -59,6 +59,7 @@ pub(crate) const CACHE_GATING_CHUNKS: usize = 2;
 /// Maximum active speakers batched together into one shared chunk pass (`4 * 14 = 56 <= 64`).
 const MAX_BATCH: usize = 4;
 /// 8 GiB reference VRAM budget used for sequential vs concurrent projections.
+#[cfg(test)]
 pub(crate) const VRAM_BUDGET_8GIB: usize = 8 * 1024 * 1024 * 1024;
 
 /// Causal stride-2 k=3 Conv2D output length (`left=2, right=1`, `floor(L/2) + 1`).
@@ -496,6 +497,7 @@ pub(crate) fn chunk_is_active(
 
 /// Target-speaker diarizer probability summary over a decoded token or utterance span.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg(test)]
 pub(crate) struct ActivityScore {
   /// Mean target-speaker probability over overlapping 80 ms frames.
   pub mean: f32,
@@ -507,6 +509,7 @@ pub(crate) struct ActivityScore {
 
 /// Decoded token paired with its target-speaker probability over `[start_ms, start_ms + FRAME_MS)`.
 #[derive(Clone, Debug, PartialEq)]
+#[cfg(test)]
 pub(crate) struct ScoredToken {
   pub token: Token,
   pub activity: Option<ActivityScore>,
@@ -515,6 +518,7 @@ pub(crate) struct ScoredToken {
 /// Transcript paired with per-token and utterance-level target-speaker activity scores so
 /// additive merge callers can rank speakers when suppressing cross-speaker leakage.
 #[derive(Clone, Debug, PartialEq)]
+#[cfg(test)]
 pub(crate) struct ScoredTranscript {
   pub transcript: Transcript,
   pub tokens: Vec<ScoredToken>,
@@ -536,6 +540,7 @@ fn span_frame_slice(spk_raw: &[f32], start_ms: u32, end_ms: u32, margin_ms: u32)
 
 /// Summarizes `spk_raw` probabilities over the 80 ms encoder frames overlapping `[start_ms,
 /// end_ms)`. Returns `None` when the span is empty or falls outside `spk_raw`.
+#[cfg(test)]
 pub(crate) fn score_span_activity(
   spk_raw: &[f32],
   start_ms: u32,
@@ -552,6 +557,7 @@ pub(crate) fn score_span_activity(
   Some(ActivityScore { mean: (sum / frames as f64) as f32, max, frames })
 }
 
+#[cfg(test)]
 fn score_tokens_with_bounds(
   tokens: &[Token],
   spk_raw: &[f32],
@@ -572,11 +578,13 @@ fn score_tokens_with_bounds(
 }
 
 /// Attaches target-speaker activity scores over `[start_ms, start_ms + FRAME_MS)` to each token.
+#[cfg(test)]
 pub(crate) fn score_tokens(tokens: &[Token], spk_raw: &[f32]) -> Vec<ScoredToken> {
   score_tokens_with_bounds(tokens, spk_raw).0
 }
 
 /// Attaches per-token and utterance-level target-speaker activity scores to `transcript`.
+#[cfg(test)]
 pub(crate) fn score_transcript(transcript: Transcript, spk_raw: &[f32]) -> ScoredTranscript {
   let (tokens, bounds) = score_tokens_with_bounds(&transcript.tokens, spk_raw);
   let activity =
@@ -597,6 +605,7 @@ fn frame_is_active(frame: u32, spk_raw: &[f32], threshold: f32, margin_ms: u32) 
 
 /// Filters `(token_id, enc_frame)` pairs to those whose `[start_ms, start_ms + FRAME_MS)` span,
 /// expanded by `margin_ms` on both sides, overlaps at least one frame with `p > threshold`.
+#[cfg(test)]
 pub(crate) fn filter_inactive_tokens(
   raw: &[(u32, u32)],
   spk_raw: &[f32],
@@ -648,6 +657,7 @@ pub(crate) fn filter_inactive_words(
 
 /// Pure-Rust CPU reference of a 2-layer bias+ReLU speaker kernel `W3 · relu(W0 · (x * m) + b0) +
 /// b3`.
+#[cfg(test)]
 pub(crate) fn apply_ff_kernel_cpu(
   x: &mut [f32],
   mask: &[f32],
@@ -757,11 +767,13 @@ impl RnntState {
 
   /// Exact heap byte count of persistent per-speaker decoder state (excluding transient output
   /// token growth).
+  #[cfg(test)]
   pub(crate) fn persistent_bytes(&self) -> usize {
     (self.lstm_state.len() + self.pred_proj.len()) * size_of::<f32>()
   }
 
   /// Exact heap byte count including scratch vectors for concurrent decoding.
+  #[cfg(test)]
   pub(crate) fn full_bytes(&self) -> usize {
     (self.lstm_state.len()
       + self.next_state.len()
@@ -872,6 +884,7 @@ impl RnntDecoder {
 }
 
 /// Pure greedy RNN-T loop helper for unit tests over scripted joint decisions.
+#[cfg(test)]
 pub(crate) fn rnnt_greedy_scripted(
   frames: usize,
   blank: usize,
@@ -898,6 +911,7 @@ pub(crate) fn rnnt_greedy_scripted(
 /// Exact memory footprint report comparing sequential (1 reusable GPU state slot) vs concurrent
 /// (`N` live GPU state slots) execution sharing immutable model weights.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg(test)]
 pub(crate) struct StateFootprint {
   pub model_file_bytes: usize,
   pub scratch_gpu_bytes: usize,
@@ -907,6 +921,7 @@ pub(crate) struct StateFootprint {
   pub per_speaker_dec_cpu_bytes: usize,
 }
 
+#[cfg(test)]
 impl StateFootprint {
   pub(crate) fn per_speaker_gpu_bytes(&self) -> usize {
     self.per_speaker_kv_gpu_bytes + self.per_speaker_time_gpu_bytes
@@ -1018,6 +1033,7 @@ struct BlockIo<'a> {
   valid_cache: usize,
 }
 
+#[cfg(test)]
 struct BatchBlockIo<'a> {
   s: &'a ChunkScratch,
   x: &'a Buffer,
@@ -1028,6 +1044,7 @@ struct BatchBlockIo<'a> {
   t_q: usize,
 }
 
+#[cfg(test)]
 struct SpeakerView<'a> {
   k_cur: &'a Buffer,
   v_cur: &'a Buffer,
@@ -1038,6 +1055,7 @@ struct SpeakerView<'a> {
   valid_cache: usize,
 }
 
+#[cfg(test)]
 struct ChunkMeta {
   speakers: [usize; MAX_BATCH],
   len: usize,
@@ -1051,6 +1069,7 @@ struct PreparedRun {
   grid: Vec<ChunkWindow>,
 }
 
+#[cfg(test)]
 struct ChunkBatch<'a> {
   mel_slice: &'a [f32],
   drop_extra: usize,
@@ -1153,6 +1172,7 @@ impl StreamBlock {
     p.layer_norm(x, &self.norm_out, y, t_q, d, None);
   }
 
+  #[cfg(test)]
   fn record_batch(&self, p: &mut Pass, c: &MultiTalkerConfig, io: BatchBlockIo<'_>) {
     let BatchBlockIo { s, x, y, pos_proj, pos_len, states, t_q } = io;
     let b_len = states.len();
@@ -1234,6 +1254,7 @@ pub(crate) struct MultiTalkerModel {
   bg_spk_kernel: SpkKernel,
   blocks: Vec<StreamBlock>,
   joint_enc: Linear,
+  #[cfg(test)]
   model_file_bytes: usize,
 }
 
@@ -1247,7 +1268,9 @@ pub(crate) struct ChunkScratch {
   y: Buffer,
   h: Buffer,
   qk: Buffer,
+  #[cfg(test)]
   qk_s: [Buffer; MAX_BATCH],
+  #[cfg(test)]
   y_s: [Buffer; MAX_BATCH],
   yr: Buffer,
   pos: Buffer,
@@ -1256,9 +1279,11 @@ pub(crate) struct ChunkScratch {
   spk_mask: Buffer,
   bg_mask: Buffer,
   tm_zeros: Vec<f32>,
+  #[cfg(test)]
   batch_groups: std::sync::Mutex<Groups>,
   out: Buffer,
   read: Buffer,
+  #[cfg(test)]
   bytes: usize,
 }
 
@@ -1314,7 +1339,7 @@ impl SpeakerGpuState {
 }
 
 impl MultiTalkerModel {
-  pub(crate) fn load(gpu: &Gpu, g: &Gguf, model_file_bytes: usize) -> Result<Self> {
+  pub(crate) fn load(gpu: &Gpu, g: &Gguf, _model_file_bytes: usize) -> Result<Self> {
     let cfg = MultiTalkerConfig::load(g)?;
     let vocab = g.array::<&str>("tokenizer.ggml.tokens")?;
     let types = g.array::<i32>("tokenizer.ggml.token_type")?;
@@ -1349,7 +1374,8 @@ impl MultiTalkerModel {
       bg_spk_kernel,
       blocks,
       joint_enc,
-      model_file_bytes,
+      #[cfg(test)]
+      model_file_bytes: _model_file_bytes,
     })
   }
 
@@ -1363,16 +1389,20 @@ impl MultiTalkerModel {
     let t3 = causal_conv_len(t2);
     let f3 = causal_conv_len(f2);
     let max_q = c.chunk_enc().max(t3);
-    let max_batch = MAX_BATCH;
+    let max_batch = if cfg!(test) { MAX_BATCH } else { 1 };
     let max_m = max_batch * max_q;
     let max_pos = c.att_left + 2 * max_q - 1;
     let pos_len_full = c.att_left + 2 * c.chunk_enc() - 1;
     let width = self.joint_enc.width();
+    #[cfg(test)]
     let mut bytes = 0usize;
+    #[cfg(test)]
     let mut alloc = |n: usize| {
       bytes += n * size_of::<f32>();
       gpu.buffer(n)
     };
+    #[cfg(not(test))]
+    let alloc = |n| gpu.buffer(n);
     let mel = alloc(max_mel * MELS);
     let sub_a = alloc(t1 * f1 * c.sub_ch);
     let sub_b = alloc((t2 * f2 * c.sub_ch).max(t3 * f3 * c.sub_ch));
@@ -1381,7 +1411,9 @@ impl MultiTalkerModel {
     let y = alloc(max_m * c.d);
     let h = alloc(max_m * c.d_ff);
     let qk = alloc(max_m * 4 * c.d);
+    #[cfg(test)]
     let qk_s = std::array::from_fn(|_| alloc(max_q * 4 * c.d));
+    #[cfg(test)]
     let y_s = std::array::from_fn(|_| alloc(max_q * c.d));
     let yr = alloc(max_pos * c.d);
     let pos = alloc(max_pos * c.d);
@@ -1389,8 +1421,10 @@ impl MultiTalkerModel {
     let bg_mask = alloc(max_m);
     let out = alloc(max_m * width);
     let read = gpu.readback(max_m * width);
-    bytes += max_m * width * size_of::<f32>();
-    bytes += c.layers * pos_len_full * c.d * size_of::<f32>();
+    #[cfg(test)]
+    {
+      bytes += (max_m * width + c.layers * pos_len_full * c.d) * size_of::<f32>();
+    }
     let pos_data_full = rel_positions(c.d, (c.att_left + c.chunk_enc() - 1) as i64, pos_len_full);
     let tm_zeros = vec![0.0f32; (c.kernel - 1) * c.d];
     ChunkScratch {
@@ -1402,7 +1436,9 @@ impl MultiTalkerModel {
       y,
       h,
       qk,
+      #[cfg(test)]
       qk_s,
+      #[cfg(test)]
       y_s,
       yr,
       pos,
@@ -1411,9 +1447,11 @@ impl MultiTalkerModel {
       spk_mask,
       bg_mask,
       tm_zeros,
+      #[cfg(test)]
       batch_groups: std::sync::Mutex::new(Groups::new()),
       out,
       read,
+      #[cfg(test)]
       bytes,
     }
   }
@@ -1436,6 +1474,7 @@ impl MultiTalkerModel {
     Ok(scratch.pos_proj.get().expect("just initialized"))
   }
 
+  #[cfg(test)]
   pub(crate) fn footprint(&self, scratch: &ChunkScratch) -> StateFootprint {
     let c = &self.cfg;
     let f32b = size_of::<f32>();
@@ -1517,6 +1556,7 @@ impl MultiTalkerModel {
     Ok((rec, width))
   }
 
+  #[cfg(test)]
   fn record_chunk_batch(
     &self,
     gpu: &Gpu,
@@ -1615,6 +1655,7 @@ impl MultiTalkerModel {
 
   /// Runs one streaming chunk through the immutable weights, updating `state`'s GPU caches and
   /// returning `(joint_enc_rows, width)`.
+  #[cfg(test)]
   pub(crate) fn run_chunk_gpu(
     &self,
     gpu: &Gpu,
@@ -1660,6 +1701,7 @@ impl MultiTalkerModel {
 
   /// Runs single-speaker mode (`m_spk = 1`, `m_bg = 0`) over `pcm` using 1 reusable slot,
   /// overlapping CPU RNN-T decoding of chunk `k-1` with GPU execution of chunk `k`.
+  #[cfg(test)]
   pub(crate) fn transcribe_single(
     &self,
     gpu: &Gpu,
@@ -1754,6 +1796,7 @@ impl MultiTalkerModel {
   /// Runs multitalker kernel mode over `pcm` and 80 ms diarization probabilities `[t_diar][n_spk]`,
   /// sequentially reusing a single `SpeakerGpuState` slot across all active speakers, overlapping
   /// CPU RNN-T decoding with GPU execution.
+  #[cfg(test)]
   pub(crate) fn transcribe_multitalker_sequential(
     &self,
     gpu: &Gpu,
@@ -1832,6 +1875,7 @@ impl MultiTalkerModel {
   /// Runs multitalker kernel mode concurrently with one live `SpeakerGpuState` slot per active
   /// speaker, sharing immutable weights, one chunk scratch arena, one subsampling pass per chunk,
   /// and batched encoder GEMMs across up to `MAX_BATCH` active speakers per chunk in lockstep.
+  #[cfg(test)]
   pub(crate) fn transcribe_multitalker_concurrent(
     &self,
     gpu: &Gpu,
@@ -1851,6 +1895,7 @@ impl MultiTalkerModel {
   }
 
   /// Runs concurrent multitalker kernel mode with explicit [`MaskOptions`].
+  #[cfg(test)]
   pub(crate) fn transcribe_multitalker_concurrent_with_options(
     &self,
     gpu: &Gpu,
@@ -1930,6 +1975,7 @@ impl MultiTalkerModel {
       .collect()
   }
 
+  #[cfg(test)]
   fn decode_batch(
     &self,
     states: &mut [SpeakerGpuState],

@@ -209,7 +209,7 @@ pub(crate) mod activity;
 pub(crate) mod merge;
 #[cfg(test)]
 pub(crate) mod retry;
-#[cfg(test)]
+#[cfg(any(test, feature = "cli"))]
 pub(crate) mod uncertain;
 
 /// Per speaker, the milliseconds of `turns` that overlap `start..end`, in first-seen order:
