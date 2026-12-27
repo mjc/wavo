@@ -164,11 +164,10 @@ impl Recovery {
       t.end_ms = t.end_ms.min((pcm.len() / 16) as u32);
     }
     turns.retain(|t| t.start_ms < t.end_ms);
-    let recovered = self
+    let (mut rows, interruptions) = self
       .voices
-      .recover_speaker_changes(pcm, lines, &turns, &self.aligner, &self.retry.model, "en")
+      ._recover_utterances(pcm, lines, &turns, &self.aligner, &self.retry.model, "en")
       .map_err(transcribe_error)?;
-    let mut rows = recovered.utterances;
     let labels = speaker_labels(lines, &turns);
     for row in &mut rows {
       if row.speaker.is_none() && row.tokens.is_empty() {
@@ -176,7 +175,7 @@ impl Recovery {
       }
     }
     let mut added = 0;
-    for target in &recovered.interruptions {
+    for target in &interruptions {
       let speaker = labels.get(&target.speaker).copied();
       if speaker.is_some_and(|id| already_speaking(id, target, &rows)) {
         continue;
@@ -204,7 +203,7 @@ impl Recovery {
     eprintln!(
       "speaker recovery: {} turns, {} overlap candidates, {added} replies",
       turns.len(),
-      recovered.interruptions.len()
+      interruptions.len()
     );
     Ok(rows)
   }

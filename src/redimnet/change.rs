@@ -100,6 +100,17 @@ fn decide(
   }
 }
 
+pub(super) fn validate_utterances(pcm: &[f32], utterances: &[Utterance]) -> Result<()> {
+  let mut previous_start = 0;
+  for (i, u) in utterances.iter().enumerate() {
+    if u.start_ms >= u.end_ms || u.end_ms as usize > pcm.len() / 16 || u.start_ms < previous_start {
+      bail!("invalid speaker-change interval at utterance {i}");
+    }
+    previous_start = u.start_ms;
+  }
+  Ok(())
+}
+
 impl SpeakerEmbedder {
   /// Scores the boundary before each utterance after the first, in input order. Result `i`
   /// describes the pair `utterances[i..=i+1]` at `utterances[i+1].start_ms`. Leaves text,
@@ -136,6 +147,7 @@ impl SpeakerEmbedder {
     if turns.iter().any(|t| t.start_ms >= t.end_ms) {
       bail!("speaker changes need positive-duration turns");
     }
+    validate_utterances(pcm, utterances)?;
     let mut sorted = turns.to_vec();
     sorted.sort_unstable_by_key(|t| t.start_ms);
     let mut active = sorted.as_slice();
@@ -143,12 +155,6 @@ impl SpeakerEmbedder {
     let mut end = 0;
     let mut clips = Vec::with_capacity(utterances.len());
     for (i, u) in utterances.iter().enumerate() {
-      if u.start_ms >= u.end_ms
-        || u.end_ms as usize > pcm.len() / 16
-        || (i > 0 && u.start_ms < utterances[i - 1].start_ms)
-      {
-        bail!("invalid speaker-change interval at utterance {i}");
-      }
       // Overlapping turns can end out of order. Only discard an expired prefix.
       while active.first().is_some_and(|t| t.end_ms <= u.start_ms) {
         active = &active[1..];

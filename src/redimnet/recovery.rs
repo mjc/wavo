@@ -3,6 +3,7 @@
 
 use std::ops::Range;
 
+use super::change::validate_utterances;
 use super::relink::cosine;
 use crate::error::{Result, bail};
 use crate::qwen3::normalize_token;
@@ -24,6 +25,13 @@ pub struct RecoveredSpeech {
   /// Brief overlapping voices that have no separate text. These use the input diarizer's
   /// IDs and millisecond timeline. They do not interrupt the primary speaker's text.
   pub interruptions: Vec<Turn>,
+}
+
+struct RecoveredLines {
+  utterances: Vec<Utterance>,
+  interruptions: Vec<Turn>,
+  // Indices of the boundaries introduced by splitting an existing line.
+  splits: Vec<usize>,
 }
 
 fn clip(pcm: &[f32], start: u32, end: u32) -> &[f32] {
@@ -238,6 +246,43 @@ impl SpeakerEmbedder {
     asr: &Model,
     language: &str,
   ) -> Result<RecoveredSpeech> {
+    let RecoveredLines { utterances, interruptions, splits } =
+      self.recover_lines(pcm, lines, turns, aligner, asr, language)?;
+    let mut changes = self.speaker_changes(pcm, &utterances, turns)?;
+    for i in splits {
+      changes[i] = SpeakerChange::Different(ChangeConfidence::Tentative);
+    }
+    Ok(RecoveredSpeech { utterances, changes, interruptions })
+  }
+
+  /// The HTTP response uses only the edited lines and interruption candidates.
+  /// Skip the final pairwise embedding pass, retaining the same timing checks.
+  #[cfg(feature = "cli")]
+  #[doc(hidden)]
+  pub fn _recover_utterances(
+    &self,
+    pcm: &[f32],
+    lines: &[Utterance],
+    turns: &[Turn],
+    aligner: &Aligner,
+    asr: &Model,
+    language: &str,
+  ) -> Result<(Vec<Utterance>, Vec<Turn>)> {
+    let RecoveredLines { utterances, interruptions, .. } =
+      self.recover_lines(pcm, lines, turns, aligner, asr, language)?;
+    validate_utterances(pcm, &utterances)?;
+    Ok((utterances, interruptions))
+  }
+
+  fn recover_lines(
+    &self,
+    pcm: &[f32],
+    lines: &[Utterance],
+    turns: &[Turn],
+    aligner: &Aligner,
+    asr: &Model,
+    language: &str,
+  ) -> Result<RecoveredLines> {
     if asr.family.arch().meta().timing != Timing::Word {
       bail!("speaker recovery requires word-timed ASR")
     }
@@ -252,8 +297,7 @@ impl SpeakerEmbedder {
     };
     let audio_ms = u32::try_from(pcm.len() / 16).unwrap_or(u32::MAX);
     if turns.iter().any(|t| t.start_ms >= t.end_ms || t.end_ms > audio_ms)
-      || lines.iter().any(|u| u.start_ms >= u.end_ms || u.end_ms > audio_ms)
-      || lines.windows(2).any(|w| w[0].start_ms > w[1].start_ms)
+      || validate_utterances(pcm, lines).is_err()
     {
       bail!("invalid speaker recovery timeline")
     }
@@ -262,7 +306,7 @@ impl SpeakerEmbedder {
     let activity = active_spans(&turns);
     let mut utterances = Vec::with_capacity(lines.len());
     let mut interruptions = Vec::new();
-    let mut edits = Vec::new();
+    let mut splits = Vec::new();
     let mut missing = gaps(lines, &activity).into_iter().peekable();
     let mut candidates = unmatched(lines, &turns).into_iter().peekable();
     let mut covered = 0;
@@ -320,7 +364,7 @@ impl SpeakerEmbedder {
           text: u.text[byte..offset].trim().into(),
           ..Default::default()
         });
-        edits.push(utterances.len() - 1);
+        splits.push(utterances.len() - 1);
         start = at;
         byte = offset;
       }
@@ -335,11 +379,7 @@ impl SpeakerEmbedder {
         }
       });
     }
-    let mut changes = self.speaker_changes(pcm, &utterances, &turns)?;
-    for i in edits {
-      changes[i] = SpeakerChange::Different(ChangeConfidence::Tentative);
-    }
-    Ok(RecoveredSpeech { utterances, changes, interruptions })
+    Ok(RecoveredLines { utterances, interruptions, splits })
   }
 }
 
@@ -353,6 +393,17 @@ mod tests {
 
   fn turn(start_ms: u32, end_ms: u32, speaker: u32) -> Turn {
     Turn { start_ms, end_ms, speaker }
+  }
+
+  #[test]
+  fn recovery_allows_overlap_but_rejects_invalid_intervals() {
+    let pcm = [0.; 1600];
+    let lines = [line(10, 100, "one"), line(20, 40, "two")];
+    validate_utterances(&pcm, &lines).unwrap();
+    assert!(validate_utterances(&pcm[..1599], &lines).is_err());
+    for (start, end) in [(20, 20), (40, 20), (9, 40)] {
+      assert!(validate_utterances(&pcm, &[lines[0].clone(), line(start, end, "two")]).is_err());
+    }
   }
 
   #[test]
