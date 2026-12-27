@@ -108,21 +108,6 @@ impl Decoder {
     })
   }
 
-  fn scratch(&self) -> DecoderScratch {
-    let j = self.joint;
-    let state_len = 2 * self.lstm.len() * self.hidden;
-    DecoderScratch {
-      state: vec![0.0; state_len],
-      next: vec![0.0; state_len],
-      x: vec![0.0; self.hidden],
-      gx: vec![0.0; 4 * self.hidden],
-      gh: vec![0.0; 4 * self.hidden],
-      pred: vec![0.0; j],
-      z: vec![0.0; j],
-      logits: vec![0.0; self.out_w.len()],
-    }
-  }
-
   /// Greedy search over `enc`, rows of `width` that start with the joint's encoder projection
   /// (with bias), biased by `boost`. Returns `(token, frame)` pairs. The first predictor input and
   /// state are zeros.
@@ -131,7 +116,17 @@ impl Decoder {
       return Vec::new();
     }
     let j = self.joint;
-    let mut sc = self.scratch();
+    let state_len = 2 * self.lstm.len() * self.hidden;
+    let mut sc = DecoderScratch {
+      state: vec![0.0; state_len],
+      next: vec![0.0; state_len],
+      x: vec![0.0; self.hidden],
+      gx: vec![0.0; 4 * self.hidden],
+      gh: vec![0.0; 4 * self.hidden],
+      pred: vec![0.0; j],
+      z: vec![0.0; j],
+      logits: vec![0.0; self.out_w.len()],
+    };
     self.predict(None, &mut sc);
     let mut at = boost.map_or(0, Boost::start);
     greedy(enc.len() / width, self.blank, &self.durations, self.budget, |t, emitted| {
@@ -141,48 +136,6 @@ impl Decoder {
         at = boost.map_or(0, |b| b.next(at, token));
       }
       self.joint(&enc[t * width..][..j], &mut sc, boost.map(|b| (b, at)))
-    })
-  }
-
-  /// TDT forward log-likelihood in nats, without the greedy search budget.
-  ///
-  /// Uses the same predictor, joint and blank-advance semantics as greedy decoding:
-  /// a non-blank token transitions `(t, u) -> (min(t + d, T), u + 1)`, while blank
-  /// transitions `(t, u) -> (min(t + d.max(1), T), u)`. Any path reaching `(T, U)` accepts.
-  #[cfg(all(test, feature = "hub"))]
-  pub(crate) fn score(&self, enc: &[f32], width: usize, tokens: &[u32]) -> f64 {
-    if width == 0 {
-      return if tokens.is_empty() { 0.0 } else { f64::NEG_INFINITY };
-    }
-    let frames = enc.len() / width;
-    if frames == 0 {
-      return if tokens.is_empty() { 0.0 } else { f64::NEG_INFINITY };
-    }
-    if tokens.iter().any(|&id| id as usize >= self.classes || id as usize == self.blank) {
-      return f64::NEG_INFINITY;
-    }
-    let j = self.joint;
-    let mut sc = self.scratch();
-    let mut preds = Vec::with_capacity(tokens.len() + 1);
-    self.predict(None, &mut sc);
-    preds.push(sc.pred.clone());
-    for &tok in tokens {
-      std::mem::swap(&mut sc.state, &mut sc.next);
-      self.predict(Some(tok as usize), &mut sc);
-      preds.push(sc.pred.clone());
-    }
-    tdt_forward(frames, tokens.len(), &self.durations, |t, u, log_durs| {
-      let enc_row = &enc[t * width..][..j];
-      self.joint_logits(enc_row, &preds[u], &mut sc.z, &mut sc.logits);
-      let (tok_logits, dur_logits) = sc.logits.split_at(self.classes);
-      let tok_lse = log_sum_exp(tok_logits);
-      let dur_lse = log_sum_exp(dur_logits);
-      for (dst, &v) in log_durs.iter_mut().zip(dur_logits) {
-        *dst = f64::from(v) - dur_lse;
-      }
-      let log_blank = f64::from(tok_logits[self.blank]) - tok_lse;
-      let log_tok = (u < tokens.len()).then(|| f64::from(tok_logits[tokens[u] as usize]) - tok_lse);
-      (log_blank, log_tok)
     })
   }
 
@@ -216,16 +169,6 @@ impl Decoder {
     }
   }
 
-  fn joint_logits(&self, enc: &[f32], pred: &[f32], hidden: &mut [f32], logits: &mut [f32]) {
-    for ((z, &e), &p) in hidden.iter_mut().zip(enc).zip(pred) {
-      *z = (e + p).max(0.0);
-    }
-    matvecs_into([(&self.out_w, hidden, logits)]);
-    for (d, b) in logits.iter_mut().zip(&self.out_b) {
-      *d += b;
-    }
-  }
-
   /// The joint's token and duration index for one frame, with `boost` in its state.
   fn joint(
     &self,
@@ -233,7 +176,13 @@ impl Decoder {
     sc: &mut DecoderScratch,
     boost: Option<(&Boost, usize)>,
   ) -> (usize, usize) {
-    self.joint_logits(enc, &sc.pred, &mut sc.z, &mut sc.logits);
+    for ((z, &e), &p) in sc.z.iter_mut().zip(enc).zip(&sc.pred) {
+      *z = (e + p).max(0.0);
+    }
+    matvecs_into([(&self.out_w, &sc.z, &mut sc.logits)]);
+    for (d, b) in sc.logits.iter_mut().zip(&self.out_b) {
+      *d += b;
+    }
     choose(&mut sc.logits, self.classes, self.blank, boost)
   }
 }
@@ -309,69 +258,6 @@ fn greedy(
     }
   }
   out
-}
-
-#[cfg(test)]
-fn log_add(a: f64, b: f64) -> f64 {
-  if a == f64::NEG_INFINITY {
-    return b;
-  }
-  if b == f64::NEG_INFINITY {
-    return a;
-  }
-  let (hi, lo) = if a >= b { (a, b) } else { (b, a) };
-  hi + (lo - hi).exp().ln_1p()
-}
-
-#[cfg(all(test, feature = "hub"))]
-fn log_sum_exp(xs: &[f32]) -> f64 {
-  let Some(&max_x) = xs.iter().max_by(|a, b| a.total_cmp(b)) else {
-    return f64::NEG_INFINITY;
-  };
-  let m = f64::from(max_x);
-  if !m.is_finite() {
-    return m;
-  }
-  let sum: f64 = xs.iter().map(|&x| (f64::from(x) - m).exp()).sum();
-  m + sum.ln()
-}
-
-#[cfg(test)]
-fn tdt_forward(
-  frames: usize,
-  u_len: usize,
-  durations: &[usize],
-  mut step: impl FnMut(usize, usize, &mut [f64]) -> (f64, Option<f64>),
-) -> f64 {
-  if frames == 0 {
-    return if u_len == 0 { 0.0 } else { f64::NEG_INFINITY };
-  }
-  let cols = u_len + 1;
-  let mut alpha = vec![f64::NEG_INFINITY; (frames + 1) * cols];
-  alpha[0] = 0.0;
-  let mut log_durs = vec![f64::NEG_INFINITY; durations.len()];
-  for t in 0..frames {
-    for u in 0..cols {
-      let cur = alpha[t * cols + u];
-      if !cur.is_finite() {
-        continue;
-      }
-      let (log_blank, log_tok) = step(t, u, &mut log_durs);
-      for (&d, &log_d) in durations.iter().zip(&log_durs) {
-        let nt = t.saturating_add(d.max(1)).min(frames);
-        let idx = nt * cols + u;
-        alpha[idx] = log_add(alpha[idx], cur + log_blank + log_d);
-      }
-      if let Some(lp_tok) = log_tok {
-        for (&d, &log_d) in durations.iter().zip(&log_durs) {
-          let nt = t.saturating_add(d).min(frames);
-          let idx = nt * cols + (u + 1);
-          alpha[idx] = log_add(alpha[idx], cur + lp_tok + log_d);
-        }
-      }
-    }
-  }
-  alpha[frames * cols + u_len]
 }
 
 #[cfg(test)]
@@ -469,42 +355,5 @@ mod tests {
     // Where the model picks blank, blank it stays, however near the term's token.
     logits[BLANK] = 2.5;
     assert_eq!(super::choose(&mut logits, 10, BLANK, Some((&boost, after))), (BLANK, 1));
-  }
-
-  #[test]
-  fn tdt_forward_matches_analytic_blank_and_conserves_probability() {
-    // Analytic blank-only probability over 2 frames with durations [0, 1, 2].
-    let p_blank = [0.6_f64, 0.7_f64];
-    let p_dur = [0.2_f64, 0.5_f64, 0.3_f64];
-    let log_d: Vec<f64> = p_dur.iter().map(|p| p.ln()).collect();
-    let got_empty = super::tdt_forward(2, 0, &[0, 1, 2], |t, u, out| {
-      assert_eq!(u, 0);
-      out.copy_from_slice(&log_d);
-      (p_blank[t].ln(), None)
-    })
-    .exp();
-    let want_empty = p_blank[0] * (p_dur[2] + (p_dur[0] + p_dur[1]) * p_blank[1]);
-    assert!((got_empty - want_empty).abs() < 1e-12, "{got_empty} vs {want_empty}");
-
-    // With 1 token class and zero-duration disabled, probabilities across all
-    // sequences of length 0..=2 sum to 1.0 over 2 frames.
-    let p_b = 0.4_f64;
-    let p_t = 0.6_f64;
-    let d_pos = [1, 2];
-    let ld_pos = [0.25_f64.ln(), 0.75_f64.ln()];
-    let total: f64 = (0..=2)
-      .map(|len| {
-        super::tdt_forward(2, len, &d_pos, |_t, u, out| {
-          out.copy_from_slice(&ld_pos);
-          (p_b.ln(), (u < len).then(|| p_t.ln()))
-        })
-        .exp()
-      })
-      .sum();
-    assert!((total - 1.0).abs() < 1e-12, "total probability {total}");
-
-    // Empty frame returns 0.0 for empty hypothesis and -inf for non-empty.
-    assert_eq!(super::tdt_forward(0, 0, &[0, 1], |_, _, _| unreachable!()), 0.0);
-    assert_eq!(super::tdt_forward(0, 1, &[0, 1], |_, _, _| unreachable!()), f64::NEG_INFINITY);
   }
 }
