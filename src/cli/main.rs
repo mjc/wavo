@@ -109,6 +109,8 @@ Options:
                                GGUF before transcribing the speech stem
 {hotwords}
 {clean}
+  --parakeet-recovery          retry missing sentences and stalled repetitions
+                               on Parakeet Ultra (off by default, no hotwords)
   --diarize                    tell who speaks with nemotron-diarization
                                (downloaded as MODEL is; MOSS reports its own
                                speakers without it): Speaker 1: ... lines,
@@ -230,6 +232,10 @@ GET /status answer as whisper-asr-webservice does, for Bazarr's subtitles, with
 task=translate (target in to=en, keeping language= as the ASR hint),
 output=verbose_json|diarized_json and query params model, {field}, clean, vad,
 diarize, channel, separate, glossary, window_ms and segment.
+
+Both transcription routes accept parakeet_recovery=true for Parakeet Ultra.
+Send it before file or in the /asr query. It retries likely gaps and stalled
+repetitions. Omit hotwords or send an empty value to clear server defaults.
 
 For diarized_json, set include_embeddings=true before file on
 /v1/audio/transcriptions or in the /asr query. This clusters speakers with
@@ -953,7 +959,7 @@ fn readability_summary(r: &metrics::ReadabilityReport) -> String {
 fn run(args: &[&str]) -> Result<()> {
   const USAGE: &str = "usage: wavo run [MODEL] AUDIO [--json | --srt] [--segment SECS] \
                        [--language CODE] [--channel MODE] [--separate PATH] \
-                       [--hotwords TERMS|@FILE] [--clean] \
+                       [--hotwords TERMS|@FILE] [--clean] [--parakeet-recovery] \
                        [--diarize] [--cluster-speakers] [--vad] [--translate-to CODE] \
                        [--translate-model MODEL] [--glossary TERMS|@FILE] [--backend B] \
                        [--device D] [-y]";
@@ -1004,6 +1010,7 @@ fn run(args: &[&str]) -> Result<()> {
       }
 
       "--clean" if !options.clean => options.clean = true,
+      "--parakeet-recovery" if !options.parakeet_recovery => options.parakeet_recovery = true,
       "--diarize" if !diarize => diarize = true,
       "--cluster-speakers" if !cluster_speakers => cluster_speakers = true,
       "--vad" if !vad => vad = true,
@@ -1040,6 +1047,13 @@ fn run(args: &[&str]) -> Result<()> {
   // The model, from its name, the cache or a .gguf file's header, so that wrong options fail
   // before a download is offered; a link not downloaded yet, after it.
   let known = Hub::new().lookup(model).ok();
+  if options.parakeet_recovery {
+    ensure!(options.hotwords.is_empty(), "--parakeet-recovery cannot be used with --hotwords");
+    ensure!(
+      known.is_none_or(|m| m.name == "parakeet-ultra" || m.custom()),
+      "--parakeet-recovery requires parakeet-ultra"
+    );
+  }
   let words = match known {
     Some(m) => models::supports_diarize(m),
     None => models::supports_diarize_path(Path::new(model)),
@@ -1157,6 +1171,10 @@ fn run(args: &[&str]) -> Result<()> {
 
   bar.set_message("loading the model");
   let model = load(&path, on)?;
+  ensure!(
+    !options.parakeet_recovery || model._supports_parakeet_recovery(),
+    "--parakeet-recovery requires parakeet-ultra"
+  );
   if let Some(warning) = model.device().warning() {
     bar.suspend(|| eprintln!("warning: {warning}"));
   }
@@ -2013,6 +2031,24 @@ mod tests {
     let copy = [("Hello world", "Hello world")];
     assert!(tag_summary("en-ru", &copy).contains("UntranslatedCopy: 1"));
     assert!(tag_summary("en-en", &copy).contains("UntranslatedCopy: 0"));
+  }
+
+  #[test]
+  fn parakeet_recovery_requires_ultra_without_hotwords() {
+    assert_eq!(
+      error("run parakeet-v3 Cargo.toml --parakeet-recovery"),
+      "--parakeet-recovery requires parakeet-ultra"
+    );
+    assert_eq!(
+      error("run parakeet-ultra Cargo.toml --parakeet-recovery --hotwords Alpha"),
+      "--parakeet-recovery cannot be used with --hotwords"
+    );
+    assert!(
+      error("run parakeet-ultra Cargo.toml --parakeet-recovery --parakeet-recovery")
+        .starts_with("unknown or repeated option --parakeet-recovery")
+    );
+    assert!(help(Some("run")).unwrap().contains("--parakeet-recovery"));
+    assert!(help(Some("serve")).unwrap().contains("parakeet_recovery=true"));
   }
 
   #[test]

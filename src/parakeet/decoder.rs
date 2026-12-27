@@ -215,6 +215,13 @@ fn choose(
   (token, argmax(durations))
 }
 
+/// In ABABA, the last AB and the proposed A must all be on the current frame.
+/// The first pair can come from real speech on preceding frames.
+fn repeats_pair(out: &[(u32, u32)], frame: usize, token: usize) -> bool {
+  matches!(out, [.., (a, _), (b, _), (c, start), (d, _)]
+    if *start == frame as u32 && a == c && b == d && *a == token as u32)
+}
+
 /// TDT greedy search over `frames`, as `decode_tdt_greedy` in transcribe.cpp's
 /// `src/arch/parakeet/decoder.cpp`. `joint(t, emitted)` scores frame t and returns the token and
 /// duration index; `emitted` is the token of the previous decision if it emitted one, for the
@@ -237,6 +244,10 @@ fn greedy(
   let mut left = if global { max_symbols.saturating_mul(frames) } else { usize::MAX };
   while t < frames && left > 0 {
     let (token, d) = joint(t, emitted.take());
+    // A global budget lets a zero-duration cycle consume the rest of the clip.
+    // Treat the stalled repeat as a blank so the predictor keeps its last real token.
+    let token =
+      if global && durations[d] == 0 && repeats_pair(&out, t, token) { blank } else { token };
     if token != blank {
       out.push((token as u32, t as u32));
       emitted = Some(token);
@@ -316,12 +327,33 @@ mod tests {
   }
 
   #[test]
+  fn global_cycle_advances_without_feeding_the_repeat_to_the_predictor() {
+    // A word and its punctuation start repeating without consuming audio.
+    let script = [(5, 1), (6, 1), (5, 0), (6, 0), (5, 0), (7, 1)];
+    let (out, calls) = run_budget(4, &[0, 1], super::SymbolBudget::Global(10), &script);
+    assert_eq!(out, [(5, 0), (6, 1), (5, 2), (6, 2), (7, 3)]);
+    assert_eq!(calls[4..], [(2, Some(6)), (3, None)]);
+  }
+
+  #[test]
+  fn global_repeats_can_progress_or_form_a_different_word() {
+    // Repeats across frames, a repeated pair ending with a positive duration,
+    // and a same-frame ABA without a preceding AB are all valid.
+    let script = [(5, 1), (6, 1), (5, 1), (6, 0), (5, 0), (6, 1), (7, 0), (5, 0), (7, 0), (8, 1)];
+    let (out, _) = run_budget(5, &[0, 1], super::SymbolBudget::Global(10), &script);
+    assert_eq!(
+      out,
+      [(5, 0), (6, 1), (5, 2), (6, 3), (5, 3), (6, 3), (7, 4), (5, 4), (7, 4), (8, 4)]
+    );
+  }
+
+  #[test]
   fn global_budget() {
     // Twelve tokens on frame 0, past the per-frame cap of 10, and a blank; then the budget of
     // 10 · 2 decisions ends the search on frame 1, without a blank.
-    let mut script = vec![(5, 0); 12];
+    let mut script: Vec<_> = (0..12).map(|n| (n % 5, 0)).collect();
     script.push((BLANK, 0));
-    script.extend([(6, 0); 7]);
+    script.extend((0..7).map(|n| (n, 0)));
     let (out, calls) = run_budget(2, &[0, 1], super::SymbolBudget::Global(10), &script);
     let frames: Vec<u32> = out.iter().map(|&(_, t)| t).collect();
     assert_eq!(frames, [vec![0; 12], vec![1; 7]].concat());

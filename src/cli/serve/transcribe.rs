@@ -66,6 +66,18 @@ fn stream_multi_error(e: anyhow::Error) -> Fail {
   }
 }
 
+fn check_parakeet_recovery(model: &Loaded, options: &wavo::Options) -> Res<()> {
+  if options.parakeet_recovery {
+    if !model.model._supports_parakeet_recovery() {
+      return Err(fail(400, "parakeet_recovery requires parakeet-ultra"));
+    }
+    if !options.hotwords.is_empty() {
+      return Err(fail(400, "parakeet_recovery requires empty hotwords"));
+    }
+  }
+  Ok(())
+}
+
 fn check_recovery_model(model: &Loaded, pass: SecondPass) -> Res<()> {
   if model.info.family != "MOSS" {
     return Err(fail(400, format!("{} requires a MOSS model", pass.field())));
@@ -697,6 +709,7 @@ impl Server {
     }
     let mut options = req.to_options(&self.hotwords);
     let model = self.select(&req.model, options.language.as_deref(), diarize)?;
+    check_parakeet_recovery(&model, &options)?;
     let has_speakers = model.model.has_speakers();
     let diarizer = if diarize && !has_speakers { Some(self.speakers()?) } else { None };
     // Holding `Arc<Vad>` inside `options.vad` keeps it alive against `--unload-after` eviction.
@@ -835,6 +848,7 @@ impl Server {
     }
 
     let mut options = req.to_options(&self.hotwords);
+    check_parakeet_recovery(&model, &options)?;
     let has_speakers = model.model.has_speakers();
     let diarizer = if diarize && !has_speakers { Some(self.speakers()?) } else { None };
     let raw = query("encode").as_deref() == Some("false");
@@ -1086,6 +1100,7 @@ impl Server {
     };
     let has_context = validated_context.is_some();
     let model = self.select(&pre.model, options.language.as_deref(), diarize)?;
+    check_parakeet_recovery(&model, &options)?;
     if let Some(pass) = pre.second_pass {
       check_recovery_model(&model, pass)?;
     }
@@ -1097,6 +1112,7 @@ impl Server {
       model_name: pre.model.clone(),
       language: options.language.clone(),
       hotwords: pre.hotwords.clone(),
+      parakeet_recovery: options.parakeet_recovery,
       window: pre.window,
       clean: options.clean,
       diarize,

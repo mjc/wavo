@@ -1,8 +1,9 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
 //! Log-mel features as transcribe.cpp computes them for Parakeet (`src/transcribe-mel.cpp`):
 //! pre-emphasis in f64 before 256 zeros of padding on each side, symmetric Hann(400) centred in an
-//! f64 FFT of 512, power cast to f32, Slaney filterbank, `ln(mel + 2⁻²⁴)`, then each mel bin
-//! normalized over all frames but the last, which is zero. The diarizer takes the log-mel without
+//! f64 FFT of 512, power cast to f32, Slaney filterbank, `ln(mel + floor)`, then each mel bin
+//! normalized over all frames but the last, which is zero. Ultra’s initial and repeat decodes
+//! adjust the default floor (2⁻²⁴) to the input level. The diarizer takes the log-mel without
 //! the normalization. The GGUF's dither is never applied. Frames are computed in blocks on threads.
 
 use std::f64::consts::PI;
@@ -20,7 +21,39 @@ pub const HOP: usize = 160;
 pub const PRE_EMPHASIS: f32 = 0.97;
 pub const F_MAX: f32 = 8000.0;
 const BINS: usize = N_FFT / 2 + 1;
+const ULTRA_POWER: f64 = 0.0039810717; // -24 dBFS RMS
 const LOG_EPS: f32 = 1.0 / (1 << 24) as f32;
+
+// Scale the additive log floor with the power of active 100 ms blocks.
+// With a uniform gain g this adds 2 ln(g) to every bin before mean subtraction.
+fn relative_floor(pcm: &[f32], target_power: f64) -> f32 {
+  let energy = |block: &[f32]| block.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>();
+  let total = energy(pcm);
+  if total == 0.0 {
+    return LOG_EPS;
+  }
+  // Ignore blocks more than 20 dB below the clip's RMS, including silence.
+  let threshold = total / (100.0 * pcm.len() as f64);
+  let mut active = 0.0;
+  let mut samples = 0;
+  for block in pcm.chunks(10 * HOP) {
+    let power = energy(block);
+    if power >= threshold * block.len() as f64 {
+      active += power;
+      samples += block.len();
+    }
+  }
+  let power = active / samples as f64;
+  // Below -60 dBFS, 16-bit PCM has only about 32 counts RMS. Keep the
+  // original floor there and fade in the adjustment over the next 12 dB.
+  if power <= 1e-6 {
+    return LOG_EPS;
+  }
+  let scale = power / target_power;
+  let weight = ((power / 1e-6).log10() / 1.2).min(1.);
+  LOG_EPS * scale.powf(weight) as f32
+}
+
 /// Checks that the GGUF's `stt.frontend.*` keys describe this frontend.
 pub fn check(g: &Gguf) -> Result<()> {
   for (key, want) in [("type", "mel"), ("window", "hann"), ("normalize", "per_feature")] {
@@ -67,6 +100,19 @@ impl Frontend {
   /// Features of 16 kHz PCM, time-major `[pcm.len() / 160 + 1][MELS]`; empty below 3 frames, too
   /// few for the normalization.
   pub fn compute(&self, pcm: &[f32]) -> Vec<f32> {
+    self.compute_with_floor(pcm, LOG_EPS)
+  }
+
+  pub(super) fn compute_ultra(&self, pcm: &[f32]) -> Vec<f32> {
+    self.compute_with_floor(pcm, relative_floor(pcm, ULTRA_POWER))
+  }
+
+  pub(super) fn compute_repeat(&self, pcm: &[f32]) -> Vec<f32> {
+    // A quieter effective level can change the token that led into a run of blanks.
+    self.compute_with_floor(pcm, relative_floor(pcm, 0.0001)) // -40 dBFS RMS
+  }
+
+  fn compute_with_floor(&self, pcm: &[f32], floor: f32) -> Vec<f32> {
     let frames = pcm.len() / HOP + 1;
     if frames < 3 {
       return Vec::new();
@@ -76,7 +122,7 @@ impl Frontend {
     let n = frames - 1;
     let mut mel = vec![0f32; frames * MELS];
     let body = &mut mel[..n * MELS];
-    self.par_log_mel(pcm, 0, body);
+    self.par_log_mel(pcm, 0, body, floor);
     let mut mean = [0.0f64; MELS];
     for row in body.as_chunks::<MELS>().0 {
       for (m, &x) in mean.iter_mut().zip(row) {
@@ -115,17 +161,17 @@ impl Frontend {
       return Vec::new();
     }
     let mut mel = vec![0f32; n_frames * MELS];
-    self.par_log_mel(pcm, frames.start, &mut mel);
+    self.par_log_mel(pcm, frames.start, &mut mel, LOG_EPS);
     mel
   }
 
-  fn par_log_mel(&self, pcm: &[f32], start: usize, out: &mut [f32]) {
+  fn par_log_mel(&self, pcm: &[f32], start: usize, out: &mut [f32], floor: f32) {
     ops::par_frame_chunks(out, MELS, start, PAR_MIN_FRAMES, |f0, slice| {
-      self.log_mel_range(pcm, f0, slice);
+      self.log_mel_range(pcm, f0, slice, floor);
     });
   }
 
-  fn log_mel_range(&self, pcm: &[f32], frame0: usize, out: &mut [f32]) {
+  fn log_mel_range(&self, pcm: &[f32], frame0: usize, out: &mut [f32], floor: f32) {
     let total_frames = out.len() / MELS;
     let tile_cap = (TILE_FRAMES.min(total_frames) - 1) * HOP + N_FFT;
     let mut padded = vec![0.0f64; tile_cap];
@@ -170,7 +216,7 @@ impl Frontend {
         let fs = std::array::from_fn(|l| &buf[(base + l.min(last)) * HOP..][..N_FFT]);
         self.fft.power_windowed(fs, &self.window, &mut re, &mut im, &mut power);
         self.filters.apply8(&power, chunk, count);
-        ops::ln_add_inplace(chunk, LOG_EPS);
+        ops::ln_add_inplace(chunk, floor);
       }
     }
   }
@@ -207,6 +253,36 @@ fn slaney_filterbank() -> Vec<f32> {
 
 #[cfg(test)]
 mod tests {
+  #[test]
+  fn ultra_floor_ignores_silence_and_tracks_power() {
+    use super::{HOP, LOG_EPS};
+    let relative_floor = |pcm: &[f32]| super::relative_floor(pcm, super::ULTRA_POWER);
+
+    assert_eq!(relative_floor(&[]), LOG_EPS);
+    assert_eq!(relative_floor(&[0.; HOP * 10]), LOG_EPS);
+    assert_eq!(relative_floor(&[0.0005; HOP * 10]), LOG_EPS);
+    let mut pcm = vec![0.125; HOP * 10];
+    let floor = relative_floor(&pcm);
+    pcm.resize(30 * HOP, 0.);
+    assert_eq!(relative_floor(&pcm), floor);
+    pcm.iter_mut().for_each(|x| *x *= 0.25);
+    assert_eq!(relative_floor(&pcm), floor / 16.);
+  }
+
+  #[test]
+  fn ultra_features_are_stable_under_uniform_gain() {
+    let frontend = super::Frontend::new();
+    let mut pcm: Vec<_> = (0..16_000).map(|i| (i as f32 * 0.1).sin() * 0.1).collect();
+    pcm[..3200].fill(0.);
+    let original = frontend.compute_ultra(&pcm);
+    pcm.iter_mut().for_each(|x| *x *= 0.25);
+    let quiet = frontend.compute_ultra(&pcm);
+    assert_eq!(original.len(), quiet.len());
+    for (a, b) in original.iter().zip(quiet) {
+      assert!((a - b).abs() < 1e-3, "{a} vs {b}");
+    }
+  }
+
   #[test]
   fn short_input() {
     let frontend = super::Frontend::new();

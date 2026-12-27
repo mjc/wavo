@@ -161,6 +161,7 @@ struct Used {
   language: Option<String>,
   /// The raw `hotwords` field, `None` when it wasn't sent.
   hotwords: Option<String>,
+  parakeet_recovery: bool,
   window: Window,
   clean: bool,
   diarize: bool,

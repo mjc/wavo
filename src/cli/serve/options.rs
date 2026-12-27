@@ -258,6 +258,7 @@ pub(super) struct TranscribeRequest {
   pub(super) language: Option<String>,
   /// Raw `hotwords` field (`None` when omitted; `Some("")` clears server defaults).
   pub(super) hotwords: Option<String>,
+  pub(super) parakeet_recovery: bool,
   pub(super) clean: bool,
   pub(super) vad: bool,
   pub(super) window: Window,
@@ -326,6 +327,8 @@ impl TranscribeRequest {
     let clean = parse_bool("clean", src.field("clean")?.as_deref())?.unwrap_or(defaults.clean);
     let language = src.field("language")?.filter(|l| !l.is_empty());
     let hotwords = src.text(HOTWORDS_FIELD, MAX_HOTWORDS)?;
+    let parakeet_recovery =
+      parse_bool("parakeet_recovery", src.field("parakeet_recovery")?.as_deref())?.unwrap_or(false);
     let model = src.field("model")?.unwrap_or_default();
     let speaker_recovery =
       parse_bool("speaker_recovery", src.field("speaker_recovery")?.as_deref())?.unwrap_or(false);
@@ -363,6 +366,7 @@ impl TranscribeRequest {
       model,
       language,
       hotwords,
+      parakeet_recovery,
       clean,
       vad,
       window,
@@ -419,6 +423,7 @@ impl TranscribeRequest {
     options.language = self.language.clone();
     options.hotwords = resolve_hotwords(self.hotwords.as_deref(), default_hotwords);
     options.clean = self.clean;
+    options.parakeet_recovery = self.parakeet_recovery;
     options
   }
 }
@@ -509,6 +514,9 @@ pub(super) fn check_streamed_effective(
   }
   if req.window != used.window {
     return Err(change("window_ms/segment"));
+  }
+  if req.parakeet_recovery != used.parakeet_recovery {
+    return Err(change("parakeet_recovery"));
   }
   if req.clean != used.clean {
     return Err(change("clean"));
