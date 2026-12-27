@@ -520,6 +520,16 @@ impl Gpu {
     self.vram_bytes
   }
 
+  /// Surface shader validation errors at model load, before the first dispatch.
+  pub(crate) fn compile_scoped<T>(&self, build: impl FnOnce() -> T) -> Result<T> {
+    tiers::compile_scoped(&self.device, build).map_err(|(_, message)| Error::Gpu(message))
+  }
+
+  /// Underlying wgpu device for custom internal compute pipelines.
+  pub(crate) fn device(&self) -> &wgpu::Device {
+    &self.device
+  }
+
   /// Largest storage buffer binding this device allows, in bytes.
   pub(crate) fn max_storage_binding_bytes(&self) -> u64 {
     self.device.limits().max_storage_buffer_binding_size
@@ -554,10 +564,11 @@ impl Gpu {
   }
 
   fn compile_ctx(&self) -> kernel::CompileCtx<'_> {
-    kernel::CompileCtx::new(&self.device, self.pipeline_cache_ref())
+    kernel::CompileCtx::new(&self.device, self.pipeline_cache())
   }
 
-  fn pipeline_cache_ref(&self) -> Option<&wgpu::PipelineCache> {
+  /// Driver pipeline cache when `WAVO_PIPELINE_CACHE` is enabled and supported.
+  pub(crate) fn pipeline_cache(&self) -> Option<&wgpu::PipelineCache> {
     self.pipeline_cache.as_ref().map(cache::PipelineCacheHandle::get)
   }
 

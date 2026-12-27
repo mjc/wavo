@@ -1595,3 +1595,26 @@ retain their existing speaker-level parallelism.
   only the streaming change and 221 MiB after sharing the workspace on buffered
   uploads. All three response bodies matched byte for byte across builds. The GPU
   was shared with other work, so these runs measure memory only.
+
+### ReDimNet2+ F32 GPU inference (2026-12-27)
+
+Ryzen 5 8600G and Radeon 760M, Vulkan. The CPU computes the mel features and clusters
+the normalized vectors. The GPU runs the convolutional stages, time context, pooling
+and embedding projection. Loading CPU weights before uploading them peaked at
+172.2 MB RSS in the HTTP replay above. Loading directly from GGUF peaked at 116.5 MB.
+Skipping unrelated fast-tier probes brought the peak to 109.0 MB.
+
+- With `MALLOC_ARENA_MAX=2 MALLOC_TRIM_THRESHOLD_=131072`, the HTTP process peaked
+  at 90.5 MB. Restricting the Vulkan loader to the Radeon ICD as well
+  (`VK_DRIVER_FILES=/run/opengl-driver/share/vulkan/icd.d/radeon_icd.x86_64.json`
+  on this machine) gave 84.9 MB. All fields outside embedding arrays matched the
+  CPU responses exactly. Maximum serialized component difference was 0.000001.
+- In the separate 133-ID clustering test, the allocator settings alone gave
+  102.5 MB peak RSS. Hot Lap with heaptrack measured 49.7 MB peak live heap over
+  two passes. With the Radeon ICD selected as well, two unprofiled passes peaked
+  at 98.6 MB RSS and took 26.06 / 25.50 s. CPU and GPU produced the same seven
+  clusters, utterances and member ranges. Minimum cosine over all 140 embeddings
+  exceeded 0.99999999.
+- The 760M was shared. Eight-speaker clustering varied from 1.55 to 3.86 s across
+  the last three configurations. These runs establish memory use and output
+  agreement, not a speed improvement. RSS excludes device memory.

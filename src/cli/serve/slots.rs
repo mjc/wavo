@@ -288,7 +288,9 @@ impl Server {
 
   /// The speaker-embedding model, loaded from the cache when freed; 404 when not downloaded.
   pub(super) fn clusterer(&self) -> Res<Arc<wavo::SpeakerEmbedder>> {
-    self.clusterer.get_or_load(|| load_cached(crate::CLUSTERER, crate::load_clusterer))
+    self
+      .clusterer
+      .get_or_load(|| load_cached(crate::CLUSTERER, |p| crate::load_clusterer(p, self.backend)))
   }
 
   /// Loads the translation model on demand; 404 when it is not downloaded.

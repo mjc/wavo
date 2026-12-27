@@ -383,6 +383,7 @@ fn synthetic_embedder() -> SpeakerEmbedder {
     emb: det_linear(&mut seed, pool_dim * 2, EMB_DIM),
     final_f,
     pool_dim,
+    gpu: None,
   }
 }
 
@@ -437,41 +438,46 @@ fn embed_with_scratch_matches_embed_and_jobs_preserve_order() {
   );
 }
 
-#[test]
-#[ignore]
-fn real_model_separates_speakers() {
-  fn load_wav(path: &str) -> Vec<f32> {
-    let bytes = std::fs::read(path).expect("read wav");
-    let mut off = 12usize;
-    while off + 8 <= bytes.len() {
-      let id = &bytes[off..off + 4];
-      let sz = u32::from_le_bytes(bytes[off + 4..off + 8].try_into().unwrap()) as usize;
-      off += 8;
-      if id == b"data" {
-        return bytes[off..off + sz]
-          .as_chunks::<2>()
-          .0
-          .iter()
-          .map(|&c| i16::from_le_bytes(c) as f32 / 32768.0)
-          .collect();
-      }
-      off += sz + (sz & 1);
+fn load_wav(path: &str) -> Vec<f32> {
+  let bytes = std::fs::read(path).expect("read wav");
+  let mut off = 12usize;
+  while off + 8 <= bytes.len() {
+    let id = &bytes[off..off + 4];
+    let sz = u32::from_le_bytes(bytes[off + 4..off + 8].try_into().unwrap()) as usize;
+    off += 8;
+    if id == b"data" {
+      return bytes[off..off + sz]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| i16::from_le_bytes(c) as f32 / 32768.0)
+        .collect();
     }
-    panic!("no data chunk in {path}");
+    off += sz + (sz & 1);
   }
+  panic!("no data chunk in {path}");
+}
+fn real_paths() -> (String, String) {
   let home = std::env::var("HOME").unwrap();
   let model_path = format!(
     "{home}/.cache/huggingface/hub/models--Soothsayer-CK--redimnet2-plus/snapshots/387b035792d573e32a44a0666f059bdf888d6b0c/redimnet2-plus-F32.gguf"
   );
-  let t0 = std::time::Instant::now();
-  let model = SpeakerEmbedder::load(&model_path).expect("load redimnet");
-  eprintln!("load: {:.1} ms", t0.elapsed().as_secs_f64() * 1e3);
   let local_samples = format!("{}/3rd/transcribe.cpp/samples", env!("CARGO_MANIFEST_DIR"));
   let samples_dir = if Path::new(&local_samples).exists() {
     local_samples
   } else {
     format!("{home}/projects/wavo/3rd/transcribe.cpp/samples")
   };
+  (model_path, samples_dir)
+}
+
+#[test]
+#[ignore]
+fn real_model_separates_speakers() {
+  let (model_path, samples_dir) = real_paths();
+  let t0 = std::time::Instant::now();
+  let model = SpeakerEmbedder::load(&model_path).expect("load redimnet");
+  eprintln!("load: {:.1} ms", t0.elapsed().as_secs_f64() * 1e3);
   let samples: Vec<(&str, Vec<f32>)> = [
     ("jfk", "jfk.wav"),
     ("ru", "ru-long.wav"),
@@ -565,6 +571,143 @@ fn real_model_separates_speakers() {
     t.utterances.iter().map(|u| u.speaker).collect::<Vec<_>>(),
     [Some(0), Some(1), Some(0), Some(1)]
   );
+}
+
+#[test]
+#[ignore]
+fn real_model_gpu_matches_cpu() {
+  fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
+    assert_eq!(a.len(), b.len());
+    a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max)
+  }
+  fn assert_unit(emb: &[f32], label: &str) {
+    assert_eq!(emb.len(), EMB_DIM, "{label}: unexpected embedding dim");
+    assert!(emb.iter().all(|v| v.is_finite()), "{label}: non-finite embedding");
+    let norm = emb.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>().sqrt();
+    assert!((norm - 1.0).abs() < 1e-4, "{label}: norm={norm:.6}");
+  }
+
+  let (model_path, samples_dir) = real_paths();
+  let cpu_model =
+    SpeakerEmbedder::_load_with(&model_path, crate::Backend::Cpu).expect("load redimnet cpu");
+  let gpu_model =
+    SpeakerEmbedder::_load_with(&model_path, crate::Backend::Gpu).expect("load redimnet gpu");
+  assert!(cpu_model.gpu.is_none(), "expected CPU model without GPU encoder");
+  assert!(!cpu_model.stages.is_empty(), "expected CPU backbone weights retained");
+  assert!(gpu_model.gpu.is_some(), "expected GPU encoder active");
+  assert!(gpu_model.stages.is_empty(), "expected CPU backbone weights released on GPU");
+  assert_eq!(gpu_model.embedding_workers(16_000 * 4), 1);
+
+  let jfk = load_wav(&format!("{samples_dir}/jfk.wav"));
+  let ru = load_wav(&format!("{samples_dir}/ru-long.wav"));
+  let de = load_wav(&format!("{samples_dir}/german.wav"));
+  let en = load_wav(&format!("{samples_dir}/fleurs-en.wav"));
+  let fr = load_wav(&format!("{samples_dir}/fleurs-fr.wav"));
+
+  let clips: [(&str, &[f32]); 8] = [
+    ("jfk1", &jfk[..16_000 * 4]),
+    ("jfk2", &jfk[16_000 * 5..16_000 * 9]),
+    ("ru1", &ru[16_000 * 5..16_000 * 9]),
+    ("ru2", &ru[16_000 * 12..16_000 * 16]),
+    ("de1", &de[..16_000 * 4]),
+    ("de2", &de[16_000 * 8..16_000 * 12]),
+    ("en", &en[..16_000 * 4]),
+    ("fr", &fr[..16_000 * 4]),
+  ];
+
+  let mut cpu_embs = Vec::with_capacity(clips.len());
+  let mut gpu_embs = Vec::with_capacity(clips.len());
+  for (name, pcm) in clips {
+    let ce = cpu_model.embed(pcm).expect("cpu embed");
+    let ge = gpu_model.embed(pcm).expect("gpu embed");
+    assert_unit(&ce, name);
+    assert_unit(&ge, name);
+    let cos = cosine(&ce, &ge);
+    let diff = max_abs_diff(&ce, &ge);
+    eprintln!("{name:6} cos={cos:.6} max_abs={diff:.9}");
+    assert!(cos > 0.9999, "{name}: CPU/GPU cosine too low: {cos:.6} (max_abs={diff:.9})");
+    cpu_embs.push(Some(ce));
+    gpu_embs.push(Some(ge));
+  }
+
+  let cpu_clusters = cluster_embeddings(&cpu_embs, DEFAULT_CLUSTER_COS);
+  let gpu_clusters = cluster_embeddings(&gpu_embs, DEFAULT_CLUSTER_COS);
+  eprintln!("clusters cpu={cpu_clusters:?} gpu={gpu_clusters:?}");
+  assert_eq!(cpu_clusters, [0, 0, 2, 2, 4, 4, 6, 7], "unexpected CPU reference clusters");
+  assert_eq!(gpu_clusters, cpu_clusters, "CPU/GPU clustering diverged");
+
+  // Short -> long -> short -> short exercises GPU workspace growth, stale-tail reuse,
+  // and cached frame metadata alongside EmbedScratch reuse.
+  let short = &ru[..16_000 * 3 / 2];
+  let long = &ru[..16_000 * 10];
+  let mut cpu_sc = EmbedScratch::default();
+  let mut gpu_sc = EmbedScratch::default();
+  let short_cpu = cpu_model.embed_clip(short, &mut cpu_sc).expect("cpu short");
+  let long_cpu = cpu_model.embed_clip(long, &mut cpu_sc).expect("cpu long");
+  let short_gpu1 = gpu_model.embed_clip(short, &mut gpu_sc).expect("gpu short1");
+  let long_gpu = gpu_model.embed_clip(long, &mut gpu_sc).expect("gpu long");
+  let short_gpu2 = gpu_model.embed_clip(short, &mut gpu_sc).expect("gpu short2");
+  let short_gpu3 = gpu_model.embed_clip(short, &mut gpu_sc).expect("gpu short3");
+  for (label, emb) in [
+    ("short_cpu", &short_cpu),
+    ("long_cpu", &long_cpu),
+    ("short_gpu1", &short_gpu1),
+    ("long_gpu", &long_gpu),
+    ("short_gpu2", &short_gpu2),
+    ("short_gpu3", &short_gpu3),
+  ] {
+    assert_unit(emb, label);
+  }
+  for (label, ce, ge) in [
+    ("short1", &short_cpu, &short_gpu1),
+    ("long", &long_cpu, &long_gpu),
+    ("short2", &short_cpu, &short_gpu2),
+    ("short3", &short_cpu, &short_gpu3),
+  ] {
+    let cos = cosine(ce, ge);
+    let diff = max_abs_diff(ce, ge);
+    eprintln!("reuse {label:6} cos={cos:.6} max_abs={diff:.9}");
+    assert!(cos > 0.9999, "reuse {label}: CPU/GPU cosine too low: {cos:.6} (max_abs={diff:.9})");
+  }
+  let reuse_diff2 = max_abs_diff(&short_gpu1, &short_gpu2);
+  let reuse_diff3 = max_abs_diff(&short_gpu1, &short_gpu3);
+  eprintln!("gpu short repeat max_abs: after_long={reuse_diff2:.6} same_t={reuse_diff3:.6}");
+  assert!(reuse_diff2 < 1e-5, "gpu short drift after long reuse: {reuse_diff2:.6}");
+  assert!(reuse_diff3 < 1e-5, "gpu short drift on repeated same length: {reuse_diff3:.6}");
+
+  let mut mix = Vec::with_capacity(16_000 * 16);
+  mix.extend_from_slice(clips[0].1);
+  mix.extend_from_slice(clips[2].1);
+  mix.extend_from_slice(clips[1].1);
+  mix.extend_from_slice(clips[3].1);
+  let make_tx = || Transcript {
+    utterances: [
+      (0, 0, 4_000, "jfk1"),
+      (1, 4_000, 8_000, "ru1"),
+      (2, 8_000, 12_000, "jfk2"),
+      (3, 12_000, 16_000, "ru2"),
+    ]
+    .into_iter()
+    .map(|(spk, start_ms, end_ms, text)| Utterance {
+      speaker: Some(spk),
+      start_ms,
+      end_ms,
+      text: text.into(),
+      tokens: 0..0,
+    })
+    .collect(),
+    ..Default::default()
+  };
+  let mut cpu_tx = make_tx();
+  let mut gpu_tx = make_tx();
+  let cpu_counts = cpu_model.relink(&mix, &mut cpu_tx).expect("cpu relink");
+  let gpu_counts = gpu_model.relink(&mix, &mut gpu_tx).expect("gpu relink");
+  assert_eq!(cpu_counts, (4, 2));
+  assert_eq!(gpu_counts, cpu_counts);
+  let cpu_ids: Vec<_> = cpu_tx.utterances.iter().map(|u| u.speaker).collect();
+  let gpu_ids: Vec<_> = gpu_tx.utterances.iter().map(|u| u.speaker).collect();
+  assert_eq!(cpu_ids, [Some(0), Some(1), Some(0), Some(1)]);
+  assert_eq!(gpu_ids, cpu_ids);
 }
 
 #[test]

@@ -118,9 +118,9 @@ Options:
                                speaker changes in --srt; not with Moonshine,
                                Cohere or Qwen3-ASR, which don't time their
                                words
-  --cluster-speakers           merge returning speaker IDs across scenes on the
-                               CPU with redimnet2-plus (downloaded as MODEL is;
-                               with MOSS or --diarize)
+  --cluster-speakers           merge returning speaker IDs across scenes with
+                               redimnet2-plus on the selected backend
+                               (downloaded as MODEL is; with MOSS or --diarize)
   --vad                        transcribe only the speech gigaam-vad finds
                                (downloaded as MODEL is), in parts of up to
                                --segment, instead of cutting at quiet moments:
@@ -194,8 +194,9 @@ Options:
                                request without a clean field
   --vad                        cut every request's audio with gigaam-vad, as
                                wavo run --vad does
-  --cluster-speakers           merge returning speaker IDs across scenes on the
-                               CPU with redimnet2-plus for diarized requests
+  --cluster-speakers           merge returning speaker IDs across scenes with
+                               redimnet2-plus on the selected backend for
+                               diarized requests
   --separator PATH             dbs_tiger separator GGUF for separate=true
                                (loaded lazily on first request)
   --aligner PATH               qwen3_forced_aligner GGUF for
@@ -1120,7 +1121,7 @@ fn run(args: &[&str]) -> Result<()> {
         diarize || native_speakers,
         "--cluster-speakers requires speaker labels: use MOSS or pass --diarize"
       );
-      Some(model_path(CLUSTERER, download, Backend::Cpu)?)
+      Some(model_path(CLUSTERER, download, Backend::Gpu)?)
     }
     false => None,
   };
@@ -1187,6 +1188,9 @@ fn run(args: &[&str]) -> Result<()> {
   bar.set_message("transcribing");
   let each = |done: usize, n| bar.set_message(format!("transcribing {}/{n}", (done + 1).min(n)));
   let (mut transcript, starts) = split::transcribe(&model, &pcm, segment, &options, each)?;
+  let has_speakers = model.has_speakers();
+  options.vad = None;
+  drop(model);
   bar.finish_and_clear();
   // Silence or noise: not an error, so that a batch of files goes on.
   if transcript.text.is_empty() {
@@ -1201,7 +1205,7 @@ fn run(args: &[&str]) -> Result<()> {
       let on = if on == Backend::NeuralEngine { Backend::Gpu } else { on };
       Some(transcript.utterances(&diarize_with(&diarizer, on, &pcm, &bar)?))
     }
-    None if model.has_speakers() && (diarize || cluster_speakers || format == Some("--json")) => {
+    None if has_speakers && (diarize || cluster_speakers || format == Some("--json")) => {
       Some(transcript.utterances.clone())
     }
     None => None,
@@ -1212,14 +1216,14 @@ fn run(args: &[&str]) -> Result<()> {
   {
     let bar = spinner();
     bar.set_message("loading the speaker embedding model");
-    let embedder = load_clusterer(&cluster_path)?;
+    let embedder = load_clusterer(&cluster_path, on)?;
     bar.set_message("clustering speakers across scenes");
     embedder.relink_slice(&pcm, u, &mut transcript.events)?;
     bar.finish_and_clear();
   }
 
   let (ms, timed) = ((pcm.len() / 16) as u32, models::timed(&path));
-  if let Some(u) = utterances.as_mut().filter(|_| !timed && !model.has_speakers()) {
+  if let Some(u) = utterances.as_mut().filter(|_| !timed && !has_speakers) {
     output::stretch(u, ms);
   }
 
@@ -1263,8 +1267,8 @@ fn run(args: &[&str]) -> Result<()> {
     let tokens = &transcript.tokens;
     match (format, &utterances) {
       (Some("--json"), _) => output::json(&transcript, utterances.as_deref()) + "\n",
-      (Some(_), Some(u)) if model.has_speakers() => subtitles::srt(&subtitles::utterance_cues(u)),
-      (Some(_), None) if model.has_speakers() && !transcript.utterances.is_empty() => {
+      (Some(_), Some(u)) if has_speakers => subtitles::srt(&subtitles::utterance_cues(u)),
+      (Some(_), None) if has_speakers && !transcript.utterances.is_empty() => {
         subtitles::srt(&subtitles::utterance_cues(&transcript.utterances))
       }
       (Some(_), Some(u)) => subtitles::srt(&subtitles::speaker_cues(tokens, &starts, u, ms, timed)),
@@ -1301,9 +1305,11 @@ fn load_vad(path: &Path, on: Backend) -> Result<wavo::Vad> {
   wavo::Vad::load_with(path, on).with_context(|| format!("loading {}", path.display()))
 }
 
-/// The speaker-embedding model at `path`, run on the CPU with zero extra GPU VRAM.
-fn load_clusterer(path: &Path) -> Result<wavo::SpeakerEmbedder> {
-  wavo::SpeakerEmbedder::load(path).with_context(|| format!("loading {}", path.display()))
+/// The speaker-embedding model at `path`, on the GPU `on` names (falling back from ANE to GPU)
+/// or on the CPU.
+fn load_clusterer(path: &Path, on: Backend) -> Result<wavo::SpeakerEmbedder> {
+  let on = if on == Backend::NeuralEngine { Backend::Gpu } else { on };
+  wavo::SpeakerEmbedder::_load_with(path, on).with_context(|| format!("loading {}", path.display()))
 }
 
 /// The soundtrack separator at `path`, on the GPU `on` names (falling back from ANE to GPU) or

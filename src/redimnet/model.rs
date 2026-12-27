@@ -1,5 +1,7 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
 
+use super::gpu::GpuEncoder;
+use super::load::ModelSpec;
 use super::ops::{
   FrameGrid, affine_last, aggregate_stages, astp_pool, conv2d_down, conv2d_same_1_to_c,
   layernorm_last, linear_one, linear_seq_into, run_resblock, run_tc, to1d_into,
@@ -22,7 +24,8 @@ pub(super) const HEAD_OUT: usize = 224;
 pub(super) const CX_KERNELS: [usize; 4] = [7, 19, 31, 59];
 pub(super) const TIME_STRIDE: usize = 4;
 
-/// A loaded `ReDimNet2+` speaker-embedding model (`redimnet2-plus-F32.gguf`), run on the CPU to
+/// A loaded `ReDimNet2+` speaker-embedding model (`redimnet2-plus-F32.gguf`), run on the GPU or
+/// CPU to
 /// extract 192-dimensional L2-normalized voiceprints and collapse matching speaker IDs across
 /// scenes.
 ///
@@ -54,6 +57,7 @@ pub struct SpeakerEmbedder {
   pub(super) emb: Linear,
   pub(super) final_f: usize,
   pub(super) pool_dim: usize,
+  pub(super) gpu: Option<GpuEncoder>,
 }
 
 pub(super) struct Linear {
@@ -205,7 +209,55 @@ impl Stage {
   }
 }
 
+impl Linear {
+  fn empty() -> Self {
+    Self { in_dim: 0, out_dim: 0, w: Vec::new(), b: Vec::new() }
+  }
+}
+
+impl LayerNorm {
+  fn empty() -> Self {
+    Self { w: Vec::new(), b: Vec::new() }
+  }
+}
+
+impl Stem {
+  fn empty() -> Self {
+    Self { w: Vec::new(), b: Vec::new(), ln: LayerNorm::empty() }
+  }
+}
+
 impl SpeakerEmbedder {
+  /// Builds a GPU-backed embedder holding only the frontend tensors and shape metadata needed by
+  /// [`Self::frontend`], without materializing backbone weights on the CPU.
+  pub(super) fn from_gpu(
+    spec: &ModelSpec,
+    mel_dft: Vec<f32>,
+    mel_bank: Vec<f32>,
+    gpu: GpuEncoder,
+  ) -> Self {
+    Self {
+      preemph: spec.preemph,
+      base_c: spec.base_c,
+      base_f: spec.base_f,
+      cf: spec.cf,
+      mel_dft,
+      mel_bank,
+      stem: Stem::empty(),
+      stages: Vec::new(),
+      fin_agg: Vec::new(),
+      head: Linear::empty(),
+      pool_l1: Linear::empty(),
+      pool_l2: Linear::empty(),
+      emb_bn_scale: Vec::new(),
+      emb_bn_shift: Vec::new(),
+      emb: Linear::empty(),
+      final_f: spec.final_f,
+      pool_dim: spec.pool_dim,
+      gpu: Some(gpu),
+    }
+  }
+
   /// Each stage keeps its output for later skip connections. Its convolution and
   /// residual temporaries occupy the unused tail until the next stage starts.
   pub(super) fn activation_len(&self, t: usize, banded: bool) -> usize {
@@ -224,6 +276,9 @@ impl SpeakerEmbedder {
 
   /// Limit concurrent backbone storage. Short clips still use all available cores.
   pub(super) fn embedding_workers(&self, samples: usize) -> usize {
+    if self.gpu.is_some() {
+      return 1;
+    }
     const BUDGET: usize = (512 << 20) / size_of::<f32>();
     (BUDGET / self.activation_len(frames(samples), true)).clamp(1, cpu::threads())
   }
@@ -261,6 +316,17 @@ impl SpeakerEmbedder {
       bail!("cannot embed empty audio");
     }
     let t = self.frontend(pcm, sc);
+    if let Some(gpu) = &self.gpu {
+      let emb = gpu.encode(&sc.spec[..t * N_MELS], t)?;
+      if emb.len() != super::types::EMB_DIM {
+        bail!(
+          "redimnet: GPU returned {} embedding dims, expected {}",
+          emb.len(),
+          super::types::EMB_DIM
+        );
+      }
+      return Ok(emb);
+    }
     let tcf = t * self.cf;
     let len = self.activation_len(t, banded);
     if sc.activations.len() < len {

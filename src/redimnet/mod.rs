@@ -2,6 +2,7 @@
 //! ReDimNet2+ speaker embedding extraction and cross-segment speaker relinking.
 
 mod change;
+mod gpu;
 mod load;
 mod model;
 mod ops;
