@@ -12,7 +12,7 @@ use crate::parakeet::multitalker::{
 };
 use crate::speakers::overlap::{OverlapConfig, detect_overlap_from_probs};
 use crate::whisper::dicow::{DiCoW, StnoMask};
-use crate::{Backend, Diarizer, Transcript, Utterance};
+use crate::{Backend, Diarizer, Utterance};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -90,18 +90,19 @@ impl Decoder {
             scratch,
             Diarization { probs_80ms: &p, t_diar, n_spk: n },
             audio,
+            &interval.speakers,
             MaskOptions::overlap_retry(Some(160)),
           )?
         }
         Engine::DiCoW(model) => dicow(model, audio, frames, n, &interval.speakers)?,
       };
-      for (slot, t) in decoded {
-        if !t.text.trim().is_empty() && interval.speakers.contains(&(slot as u32)) {
+      for (slot, text) in decoded {
+        if !text.trim().is_empty() {
           out.push(Utterance {
             start_ms: interval.start_ms,
             end_ms: interval.end_ms,
             speaker: Some(slot as u32),
-            text: t.text,
+            text,
             ..Default::default()
           });
         }
@@ -117,7 +118,7 @@ fn dicow(
   probs: &[f32],
   n: usize,
   slots: &[u32],
-) -> Result<Vec<(usize, Transcript)>> {
+) -> Result<Vec<(usize, String)>> {
   // Average adjacent 10 ms rows into one 20 ms STNO frame, preserving a final odd row.
   let frames = probs.len().div_ceil(2 * n);
   let mut activity = vec![Vec::with_capacity(frames); n];
@@ -130,6 +131,6 @@ fn dicow(
     .iter()
     .map(|&s| StnoMask::from_activity(&activity, frames, Some(s as usize)))
     .collect::<Result<Vec<_>>>()?;
-  let (texts, _) = model.transcribe_speakers(pcm, &masks, model.language_index("en"))?;
+  let texts = model.transcribe_speakers(pcm, &masks, model.language_index("en"))?;
   Ok(slots.iter().map(|&s| s as usize).zip(texts).collect())
 }

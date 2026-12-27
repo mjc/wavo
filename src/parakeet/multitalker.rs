@@ -44,7 +44,6 @@ use crate::gguf::Gguf;
 use crate::gpu::{Buffer, Channels, Epilogue, Gpu, Groups, Linear, Pass};
 use crate::parakeet::frontend::{Frontend, HOP, MELS};
 use crate::sentencepiece::Tokenizer;
-use crate::{Token, Transcript};
 
 /// Encoder frame duration: 10 ms mel hop × 8× subsampling.
 pub(crate) const FRAME_MS: u32 = 80;
@@ -1195,7 +1194,6 @@ pub(crate) struct SpeakerGpuState {
   filled: usize,
   groups: Groups,
   pub dec: RnntState,
-  pub fed_frames: Vec<u32>,
 }
 
 impl SpeakerGpuState {
@@ -1215,7 +1213,6 @@ impl SpeakerGpuState {
       filled: 0,
       groups: Groups::new(),
       dec: RnntState::new(&model.decoder),
-      fed_frames: Vec::new(),
     }
   }
 
@@ -1231,7 +1228,6 @@ impl SpeakerGpuState {
     self.parity = 0;
     self.filled = 0;
     self.dec.reset(&model.decoder);
-    self.fed_frames.clear();
   }
 }
 
@@ -1577,25 +1573,6 @@ impl MultiTalkerModel {
     Ok((out, width))
   }
 
-  /// Decodes a speaker's accumulated `(token_id, frame)` pairs into a `Transcript`.
-  pub(crate) fn tokens_to_transcript(&self, raw: &[(u32, u32)]) -> Transcript {
-    let (ids, frames): (Vec<usize>, Vec<u32>) = raw
-      .iter()
-      .copied()
-      .filter(|&(id, _)| !self.special[id as usize])
-      .map(|(id, frame)| (id as usize, frame))
-      .unzip();
-    let tokens: Vec<Token> = ids
-      .iter()
-      .zip(frames)
-      .zip(self.tok.pieces(&ids))
-      .map(|((&id, frame), piece)| Token { id: id as u32, piece, start_ms: frame * FRAME_MS })
-      .collect();
-    let text = tokens.iter().map(|t| t.piece.as_str()).collect::<String>().replace('▁', " ");
-    let text = text.split(' ').filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
-    Transcript { text, tokens, language: None, ..Default::default() }
-  }
-
   /// Runs single-speaker mode (`m_spk = 1`, `m_bg = 0`) over `pcm` using 1 reusable slot,
   /// overlapping CPU RNN-T decoding of chunk `k-1` with GPU execution of chunk `k`.
   #[cfg(test)]
@@ -1605,11 +1582,11 @@ impl MultiTalkerModel {
     scratch: &ChunkScratch,
     slot: &mut SpeakerGpuState,
     pcm: &[f32],
-  ) -> Result<Transcript> {
+  ) -> Result<String> {
     let n_frames = pcm.len() / HOP + 1;
     let mel = self.frontend.log_mel(pcm, 0..n_frames);
     if mel.is_empty() {
-      return Ok(Transcript::default());
+      return Ok(String::new());
     }
     let grid = chunk_grid(&self.cfg, n_frames);
     slot.reset(gpu, self, scratch);
@@ -1635,7 +1612,6 @@ impl MultiTalkerModel {
         if let Some((enc, pw, t_enc0, t_q)) = prev {
           fill_abs_frames(&mut abs_frames, t_enc0, t_q);
           self.decoder.step_chunk(&mut slot.dec, &enc, pw, &abs_frames);
-          slot.fed_frames.extend_from_slice(&abs_frames);
         }
       })?;
       pending = Some((enc, width, w.t_enc0, w.n_new_enc));
@@ -1643,9 +1619,8 @@ impl MultiTalkerModel {
     if let Some((enc, pw, t_enc0, t_q)) = pending.take() {
       fill_abs_frames(&mut abs_frames, t_enc0, t_q);
       self.decoder.step_chunk(&mut slot.dec, &enc, pw, &abs_frames);
-      slot.fed_frames.extend_from_slice(&abs_frames);
     }
-    Ok(self.tokens_to_transcript(&slot.dec.tokens))
+    speaker_text(&self.tok, &self.special, &slot.dec.tokens, None)
   }
 
   fn prepare_run(
@@ -1665,31 +1640,6 @@ impl MultiTalkerModel {
     Ok(Some(PreparedRun { active, mel, grid }))
   }
 
-  fn finish_speaker_transcript(
-    &self,
-    raw: &[(u32, u32)],
-    mask: &SpeakerMask,
-    opts: MaskOptions,
-  ) -> Result<Transcript> {
-    match opts.inactive_token_margin_ms {
-      None => Ok(self.tokens_to_transcript(raw)),
-      Some(margin_ms) => {
-        let non_special: Vec<(u32, u32)> =
-          raw.iter().copied().filter(|&(id, _)| !self.special[id as usize]).collect();
-        let ids: Vec<usize> = non_special.iter().map(|&(id, _)| id as usize).collect();
-        let pieces = self.tok.pieces(&ids);
-        let filtered = filter_inactive_words(
-          &non_special,
-          &pieces,
-          &mask.spk_raw,
-          opts.activity_threshold,
-          margin_ms,
-        )?;
-        Ok(self.tokens_to_transcript(&filtered))
-      }
-    }
-  }
-
   /// Runs multitalker kernel mode over `pcm` and 80 ms diarization probabilities `[t_diar][n_spk]`,
   /// sequentially reusing a single `SpeakerGpuState` slot across all active speakers, overlapping
   /// CPU RNN-T decoding with GPU execution.
@@ -1702,12 +1652,14 @@ impl MultiTalkerModel {
     t_diar: usize,
     n_spk: usize,
     pcm: &[f32],
-  ) -> Result<Vec<(usize, Transcript)>> {
+  ) -> Result<Vec<(usize, String)>> {
+    let slots: Vec<_> = (0..n_spk as u32).collect();
     self.transcribe_multitalker_sequential_with_options(
       gpu,
       scratch,
       Diarization { probs_80ms, t_diar, n_spk },
       pcm,
+      &slots,
       MaskOptions::default(),
     )
   }
@@ -1719,8 +1671,9 @@ impl MultiTalkerModel {
     scratch: &ChunkScratch,
     diar: Diarization<'_>,
     pcm: &[f32],
+    slots: &[u32],
     opts: MaskOptions,
-  ) -> Result<Vec<(usize, Transcript)>> {
+  ) -> Result<Vec<(usize, String)>> {
     let Some(PreparedRun { active, mel, grid }) = self.prepare_run(diar, pcm, opts)? else {
       return Ok(Vec::new());
     };
@@ -1729,7 +1682,7 @@ impl MultiTalkerModel {
     let mut spk_buf = Vec::with_capacity(self.cfg.chunk_enc());
     let mut bg_buf = Vec::with_capacity(self.cfg.chunk_enc());
     let mut abs_frames = Vec::with_capacity(self.cfg.chunk_enc());
-    for &s in &active {
+    for s in target_speakers(&active, slots) {
       let mask = SpeakerMask::from_diar(diar, &active, s, opts.activity_threshold)?;
       slot.reset(gpu, self, scratch);
       let mut pending: Option<(Vec<f32>, usize, usize, usize)> = None;
@@ -1754,7 +1707,6 @@ impl MultiTalkerModel {
           if let Some((enc, pw, t_enc0, t_q)) = prev {
             fill_abs_frames(&mut abs_frames, t_enc0, t_q);
             self.decoder.step_chunk(&mut slot.dec, &enc, pw, &abs_frames);
-            slot.fed_frames.extend_from_slice(&abs_frames);
           }
         })?;
         pending = Some((enc, width, w.t_enc0, w.n_new_enc));
@@ -1762,9 +1714,9 @@ impl MultiTalkerModel {
       if let Some((enc, pw, t_enc0, t_q)) = pending.take() {
         fill_abs_frames(&mut abs_frames, t_enc0, t_q);
         self.decoder.step_chunk(&mut slot.dec, &enc, pw, &abs_frames);
-        slot.fed_frames.extend_from_slice(&abs_frames);
       }
-      results.push((s, self.finish_speaker_transcript(&slot.dec.tokens, &mask, opts)?));
+      let gate = opts.inactive_token_margin_ms.map(|ms| (&mask, ms));
+      results.push((s, speaker_text(&self.tok, &self.special, &slot.dec.tokens, gate)?));
     }
     Ok(results)
   }
@@ -1781,7 +1733,7 @@ impl MultiTalkerModel {
     t_diar: usize,
     n_spk: usize,
     pcm: &[f32],
-  ) -> Result<Vec<(usize, Transcript)>> {
+  ) -> Result<Vec<(usize, String)>> {
     self.transcribe_multitalker_concurrent_with_options(
       gpu,
       scratch,
@@ -1800,7 +1752,7 @@ impl MultiTalkerModel {
     diar: Diarization<'_>,
     pcm: &[f32],
     opts: MaskOptions,
-  ) -> Result<Vec<(usize, Transcript)>> {
+  ) -> Result<Vec<(usize, String)>> {
     let Some(PreparedRun { active, mel, grid }) = self.prepare_run(diar, pcm, opts)? else {
       return Ok(Vec::new());
     };
@@ -1868,7 +1820,10 @@ impl MultiTalkerModel {
       .into_iter()
       .zip(states)
       .zip(masks)
-      .map(|((s, st), mask)| Ok((s, self.finish_speaker_transcript(&st.dec.tokens, &mask, opts)?)))
+      .map(|((s, st), mask)| {
+        let gate = opts.inactive_token_margin_ms.map(|ms| (&mask, ms));
+        Ok((s, speaker_text(&self.tok, &self.special, &st.dec.tokens, gate)?))
+      })
       .collect()
   }
 
@@ -1886,9 +1841,36 @@ impl MultiTalkerModel {
       let slice = &enc[b * meta.t_q * width..(b + 1) * meta.t_q * width];
       let st = &mut states[si];
       self.decoder.step_chunk(&mut st.dec, slice, width, abs_frames);
-      st.fed_frames.extend_from_slice(abs_frames);
     }
   }
+}
+
+/// Only decode requested slots, but retain the full active set for background masking.
+fn target_speakers(active: &[usize], slots: &[u32]) -> impl Iterator<Item = usize> {
+  active.iter().copied().filter(move |&s| slots.contains(&(s as u32)))
+}
+
+/// Frame indices only matter until the word activity filter has run.
+fn speaker_text(
+  tok: &Tokenizer,
+  special: &[bool],
+  raw: &[(u32, u32)],
+  gate: Option<(&SpeakerMask, u32)>,
+) -> Result<String> {
+  let raw: Vec<_> = raw.iter().copied().filter(|&(id, _)| !special[id as usize]).collect();
+  let mut ids: Vec<_> = raw.iter().map(|&(id, _)| id as usize).collect();
+  let mut pieces = tok.pieces(&ids);
+  if let Some((mask, margin)) = gate {
+    let kept = filter_inactive_words(&raw, &pieces, &mask.spk_raw, mask.threshold, margin)?;
+    if kept.len() != raw.len() {
+      // Byte-fallback pieces can change when adjacent tokens are removed.
+      ids.clear();
+      ids.extend(kept.iter().map(|&(id, _)| id as usize));
+      pieces = tok.pieces(&ids);
+    }
+  }
+  let text = pieces.concat().replace('▁', " ");
+  Ok(text.split(' ').filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" "))
 }
 
 fn active_speakers(probs_80ms: &[f32], t_diar: usize, n_spk: usize, threshold: f32) -> Vec<usize> {
@@ -2106,6 +2088,27 @@ mod tests {
     assert_eq!(bg2, [1.0, 0.0]);
     assert!(chunk_is_active(&spk0, 0, 14, 2, 0.5));
     assert!(!chunk_is_active(&[0.1; 28], 1, 14, 2, 0.5));
+  }
+
+  #[test]
+  fn unrequested_speakers_still_contribute_to_background() {
+    let probs = [0.9, 0.0, 0.7, 0.0, 0.0, 0.8];
+    let active = active_speakers(&probs, 2, 3, 0.3);
+    let targets: Vec<_> = target_speakers(&active, &[1, 2]).collect();
+    assert_eq!(targets, [2]);
+    let diar = Diarization { probs_80ms: &probs, t_diar: 2, n_spk: 3 };
+    let mask = SpeakerMask::from_diar(diar, &active, targets[0], 0.3).unwrap();
+    assert_eq!(mask.bg_union, [1.0, 0.0]);
+  }
+
+  #[test]
+  fn speaker_text_keeps_byte_fallback_and_normalizes_word_spacing() {
+    let tok = Tokenizer::new(&["<unk>", "▁a", "<0xD0>", "<0xB9>", "  b", "▁leak"]);
+    let special = [true, false, false, false, false, false];
+    let raw = [(0, 0), (1, 0), (2, 0), (3, 0), (4, 0), (5, 1)];
+    let mask = SpeakerMask { spk_raw: vec![0.8, 0.0], bg_union: vec![0.0; 2], threshold: 0.3 };
+    assert_eq!(speaker_text(&tok, &special, &raw, None).unwrap(), "aй b leak");
+    assert_eq!(speaker_text(&tok, &special, &raw, Some((&mask, 0))).unwrap(), "aй b");
   }
 
   #[test]
@@ -2438,7 +2441,7 @@ mod tests {
       let pcm = read_wav_f32(Path::new("3rd/transcribe.cpp/samples/jfk.wav"));
       let t1 = Instant::now();
       let tr = model.transcribe_single(&gpu, &scratch, &mut slot, &pcm).expect("transcribe jfk");
-      println!("SINGLE_JFK ms={:.1} text={:?}", t1.elapsed().as_secs_f64() * 1000.0, tr.text);
+      println!("SINGLE_JFK ms={:.1} text={tr:?}", t1.elapsed().as_secs_f64() * 1000.0);
       return;
     }
 
@@ -2451,9 +2454,8 @@ mod tests {
         let t1 = Instant::now();
         let tr = model.transcribe_single(&gpu, &scratch, &mut slot, &pcm).expect("single");
         println!(
-          "CASE {name} mode=single ms={:.1} text={:?}",
-          t1.elapsed().as_secs_f64() * 1000.0,
-          tr.text
+          "CASE {name} mode=single ms={:.1} text={tr:?}",
+          t1.elapsed().as_secs_f64() * 1000.0
         );
       } else {
         let n_spk: usize = cols[3].parse().expect("n_spk");
@@ -2469,13 +2471,9 @@ mod tests {
           .transcribe_multitalker_concurrent(&gpu, &scratch, &probs, t_diar, n_spk, &pcm)
           .expect("conc");
         let conc_ms = t_conc.elapsed().as_secs_f64() * 1000.0;
-        let seq_texts: Vec<(usize, &str)> =
-          seq.iter().map(|(s, t)| (*s, t.text.as_str())).collect();
-        let conc_texts: Vec<(usize, &str)> =
-          conc.iter().map(|(s, t)| (*s, t.text.as_str())).collect();
-        assert_eq!(seq_texts, conc_texts, "case {name}: seq vs conc mismatch");
+        assert_eq!(seq, conc, "case {name}: seq vs conc mismatch");
         println!(
-          "CASE {name} mode=mt seq_ms={seq_ms:.1} conc_ms={conc_ms:.1} seq_eq_conc=true outputs={seq_texts:?}"
+          "CASE {name} mode=mt seq_ms={seq_ms:.1} conc_ms={conc_ms:.1} seq_eq_conc=true outputs={seq:?}"
         );
       }
     }

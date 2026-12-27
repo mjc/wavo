@@ -38,8 +38,8 @@ use crate::gguf::Gguf;
 use crate::gpu::{AttentionArgs, Buffer, Epilogue, Gpu, Groups, Pass, Recorded};
 #[cfg(test)]
 use crate::speakers::Turn;
+use crate::text;
 use crate::transformer::{Decoder, StepArgs, Steps};
-use crate::{Token, Transcript, text};
 
 /// Number of STNO conditioning channels: `[silence, target, non_target, overlap]`.
 pub(crate) const STNO_CHANNELS: usize = 4;
@@ -469,10 +469,9 @@ impl DiCoW {
     pcm: &[f32],
     mask: &StnoMask,
     language: Option<usize>,
-  ) -> Result<(Transcript, Option<usize>)> {
-    let (mut transcripts, lang) =
-      self.transcribe_speakers(pcm, std::slice::from_ref(mask), language)?;
-    Ok((transcripts.pop().unwrap_or_default(), lang))
+  ) -> Result<String> {
+    let mut transcripts = self.transcribe_speakers(pcm, std::slice::from_ref(mask), language)?;
+    Ok(transcripts.pop().unwrap_or_default())
   }
 
   /// Transcribes `pcm` for multiple target-speaker STNO masks, computing log-mel features once and
@@ -483,13 +482,12 @@ impl DiCoW {
     pcm: &[f32],
     masks: &[StnoMask],
     language: Option<usize>,
-  ) -> Result<(Vec<Transcript>, Option<usize>)> {
+  ) -> Result<Vec<String>> {
     if masks.is_empty() {
-      return Ok((Vec::new(), language));
+      return Ok(Vec::new());
     }
     if !masks.iter().any(StnoMask::has_target_activity) {
-      let empty = (0..masks.len()).map(|_| Transcript::default()).collect();
-      return Ok((empty, language));
+      return Ok(vec![String::new(); masks.len()]);
     }
     let (mels, window) = (self.mels, 2 * FRAMES);
     let mel = self.frontend.compute(pcm);
@@ -499,12 +497,9 @@ impl DiCoW {
       seek: usize,
       language: Option<usize>,
       text: Vec<u8>,
-      tokens: Vec<Token>,
     }
-    let mut states: Vec<State<'_>> = masks
-      .iter()
-      .map(|mask| State { mask, seek: 0, language, text: Vec::new(), tokens: Vec::new() })
-      .collect();
+    let mut states: Vec<State<'_>> =
+      masks.iter().map(|mask| State { mask, seek: 0, language, text: Vec::new() }).collect();
     let mut a = self.lock();
     let mut cpu_conv1_cache = Vec::new();
     let mut win_mask_buf = vec![0.0f32; STNO_CHANNELS * FRAMES];
@@ -588,26 +583,16 @@ impl DiCoW {
         {
           segments.push(tail);
         }
-        collect_segments(
-          &self.tok,
-          &segments,
-          min_seek,
-          &mut st.text,
-          &mut st.tokens,
-          &mut window_text,
-        );
+        collect_segments(&self.tok, &segments, &mut st.text, &mut window_text);
         st.seek += step;
       }
     }
-    let resolved_lang = language.or_else(|| states.iter().find_map(|s| s.language));
-    let transcripts = states
-      .into_iter()
-      .map(|st| {
-        let text = tokenizer::trim(&String::from_utf8_lossy(&st.text)).to_string();
-        Transcript { text, tokens: st.tokens, language: None, ..Default::default() }
-      })
-      .collect();
-    Ok((transcripts, resolved_lang))
+    Ok(
+      states
+        .into_iter()
+        .map(|st| tokenizer::trim(&String::from_utf8_lossy(&st.text)).to_owned())
+        .collect(),
+    )
   }
 
   /// Convenience wrapper constructing a binary STNO mask from `turns` for `target_speaker`.
@@ -618,7 +603,7 @@ impl DiCoW {
     turns: &[Turn],
     target_speaker: u32,
     language: Option<usize>,
-  ) -> Result<(Transcript, Option<usize>)> {
+  ) -> Result<String> {
     let total_frames = pcm.len().div_ceil(160 * 2).max(FRAMES);
     let mask = StnoMask::from_turns(turns, target_speaker, 0, total_frames)?;
     self.transcribe(pcm, &mask, language)
@@ -797,30 +782,26 @@ fn append_window_bytes(out: &mut Vec<u8>, chunk: &[u8]) {
   out.extend_from_slice(trimmed);
 }
 
-/// Appends non-empty segments' decoded text (with normalized spacing between segments) and
-/// verbatim tokens to `text_out` and `tokens_out`, reusing `scratch` to avoid per-window byte
-/// buffers.
+/// Decode each segment as a whole so a character may span several tokens.
 fn collect_segments(
   tok: &Tokenizer,
   segments: &[search::Segment],
-  min_seek: usize,
   text_out: &mut Vec<u8>,
-  tokens_out: &mut Vec<Token>,
   scratch: &mut Vec<u8>,
 ) {
   for s in segments {
-    let pieces = text::pieces(|id| tok.bytes(id), &s.text);
-    if pieces.iter().all(|p| tokenizer::trim(p).is_empty()) {
-      continue;
-    }
     scratch.clear();
-    for p in &pieces {
-      scratch.extend_from_slice(p.as_bytes());
+    for &id in &s.text {
+      scratch.extend_from_slice(tok.bytes(id));
+    }
+    // Preserve the tokenizer's replacement boundaries on malformed token sequences.
+    if std::str::from_utf8(scratch).is_err() {
+      scratch.clear();
+      for piece in text::pieces(|id| tok.bytes(id), &s.text) {
+        scratch.extend_from_slice(piece.as_bytes());
+      }
     }
     append_window_bytes(text_out, scratch);
-    let start_ms = (min_seek * 10 + s.start * 20) as u32;
-    let token = |(&id, piece): (&usize, String)| Token { id: id as u32, piece, start_ms };
-    tokens_out.extend(s.text.iter().zip(pieces).map(token));
   }
 }
 
@@ -1306,7 +1287,7 @@ mod tests {
   }
 
   #[test]
-  fn collect_segments_spaces_intra_window_segments_and_preserves_tokens() {
+  fn collect_segments_spaces_nonempty_segments() {
     let tok = Tokenizer::from_tokens(&["oh", "Ġmy", "Ġyes", "ĠĠ", "helloĠ", "Ġworld"]).unwrap();
     let segments = [
       search::Segment { start: 0, text: vec![0, 1] },
@@ -1316,23 +1297,23 @@ mod tests {
       search::Segment { start: 40, text: vec![5] },
     ];
     let mut text_out = Vec::new();
-    let mut tokens_out = Vec::new();
     let mut scratch = Vec::new();
-    collect_segments(&tok, &segments, 100, &mut text_out, &mut tokens_out, &mut scratch);
+    collect_segments(&tok, &segments, &mut text_out, &mut scratch);
     assert_eq!(String::from_utf8(text_out).unwrap(), "oh my oh yes hello world");
-    let got: Vec<(u32, &str, u32)> =
-      tokens_out.iter().map(|t| (t.id, t.piece.as_str(), t.start_ms)).collect();
-    assert_eq!(
-      got,
-      [
-        (0, "oh", 1000),
-        (1, " my", 1000),
-        (0, "oh", 1400),
-        (2, " yes", 1400),
-        (4, "hello ", 1600),
-        (5, " world", 1800),
-      ]
-    );
+  }
+
+  #[test]
+  fn collect_segments_joins_split_utf8_only_within_a_segment() {
+    // GPT-2 byte tokens C3 and A9 spell é together, but are invalid on their own.
+    let tok = Tokenizer::from_tokens(&["Ã", "©"]).unwrap();
+    let segments = [
+      search::Segment { start: 0, text: vec![0, 1] },
+      search::Segment { start: 10, text: vec![0] },
+      search::Segment { start: 20, text: vec![1] },
+    ];
+    let mut out = Vec::new();
+    collect_segments(&tok, &segments, &mut out, &mut Vec::new());
+    assert_eq!(out, "é � �".as_bytes());
   }
 
   #[test]
@@ -1425,11 +1406,9 @@ mod tests {
       segments.push(tail);
     }
     let tok = Tokenizer::from_tokens(&["hi", "Ġthere", "oh", "Ġmy"]).unwrap();
-    let (mut text_out, mut tokens_out, mut scratch) = (Vec::new(), Vec::new(), Vec::new());
-    collect_segments(&tok, &segments, 0, &mut text_out, &mut tokens_out, &mut scratch);
+    let (mut text_out, mut scratch) = (Vec::new(), Vec::new());
+    collect_segments(&tok, &segments, &mut text_out, &mut scratch);
     assert_eq!(String::from_utf8(text_out).unwrap(), "hi there oh my");
-    assert_eq!(tokens_out.len(), 4);
-    assert_eq!(tokens_out[2].start_ms, 20);
   }
 
   #[test]
@@ -1572,17 +1551,13 @@ mod tests {
       }
 
       let t0 = Instant::now();
-      let (tr, _) = model.transcribe(&pcm, &mask, en).expect("transcribe");
+      let tr = model.transcribe(&pcm, &mask, en).expect("transcribe");
       let ms = t0.elapsed().as_secs_f64() * 1000.0;
-      println!("case={name} infer_ms={ms:.1} text={:?}", tr.text);
+      println!("case={name} infer_ms={ms:.1} text={tr:?}");
       if name == "clean_jfk" {
         let turns = [Turn { speaker: 0, start_ms: 0, end_ms: (pcm.len() * 1000 / 16_000) as u32 }];
-        let (tr_turns, _) =
-          model.transcribe_speaker(&pcm, &turns, 0, en).expect("transcribe_speaker");
-        assert_eq!(
-          tr_turns.text, tr.text,
-          "transcribe_speaker must match explicit mask on clean_jfk"
-        );
+        let tr_turns = model.transcribe_speaker(&pcm, &turns, 0, en).expect("transcribe_speaker");
+        assert_eq!(tr_turns, tr, "transcribe_speaker must match explicit mask on clean_jfk");
       }
     }
 
