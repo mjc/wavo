@@ -16,6 +16,7 @@ use crate::{SpeakerEmbedder, Turn};
 ///
 /// The separation network produces two unordered waveforms. The extractor uses clean
 /// speech from the same recording and the interruption's timing to choose one.
+/// A strong match to the competing speaker can veto the choice.
 ///
 /// ```no_run
 /// # fn example(pcm: &[f32], turns: &[wavo::Turn], interruption: wavo::Turn) -> Result<(), wavo::Error> {
@@ -58,15 +59,86 @@ fn energy(x: &[f32]) -> f64 {
   x.iter().map(|&v| f64::from(v).powi(2)).sum()
 }
 
+// Conv-TasNet is scale-invariant. Fit both signed gains together on the requested
+// samples: minimizing ||mix - g0*a - g1*b||² accounts for correlation between
+// the estimates. Do this before the embedder clamps the log-mel spectrum.
+fn restore_levels(mix: &[f32], a: &mut [f32], b: &mut [f32]) -> Option<[f64; 2]> {
+  let (mut aa, mut ab, mut bb, mut ax, mut bx) = (0., 0., 0., 0., 0.);
+  for ((&u, &v), &x) in a.iter().zip(b.iter()).zip(mix) {
+    let (u, v, x) = (f64::from(u), f64::from(v), f64::from(x));
+    aa += u * u;
+    ab += u * v;
+    bb += v * v;
+    ax += u * x;
+    bx += v * x;
+  }
+  // A relative determinant test is independent of either output's arbitrary gain.
+  // Silent or near-collinear estimates cannot identify two distinct voices.
+  let det = aa * bb - ab * ab;
+  if !det.is_finite() || det <= 1e-6 * aa * bb {
+    return None;
+  }
+  let ga = (bb * ax - ab * bx) / det;
+  let gb = (aa * bx - ab * ax) / det;
+  let apply = |stem: &mut [f32], gain: f64| {
+    for sample in stem.iter_mut() {
+      *sample = (f64::from(*sample) * gain) as f32;
+    }
+    energy(stem)
+  };
+  Some([apply(a, ga), apply(b, gb)])
+}
+
+fn usable_reference(audio: &[f32], min_ms: usize) -> Result<bool> {
+  let power = energy(audio);
+  if !power.is_finite() {
+    bail!("non-finite audio in speaker reference")
+  }
+  Ok(audio.len() >= min_ms * 16 && power > 1e-10 * audio.len() as f64)
+}
+
+fn competitor_reference(
+  pcm: &[f32],
+  spans: &[ActiveSpan],
+  speaker: u32,
+  window: Range<u32>,
+) -> Result<Vec<f32>> {
+  let clean = enrollment(pcm, spans, speaker, window.clone());
+  if usable_reference(&clean, 1000)? {
+    return Ok(clean);
+  }
+
+  // For an ongoing speaker the flanks may be the only clean speech available.
+  // Take only samples the diarizer assigns exclusively to that voice.
+  let mut local = Vec::new();
+  for s in spans.iter().filter(|s| s.speakers == [speaker]) {
+    let start = s.start_ms.max(window.start);
+    let end = s.end_ms.min(window.end);
+    if start < end {
+      local.extend_from_slice(&pcm[samples(start, end)]);
+    }
+  }
+  if !usable_reference(&local, 250)? {
+    local.clear();
+  }
+  Ok(local)
+}
+
+fn preference(delta: f64) -> Option<usize> {
+  (delta.is_finite() && delta.abs() >= 0.08).then_some(usize::from(delta < 0.))
+}
+
 // Positive evidence favors source zero. A voice confined to the interruption
 // has a higher inside/outside power ratio than a speaker who keeps talking.
 // Cap that cue so it can't overrule a strong voice match.
-fn choose(voice: Option<f64>, timing_db: f64) -> Option<usize> {
+fn choose(voice: Option<f64>, timing_db: f64, competitor: Option<f64>) -> Option<usize> {
   let score = match voice {
     Some(delta) => delta + 0.01 * timing_db.clamp(-10., 10.),
     None => 0.01 * timing_db,
   };
-  (score.is_finite() && score.abs() >= 0.08).then_some(usize::from(score < 0.))
+  let selected = preference(score)?;
+  // A conflict is grounds to abstain, never to assign the other output by elimination.
+  (competitor.and_then(preference) != Some(selected)).then_some(selected)
 }
 
 struct Window<'a> {
@@ -74,6 +146,7 @@ struct Window<'a> {
   region: Range<usize>,
   power: f64,
   reference: Vec<f32>,
+  competitor: Vec<f32>,
 }
 
 // Bound inference to at most 3.2 s. Reject a third voice even in the context,
@@ -100,9 +173,9 @@ fn prepare<'a>(pcm: &'a [f32], turns: &[Turn], target: Turn) -> Result<Option<Wi
       }
     }
   }
-  if overlap < 100 {
+  let Some(other) = other.filter(|_| overlap >= 100) else {
     return Ok(None);
-  }
+  };
   let audio = &pcm[samples(window.start, window.end)];
   let region = samples(target.start_ms - window.start, target.end_ms - window.start);
   let power = energy(&audio[region.clone()]);
@@ -112,11 +185,12 @@ fn prepare<'a>(pcm: &'a [f32], turns: &[Turn], target: Turn) -> Result<Option<Wi
   if power < 1e-10 * region.len() as f64 {
     return Ok(None);
   }
-  let reference = enrollment(pcm, &spans, target.speaker, window);
-  if !energy(&reference).is_finite() {
-    bail!("non-finite audio in speaker reference")
+  let mut reference = enrollment(pcm, &spans, target.speaker, window.clone());
+  if !usable_reference(&reference, 1000)? {
+    reference.clear();
   }
-  Ok(Some(Window { audio, region, power, reference }))
+  let competitor = competitor_reference(pcm, &spans, other, window)?;
+  Ok(Some(Window { audio, region, power, reference, competitor }))
 }
 
 impl TargetSpeakerExtractor {
@@ -128,7 +202,8 @@ impl TargetSpeakerExtractor {
 
   /// Estimate just the requested voice for a turn from [crate::RecoveredSpeech::interruptions].
   /// Pass the original 16 kHz mono recording and the same diarizer's turns. The returned
-  /// samples cover exactly `target.start_ms..target.end_ms` with no padding.
+  /// samples cover exactly `target.start_ms..target.end_ms` with no padding. Their gain
+  /// and polarity are fitted to the input mixture. Samples are not peak-limited.
   ///
   /// Returns `None` for unsupported durations (outside 160–2000 ms), missing or
   /// ambiguous overlap, silence or insufficient evidence. A selected estimate can
@@ -142,14 +217,12 @@ impl TargetSpeakerExtractor {
     turns: &[Turn],
     target: Turn,
   ) -> Result<Option<Vec<f32>>> {
-    let Some(Window { audio, region, power, reference }) = prepare(pcm, turns, target)? else {
+    let Some(Window { audio, region, power, reference, competitor }) = prepare(pcm, turns, target)?
+    else {
       return Ok(None);
     };
-    let stems = self.network.separate(audio);
-    let [a, b] = stems.each_ref().map(|s| &s[region.clone()]);
-    if [energy(a), energy(b)].iter().any(|&e| e < 0.001 * power || !e.is_finite()) {
-      return Ok(None);
-    }
+    let mut stems = self.network.separate(audio);
+    // Timing uses unscaled energy ratios over the full context.
     let concentration = |s: &[f32]| {
       let inside = energy(&s[region.clone()]);
       let outside = energy(&s[..region.start]) + energy(&s[region.end..]);
@@ -160,13 +233,28 @@ impl TargetSpeakerExtractor {
     } else {
       concentration(&stems[0]) - concentration(&stems[1])
     };
-    let voice = if reference.len() >= 16000 && energy(&reference) > 1e-10 * reference.len() as f64 {
-      let v = voices.embed(&reference)?;
-      Some(cosine(&v, &voices.embed(a)?) - cosine(&v, &voices.embed(b)?))
-    } else {
-      None
+    let [first, second] = &mut stems;
+    let (a, b) = (&mut first[region.clone()], &mut second[region.clone()]);
+    let Some(levels) = restore_levels(&audio[region.clone()], a, b) else {
+      return Ok(None);
     };
-    Ok(choose(voice, timing).map(|i| stems[i][region].to_vec()))
+    if levels.iter().any(|&e| e < 0.001 * power || !e.is_finite()) {
+      return Ok(None);
+    }
+    let (voice, rival) = if reference.is_empty() && competitor.is_empty() {
+      (None, None)
+    } else {
+      let (x, y) = (voices.embed(a)?, voices.embed(b)?);
+      let compare = |samples: &[f32]| -> Result<Option<f64>> {
+        if samples.is_empty() {
+          return Ok(None);
+        }
+        let v = voices.embed(samples)?;
+        Ok(Some(cosine(&v, &x) - cosine(&v, &y)))
+      };
+      (compare(&reference)?, compare(&competitor)?)
+    };
+    Ok(choose(voice, timing, rival).map(|i| stems[i][region].to_vec()))
   }
 }
 
