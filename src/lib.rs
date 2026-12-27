@@ -409,7 +409,7 @@ impl Aligner {
   }
 }
 pub use redimnet::{
-  ChangeConfidence, SpeakerChange, SpeakerEmbedder, SpeakerMember, SpeakerProfile,
+  ChangeConfidence, RecoveredSpeech, SpeakerChange, SpeakerEmbedder, SpeakerMember, SpeakerProfile,
 };
 pub use speakers::{AcousticEvent, Turn, Utterance};
 pub use split::split;

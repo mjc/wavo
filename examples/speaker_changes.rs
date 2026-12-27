@@ -5,6 +5,8 @@
 //! MOSS.json` reads mono 16 kHz PCM16 and the corresponding MOSS `diarized_json`. Each row in
 //! `boundaries` describes one pair of consecutive segments, with times in milliseconds.
 //! Compare raw labels with global clustering and local changes on the same candidates.
+//! Append `ALIGNER.gguf ASR.gguf LANGUAGE` to also measure recovery and export the
+//! resulting change times and overlapping turns. Timings exclude loading models.
 
 use std::collections::HashMap;
 use std::error::Error;
@@ -43,8 +45,15 @@ fn utterances(path: &str) -> Result<Vec<Utterance>> {
 
 fn main() -> Result<()> {
   let args: Vec<_> = std::env::args().skip(1).collect();
-  let [model, nemotron, audio, transcript] = args.as_slice() else {
+  let [model, nemotron, audio, transcript, recovery @ ..] = args.as_slice() else {
     return Err("expected REDIMNET.gguf NEMOTRON.gguf AUDIO.wav MOSS.json".into());
+  };
+  let recovery = match recovery {
+    [] => None,
+    [aligner, asr, lang] => {
+      Some((wavo::Aligner::load_with(aligner, wavo::Backend::Auto)?, wavo::Model::load(asr)?, lang))
+    }
+    _ => return Err("append ALIGNER.gguf ASR.gguf LANGUAGE for recovery".into()),
   };
   let mut wav = hound::WavReader::open(audio)?;
   let spec = wav.spec();
@@ -77,9 +86,23 @@ fn main() -> Result<()> {
     let pair = |rows: &[Utterance]| [rows[i].speaker, rows[i+1].speaker];
     json!({"at_ms":lines[i+1].start_ms,"raw":pair(&lines),"global":pair(&global),"different":different,"confidence":confidence})
   }).collect();
-  println!(
-    "{}",
-    json!({"boundaries":boundaries,"speakers":before,"clusters":after,"diarize_ms":diarize_ms,"score_ms":score_ms,"device":diarizer.device().to_string()})
-  );
+  let mut result = json!({"boundaries":boundaries,"speakers":before,"clusters":after,"diarize_ms":diarize_ms,"score_ms":score_ms,"device":diarizer.device().to_string()});
+  if let Some((aligner, asr, language)) = recovery {
+    let start = Instant::now();
+    let recovered =
+      embedder.recover_speaker_changes(&pcm, &lines, &turns, &aligner, &asr, language)?;
+    let elapsed = start.elapsed().as_millis();
+    let changes: Vec<_> = recovered
+      .utterances
+      .iter()
+      .skip(1)
+      .zip(&recovered.changes)
+      .filter_map(|(u, c)| matches!(c, SpeakerChange::Different(_)).then_some(u.start_ms))
+      .collect();
+    let overlaps: Vec<_> = recovered.interruptions.iter().map(|t| [t.start_ms, t.end_ms]).collect();
+    result["recovery"] = json!({"elapsed_ms":elapsed,"changes_ms":changes,"interruptions_ms":overlaps,
+       "utterances":recovered.utterances.len(),"aligner_device":aligner.device().to_string(),"asr_device":asr.device().to_string()});
+  }
+  println!("{result}");
   Ok(())
 }

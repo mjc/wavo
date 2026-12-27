@@ -5,6 +5,7 @@ mod change;
 mod load;
 mod model;
 mod ops;
+mod recovery;
 mod relink;
 mod reservoir;
 mod types;
@@ -25,6 +26,7 @@ use model::{
 };
 #[cfg(test)]
 use ops::{gelu_exact, to1d, to2d};
+pub use recovery::RecoveredSpeech;
 use relink::collect_clean_spans;
 #[cfg(test)]
 use relink::{

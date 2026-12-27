@@ -204,6 +204,7 @@ pub(crate) fn apply_speaker_map_slice(
   dense
 }
 
+pub(crate) mod activity;
 #[cfg(test)]
 pub(crate) mod merge;
 #[cfg(test)]

@@ -2,9 +2,9 @@
 //! Internal detection of overlapping and uncertain retry intervals from diarizer turns and
 //! transcript timings without reducing concurrent activity to a single speaker.
 
-use std::collections::BTreeMap;
 use std::ops::{BitOr, BitOrAssign};
 
+use super::activity::{ActiveSpan, active_spans};
 use crate::error::{Result, bail};
 use crate::{Transcript, Turn};
 
@@ -72,20 +72,6 @@ pub(crate) struct TimedUnit {
   pub(crate) end_ms: u32,
   pub(crate) text_len: usize,
   pub(crate) confidence: Option<f32>,
-}
-
-/// Half-open span `[start_ms, end_ms)` with the sorted, deduplicated speakers active in it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ActiveSpan {
-  pub(crate) start_ms: u32,
-  pub(crate) end_ms: u32,
-  pub(crate) speakers: Vec<u32>,
-}
-
-impl ActiveSpan {
-  pub(crate) const fn duration_ms(&self) -> u32 {
-    self.end_ms.saturating_sub(self.start_ms)
-  }
 }
 
 /// All diarizer evidence overlapping a word span before reducing it to one speaker.
@@ -162,53 +148,6 @@ struct RawInterval {
   end_ms: u32,
   reasons: UncertaintyReasons,
   speakers: Vec<u32>,
-}
-
-/// Disjoint half-open spans covering all valid (`end_ms > start_ms`) turns without dropping
-/// simultaneous speakers or allocating by speaker ID magnitude.
-pub(crate) fn active_spans(turns: &[Turn]) -> Vec<ActiveSpan> {
-  // Ends (0) sort before starts (1) so touching alternating turns do not create overlap.
-  let mut events: Vec<(u32, u8, u32)> = Vec::with_capacity(turns.len().saturating_mul(2));
-  for t in turns {
-    if t.end_ms > t.start_ms {
-      events.push((t.start_ms, 1, t.speaker));
-      events.push((t.end_ms, 0, t.speaker));
-    }
-  }
-  events.sort_unstable();
-
-  let mut active: BTreeMap<u32, usize> = BTreeMap::new();
-  let mut out: Vec<ActiveSpan> = Vec::new();
-  let mut idx = 0;
-  let mut prev_ms = 0;
-
-  while idx < events.len() {
-    let at_ms = events[idx].0;
-    if !active.is_empty() && at_ms > prev_ms {
-      let speakers: Vec<u32> = active.keys().copied().collect();
-      match out.last_mut() {
-        Some(last) if last.end_ms == prev_ms && last.speakers == speakers => last.end_ms = at_ms,
-        _ => out.push(ActiveSpan { start_ms: prev_ms, end_ms: at_ms, speakers }),
-      }
-    }
-
-    while idx < events.len() && events[idx].0 == at_ms {
-      let (_, kind, speaker) = events[idx];
-      if kind == 1 {
-        *active.entry(speaker).or_insert(0) += 1;
-      } else if let Some(count) = active.get_mut(&speaker) {
-        if *count <= 1 {
-          active.remove(&speaker);
-        } else {
-          *count -= 1;
-        }
-      }
-      idx += 1;
-    }
-    prev_ms = at_ms;
-  }
-
-  out
 }
 
 /// Maximal continuous spans where at least two distinct speakers talk simultaneously for at least
