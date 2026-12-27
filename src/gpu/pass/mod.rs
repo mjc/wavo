@@ -10,7 +10,7 @@ use super::{
   Buffer, Channels, ConvNorm, DeviceKind, Gpu, Groups, Kernels, Linear, Pipeline, kernels,
 };
 use crate::gpu::kernels::gemm::{Embed, EmbedBind, GemmParams};
-#[cfg(test)]
+#[cfg(any(test, feature = "cli"))]
 use crate::gpu::kernels::ops_test;
 use crate::gpu::kernels::{LayerNormFastKernel, decode};
 
@@ -860,7 +860,7 @@ impl<'a> Pass<'a> {
 
   /// Diagonal FDDT in place over `x` `[t][ch]`, using `w` `[4][ch]`, `b` `[4][ch]`, and
   /// `mask` `[4][t]` (`[silence, target, non-target, overlap]`).
-  #[cfg(test)]
+  #[cfg(any(test, feature = "cli"))]
   pub(crate) fn fddt(
     &mut self,
     x: &Buffer,
@@ -891,7 +891,7 @@ impl<'a> Pass<'a> {
   }
 
   /// Elementwise `dst[i] += src[i]` over `[t][ch]` rows.
-  #[cfg(test)]
+  #[cfg(any(test, feature = "cli"))]
   pub(crate) fn add_inplace(&mut self, dst: &Buffer, src: &Buffer, t: usize, ch: usize) {
     if t == 0 || ch == 0 {
       return;
@@ -906,7 +906,7 @@ impl<'a> Pass<'a> {
 
   /// Causal 3×3 stride-2 Conv2D (left pad 2, right pad 1) over `[in_t][in_f][ch]` (or
   /// `[in_t][in_f]` when `is_conv0`), writing `[out_t][out_f][ch]`.
-  #[cfg(test)]
+  #[cfg(any(test, feature = "cli"))]
   pub(crate) fn causal_conv2d(
     &mut self,
     x: &Buffer,
@@ -937,7 +937,7 @@ impl<'a> Pass<'a> {
   }
 
   /// Scales each row of `x` `[t][ch]` by `mask[t]` into `y`.
-  #[cfg(test)]
+  #[cfg(any(test, feature = "cli"))]
   pub(crate) fn scale_rows(&mut self, x: &Buffer, mask: &Buffer, y: &Buffer, t: usize, ch: usize) {
     if t == 0 || ch == 0 {
       return;
@@ -952,7 +952,7 @@ impl<'a> Pass<'a> {
 
   /// Streaming causal Conformer conv module (GLU -> causal depthwise 1D conv with prior cache ->
   /// LayerNorm -> SiLU), writing the trailing `kernel - 1` GLU frames into `cache_out`.
-  #[cfg(test)]
+  #[cfg(any(test, feature = "cli"))]
   pub(crate) fn causal_conv_glu(
     &mut self,
     h: &Buffer,
@@ -991,7 +991,7 @@ impl<'a> Pass<'a> {
   }
 
   /// Streaming Transformer-XL relative-position attention over `[cache | new]` keys/values.
-  #[cfg(test)]
+  #[cfg(any(test, feature = "cli"))]
   pub(crate) fn rel_attn_stream(
     &mut self,
     qkv: &Buffer,
@@ -1043,7 +1043,7 @@ impl<'a> Pass<'a> {
 
   /// Shifts `k_cache`/`v_cache` `[t_cache][ch]` left by `min(t_q, t_cache)` and appends K/V from
   /// `qkv` `[t_q][4*ch]` into distinct output buffers `k_out`/`v_out`.
-  #[cfg(test)]
+  #[cfg(any(test, feature = "cli"))]
   pub(crate) fn shift_kv_cache(
     &mut self,
     qkv: &Buffer,

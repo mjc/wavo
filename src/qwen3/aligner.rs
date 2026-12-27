@@ -1,5 +1,5 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
-//! Internal Qwen3-ForcedAligner-0.6B prototype reusing `src/qwen3/`'s mel frontend, audio
+//! Qwen3-ForcedAligner-0.6B reuses `src/qwen3/`'s mel frontend, audio
 //! encoder, and Qwen3 LM (`general.architecture == "qwen3_forced_aligner"`).
 //!
 //! One causal forward pass aligns caller-supplied text against 16 kHz mono audio:
@@ -7,9 +7,7 @@
 //! standalone followed by two `<timestamp>` placeholders. An untied linear head
 //! (`dec.classify_head.weight`, `[d, classify_num]`) scores each `<timestamp>` row in 80 ms
 //! classes; `fix_timestamp_ms` repairs non-monotonic predictions via the longest non-decreasing
-//! subsequence. Bounded windowing and chunked classification bound GPU memory, concurrent-speaker
-//! tracks never flatten each other's overlaps, transcript text is never modified, and any window
-//! error preserves the original timestamps.
+//! subsequence. Audio and prompt limits bound the window, and the classifier runs in chunks.
 
 use std::cell::Cell;
 
@@ -34,8 +32,6 @@ const DEFAULT_TS_BATCH: usize = 256;
 const DEFAULT_MAX_WINDOW_MS: u32 = 60_000;
 /// Default bounded prompt length per alignment window (audio rows + text + `<timestamp>` slots).
 const DEFAULT_MAX_PROMPT_TOKENS: usize = 2048;
-/// Default acoustic padding added around an uncertain word run inside a bounded window.
-const DEFAULT_PAD_MS: u32 = 200;
 /// Default max 20 ms frame RMS treated as pure digital silence (-100 dBFS, below 16-bit PCM LSB).
 /// Set `AlignLimits::silence_rms` to `0.0` to disable silence gating.
 const DEFAULT_SILENCE_RMS: f32 = 1e-5;
@@ -50,7 +46,6 @@ const SUPPORTED_LANGUAGES: [&str; 9] = ["zh", "yue", "en", "de", "es", "fr", "it
 pub(crate) struct AlignLimits {
   pub max_window_ms: u32,
   pub max_prompt_tokens: usize,
-  pub pad_ms: u32,
   pub max_ts_batch: usize,
   /// Skip alignment when every 20 ms frame's RMS is at or below this threshold (`0.0` disables).
   pub silence_rms: f32,
@@ -61,7 +56,6 @@ impl Default for AlignLimits {
     Self {
       max_window_ms: DEFAULT_MAX_WINDOW_MS,
       max_prompt_tokens: DEFAULT_MAX_PROMPT_TOKENS,
-      pad_ms: DEFAULT_PAD_MS,
       max_ts_batch: DEFAULT_TS_BATCH,
       silence_rms: DEFAULT_SILENCE_RMS,
     }
@@ -93,28 +87,6 @@ pub(crate) struct WordSpan {
   pub word: String,
   pub start_ms: u32,
   pub end_ms: u32,
-}
-
-/// Caller word record refined in place without ever changing `text` or `speaker`.
-#[cfg(test)]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct TimedWord {
-  pub text: String,
-  pub start_ms: u32,
-  pub end_ms: u32,
-  pub speaker: Option<u32>,
-}
-
-/// One bounded alignment window covering a subset of `TimedWord` indices from one speaker track.
-#[cfg(test)]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct AlignWindow {
-  pub start_ms: u32,
-  pub end_ms: u32,
-  pub word_indices: Vec<usize>,
-  /// Flattened cleaned units paired with each word's slice inside `units`.
-  pub units: Vec<String>,
-  pub unit_ranges: Vec<std::ops::Range<usize>>,
 }
 
 struct OnGpu {
@@ -760,182 +732,10 @@ fn fix_timestamp_ms(raw_ms: &[i64]) -> Vec<i64> {
   out.into_iter().map(|v| v as i64).collect()
 }
 
-/// Conservative upper bound on prompt tokens for a window before running BPE: 1 start + audio rows
-/// (`ceil(ms / 80) + 13` padding margin) + 1 end + per-word bytes + 2 timestamp slots per word.
-#[cfg(test)]
-fn estimate_prompt_tokens(window_ms: u32, unit_bytes: usize, unit_count: usize) -> usize {
-  let audio_rows = (window_ms as usize).div_ceil(80) + 13;
-  2 + audio_rows + unit_bytes + 2 * unit_count
-}
-
-/// Groups uncertain word indices into bounded windows separated by speaker track so overlapping
-/// concurrent speakers are never forced into one monotonic pass.
-#[cfg(test)]
-fn plan_windows(
-  words: &[TimedWord],
-  uncertain: &[bool],
-  audio_duration_ms: u32,
-  limits: &AlignLimits,
-) -> Vec<AlignWindow> {
-  if words.is_empty() || audio_duration_ms == 0 || limits.max_window_ms == 0 {
-    return Vec::new();
-  }
-  struct Track {
-    speaker: Option<u32>,
-    items: Vec<(usize, Vec<String>)>,
-  }
-  // Group candidate indices by speaker id preserving encounter order; words with empty cleaned
-  // units (pure punctuation) are skipped so their original timings remain intact.
-  let mut tracks: Vec<Track> = Vec::new();
-  for (idx, word) in words.iter().enumerate() {
-    if !uncertain.get(idx).copied().unwrap_or(false) {
-      continue;
-    }
-    let units = split_align_words(&word.text);
-    if units.is_empty() {
-      continue;
-    }
-    match tracks.iter_mut().find(|t| t.speaker == word.speaker) {
-      Some(track) => track.items.push((idx, units)),
-      None => tracks.push(Track { speaker: word.speaker, items: vec![(idx, units)] }),
-    }
-  }
-
-  let mut windows = Vec::new();
-  for track in tracks {
-    let items = track.items;
-    let mut cur_indices: Vec<usize> = Vec::new();
-    let mut cur_units = Vec::new();
-    let mut cur_ranges = Vec::new();
-    let mut cur_bytes = 0usize;
-    let mut cur_start = 0u32;
-    let mut cur_end = 0u32;
-
-    let flush = |windows: &mut Vec<AlignWindow>,
-                 indices: &mut Vec<usize>,
-                 units: &mut Vec<String>,
-                 ranges: &mut Vec<std::ops::Range<usize>>,
-                 start: u32,
-                 end: u32| {
-      if indices.is_empty() {
-        return;
-      }
-      windows.push(AlignWindow {
-        start_ms: start,
-        end_ms: end,
-        word_indices: std::mem::take(indices),
-        units: std::mem::take(units),
-        unit_ranges: std::mem::take(ranges),
-      });
-    };
-
-    for (idx, units) in items {
-      let w = &words[idx];
-      let clamped_start = w.start_ms.min(audio_duration_ms);
-      let clamped_end = w.end_ms.max(w.start_ms).min(audio_duration_ms);
-      let win_start = clamped_start.saturating_sub(limits.pad_ms);
-      let win_end = clamped_end.saturating_add(limits.pad_ms).min(audio_duration_ms);
-      let unit_bytes: usize = units.iter().map(String::len).sum();
-      let unit_count = units.len();
-
-      let next_start = if cur_indices.is_empty() { win_start } else { cur_start.min(win_start) };
-      let next_end = if cur_indices.is_empty() { win_end } else { cur_end.max(win_end) };
-      let next_dur = next_end.saturating_sub(next_start);
-      let next_tokens =
-        estimate_prompt_tokens(next_dur, cur_bytes + unit_bytes, cur_units.len() + unit_count);
-      // Split on overlap within the same track (e.g. untagged concurrent speakers) so monotonic
-      // repair never collapses an intentional overlap.
-      let overlaps_prev =
-        !cur_indices.is_empty() && clamped_start < words[*cur_indices.last().unwrap()].end_ms;
-      let fits = next_dur <= limits.max_window_ms && next_tokens <= limits.max_prompt_tokens;
-
-      if !cur_indices.is_empty() && (overlaps_prev || !fits) {
-        flush(&mut windows, &mut cur_indices, &mut cur_units, &mut cur_ranges, cur_start, cur_end);
-        cur_bytes = 0;
-        cur_start = win_start;
-        cur_end = win_end;
-      } else {
-        cur_start = next_start;
-        cur_end = next_end;
-      }
-
-      // Skip a single word whose padded span alone cannot fit the hard window bounds.
-      let single_dur = cur_end.saturating_sub(cur_start);
-      let single_tokens = estimate_prompt_tokens(single_dur, unit_bytes, unit_count);
-      if cur_indices.is_empty()
-        && (single_dur == 0
-          || single_dur > limits.max_window_ms
-          || single_tokens > limits.max_prompt_tokens)
-      {
-        continue;
-      }
-      let r0 = cur_units.len();
-      cur_units.extend(units);
-      cur_ranges.push(r0..cur_units.len());
-      cur_indices.push(idx);
-      cur_bytes += unit_bytes;
-    }
-    flush(&mut windows, &mut cur_indices, &mut cur_units, &mut cur_ranges, cur_start, cur_end);
-  }
-  windows
-}
-
-/// Optional boundary refinement over `words`: keeps original `text`, `speaker`, and non-uncertain
-/// words untouched, runs `align_fn(window_pcm, &window.units)` on each bounded window, clamps
-/// returned timestamps to `[window.start_ms, window.end_ms]`, and retains original timings on any
-/// error, count mismatch, or invalid/empty span.
-#[cfg(test)]
-fn refine_words(
-  pcm: &[f32],
-  words: &[TimedWord],
-  uncertain: &[bool],
-  limits: &AlignLimits,
-  mut align_fn: impl FnMut(&[f32], &[String]) -> Result<Vec<(u32, u32)>>,
-) -> Vec<TimedWord> {
-  let mut out = words.to_vec();
-  if limits.check().is_err() || pcm.is_empty() || words.is_empty() {
-    return out;
-  }
-  let audio_duration_ms = ((pcm.len() as u64) * 1000 / 16_000).min(u32::MAX as u64) as u32;
-  let windows = plan_windows(words, uncertain, audio_duration_ms, limits);
-  for win in windows {
-    let s_idx = (win.start_ms as u64 * 16) as usize;
-    let e_idx = ((win.end_ms as u64 * 16) as usize).min(pcm.len());
-    if e_idx <= s_idx {
-      continue;
-    }
-    let window_len = win.end_ms.saturating_sub(win.start_ms);
-    let Ok(aligned) = align_fn(&pcm[s_idx..e_idx], &win.units) else {
-      continue;
-    };
-    if aligned.len() != win.units.len() || aligned.iter().any(|&(s, e)| s > e) {
-      continue;
-    }
-    // Reject predictions that fall entirely beyond the window duration (e.g. runaway silence).
-    if aligned.iter().all(|&(s, _)| s > window_len) {
-      continue;
-    }
-    for (&word_idx, range) in win.word_indices.iter().zip(&win.unit_ranges) {
-      if range.is_empty() {
-        continue;
-      }
-      let rel_s = aligned[range.start].0.min(window_len);
-      let rel_e = aligned[range.end - 1].1.min(window_len).max(rel_s);
-      out[word_idx].start_ms = win.start_ms.saturating_add(rel_s).min(audio_duration_ms);
-      out[word_idx].end_ms = win.start_ms.saturating_add(rel_e).min(audio_duration_ms);
-    }
-  }
-  out
-}
-
 #[cfg(test)]
 mod tests {
   use super::*;
   use crate::gguf::tests::{Builder, parse};
-
-  fn word(text: &str, start_ms: u32, end_ms: u32, speaker: Option<u32>) -> TimedWord {
-    TimedWord { text: text.to_string(), start_ms, end_ms, speaker }
-  }
 
   fn minimal_aligner_gguf(
     tie_embd: bool,
@@ -1042,131 +842,6 @@ mod tests {
       fix_timestamp_ms(&[0, 100, 100, 100, 50, 40, 30, 201, 201, 201, 201]),
       [0, 100, 100, 100, 125, 150, 175, 201, 201, 201, 201]
     );
-  }
-
-  #[test]
-  fn refine_preserves_text_and_handles_missing_insertions_silence_clipped_and_errors() {
-    let pcm = vec![0.0f32; 16_000 * 4];
-    let orig = vec![
-      word("Hello,", 100, 400, Some(0)),
-      word("—", 400, 450, Some(0)),
-      word("50-minute", 500, 900, Some(0)),
-      word("你好", 1000, 1400, Some(0)),
-    ];
-    let uncertain = vec![true, true, true, true];
-    let limits = AlignLimits {
-      max_window_ms: 5_000,
-      max_prompt_tokens: 512,
-      pad_ms: 100,
-      max_ts_batch: 8,
-      silence_rms: 0.0,
-    };
-
-    // Normal refinement maps cleaned units back without changing original text or punctuation-only
-    // word.
-    let refined = refine_words(&pcm, &orig, &uncertain, &limits, |_, units| {
-      assert_eq!(units, ["Hello", "50minute", "你", "好"]);
-      Ok(vec![(120, 360), (480, 880), (1040, 1200), (1200, 1440)])
-    });
-    assert_eq!(
-      refined.iter().map(|w| w.text.as_str()).collect::<Vec<_>>(),
-      ["Hello,", "—", "50-minute", "你好"]
-    );
-    assert_eq!((refined[0].start_ms, refined[0].end_ms), (120, 360));
-    assert_eq!((refined[1].start_ms, refined[1].end_ms), (400, 450)); // punctuation kept verbatim
-    assert_eq!((refined[2].start_ms, refined[2].end_ms), (480, 880));
-    assert_eq!((refined[3].start_ms, refined[3].end_ms), (1040, 1440));
-
-    // Failure keeps original timing and text.
-    let failed = refine_words(&pcm, &orig, &uncertain, &limits, |_, _| bail!("simulated failure"));
-    assert_eq!(failed, orig);
-
-    // Mismatched timestamp count (insertion / missing word) keeps original timing and text.
-    let mismatch = refine_words(&pcm, &orig, &uncertain, &limits, |_, _| Ok(vec![(0, 80)]));
-    assert_eq!(mismatch, orig);
-
-    // Runaway silence prediction entirely past window duration retains original timing.
-    let silence_runaway = refine_words(&pcm, &orig, &uncertain, &limits, |_, units| {
-      Ok(vec![(99_000, 99_080); units.len()])
-    });
-    assert_eq!(silence_runaway, orig);
-
-    // Clipped edges clamp cleanly to [window_start, window_end].
-    let edge_words = vec![word("Clip", 0, 200, Some(0)), word("end", 3800, 4000, Some(0))];
-    let clipped = refine_words(&pcm, &edge_words, &[true, true], &limits, |slice, units| {
-      assert_eq!(units.len(), 2);
-      let dur = (slice.len() * 1000 / 16_000) as u32;
-      Ok(vec![(0, 160), (dur + 80, dur + 240)])
-    });
-    assert_eq!((clipped[0].start_ms, clipped[0].end_ms), (0, 160));
-    assert_eq!((clipped[1].start_ms, clipped[1].end_ms), (4000, 4000));
-    assert_eq!(clipped[1].text, "end");
-  }
-
-  #[test]
-  fn concurrent_speakers_preserve_overlapping_spans() {
-    let pcm = vec![0.0f32; 16_000 * 5];
-    let orig = vec![
-      word("first", 1000, 2000, Some(0)),
-      word("overlap", 1400, 2300, Some(1)),
-      word("after", 2100, 2600, Some(0)),
-    ];
-    let limits = AlignLimits {
-      max_window_ms: 5_000,
-      max_prompt_tokens: 512,
-      pad_ms: 100,
-      max_ts_batch: 8,
-      silence_rms: 0.0,
-    };
-    let mut calls = Vec::new();
-    let refined = refine_words(&pcm, &orig, &[true, true, true], &limits, |_, units| {
-      calls.push(units.to_vec());
-      let refs: Vec<&str> = units.iter().map(String::as_str).collect();
-      match refs.as_slice() {
-        ["first", "after"] => Ok(vec![(160, 1080), (1200, 1680)]),
-        ["overlap"] => Ok(vec![(80, 960)]),
-        _ => bail!("unexpected window units {units:?}"),
-      }
-    });
-    assert_eq!(calls.len(), 2);
-    // Speaker 0 window starts at 900 ms; speaker 1 window starts at 1300 ms -> overlap preserved.
-    assert_eq!((refined[0].start_ms, refined[0].end_ms), (1060, 1980));
-    assert_eq!((refined[1].start_ms, refined[1].end_ms), (1380, 2260));
-    assert_eq!((refined[2].start_ms, refined[2].end_ms), (2100, 2580));
-    assert!(refined[1].start_ms < refined[0].end_ms);
-
-    // Untagged overlapping words also split into separate windows instead of collapsing.
-    let untagged = vec![word("a", 1000, 2000, None), word("b", 1500, 2500, None)];
-    let wins = plan_windows(&untagged, &[true, true], 5_000, &limits);
-    assert_eq!(wins.len(), 2);
-  }
-
-  #[test]
-  fn bounded_windowing_splits_duration_and_token_budgets() {
-    let words: Vec<TimedWord> =
-      (0..6).map(|i| word("word", i * 1000, i * 1000 + 800, Some(0))).collect();
-    let limits = AlignLimits {
-      max_window_ms: 2_500,
-      max_prompt_tokens: 512,
-      pad_ms: 50,
-      max_ts_batch: 4,
-      silence_rms: 0.0,
-    };
-    let wins = plan_windows(&words, &[true; 6], 10_000, &limits);
-    assert!(wins.len() >= 3);
-    assert!(wins.iter().all(|w| w.end_ms - w.start_ms <= 2_500));
-    let covered: Vec<usize> = wins.iter().flat_map(|w| w.word_indices.iter().copied()).collect();
-    assert_eq!(covered, [0, 1, 2, 3, 4, 5]);
-
-    let tight_tok = AlignLimits {
-      max_window_ms: 60_000,
-      max_prompt_tokens: 45,
-      pad_ms: 0,
-      max_ts_batch: 4,
-      silence_rms: 0.0,
-    };
-    let wins = plan_windows(&words, &[true; 6], 10_000, &tight_tok);
-    assert!(wins.len() > 1);
   }
 
   fn load_err(g: &Gguf) -> String {

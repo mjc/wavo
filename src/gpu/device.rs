@@ -5,6 +5,144 @@ use super::kernels::attention;
 use super::tiers::{Fast, FastTier, Matrix16, PortableGemmMode, PortableTile, RowTiling};
 use crate::error::{Error, Result};
 
+#[cfg(target_os = "linux")]
+static BACKGROUND_GPU_PRIORITY: std::sync::atomic::AtomicBool =
+  std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(any(target_os = "linux", test))]
+const VK_KHR_GLOBAL_PRIORITY: &std::ffi::CStr = c"VK_KHR_global_priority";
+#[cfg(any(target_os = "linux", test))]
+const VK_EXT_GLOBAL_PRIORITY: &std::ffi::CStr = c"VK_EXT_global_priority";
+
+/// Requests low global Vulkan queue priority for subsequent Linux RADV devices created by this
+/// process. No-op on other operating systems.
+pub(crate) fn set_background_gpu_priority(enabled: bool) {
+  #[cfg(target_os = "linux")]
+  BACKGROUND_GPU_PRIORITY.store(enabled, std::sync::atomic::Ordering::Relaxed);
+  #[cfg(not(target_os = "linux"))]
+  let _ = enabled;
+}
+
+#[cfg(target_os = "linux")]
+fn background_gpu_priority() -> bool {
+  BACKGROUND_GPU_PRIORITY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether to ask Vulkan for `VK_QUEUE_GLOBAL_PRIORITY_LOW_KHR` when opening `info`.
+///
+/// Scoped to Linux RADV hardware GPUs so foreground workloads, explicit software/CPU adapters,
+/// other drivers, and other platforms stay on `adapter.request_device`.
+#[cfg(any(target_os = "linux", test))]
+fn should_request_low_vulkan_priority(background: bool, info: &wgpu::AdapterInfo) -> bool {
+  background
+    && info.backend == wgpu::Backend::Vulkan
+    && Driver::from(info) == Driver::Radv
+    && matches!(info.device_type, wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu)
+}
+
+/// Prefers `VK_KHR_global_priority`, falling back to `VK_EXT_global_priority` when advertised.
+#[cfg(any(target_os = "linux", test))]
+fn pick_global_priority_ext(
+  supports_khr: bool,
+  supports_ext: bool,
+) -> Option<&'static std::ffi::CStr> {
+  if supports_khr {
+    Some(VK_KHR_GLOBAL_PRIORITY)
+  } else if supports_ext {
+    Some(VK_EXT_GLOBAL_PRIORITY)
+  } else {
+    None
+  }
+}
+
+/// Requests a `wgpu::Device` and `wgpu::Queue`, opting Linux RADV hardware adapters into
+/// `VK_QUEUE_GLOBAL_PRIORITY_LOW_KHR` when background GPU priority is enabled. Falls back to
+/// `adapter.request_device` on unsupported platforms, drivers, extensions, or permissions.
+pub(super) fn request_device(
+  adapter: &wgpu::Adapter,
+  adapter_info: &wgpu::AdapterInfo,
+  desc: &wgpu::DeviceDescriptor<'_>,
+) -> std::result::Result<(wgpu::Device, wgpu::Queue), wgpu::RequestDeviceError> {
+  #[cfg(target_os = "linux")]
+  if should_request_low_vulkan_priority(background_gpu_priority(), adapter_info)
+    && let Some(pair) = try_request_low_priority_radv(adapter, desc)
+  {
+    return Ok(pair);
+  }
+  #[cfg(not(target_os = "linux"))]
+  let _ = adapter_info;
+  pollster::block_on(adapter.request_device(desc))
+}
+
+#[cfg(target_os = "linux")]
+fn try_request_low_priority_radv(
+  adapter: &wgpu::Adapter,
+  desc: &wgpu::DeviceDescriptor<'_>,
+) -> Option<(wgpu::Device, wgpu::Queue)> {
+  // Mirror wgpu-core's `create_device_and_queue` preconditions because `create_device_from_hal`
+  // skips them.
+  if !adapter.features().contains(desc.required_features) {
+    return None;
+  }
+  if desc.required_features.intersects(wgpu::Features::all_experimental_mask())
+    && !desc.experimental_features.is_enabled()
+  {
+    return None;
+  }
+  if !desc.required_limits.check_limits(&adapter.limits()) {
+    return None;
+  }
+
+  // Standard Vulkan C ABI layout for `VkDeviceQueueGlobalPriorityCreateInfoKHR` / `EXT`.
+  #[repr(C)]
+  struct VkDeviceQueueGlobalPriorityCreateInfo {
+    s_type: i32,
+    p_next: *const std::ffi::c_void,
+    global_priority: i32,
+  }
+  const VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR: i32 = 1_000_174_000;
+  const VK_QUEUE_GLOBAL_PRIORITY_LOW_KHR: i32 = 128;
+
+  // SAFETY: `adapter` is confirmed to be Vulkan; `prio_info` outlives `open_with_callback` and
+  // its synchronous `vkCreateDevice` call; the callback only appends the advertised extension and
+  // chains `VkDeviceQueueGlobalPriorityCreateInfoKHR` onto `queue_create_infos[0]`.
+  let open = unsafe {
+    let hal_adapter = adapter.as_hal::<wgpu::hal::api::Vulkan>()?;
+    let caps = hal_adapter.physical_device_capabilities();
+    let ext = pick_global_priority_ext(
+      caps.supports_extension(VK_KHR_GLOBAL_PRIORITY),
+      caps.supports_extension(VK_EXT_GLOBAL_PRIORITY),
+    )?;
+    let mut prio_info = VkDeviceQueueGlobalPriorityCreateInfo {
+      s_type: VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR,
+      p_next: std::ptr::null(),
+      global_priority: VK_QUEUE_GLOBAL_PRIORITY_LOW_KHR,
+    };
+    let prio_ptr = &raw mut prio_info;
+    let res = hal_adapter.open_with_callback(
+      desc.required_features,
+      &desc.required_limits,
+      &desc.memory_hints,
+      Some(Box::new(move |args| {
+        if !args.extensions.contains(&ext) {
+          args.extensions.push(ext);
+        }
+        if let Some(qci) = args.queue_create_infos.first_mut() {
+          // SAFETY: `prio_ptr` stays valid for the duration of `open_with_callback`.
+          (*prio_ptr).p_next = qci.p_next;
+          qci.p_next = prio_ptr.cast();
+        }
+      })),
+    );
+    drop(hal_adapter);
+    res.ok()?
+  };
+
+  // SAFETY: `open` was created from `adapter`, and `desc`'s features/limits/experimental flags
+  // were checked above against `adapter`.
+  unsafe { adapter.create_device_from_hal(open, desc) }.ok()
+}
+
 /// Features the cooperative-matrix tiers need: subgroups, their barriers, F16, and the matrices.
 pub(super) const COOP: wgpu::Features = wgpu::Features::SUBGROUP
   .union(wgpu::Features::SUBGROUP_BARRIER)
@@ -1223,5 +1361,35 @@ mod tests {
       card(Some("0000:17:00.0"), 0x1002, 0x15bf, Some(0), None),
     ];
     assert_eq!(select_least_busy_index(&[rx_nobus, igpu_nobus], &cards_ambiguous), None);
+  }
+
+  #[test]
+  fn low_vulkan_priority_gates_on_background_radv_hardware() {
+    let info = |backend, device_type, vendor, driver: &str| wgpu::AdapterInfo {
+      vendor,
+      driver: driver.into(),
+      ..wgpu::AdapterInfo::new(device_type, backend)
+    };
+    let rx = info(wgpu::Backend::Vulkan, wgpu::DeviceType::DiscreteGpu, 0x1002, "radv");
+    let igpu = info(wgpu::Backend::Vulkan, wgpu::DeviceType::IntegratedGpu, 0x1002, "radv");
+    assert!(!should_request_low_vulkan_priority(false, &rx));
+    assert!(should_request_low_vulkan_priority(true, &rx));
+    assert!(should_request_low_vulkan_priority(true, &igpu));
+
+    // Software, non-Vulkan, and non-RADV adapters stay on normal priority.
+    let llvmpipe = info(wgpu::Backend::Vulkan, wgpu::DeviceType::Cpu, 0x10005, "llvmpipe");
+    let nvidia = info(wgpu::Backend::Vulkan, wgpu::DeviceType::DiscreteGpu, 0x10de, "NVIDIA");
+    let amdvlk =
+      info(wgpu::Backend::Vulkan, wgpu::DeviceType::DiscreteGpu, 0x1002, "AMD proprietary driver");
+    let metal = info(wgpu::Backend::Metal, wgpu::DeviceType::IntegratedGpu, 0x106b, "");
+    let dx12 = info(wgpu::Backend::Dx12, wgpu::DeviceType::DiscreteGpu, 0x1002, "");
+    for other in [llvmpipe, nvidia, amdvlk, metal, dx12] {
+      assert!(!should_request_low_vulkan_priority(true, &other));
+    }
+
+    assert_eq!(pick_global_priority_ext(true, true), Some(VK_KHR_GLOBAL_PRIORITY));
+    assert_eq!(pick_global_priority_ext(true, false), Some(VK_KHR_GLOBAL_PRIORITY));
+    assert_eq!(pick_global_priority_ext(false, true), Some(VK_EXT_GLOBAL_PRIORITY));
+    assert_eq!(pick_global_priority_ext(false, false), None);
   }
 }

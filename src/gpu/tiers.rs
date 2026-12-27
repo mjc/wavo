@@ -23,7 +23,7 @@ use super::kernels::gemm::{
 };
 use super::kernels::gemma3::Gemma3;
 use super::kernels::gemma4::Gemma4;
-#[cfg(test)]
+#[cfg(any(test, feature = "cli"))]
 use super::kernels::ops_test::OpsTest;
 use super::kernels::qwen3_batch::Qwen3Batch;
 use super::kernels::qwen35::Qwen35;
@@ -333,8 +333,8 @@ pub(super) struct Portable {
   pub(super) scores: OpSlot<ScoresKernel>,
   pub(super) softmax: OpSlot<SoftmaxKernel>,
   pub(super) values: OpSlot<ValuesKernel>,
-  /// Compiled on first use in tests only: test-only `kernels::ops_test::OpsTest` kernels.
-  #[cfg(test)]
+  /// Speaker-conditioned operators, created on first use.
+  #[cfg(any(test, feature = "cli"))]
   ops_test: OnceLock<OpsTest>,
   /// Exponent-preserving `gemm_tile` (`staging_f32`), compiled lazily on first use by
   /// a [`Linear`] whose weights are not guaranteed to fit binary16. Shares `Gpu::gemm_abi`.
@@ -480,7 +480,7 @@ impl Portable {
         scores,
         softmax,
         values,
-        #[cfg(test)]
+        #[cfg(any(test, feature = "cli"))]
         ops_test: OnceLock::new(),
         gemm_wide: Slots::new(),
         decoder: OnceLock::new(),
@@ -496,7 +496,7 @@ impl Portable {
     ))
   }
 
-  #[cfg(test)]
+  #[cfg(any(test, feature = "cli"))]
   pub(super) fn ops_test(&self, device: &wgpu::Device) -> &OpsTest {
     self.ops_test.get_or_init(|| OpsTest::new(device))
   }
@@ -1188,7 +1188,7 @@ pub(super) struct Fast {
   /// Metal passthrough GEMM (tensor or simdgroup) replacing the 8×8 cooperative one.
   pub(super) metal_gemm: Option<MetalGemm>,
   /// Subgroup `rel_attn_stream_sg` pipeline for `head_dim = 128` after its alignment probe.
-  #[cfg(test)]
+  #[cfg(any(test, feature = "cli"))]
   pub(super) rel_attn_stream: Option<(Abi<kernels::ops_test::RelAttnStreamSg>, Pipeline)>,
   /// Subgroup-reduction `layer_norm` and LayerNorm-mode `conv_glu` (compiled into `Portable::ops`
   /// slots) on non-cooperative subgroup-capable GPUs (`subgroups[0] >= 32`).

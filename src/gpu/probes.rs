@@ -11,7 +11,7 @@ use super::{
   Buffer, Gpu, Groups, KernelId, KernelRejection, MappedGuard, Pass, ProbeFloat, RejectionReason,
   SubgroupLayout, kernels, pass,
 };
-#[cfg(test)]
+#[cfg(any(test, feature = "cli"))]
 use super::{Pipeline, kernel};
 
 impl Gpu {
@@ -300,7 +300,7 @@ impl Gpu {
       attention: attention.filter(|_| attn_ok),
       relative,
       metal_gemm: None,
-      #[cfg(test)]
+      #[cfg(any(test, feature = "cli"))]
       rel_attn_stream: None,
       layer_norm_sg: false,
       conv_glu_ln_sg: false,
@@ -347,7 +347,7 @@ impl Gpu {
     Some(pair)
   }
 
-  #[cfg(test)]
+  #[cfg(any(test, feature = "cli"))]
   pub(super) fn probe_rel_attn_stream(
     &self,
   ) -> Option<(kernel::Abi<kernels::ops_test::RelAttnStreamSg>, Pipeline)> {
@@ -361,6 +361,7 @@ impl Gpu {
     let spec =
       ProbeSpec::of_interface::<kernels::ops_test::RelAttnStreamSg>(Some((&pipe, &abi.bgl)));
     let got = self.run_probes_raw(&[spec]).ok()?;
+    #[cfg(test)]
     if self.accept_noop_probes {
       return Some((abi, pipe));
     }

@@ -1868,7 +1868,11 @@ mod tests {
       Some("rm"),
     ] {
       let text = help(topic).unwrap();
-      assert!(!text.contains('{'), "{topic:?}: a placeholder left");
+      // The aligner example contains JSON objects, whose keys start with a quote.
+      assert!(
+        text.split('{').skip(1).all(|rest| rest.starts_with('"')),
+        "{topic:?}: a placeholder left"
+      );
       for line in text.lines() {
         assert!(line.chars().count() <= 80, "{topic:?}: {line}");
       }

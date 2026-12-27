@@ -1,6 +1,5 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
-//! Test-only row-wise, streaming, and FDDT kernels gated behind `#[cfg(test)]` so production
-//! builds compile none of them, while registering every entry in `kernels::ALL` for validation.
+//! Lazy row-wise, streaming and FDDT kernels for speaker-conditioned decoding.
 use super::gemm::GEMM_RED256;
 use super::{ACTIVATIONS, REDUCE_WG, ROW1024};
 use crate::gpu::kernel::{Caps, OpSlot, bundle, kernels, section};
@@ -186,7 +185,7 @@ kernels! {
 }
 
 bundle! {
-  /// Shared explicit layouts and lazy pipeline caches for test-only `ops_test` kernels.
+  /// Shared explicit layouts and lazy pipeline caches for speaker-conditioned kernels.
   OpsTest(device;) {
     fddt: OpSlot<FddtKernel>,
     fddt4: OpSlot<Fddt4Kernel>,

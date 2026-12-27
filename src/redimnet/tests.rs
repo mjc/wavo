@@ -566,3 +566,91 @@ fn real_model_separates_speakers() {
     [Some(0), Some(1), Some(0), Some(1)]
   );
 }
+
+#[test]
+fn changes_follow_local_voices_across_label_resets() {
+  use ChangeConfidence::{Corroborated, Tentative};
+  use SpeakerChange::{Different, Same};
+
+  use crate::Turn;
+
+  let model = synthetic_embedder();
+  let pcm = vec![0.0; 16_000 * 8];
+  let lines = [0, 1, 1, 2].map(|s| Utterance { speaker: Some(s), ..Default::default() });
+  let lines: Vec<_> = (0..)
+    .zip(lines)
+    .map(|(i, u)| Utterance { start_ms: i * 2000, end_ms: (i + 1) * 2000, ..u })
+    .collect();
+  let turns = [
+    Turn { start_ms: 6000, end_ms: 8000, speaker: 17 },
+    Turn { start_ms: 4000, end_ms: 6000, speaker: 99 },
+    Turn { start_ms: 0, end_ms: 4000, speaker: 17 },
+  ];
+  assert_eq!(
+    model.speaker_changes(&pcm, &lines, &turns).unwrap(),
+    [Same(Tentative), Different(Tentative), Different(Corroborated)]
+  );
+}
+
+#[test]
+fn changes_keep_replies_and_abstain_without_evidence() {
+  use ChangeConfidence::Tentative;
+  use SpeakerChange::{Different, Unknown};
+
+  use crate::Turn;
+
+  let model = synthetic_embedder();
+  let pcm = vec![0.0; 16_000 * 4];
+  let mut lines = [
+    Utterance { start_ms: 0, end_ms: 900, text: "Ready?".into(), ..Default::default() },
+    Utterance { start_ms: 1000, end_ms: 1200, text: "Yes.".into(), ..Default::default() },
+    Utterance { start_ms: 1100, end_ms: 1900, ..Default::default() },
+  ];
+  assert_eq!(model.speaker_changes(&pcm, &lines, &[]).unwrap(), [Unknown, Unknown]);
+  for (line, s) in lines.iter_mut().zip([7, 8, 7]) {
+    line.speaker = Some(s);
+  }
+  let turns = [Turn { start_ms: 0, end_ms: 2000, speaker: 0 }];
+  assert_eq!(model.speaker_changes(&pcm, &lines, &turns).unwrap(), [Different(Tentative); 2]);
+  assert!(model.speaker_changes(&pcm, &[], &turns).unwrap().is_empty());
+  assert!(model.speaker_changes(&pcm, &lines[..1], &turns).unwrap().is_empty());
+  assert!(model.speaker_changes(&pcm[..16_000], &lines, &turns).is_err());
+  lines.swap(0, 1);
+  assert!(model.speaker_changes(&pcm, &lines, &turns).is_err());
+}
+
+#[test]
+fn short_interruption_survives_on_both_sides_even_without_punctuation() {
+  use ChangeConfidence::Tentative;
+  use SpeakerChange::Different;
+  let model = synthetic_embedder();
+  let pcm = vec![0.0; 16_000 * 5];
+  let lines = [(0, 2000, 1), (2100, 2450, 2), (2500, 5000, 1)].map(|(start_ms, end_ms, id)| {
+    Utterance { start_ms, end_ms, speaker: Some(id), ..Default::default() }
+  });
+  let turns = [crate::Turn { start_ms: 0, end_ms: 5000, speaker: 42 }];
+  assert_eq!(model.speaker_changes(&pcm, &lines, &turns).unwrap(), [Different(Tentative); 2]);
+}
+
+#[test]
+fn identical_voice_corrects_fragmentation_without_changing_source() {
+  use ChangeConfidence::Tentative;
+  use SpeakerChange::Same;
+  let model = synthetic_embedder();
+  let pcm = det_vec(&mut 12345, 16000, 0.5).repeat(3);
+  let lines = [0, 1, 2].map(|i| Utterance {
+    start_ms: i * 1000,
+    end_ms: (i + 1) * 1000,
+    speaker: Some(i),
+    ..Default::default()
+  });
+  assert_eq!(model.speaker_changes(&pcm, &lines, &[]).unwrap(), [Same(Tentative); 2]);
+  let unknown = lines.map(|mut u| {
+    u.speaker = None;
+    u
+  });
+  assert_eq!(
+    model.speaker_changes(&vec![0.0; pcm.len()], &unknown, &[]).unwrap(),
+    [SpeakerChange::Unknown; 2]
+  );
+}

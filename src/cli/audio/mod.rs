@@ -14,7 +14,7 @@ use channels::MultiAccum;
 pub use channels::{ChannelMode, ChannelSelection, FallbackReason, SelectedAudio};
 #[cfg(test)]
 pub use channels::{SelectedSource, passthrough_mono_16k, select_auto_center, select_channels};
-pub use multi_stream::{SpoolError, probe_wav_pcm16_multi, stream_wav_pcm16_multi};
+pub use multi_stream::{SpoolError, TempSpool, probe_wav_pcm16_multi, stream_wav_pcm16_multi};
 use rubato::audioadapter_buffers::direct::InterleavedSlice;
 use rubato::{Fft, FixedSync, Indexing, Resampler};
 use symphonia::core::codecs::audio::{AudioCodecParameters, AudioDecoderOptions};

@@ -17,15 +17,18 @@
 //! - Standard Whisper decoder with optional EOT at position 0
 //!   (`WhisperTimeStampLogitsProcessorCustom`).
 
+#[cfg(test)]
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+#[cfg(test)]
+use super::SAMPLES;
 use super::cpu::Encoder as CpuEncoder;
 use super::encoder::{self, Encoder};
 use super::frontend::Frontend;
 use super::search::{self, Ids};
 use super::tokenizer::{self, Tokenizer};
-use super::{FRAMES, LOGPROB, NO_SPEECH, SAMPLES};
+use super::{FRAMES, LOGPROB, NO_SPEECH};
 use crate::ane::{Compute, Target};
 use crate::cpu::gemm::gemm as cpu_gemm;
 use crate::cpu::ops::{attention as cpu_attention, im2col as cpu_im2col, layer_norm as cpu_ln};
@@ -33,16 +36,17 @@ use crate::cpu::transformer::{self as on_cpu, Cache};
 use crate::error::{Result, bail};
 use crate::gguf::Gguf;
 use crate::gpu::{AttentionArgs, Buffer, Epilogue, Gpu, Groups, Pass, Recorded};
+#[cfg(test)]
 use crate::speakers::Turn;
-use crate::speakers::uncertain::ScoredTurn;
+use crate::text;
 use crate::transformer::{Decoder, StepArgs, Steps};
-use crate::{Token, Transcript, text};
 
 /// Number of STNO conditioning channels: `[silence, target, non_target, overlap]`.
 pub(crate) const STNO_CHANNELS: usize = 4;
 /// Encoder / STNO frame rate in Hz (20 ms per frame).
 pub(crate) const FRAME_RATE_HZ: usize = 50;
 /// Duration of one STNO / Whisper encoder frame in milliseconds.
+#[cfg(test)]
 const FRAME_MS: f64 = 1000.0 / FRAME_RATE_HZ as f64;
 
 /// 4-channel STNO mask `[4][frames]` stored channel-major:
@@ -55,6 +59,7 @@ pub(crate) struct StnoMask {
 
 impl StnoMask {
   /// Constructs and validates a `[4][frames]` STNO mask.
+  #[cfg(test)]
   pub(crate) fn new(frames: usize, data: Vec<f32>) -> Result<Self> {
     if frames == 0 {
       bail!("stno mask has 0 frames");
@@ -72,16 +77,19 @@ impl StnoMask {
   }
 
   /// Frame count at 50 Hz.
+  #[cfg(test)]
   pub(crate) fn frames(&self) -> usize {
     self.frames
   }
 
   /// Slice of one channel (`0 = S, 1 = T, 2 = N, 3 = O`).
+  #[cfg(test)]
   pub(crate) fn channel(&self, ch: usize) -> &[f32] {
     &self.data[ch * self.frames..(ch + 1) * self.frames]
   }
 
   /// Raw `[4][frames]` buffer.
+  #[cfg(test)]
   pub(crate) fn as_slice(&self) -> &[f32] {
     &self.data
   }
@@ -135,33 +143,9 @@ impl StnoMask {
 
   /// Builds a binary STNO mask over `[start_ms, start_ms + frames * 20 ms)` from `Turn`
   /// intervals. Uses `round_ties_even` on `ms / 20.0` to match Python `round(t * 50)`.
+  #[cfg(test)]
   pub(crate) fn from_turns(
     turns: &[Turn],
-    target_speaker: u32,
-    start_ms: u32,
-    frames: usize,
-  ) -> Result<Self> {
-    Self::from_turn_iter(turns.iter().map(|&turn| (turn, 1.0)), target_speaker, start_ms, frames)
-  }
-
-  /// Builds an STNO mask from `ScoredTurn` intervals, using `confidence.unwrap_or(1.0)` as soft
-  /// frame activity (taking the max across overlapping turns of the same speaker).
-  pub(crate) fn from_scored_turns(
-    turns: &[ScoredTurn],
-    target_speaker: u32,
-    start_ms: u32,
-    frames: usize,
-  ) -> Result<Self> {
-    Self::from_turn_iter(
-      turns.iter().map(|st| (st.turn, st.confidence.unwrap_or(1.0))),
-      target_speaker,
-      start_ms,
-      frames,
-    )
-  }
-
-  fn from_turn_iter(
-    turns: impl Iterator<Item = (Turn, f32)>,
     target_speaker: u32,
     start_ms: u32,
     frames: usize,
@@ -171,12 +155,9 @@ impl StnoMask {
     }
     let mut by_speaker: BTreeMap<u32, Vec<f32>> = BTreeMap::new();
     let base_f = start_ms as f64 / FRAME_MS;
-    for (t, conf) in turns {
+    for t in turns {
       if t.end_ms <= t.start_ms {
         continue;
-      }
-      if !conf.is_finite() || !(0.0..=1.0).contains(&conf) {
-        bail!("turn confidence {conf} must be finite and in [0.0, 1.0]");
       }
       let raw_s = (t.start_ms as f64 / FRAME_MS - base_f).round_ties_even();
       let raw_e = (t.end_ms as f64 / FRAME_MS - base_f).round_ties_even();
@@ -186,9 +167,7 @@ impl StnoMask {
         continue;
       }
       let row = by_speaker.entry(t.speaker).or_insert_with(|| vec![0.0f32; frames]);
-      for v in &mut row[lo..hi] {
-        *v = v.max(conf);
-      }
+      row[lo..hi].fill(1.0);
     }
     let mut target_idx = None;
     let mut activity = Vec::with_capacity(by_speaker.len());
@@ -204,6 +183,7 @@ impl StnoMask {
   /// Slices a window starting at `seek_mel_frame` (10 ms mel frames, must be even) for
   /// `window_frames` encoder frames (20 ms), padding any trailing frames with silence (`S = 1.0`),
   /// matching `generation.py:prepare_kwargs_for_generate`.
+  #[cfg(test)]
   pub(crate) fn slice_window(&self, seek_mel_frame: usize, window_frames: usize) -> Result<Self> {
     let mut data = vec![0.0f32; STNO_CHANNELS * window_frames];
     self.slice_window_into(seek_mel_frame, window_frames, &mut data)?;
@@ -370,7 +350,9 @@ struct Arena {
   dec: Steps,
   ids: Buffer,
   read: Buffer,
+  #[cfg(test)]
   enc_read: Option<Buffer>,
+  #[cfg(test)]
   chunk: Vec<f32>,
   win_mask: Vec<f32>,
   window: Groups,
@@ -426,7 +408,9 @@ impl DiCoW {
         dec,
         ids: gpu.buffer(2),
         read: gpu.readback(m.vocab),
+        #[cfg(test)]
         enc_read: None,
+        #[cfg(test)]
         chunk: vec![0.0; 2 * FRAMES * m.mels],
         win_mask: vec![0.0; STNO_CHANNELS * FRAMES],
         window: Groups::new(),
@@ -479,15 +463,15 @@ impl DiCoW {
   /// Transcribes `pcm` conditioned on `mask` (50 Hz STNO mask aligned to sample 0 of `pcm`).
   /// Windows with zero target and zero overlap activity are skipped without running the encoder or
   /// decoder.
+  #[cfg(test)]
   pub(crate) fn transcribe(
     &self,
     pcm: &[f32],
     mask: &StnoMask,
     language: Option<usize>,
-  ) -> Result<(Transcript, Option<usize>)> {
-    let (mut transcripts, lang) =
-      self.transcribe_speakers(pcm, std::slice::from_ref(mask), language)?;
-    Ok((transcripts.pop().unwrap_or_default(), lang))
+  ) -> Result<String> {
+    let mut transcripts = self.transcribe_speakers(pcm, std::slice::from_ref(mask), language)?;
+    Ok(transcripts.pop().unwrap_or_default())
   }
 
   /// Transcribes `pcm` for multiple target-speaker STNO masks, computing log-mel features once and
@@ -498,13 +482,12 @@ impl DiCoW {
     pcm: &[f32],
     masks: &[StnoMask],
     language: Option<usize>,
-  ) -> Result<(Vec<Transcript>, Option<usize>)> {
+  ) -> Result<Vec<String>> {
     if masks.is_empty() {
-      return Ok((Vec::new(), language));
+      return Ok(Vec::new());
     }
     if !masks.iter().any(StnoMask::has_target_activity) {
-      let empty = (0..masks.len()).map(|_| Transcript::default()).collect();
-      return Ok((empty, language));
+      return Ok(vec![String::new(); masks.len()]);
     }
     let (mels, window) = (self.mels, 2 * FRAMES);
     let mel = self.frontend.compute(pcm);
@@ -514,12 +497,9 @@ impl DiCoW {
       seek: usize,
       language: Option<usize>,
       text: Vec<u8>,
-      tokens: Vec<Token>,
     }
-    let mut states: Vec<State<'_>> = masks
-      .iter()
-      .map(|mask| State { mask, seek: 0, language, text: Vec::new(), tokens: Vec::new() })
-      .collect();
+    let mut states: Vec<State<'_>> =
+      masks.iter().map(|mask| State { mask, seek: 0, language, text: Vec::new() }).collect();
     let mut a = self.lock();
     let mut cpu_conv1_cache = Vec::new();
     let mut win_mask_buf = vec![0.0f32; STNO_CHANNELS * FRAMES];
@@ -603,42 +583,34 @@ impl DiCoW {
         {
           segments.push(tail);
         }
-        collect_segments(
-          &self.tok,
-          &segments,
-          min_seek,
-          &mut st.text,
-          &mut st.tokens,
-          &mut window_text,
-        );
+        collect_segments(&self.tok, &segments, &mut st.text, &mut window_text);
         st.seek += step;
       }
     }
-    let resolved_lang = language.or_else(|| states.iter().find_map(|s| s.language));
-    let transcripts = states
-      .into_iter()
-      .map(|st| {
-        let text = tokenizer::trim(&String::from_utf8_lossy(&st.text)).to_string();
-        Transcript { text, tokens: st.tokens, language: None, ..Default::default() }
-      })
-      .collect();
-    Ok((transcripts, resolved_lang))
+    Ok(
+      states
+        .into_iter()
+        .map(|st| tokenizer::trim(&String::from_utf8_lossy(&st.text)).to_owned())
+        .collect(),
+    )
   }
 
   /// Convenience wrapper constructing a binary STNO mask from `turns` for `target_speaker`.
+  #[cfg(test)]
   pub(crate) fn transcribe_speaker(
     &self,
     pcm: &[f32],
     turns: &[Turn],
     target_speaker: u32,
     language: Option<usize>,
-  ) -> Result<(Transcript, Option<usize>)> {
+  ) -> Result<String> {
     let total_frames = pcm.len().div_ceil(160 * 2).max(FRAMES);
     let mask = StnoMask::from_turns(turns, target_speaker, 0, total_frames)?;
     self.transcribe(pcm, &mask, language)
   }
 
   /// Returns encoder output `[FRAMES][d]` for direct comparison against PyTorch reference dumps.
+  #[cfg(test)]
   pub(crate) fn encode_window(&self, pcm: &[f32], mask: &StnoMask) -> Result<Vec<f32>> {
     let (mels, window) = (self.mels, 2 * FRAMES);
     let mel = self.frontend.compute(&pcm[..pcm.len().min(SAMPLES)]);
@@ -810,30 +782,26 @@ fn append_window_bytes(out: &mut Vec<u8>, chunk: &[u8]) {
   out.extend_from_slice(trimmed);
 }
 
-/// Appends non-empty segments' decoded text (with normalized spacing between segments) and
-/// verbatim tokens to `text_out` and `tokens_out`, reusing `scratch` to avoid per-window byte
-/// buffers.
+/// Decode each segment as a whole so a character may span several tokens.
 fn collect_segments(
   tok: &Tokenizer,
   segments: &[search::Segment],
-  min_seek: usize,
   text_out: &mut Vec<u8>,
-  tokens_out: &mut Vec<Token>,
   scratch: &mut Vec<u8>,
 ) {
   for s in segments {
-    let pieces = text::pieces(|id| tok.bytes(id), &s.text);
-    if pieces.iter().all(|p| tokenizer::trim(p).is_empty()) {
-      continue;
-    }
     scratch.clear();
-    for p in &pieces {
-      scratch.extend_from_slice(p.as_bytes());
+    for &id in &s.text {
+      scratch.extend_from_slice(tok.bytes(id));
+    }
+    // Preserve the tokenizer's replacement boundaries on malformed token sequences.
+    if std::str::from_utf8(scratch).is_err() {
+      scratch.clear();
+      for piece in text::pieces(|id| tok.bytes(id), &s.text) {
+        scratch.extend_from_slice(piece.as_bytes());
+      }
     }
     append_window_bytes(text_out, scratch);
-    let start_ms = (min_seek * 10 + s.start * 20) as u32;
-    let token = |(&id, piece): (&usize, String)| Token { id: id as u32, piece, start_ms };
-    tokens_out.extend(s.text.iter().zip(pieces).map(token));
   }
 }
 
@@ -1067,7 +1035,7 @@ mod tests {
   }
 
   #[test]
-  fn stno_mask_from_turns_and_scored_turns_aligns_50hz_frames() {
+  fn stno_mask_from_turns_aligns_50hz_frames() {
     // Frame width is 20 ms: 0..40 -> [0, 2), 20..80 -> [1, 4).
     let turns =
       [Turn { speaker: 0, start_ms: 0, end_ms: 40 }, Turn { speaker: 1, start_ms: 20, end_ms: 80 }];
@@ -1089,17 +1057,13 @@ mod tests {
     assert_eq!(shifted.channel(2), &[0.0, 1.0, 1.0, 0.0]);
     assert_eq!(shifted.channel(0), &[0.0, 0.0, 0.0, 1.0]);
 
-    // ScoredTurn confidence weights feed the product formula directly.
-    let scored = [
-      ScoredTurn { turn: Turn { speaker: 0, start_ms: 0, end_ms: 40 }, confidence: Some(0.5) },
-      ScoredTurn { turn: Turn { speaker: 1, start_ms: 20, end_ms: 60 }, confidence: Some(0.8) },
-    ];
-    let sm = StnoMask::from_scored_turns(&scored, 0, 0, 3).unwrap();
+    let sm =
+      StnoMask::from_activity(&[vec![0.5, 0.5, 0.], vec![0., 0.8, 0.8]], 3, Some(0)).unwrap();
     assert_close(
       &[sm.channel(0)[1], sm.channel(1)[1], sm.channel(2)[1], sm.channel(3)[1]],
       &[0.1, 0.1, 0.4, 0.4],
       1e-6,
-      "scored stno frame 1",
+      "soft stno frame 1",
     );
   }
 
@@ -1168,9 +1132,7 @@ mod tests {
     assert!(StnoMask::new(1, vec![f32::NAN, 0.0, 0.0, 0.0]).is_err());
     assert!(StnoMask::from_activity(&[vec![0.0; 2]], 3, Some(0)).is_err());
     assert!(StnoMask::from_activity(&[vec![0.0; 2]], 2, Some(1)).is_err());
-    let bad_scored =
-      [ScoredTurn { turn: Turn { speaker: 0, start_ms: 0, end_ms: 20 }, confidence: Some(1.5) }];
-    assert!(StnoMask::from_scored_turns(&bad_scored, 0, 0, 2).is_err());
+    assert!(StnoMask::from_activity(&[vec![1.5, 0.]], 2, Some(0)).is_err());
   }
 
   #[test]
@@ -1325,7 +1287,7 @@ mod tests {
   }
 
   #[test]
-  fn collect_segments_spaces_intra_window_segments_and_preserves_tokens() {
+  fn collect_segments_spaces_nonempty_segments() {
     let tok = Tokenizer::from_tokens(&["oh", "Ġmy", "Ġyes", "ĠĠ", "helloĠ", "Ġworld"]).unwrap();
     let segments = [
       search::Segment { start: 0, text: vec![0, 1] },
@@ -1335,23 +1297,23 @@ mod tests {
       search::Segment { start: 40, text: vec![5] },
     ];
     let mut text_out = Vec::new();
-    let mut tokens_out = Vec::new();
     let mut scratch = Vec::new();
-    collect_segments(&tok, &segments, 100, &mut text_out, &mut tokens_out, &mut scratch);
+    collect_segments(&tok, &segments, &mut text_out, &mut scratch);
     assert_eq!(String::from_utf8(text_out).unwrap(), "oh my oh yes hello world");
-    let got: Vec<(u32, &str, u32)> =
-      tokens_out.iter().map(|t| (t.id, t.piece.as_str(), t.start_ms)).collect();
-    assert_eq!(
-      got,
-      [
-        (0, "oh", 1000),
-        (1, " my", 1000),
-        (0, "oh", 1400),
-        (2, " yes", 1400),
-        (4, "hello ", 1600),
-        (5, " world", 1800),
-      ]
-    );
+  }
+
+  #[test]
+  fn collect_segments_joins_split_utf8_only_within_a_segment() {
+    // GPT-2 byte tokens C3 and A9 spell é together, but are invalid on their own.
+    let tok = Tokenizer::from_tokens(&["Ã", "©"]).unwrap();
+    let segments = [
+      search::Segment { start: 0, text: vec![0, 1] },
+      search::Segment { start: 10, text: vec![0] },
+      search::Segment { start: 20, text: vec![1] },
+    ];
+    let mut out = Vec::new();
+    collect_segments(&tok, &segments, &mut out, &mut Vec::new());
+    assert_eq!(out, "é � �".as_bytes());
   }
 
   #[test]
@@ -1444,11 +1406,9 @@ mod tests {
       segments.push(tail);
     }
     let tok = Tokenizer::from_tokens(&["hi", "Ġthere", "oh", "Ġmy"]).unwrap();
-    let (mut text_out, mut tokens_out, mut scratch) = (Vec::new(), Vec::new(), Vec::new());
-    collect_segments(&tok, &segments, 0, &mut text_out, &mut tokens_out, &mut scratch);
+    let (mut text_out, mut scratch) = (Vec::new(), Vec::new());
+    collect_segments(&tok, &segments, &mut text_out, &mut scratch);
     assert_eq!(String::from_utf8(text_out).unwrap(), "hi there oh my");
-    assert_eq!(tokens_out.len(), 4);
-    assert_eq!(tokens_out[2].start_ms, 20);
   }
 
   #[test]
@@ -1591,17 +1551,13 @@ mod tests {
       }
 
       let t0 = Instant::now();
-      let (tr, _) = model.transcribe(&pcm, &mask, en).expect("transcribe");
+      let tr = model.transcribe(&pcm, &mask, en).expect("transcribe");
       let ms = t0.elapsed().as_secs_f64() * 1000.0;
-      println!("case={name} infer_ms={ms:.1} text={:?}", tr.text);
+      println!("case={name} infer_ms={ms:.1} text={tr:?}");
       if name == "clean_jfk" {
         let turns = [Turn { speaker: 0, start_ms: 0, end_ms: (pcm.len() * 1000 / 16_000) as u32 }];
-        let (tr_turns, _) =
-          model.transcribe_speaker(&pcm, &turns, 0, en).expect("transcribe_speaker");
-        assert_eq!(
-          tr_turns.text, tr.text,
-          "transcribe_speaker must match explicit mask on clean_jfk"
-        );
+        let tr_turns = model.transcribe_speaker(&pcm, &turns, 0, en).expect("transcribe_speaker");
+        assert_eq!(tr_turns, tr, "transcribe_speaker must match explicit mask on clean_jfk");
       }
     }
 

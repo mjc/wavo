@@ -337,8 +337,14 @@ fn speaker_tag(speaker: Option<u32>) -> String {
   out
 }
 
+pub struct Overlap {
+  pub model: wavo::overlap::Model,
+  pub rows: Vec<Utterance>,
+}
+
 /// Inputs for OpenAI's `diarized_json` response format.
 pub struct Diarized<'a> {
+  pub overlap: Option<&'a Overlap>,
   pub text: &'a str,
   pub utterances: &'a [Utterance],
   pub events: &'a [AcousticEvent],
@@ -588,6 +594,29 @@ pub fn diarized_json(d: &Diarized<'_>) -> String {
     }
     out.push_str("\n]");
   }
+  if let Some(overlap) = d.overlap {
+    out.push_str(", \"overlap_model\": ");
+    push_quoted(&mut out, overlap.model.name());
+    out.push_str(", \"overlap_candidates\": [");
+    for (i, row) in overlap.rows.iter().enumerate() {
+      if i > 0 {
+        out.push(',');
+      }
+      out.push_str("{\"start\": ");
+      write_secs(&mut out, row.start_ms);
+      out.push_str(", \"end\": ");
+      write_secs(&mut out, row.end_ms);
+      out.push_str(", \"speaker_slot\": ");
+      match row.speaker {
+        Some(slot) => write!(out, "{slot}").unwrap(),
+        None => out.push_str("null"),
+      }
+      out.push_str(", \"text\": ");
+      push_quoted(&mut out, &row.text);
+      out.push('}');
+    }
+    out.push(']');
+  }
   if let Some(profiles) = d.profiles {
     let pin = clusterer_pin();
     out.push_str(", \"embedding_model\": ");
@@ -663,6 +692,44 @@ mod tests {
   use crate::subtitles::{cues, speaker_cues, srt};
 
   #[test]
+  fn overlap_candidates_are_separate_and_optional() {
+    let mut d = Diarized {
+      overlap: None,
+      text: "Keep me.",
+      utterances: &[],
+      events: &[],
+      audio_ms: 2000,
+      task: "transcribe",
+      profiles: None,
+      matches: None,
+      proposed_associations: None,
+      channel_selection: None,
+      separation: None,
+    };
+    let render =
+      |d: &Diarized<'_>| serde_json::from_str::<serde_json::Value>(&diarized_json(d)).unwrap();
+    let original = render(&d);
+    assert!(original.get("overlap_candidates").is_none());
+    let empty = Overlap { model: wavo::overlap::Model::DiCoW, rows: vec![] };
+    d.overlap = Some(&empty);
+    assert_eq!(render(&d)["overlap_candidates"], serde_json::json!([]));
+    let mut u = Utterance::default();
+    (u.start_ms, u.end_ms, u.speaker, u.text) = (1010, 1725, Some(3), "a \"reply\"".into());
+    let result = Overlap { model: empty.model, rows: vec![u] };
+    d.overlap = Some(&result);
+    let mut trial = render(&d);
+    let obj = trial.as_object_mut().unwrap();
+    assert_eq!(obj.remove("overlap_model").unwrap(), "dicow");
+    assert_eq!(
+      obj.remove("overlap_candidates").unwrap(),
+      serde_json::json!([
+        {"start":1.01,"end":1.725,"speaker_slot":3,"text":"a \"reply\""}
+      ])
+    );
+    assert_eq!(original, trial);
+  }
+
+  #[test]
   fn json_escapes() {
     let mut t = Transcript::default();
     (t.text, t.tokens) = ("a \"b\"\\\n\u{1}é".into(), tokens(&[("▁a", 40)]));
@@ -733,6 +800,7 @@ mod tests {
     // OpenAI's diarized_json: consistent 1-based speaker tags, times in seconds.
     assert_eq!(
       diarized_json(&Diarized {
+        overlap: None,
         text: &t.text,
         utterances: &u,
         events: &[],
@@ -755,6 +823,7 @@ mod tests {
     );
     assert!(
       diarized_json(&Diarized {
+        overlap: None,
         text: &t.text,
         utterances: &none,
         events: &[],
@@ -770,6 +839,7 @@ mod tests {
     );
     assert!(
       diarized_json(&Diarized {
+        overlap: None,
         text: "",
         utterances: &[],
         events: &[],
@@ -786,6 +856,7 @@ mod tests {
 
     let pin = clusterer_pin();
     let empty = diarized_json(&Diarized {
+      overlap: None,
       text: "",
       utterances: &[],
       events: &[],
@@ -821,6 +892,7 @@ mod tests {
     p1.speech_ms = 500;
     p1.merged_from = 1;
     let with_sp = diarized_json(&Diarized {
+      overlap: None,
       text: &t.text,
       utterances: &u,
       events: &[],
@@ -859,6 +931,7 @@ mod tests {
       "{rendered}"
     );
     let diar = diarized_json(&Diarized {
+      overlap: None,
       text: &t.text,
       utterances: &u,
       events: &t.events,
@@ -984,6 +1057,7 @@ mod tests {
     )
     .unwrap();
     let rendered = diarized_json(&Diarized {
+      overlap: None,
       text: "hi",
       utterances: &[],
       events: &[],
@@ -1070,6 +1144,7 @@ mod tests {
     );
     assert_eq!(
       diarized_json(&Diarized {
+        overlap: None,
         text: &t.text,
         utterances: &u,
         events: &t.events,
@@ -1100,6 +1175,7 @@ mod tests {
     let profiles = [p0, p1];
     assert_eq!(
       diarized_json(&Diarized {
+        overlap: None,
         text: &t.text,
         utterances: &u,
         events: &t.events,
@@ -1155,6 +1231,7 @@ mod tests {
     ));
     assert_eq!(
       diarized_json(&Diarized {
+        overlap: None,
         text: &t.text,
         utterances: &u,
         events: &t.events,
@@ -1242,6 +1319,7 @@ mod tests {
     // Omitted when None (default mix / center).
     let plain_v = verbose_json(&t.text, &t.tokens, &timed_cues, "en", 1000, "transcribe", None);
     let plain_d = diarized_json(&Diarized {
+      overlap: None,
       text: &t.text,
       utterances: &[],
       events: &[],
@@ -1305,6 +1383,7 @@ mod tests {
 
     // diarized_json without fallback.
     let d_clean: serde_json::Value = serde_json::from_str(&diarized_json(&Diarized {
+      overlap: None,
       text: &t.text,
       utterances: &[],
       events: &[],
@@ -1331,6 +1410,7 @@ mod tests {
 
     // diarized_json with whole-track fallback.
     let d_whole: serde_json::Value = serde_json::from_str(&diarized_json(&Diarized {
+      overlap: None,
       text: &t.text,
       utterances: &[],
       events: &[],
@@ -1423,6 +1503,7 @@ mod tests {
 
     // diarized_json includes both channel_selection and separation cleanly.
     let d_both: serde_json::Value = serde_json::from_str(&diarized_json(&Diarized {
+      overlap: None,
       text: &t.text,
       utterances: &[],
       events: &[],
@@ -1477,6 +1558,7 @@ mod tests {
     let proposals = validated.propose_character_associations(&utts, &matches);
 
     let omitted = diarized_json(&Diarized {
+      overlap: None,
       text: "Hello, I'm Al.",
       utterances: &utts,
       events: &[],
@@ -1491,6 +1573,7 @@ mod tests {
     assert!(!omitted.contains("proposed_associations"), "{omitted}");
 
     let rendered = diarized_json(&Diarized {
+      overlap: None,
       text: "Hello, I'm Al.",
       utterances: &utts,
       events: &[],
@@ -1517,6 +1600,7 @@ mod tests {
     assert_eq!(parsed["segments"][0]["text"], "Hello, I'm Al.");
 
     let empty = diarized_json(&Diarized {
+      overlap: None,
       text: "Hello, I'm Al.",
       utterances: &utts,
       events: &[],

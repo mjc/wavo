@@ -235,6 +235,21 @@ impl FieldSource<'_> {
   }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SecondPass {
+  Recover,
+  Candidates(wavo::overlap::Model),
+}
+
+impl SecondPass {
+  pub(super) fn field(self) -> &'static str {
+    match self {
+      Self::Recover => "speaker_recovery",
+      Self::Candidates(_) => "overlap_model",
+    }
+  }
+}
+
 /// Parsed transcription request options shared across `POST /v1/audio/transcriptions` and
 /// `POST /asr`, as well as the pre-file multipart subset.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -248,6 +263,7 @@ pub(super) struct TranscribeRequest {
   pub(super) window: Window,
   pub(super) channel: audio::ChannelMode,
   pub(super) separate: bool,
+  pub(super) second_pass: Option<SecondPass>,
   pub(super) format: ResponseFormat,
   pub(super) speakers: SpeakerRequest,
   pub(super) stream_true: bool,
@@ -279,6 +295,7 @@ impl TranscribeRequest {
   /// Parses and validates `POST /asr` query parameters.
   pub(super) fn from_query(query: &str, defaults: RequestDefaults) -> Res<Self> {
     let req = Self::parse(FieldSource::Query(query), defaults, true, false, true)?;
+    req.validate_recovery()?;
     if req.vad && req.window.is_whole() {
       return Err(fail(
         400,
@@ -310,6 +327,18 @@ impl TranscribeRequest {
     let language = src.field("language")?.filter(|l| !l.is_empty());
     let hotwords = src.text(HOTWORDS_FIELD, MAX_HOTWORDS)?;
     let model = src.field("model")?.unwrap_or_default();
+    let speaker_recovery =
+      parse_bool("speaker_recovery", src.field("speaker_recovery")?.as_deref())?.unwrap_or(false);
+    let second_pass = match (speaker_recovery, src.field("overlap_model")?.as_deref()) {
+      (false, None) => None,
+      (true, None) => Some(SecondPass::Recover),
+      (true, Some(_)) => return Err(fail(400, "choose either speaker_recovery or overlap_model")),
+      (false, Some("multitalker")) => {
+        Some(SecondPass::Candidates(wavo::overlap::Model::MultiTalker))
+      }
+      (false, Some("dicow")) => Some(SecondPass::Candidates(wavo::overlap::Model::DiCoW)),
+      (false, Some(_)) => return Err(fail(400, "overlap_model must be multitalker or dicow")),
+    };
     let diarize_flag = parse_bool("diarize", src.field("diarize")?.as_deref())?.unwrap_or(false);
     let explicit_embeddings =
       parse_bool("include_embeddings", src.field("include_embeddings")?.as_deref())?;
@@ -339,10 +368,20 @@ impl TranscribeRequest {
       window,
       channel,
       separate,
+      second_pass,
       format,
       speakers,
       stream_true,
     })
+  }
+
+  fn validate_recovery(&self) -> Res<()> {
+    if let Some(pass) = self.second_pass
+      && (!self.format.is_diarized() || self.language.as_deref() != Some("en"))
+    {
+      return Err(fail(400, format!("{} requires diarized_json and language=en", pass.field())));
+    }
+    Ok(())
   }
 
   /// Validates cross-field rules that require the complete multipart form (reusing a pre-file
@@ -355,6 +394,7 @@ impl TranscribeRequest {
     if self.stream_true {
       return Err(fail(400, "stream=true is not supported: the response holds the whole text"));
     }
+    self.validate_recovery()?;
     if matches!(self.speakers, SpeakerRequest::PendingEmbeddings) {
       return Err(fail(400, "include_embeddings requires response_format=diarized_json"));
     }

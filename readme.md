@@ -171,6 +171,27 @@ curl -F file=@talk.mp3 -F model=whisper-1 http://127.0.0.1:8000/v1/audio/transcr
 - `-F hotwords=QuirkQuid,Kubernetes` replaces `wavo serve --hotwords` for one request.
 - `wavo help serve` lists the endpoints and options.
 
+To recover missed speaker changes and short replies in English MOSS transcripts, add `-F speaker_recovery=true -F language=en -F response_format=diarized_json` before `file`. On `/asr`, use the same query parameters with `output=diarized_json` and `task=transcribe`. Recovery is off by default. It runs a second pass and keeps a temporary copy of the selected mono channel for streaming uploads. A recovered line with no reliable speaker match gets `S?`.
+
+Start `wavo serve` with `--aligner` pointing to the Qwen3 forced aligner and set `WAVO_TARGET_SEPARATOR` to the local ConvTasNet GGUF from `scripts/convert-convtasnet.py`. Cache `parakeet-v3`, `nemotron-diarization` and `redimnet2-plus` before requesting recovery.
+
+To inspect overlapping voices without changing the English MOSS transcript, choose one experimental decoder. Put `overlap_model=multitalker` (GPU only) or `overlap_model=dicow` before `file` and omit `speaker_recovery=true`.
+
+```sh
+curl -F model=moss-transcribe -F language=en -F response_format=diarized_json \
+  -F overlap_model=multitalker -F file=@meeting.wav \
+  http://127.0.0.1:8000/v1/audio/transcriptions
+```
+
+On `/asr`, pass `overlap_model` in the query with `task=transcribe&language=en&output=diarized_json`. Both endpoints add `overlap_model` and an `overlap_candidates` array. Each candidate has `text`, a numeric `speaker_slot` local to the interval, and `start` and `end` in seconds for the padded audio the decoder heard. The slot has no connection to speaker IDs in `segments`. Candidates can repeat existing dialogue or mishear a voice. An empty array means the decoder returned no suggestions.
+
+Cache `nemotron-diarization` and convert the decoder you want with the script below. Write the Q8_0 file to the pinned model's snapshot directory in the server's Hugging Face cache. The server never downloads weights for a request.
+
+| Decoder | Conversion script | Output relative to the hub cache |
+| --- | --- | --- |
+| MultiTalker | `scripts/convert-multitalker-parakeet.py` | `models--nvidia--multitalker-parakeet-streaming-0.6b-v1/snapshots/8749fc71fd6e2d88ef230159bbf2aea69b524ee1/multitalker-parakeet-Q8_0.gguf` |
+| DiCoW | `scripts/convert-dicow.py` | `models--BUT-FIT--DiCoW_v3_3/snapshots/c34b64d9a9c5148c65fd355bb188d60343a6b44f/dicow-Q8_0.gguf` |
+
 For long 5.1 or 7.1 recordings, check that `GET /health` returns `"streaming_multichannel": true`. Send a multipart request with a known `Content-Length` and put `file` last. Use a 16 kHz, 16-bit little-endian PCM WAV with a channel mask. Set `channel=center` to use the front center, or `channel=auto-center` to recover dialogue from other channels. With `verbose_json` or `diarized_json`, `auto-center` reports where the speech came from in `channel_selection`.
 
 ```sh

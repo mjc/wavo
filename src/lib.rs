@@ -308,6 +308,7 @@ mod canary;
 mod canary_qwen;
 mod cohere;
 mod conformer;
+mod convtasnet;
 mod cpu;
 mod dbs_tiger;
 mod error;
@@ -323,6 +324,9 @@ mod lanes;
 mod meta;
 mod moonshine;
 mod moss;
+#[cfg(feature = "cli")]
+#[doc(hidden)]
+pub mod overlap;
 mod parakeet;
 #[cfg(all(test, feature = "hub"))]
 mod q4_fixture;
@@ -350,6 +354,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use ane::{ComputeTarget, Target};
+pub use convtasnet::TargetSpeakerExtractor;
 use error::bail;
 pub use error::{Error, Result};
 #[doc(hidden)]
@@ -408,7 +413,9 @@ impl Aligner {
     self.0.device()
   }
 }
-pub use redimnet::{SpeakerEmbedder, SpeakerMember, SpeakerProfile};
+pub use redimnet::{
+  ChangeConfidence, RecoveredSpeech, SpeakerChange, SpeakerEmbedder, SpeakerMember, SpeakerProfile,
+};
 pub use speakers::{AcousticEvent, Turn, Utterance};
 pub use split::split;
 pub use translate::{TranslateOptions, Translator};
@@ -498,6 +505,17 @@ pub fn debug_tiers(adapter: &wgpu::Adapter) -> Vec<String> {
 #[doc(hidden)]
 pub fn cli_user_initiated_qos() {
   cpu::cli_user_initiated_qos();
+}
+
+/// Request low global Vulkan queue priority for subsequent Linux RADV devices created by this
+/// process (intended for background `wavo serve` inference).
+///
+/// Leaves CPU scheduling, I/O priority, and device selection untouched, and falls back to normal
+/// priority on unsupported platforms, drivers, extensions, or permissions. Not part of wavo's
+/// public API.
+#[doc(hidden)]
+pub fn _set_background_gpu_priority(enabled: bool) {
+  gpu::set_background_gpu_priority(enabled);
 }
 
 /// A speech-to-text model loaded on the GPU or the Neural Engine.
