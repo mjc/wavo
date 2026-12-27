@@ -15,15 +15,16 @@ use crate::http::{Fail, Res, fail};
 
 const WINDOW: usize = 300 * 16_000;
 
-pub(super) fn spool_error(e: anyhow::Error) -> Fail {
+fn spool_error(e: anyhow::Error) -> Fail {
   fail(500, format!("saving speaker recovery audio: {e:#}"))
 }
 
 pub(super) fn record(spool: &mut Option<TempSpool>, samples: &[f32]) -> Res<()> {
-  if spool.is_none() {
-    *spool = Some(TempSpool::create("recovery").map_err(spool_error)?);
-  }
-  spool.as_mut().unwrap().write_all(bytemuck::cast_slice(samples)).map_err(spool_error)
+  let spool = match spool {
+    Some(s) => s,
+    None => spool.insert(TempSpool::create("recovery").map_err(spool_error)?),
+  };
+  spool.write_all(bytemuck::cast_slice(samples)).map_err(spool_error)
 }
 
 struct Recovery {
@@ -122,6 +123,10 @@ impl Recovery {
     }
     let mut added = 0;
     for target in &recovered.interruptions {
+      let speaker = labels.get(&target.speaker).copied();
+      if speaker.is_some_and(|id| already_speaking(id, target, &rows)) {
+        continue;
+      }
       let Some(voice) =
         self.extractor.extract(&self.voices, pcm, &turns, *target).map_err(transcribe_error)?
       else {
@@ -134,7 +139,7 @@ impl Recovery {
       let mut row = Utterance::default();
       row.start_ms = target.start_ms;
       row.end_ms = target.end_ms;
-      row.speaker = labels.get(&target.speaker).copied();
+      row.speaker = speaker;
       row.text = text;
       rows.push(row);
       added += 1;
@@ -180,6 +185,14 @@ fn speaker_labels(lines: &[Utterance], turns: &[Turn]) -> HashMap<u32, u32> {
     }
   }
   ids.into_iter().filter_map(|(k, v)| Some((k, v?))).collect()
+}
+
+// A local diarizer ID can map back to the voice already speaking in the MOSS line.
+// Skip that estimate before separation, even if a second decode might change the words.
+fn already_speaking(id: u32, target: &Turn, lines: &[Utterance]) -> bool {
+  lines
+    .iter()
+    .any(|u| u.speaker == Some(id) && target.start_ms < u.end_ms && u.start_ms < target.end_ms)
 }
 
 fn novel(text: &str, target: &Turn, lines: &[Utterance]) -> bool {
@@ -248,6 +261,15 @@ mod tests {
     let a = line(9, 0, 1000);
     assert_eq!(speaker_labels(std::slice::from_ref(&a), &turns).get(&1), Some(&9));
     assert!(speaker_labels(&[a, line(7, 1000, 2000)], &turns).is_empty());
+  }
+
+  #[test]
+  fn an_interruption_cannot_talk_over_the_same_native_speaker() {
+    let lines = [line(7, 100, 800)];
+    let target = turn(2, 600, 1000);
+    assert!(already_speaking(7, &target, &lines));
+    assert!(!already_speaking(2, &target, &lines));
+    assert!(!already_speaking(7, &turn(2, 800, 1100), &lines));
   }
 
   #[test]
