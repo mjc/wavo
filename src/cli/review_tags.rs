@@ -1,5 +1,5 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
-//! Deterministic, text-redacted dialogue translation error tagger and paired bootstrap CI helper.
+//! Deterministic, text-redacted dialogue translation error tagger.
 //!
 //! The tagger emits only structural error tags for a translation row. It never stores or returns
 //! source/target dialogue text, so tagged rows are safe to aggregate in review manifests.
@@ -307,92 +307,6 @@ fn has_negation_mismatch(source: &str, hypothesis: &str) -> bool {
   src != hyp
 }
 
-/// A paired bootstrap confidence interval over work-grouped score differences.
-#[cfg(test)]
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct BootstrapCi {
-  /// Mean of the observed per-work differences.
-  pub mean: f64,
-  /// 2.5th percentile of bootstrap resample means.
-  pub low_95: f64,
-  /// 97.5th percentile of bootstrap resample means.
-  pub high_95: f64,
-  /// Number of work groups in the input.
-  pub n_works: usize,
-}
-
-/// Computes a fixed-seed paired work-group bootstrap CI for per-work score differences.
-///
-/// `work_diffs` contains one paired difference per work/group (for example candidate minus
-/// baseline). Resampling is done over works with replacement using a deterministic SplitMix64
-/// generator, so the result is reproducible for the same inputs.
-#[cfg(test)]
-pub fn bootstrap_paired_diff(work_diffs: &[f64], samples: usize, seed: u64) -> BootstrapCi {
-  let n_works = work_diffs.len();
-  if n_works == 0 || samples == 0 {
-    return BootstrapCi { mean: f64::NAN, low_95: f64::NAN, high_95: f64::NAN, n_works };
-  }
-
-  let mean = work_diffs.iter().sum::<f64>() / n_works as f64;
-  let mut rng = SplitMix64::new(seed);
-  let mut means = Vec::with_capacity(samples);
-
-  for _ in 0..samples {
-    let mut sum = 0.0f64;
-    for _ in 0..n_works {
-      let idx = (rng.next_u64() as usize) % n_works;
-      sum += work_diffs[idx];
-    }
-    means.push(sum / n_works as f64);
-  }
-
-  means.sort_by(f64::total_cmp);
-  let low_95 = percentile_sorted(&means, 0.025);
-  let high_95 = percentile_sorted(&means, 0.975);
-  BootstrapCi { mean, low_95, high_95, n_works }
-}
-
-#[cfg(test)]
-fn percentile_sorted(sorted: &[f64], q: f64) -> f64 {
-  if sorted.is_empty() {
-    return f64::NAN;
-  }
-  if sorted.len() == 1 {
-    return sorted[0];
-  }
-  let pos = q.clamp(0.0, 1.0) * (sorted.len() - 1) as f64;
-  let lo = pos.floor() as usize;
-  let hi = pos.ceil() as usize;
-  if lo == hi {
-    sorted[lo]
-  } else {
-    let t = pos - lo as f64;
-    sorted[lo] * (1.0 - t) + sorted[hi] * t
-  }
-}
-
-/// Small deterministic RNG for bootstrap resampling (SplitMix64).
-#[cfg(test)]
-#[derive(Debug, Clone)]
-struct SplitMix64 {
-  state: u64,
-}
-
-#[cfg(test)]
-impl SplitMix64 {
-  fn new(seed: u64) -> Self {
-    Self { state: seed }
-  }
-
-  fn next_u64(&mut self) -> u64 {
-    self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    let mut z = self.state;
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    z ^ (z >> 31)
-  }
-}
-
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -507,41 +421,6 @@ mod tests {
     assert!(!dbg.contains(secret_src));
     assert!(!dbg.contains(secret_hyp));
     assert!(!dbg.contains("SECRET"));
-  }
-
-  #[test]
-  fn bootstrap_is_deterministic_and_grouped() {
-    let diffs = vec![0.1, -0.2, 0.05, 0.0, 0.3, -0.1];
-    let a = bootstrap_paired_diff(&diffs, 2000, 42);
-    let b = bootstrap_paired_diff(&diffs, 2000, 42);
-    let c = bootstrap_paired_diff(&diffs, 200, 42);
-    let d = bootstrap_paired_diff(&diffs, 200, 99);
-
-    assert_eq!(a, b);
-    assert_ne!((c.low_95, c.high_95), (d.low_95, d.high_95)); // different seed moves resamples
-    assert_eq!(a.n_works, 6);
-    assert!((a.mean - 0.025).abs() < 1e-12);
-    assert!(a.low_95 <= a.mean);
-    assert!(a.mean <= a.high_95);
-  }
-
-  #[test]
-  fn bootstrap_handles_empty_input() {
-    let ci = bootstrap_paired_diff(&[], 1000, 1);
-    assert!(ci.mean.is_nan());
-    assert!(ci.low_95.is_nan());
-    assert!(ci.high_95.is_nan());
-    assert_eq!(ci.n_works, 0);
-  }
-
-  #[test]
-  fn splitmix64_is_stable() {
-    let mut rng = SplitMix64::new(123);
-    let a = [rng.next_u64(), rng.next_u64(), rng.next_u64()];
-    let mut rng2 = SplitMix64::new(123);
-    let b = [rng2.next_u64(), rng2.next_u64(), rng2.next_u64()];
-    assert_eq!(a, b);
-    assert_ne!(a[0], a[1]);
   }
 
   #[test]

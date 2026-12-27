@@ -47,12 +47,6 @@ impl LaneMask {
     Some(Self(bits))
   }
 
-  /// Validates and packs strictly increasing physical lanes below 32.
-  #[cfg(test)]
-  pub(crate) fn try_from_lanes(active_lanes: &[usize]) -> Option<Self> {
-    Self::try_from_lanes_max(active_lanes, MAX_LANES)
-  }
-
   /// Packs strictly increasing physical lanes below `max_lanes` (at most 32).
   pub(crate) fn from_lanes_max(active_lanes: &[usize], max_lanes: usize) -> Self {
     Self::try_from_lanes_max(active_lanes, max_lanes).unwrap_or_else(|| {
@@ -93,26 +87,6 @@ impl LaneMask {
     self.0
   }
 
-  /// Whether physical `lane` is active in this mask.
-  #[cfg(test)]
-  pub(crate) const fn contains(self, lane: usize) -> bool {
-    lane < MAX_LANES && (self.0 & (1u32 << lane)) != 0
-  }
-
-  /// Marks physical `lane` active (`lane < 32`).
-  #[cfg(test)]
-  pub(crate) fn set(&mut self, lane: usize) {
-    assert!(lane < MAX_LANES, "lane {lane} out of range for {MAX_LANES}-lane mask");
-    self.0 |= 1u32 << lane;
-  }
-
-  /// Marks physical `lane` inactive (`lane < 32`).
-  #[cfg(test)]
-  pub(crate) fn clear(&mut self, lane: usize) {
-    assert!(lane < MAX_LANES, "lane {lane} out of range for {MAX_LANES}-lane mask");
-    self.0 &= !(1u32 << lane);
-  }
-
   /// Iterates active physical lane indices in ascending order.
   pub(crate) const fn iter(self) -> LaneIter {
     LaneIter(self.0)
@@ -133,20 +107,6 @@ impl LaneMask {
       dst[row] = lane;
     }
     n
-  }
-
-  /// Packs active physical lanes below 8 in ascending order into consecutive 4-bit nibbles
-  /// (`lane << (4 * compact_row)`). Returns `None` if any lane `>= 8` is set.
-  #[cfg(test)]
-  pub(crate) fn pack_nibbles(self) -> Option<u32> {
-    if (self.0 & !0xff) != 0 {
-      return None;
-    }
-    let mut packed = 0u32;
-    self.for_each_lane(|ci, lane| {
-      packed |= (lane as u32) << (4 * ci);
-    });
-    Some(packed)
   }
 }
 
@@ -582,9 +542,6 @@ mod tests {
     assert_eq!((empty.len(), empty.compact_mask(), empty.physical_mask()), (0, 0, 0));
     assert_eq!(empty.iter().collect::<Vec<_>>(), Vec::<usize>::new());
     assert_eq!(empty.iter().len(), 0);
-    assert_eq!(empty.pack_nibbles(), Some(0));
-    assert!(!empty.contains(0));
-    assert!(!empty.contains(32));
 
     let full = LaneMask::first_n(32);
     assert!(!full.is_empty());
@@ -593,58 +550,35 @@ mod tests {
     assert_eq!(full.physical_mask(), u32::MAX);
     assert_eq!(full.iter().len(), 32);
     assert_eq!(full.iter().collect::<Vec<_>>(), (0..32).collect::<Vec<_>>());
-    assert!(full.contains(0));
-    assert!(full.contains(31));
-    assert!(!full.contains(32));
-    assert_eq!(full.pack_nibbles(), None);
 
     let first_zero = LaneMask::first_n(0);
     assert_eq!(first_zero, LaneMask::EMPTY);
     let first_eight = LaneMask::first_n(8);
     assert_eq!(first_eight.physical_mask(), 0xff);
     assert_eq!(first_eight.compact_mask(), 0xff);
-    assert_eq!(first_eight.pack_nibbles(), Some(0x7654_3210));
   }
 
   #[test]
-  fn lane_mask_set_clear_and_write_lanes() {
-    let mut mask = LaneMask::EMPTY;
-    mask.set(3);
-    mask.set(0);
-    mask.set(31);
-    mask.set(12);
+  fn lane_mask_writes_sparse_physical_lanes() {
+    let mask = LaneMask::from_lanes(&[0, 3, 12, 31]);
     assert_eq!(mask.len(), 4);
     assert_eq!(mask.compact_mask(), 0b1111);
     assert_eq!(mask.physical_mask(), (1 << 0) | (1 << 3) | (1 << 12) | (1 << 31));
-    assert!(mask.contains(3));
-    assert!(!mask.contains(4));
 
     let mut buf = [99usize; 6];
     let written = mask.write_lanes(&mut buf);
     assert_eq!(written, 4);
-    assert_eq!(&buf[..4], &[0, 3, 12, 31]);
-
-    mask.clear(3);
-    mask.clear(31);
-    mask.clear(7); // clearing an unset lane is a no-op
-    assert_eq!(mask.iter().collect::<Vec<_>>(), vec![0, 12]);
+    assert_eq!(buf, [0, 3, 12, 31, 99, 99]);
   }
 
   #[test]
-  fn lane_mask_validates_lanes_and_packs_nibbles() {
-    assert_eq!(LaneMask::try_from_lanes(&[]), Some(LaneMask::EMPTY));
-    assert_eq!(LaneMask::try_from_lanes(&[0, 3, 7]).unwrap().pack_nibbles(), Some(0x730));
-    assert_eq!(LaneMask::try_from_lanes(&[1, 4, 7]).unwrap().pack_nibbles(), Some(0x741));
-    // Lane >= 8 is valid in the 32-bit mask, but cannot fit in the 8-lane nibble format.
-    let high = LaneMask::try_from_lanes(&[0, 8]).unwrap();
-    assert_eq!(high.physical_mask(), (1 << 0) | (1 << 8));
-    assert_eq!(high.pack_nibbles(), None);
-    // Reject duplicates, unsorted order, out-of-range lanes, and excess counts.
-    assert_eq!(LaneMask::try_from_lanes(&[2, 2]), None);
-    assert_eq!(LaneMask::try_from_lanes(&[5, 3]), None);
-    assert_eq!(LaneMask::try_from_lanes(&[0, 32]), None);
+  fn lane_mask_validates_lanes() {
+    assert_eq!(LaneMask::try_from_lanes_max(&[], MAX_LANES), Some(LaneMask::EMPTY));
+    assert_eq!(LaneMask::try_from_lanes_max(&[2, 2], MAX_LANES), None);
+    assert_eq!(LaneMask::try_from_lanes_max(&[5, 3], MAX_LANES), None);
+    assert_eq!(LaneMask::try_from_lanes_max(&[0, 32], MAX_LANES), None);
     let too_many: Vec<usize> = (0..33).collect();
-    assert_eq!(LaneMask::try_from_lanes(&too_many), None);
+    assert_eq!(LaneMask::try_from_lanes_max(&too_many, MAX_LANES), None);
     // Tighter `max_lanes` cap (e.g. 16 for Qwen3 batched attention).
     assert!(LaneMask::try_from_lanes_max(&[0, 15], 16).is_some());
     assert_eq!(LaneMask::try_from_lanes_max(&[0, 16], 16), None);
@@ -660,7 +594,6 @@ mod tests {
     assert_eq!(mask.physical_mask(), 0b10101);
     assert_eq!(mask.compact_mask(), 0b111);
     assert_eq!(mask.len(), 3);
-    assert_eq!(mask.pack_nibbles(), Some((2 << 4) | (4 << 8)));
     let mut pairs = Vec::new();
     mask.for_each_lane(|col, l| pairs.push((col, l)));
     assert_eq!(pairs, vec![(0, 0), (1, 2), (2, 4)]);
