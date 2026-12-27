@@ -18,6 +18,7 @@
 mod align;
 mod batch;
 mod options;
+mod recovery;
 mod reply;
 mod route;
 mod slots;

@@ -14,6 +14,7 @@ use super::options::{
   parse_form_channel, parse_form_separate, query_value, resolve_channel, resolve_separate,
   stream_options, upload_needs_full_audio,
 };
+use super::recovery::record;
 use super::reply::{Report, finish_reply};
 use super::route::Route;
 use super::slots::{Loaded, load_translator_in};
@@ -63,6 +64,13 @@ fn stream_multi_error(e: anyhow::Error) -> Fail {
   } else {
     fail(400, format!("reading the audio: {e:#}"))
   }
+}
+
+fn check_recovery_model(model: &Loaded) -> Res<()> {
+  if model.info.family != "MOSS" {
+    return Err(fail(400, "speaker_recovery requires a MOSS model"));
+  }
+  Ok(())
 }
 
 fn body_too_large() -> Fail {
@@ -367,6 +375,7 @@ impl<M, S> Upload<M, S> {
 struct ShortConfig {
   window: Window,
   format: ResponseFormat,
+  speaker_recovery: bool,
   speakers: Speakers,
   channel_selection: Option<audio::ChannelSelection>,
   separator: Option<(Arc<wavo::Separator>, Cow<'static, str>)>,
@@ -445,6 +454,7 @@ impl Server {
       file_field: "file",
       fields: &[(SPEAKER_CONTEXT_FIELD, MAX_SPEAKER_CONTEXT)],
     };
+    let mut recording = None;
     let found = http::multipart_stream_with_limits(
       r,
       w,
@@ -522,7 +532,16 @@ impl Server {
                       eprintln!("channel {note}");
                     }
                   },
-                  &mut |samples| self.push_upload(&mut upload, samples, &pre, true, &validated_ctx),
+                  &mut |samples| {
+                    self.push_upload(
+                      &mut upload,
+                      &mut recording,
+                      samples,
+                      &pre,
+                      true,
+                      &validated_ctx,
+                    )
+                  },
                 )
                 .map_err(stream_multi_error)?;
                 if effective_channel == audio::ChannelMode::AutoCenter {
@@ -548,7 +567,7 @@ impl Server {
           let cap = self.buffer_cap_for(&pre, false)?;
           let mut upload = Upload::buffering(cap);
           stream_audio_into(reader, ext, false, effective_channel, &mut |samples| {
-            self.push_upload(&mut upload, samples, &pre, false, &None)
+            self.push_upload(&mut upload, &mut recording, samples, &pre, false, &None)
           })?;
           (upload, Some(pre), seen.len())
         };
@@ -619,6 +638,10 @@ impl Server {
           langs,
           &req,
         )?;
+        if req.speaker_recovery {
+          check_recovery_model(&rolled.model)?;
+          self.recover_recording(recording, rolled.total, &mut rolled.transcript)?;
+        }
         let mut options = wavo::Options::default();
         options.language = req.language;
         let profiles = match (
@@ -692,6 +715,7 @@ impl Server {
       pcm,
       options,
       ShortConfig {
+        speaker_recovery: req.speaker_recovery,
         window: req.window,
         format: req.format,
         speakers,
@@ -708,13 +732,18 @@ impl Server {
     options: wavo::Options,
     cfg: ShortConfig,
   ) -> Res<Reply> {
-    let ShortConfig { window, format, speakers, channel_selection, separator } = cfg;
+    let ShortConfig { window, format, speaker_recovery, speakers, channel_selection, separator } =
+      cfg;
+    if speaker_recovery {
+      check_recovery_model(&model)?;
+    }
     let samples = if separator.is_some() {
       ((pcm.len() as u64).saturating_mul(16_000) / SEPARATION_SAMPLE_RATE as u64) as usize
     } else {
       pcm.len()
     };
     if self.batch.enabled
+      && !speaker_recovery
       && separator.is_none()
       && samples <= SHORT_MAX
       && model.model._supports_batch()
@@ -732,7 +761,7 @@ impl Server {
       });
     }
     let diarizer = speakers.diarizer().cloned();
-    let (pcm, separation, turns, t, starts, model, options) =
+    let (pcm, separation, turns, mut t, starts, model, options) =
       self.batch.run_value(model.info, samples, move |_| {
         let (pcm, separation) = match separator {
           Some((sep, sep_name)) => {
@@ -745,6 +774,9 @@ impl Server {
         let (t, starts) = transcribe_pcm(&model, &pcm, &options, window)?;
         Ok((pcm, separation, turns, t, starts, model, options))
       })?;
+    if speaker_recovery {
+      self.recover(bytemuck::cast_slice(&pcm), pcm.len(), &mut t)?;
+    }
     // CPU clustering and profile matching run after the lane is released.
     let report = Report {
       turns: turns.as_deref(),
@@ -785,6 +817,12 @@ impl Server {
     let diarize = req.speakers.is_diarized();
     let include_embeddings = req.speakers.include_embeddings();
     let model = self.select(&req.model, req.language.as_deref(), diarize)?;
+    if req.speaker_recovery {
+      if translate_to.is_some() {
+        return Err(fail(400, "speaker_recovery requires task=transcribe"));
+      }
+      check_recovery_model(&model)?;
+    }
     // Fail before reading the upload when the translation model isn't there.
     if translate_to.is_some() {
       let name = &self.translate_model;
@@ -812,23 +850,33 @@ impl Server {
       let mut stream =
         model.model._stream_with_reservoir(&stream_opts, want_cluster).map_err(transcribe_error)?;
       let mut failure = None;
+      let mut recording = None;
       let form_audio = FormAudio { field: "audio_file", raw, channel: req.channel };
       stream_form_audio_into(r, w, head, form_audio, &mut fields, |samples| {
+        if req.speaker_recovery
+          && let Err(e) = record(&mut recording, samples)
+        {
+          failure = Some(e);
+          return ControlFlow::Break(());
+        }
         match stream.push(&model.model, samples) {
           Ok(()) => ControlFlow::Continue(()),
           Err(e) => {
-            failure = Some(e);
+            failure = Some(transcribe_error(e));
             ControlFlow::Break(())
           }
         }
       })?;
       if let Some(e) = failure {
-        return Err(transcribe_error(e));
+        return Err(e);
       }
       let total = stream.total_samples();
       let ms = (total / 16) as u32;
       let (mut t, starts, reservoir) =
         stream._finish_with_reservoir(&model.model).map_err(transcribe_error)?;
+      if req.speaker_recovery && total > 0 {
+        self.recover_recording(recording, total, &mut t)?;
+      }
       let asr_ms = t_asr.elapsed().as_millis();
       let profiles = match (want_cluster, reservoir.as_ref()) {
         (true, Some(reservoir)) => {
@@ -895,6 +943,7 @@ impl Server {
         pcm,
         options,
         ShortConfig {
+          speaker_recovery: req.speaker_recovery,
           window: req.window,
           format: req.format,
           speakers,
@@ -938,11 +987,28 @@ impl Server {
   fn push_upload(
     &self,
     upload: &mut Upload,
+    recording: &mut Option<audio::TempSpool>,
     samples: &[f32],
     pre: &TranscribeRequest,
     allow_multichannel: bool,
     validated_ctx: &Option<Arc<wavo::ValidatedDictionary>>,
   ) -> ControlFlow<()> {
+    if pre.speaker_recovery {
+      // Start the recording exactly when the rolling stream takes ownership of pending PCM.
+      let result = match upload {
+        Upload::Buffering { pending, cap: Some(cap), .. }
+          if pending.len() + samples.len() > *cap =>
+        {
+          record(recording, pending).and_then(|()| record(recording, samples))
+        }
+        Upload::Rolling { .. } => record(recording, samples),
+        _ => Ok(()),
+      };
+      if let Err(e) = result {
+        *upload = Upload::Failed(e);
+        return ControlFlow::Break(());
+      }
+    }
     upload.push(
       samples,
       || self.stream_start_for(pre, allow_multichannel, validated_ctx.clone()),
@@ -1012,6 +1078,9 @@ impl Server {
     };
     let has_context = validated_context.is_some();
     let model = self.select(&pre.model, options.language.as_deref(), diarize)?;
+    if pre.speaker_recovery {
+      check_recovery_model(&model)?;
+    }
     if !model.model.has_speakers() && (diarize || explicit_embeddings || has_context) {
       return Ok(UploadStart::Buffer(validated_context));
     }

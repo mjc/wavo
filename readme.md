@@ -171,6 +171,10 @@ curl -F file=@talk.mp3 -F model=whisper-1 http://127.0.0.1:8000/v1/audio/transcr
 - `-F hotwords=QuirkQuid,Kubernetes` replaces `wavo serve --hotwords` for one request.
 - `wavo help serve` lists the endpoints and options.
 
+To recover missed speaker changes and short replies in English MOSS transcripts, add `-F speaker_recovery=true -F language=en -F response_format=diarized_json` before `file`. On `/asr`, use the same query parameters with `output=diarized_json` and `task=transcribe`. Recovery is off by default. It runs a second pass and keeps a temporary copy of the selected mono channel for streaming uploads. A recovered line with no reliable speaker match gets `S?`.
+
+Start `wavo serve` with `--aligner` pointing to the Qwen3 forced aligner and set `WAVO_TARGET_SEPARATOR` to the local ConvTasNet GGUF from `scripts/convert-convtasnet.py`. Cache `parakeet-v3`, `nemotron-diarization` and `redimnet2-plus` before requesting recovery.
+
 For long 5.1 or 7.1 recordings, check that `GET /health` returns `"streaming_multichannel": true`. Send a multipart request with a known `Content-Length` and put `file` last. Use a 16 kHz, 16-bit little-endian PCM WAV with a channel mask. Set `channel=center` to use the front center, or `channel=auto-center` to recover dialogue from other channels. With `verbose_json` or `diarized_json`, `auto-center` reports where the speech came from in `channel_selection`.
 
 ```sh

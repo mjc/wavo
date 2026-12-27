@@ -143,13 +143,13 @@ struct SpoolGuard;
 
 /// Private temporary file for candidate mono streams. On Unix it is opened `0600` with
 /// `create_new` and immediately unlinked so the kernel reclaims it even on abort/panic.
-struct TempSpool {
+pub struct TempSpool {
   writer: BufWriter<File>,
   guard: SpoolGuard,
 }
 
 impl TempSpool {
-  fn create(label: &str) -> Result<Self> {
+  pub fn create(label: &str) -> Result<Self> {
     let dir = std::env::temp_dir();
     let pid = std::process::id();
     let mut attempt = 0u32;
@@ -187,8 +187,12 @@ impl TempSpool {
     }
   }
 
-  fn write_all(&mut self, bytes: &[u8]) -> Result<()> {
+  pub fn write_all(&mut self, bytes: &[u8]) -> Result<()> {
     self.writer.write_all(bytes).map_err(|e| SpoolError(e).into())
+  }
+
+  pub fn rewind(self) -> Result<impl Read> {
+    self.into_reader()
   }
 
   fn into_reader(self) -> Result<SpoolReader> {
@@ -201,6 +205,12 @@ impl TempSpool {
 struct SpoolReader {
   reader: BufReader<File>,
   _guard: SpoolGuard,
+}
+
+impl Read for SpoolReader {
+  fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+    self.reader.read(buf)
+  }
 }
 
 fn read_samples<const B: usize>(

@@ -248,6 +248,7 @@ pub(super) struct TranscribeRequest {
   pub(super) window: Window,
   pub(super) channel: audio::ChannelMode,
   pub(super) separate: bool,
+  pub(super) speaker_recovery: bool,
   pub(super) format: ResponseFormat,
   pub(super) speakers: SpeakerRequest,
   pub(super) stream_true: bool,
@@ -279,6 +280,7 @@ impl TranscribeRequest {
   /// Parses and validates `POST /asr` query parameters.
   pub(super) fn from_query(query: &str, defaults: RequestDefaults) -> Res<Self> {
     let req = Self::parse(FieldSource::Query(query), defaults, true, false, true)?;
+    req.validate_recovery()?;
     if req.vad && req.window.is_whole() {
       return Err(fail(
         400,
@@ -310,6 +312,8 @@ impl TranscribeRequest {
     let language = src.field("language")?.filter(|l| !l.is_empty());
     let hotwords = src.text(HOTWORDS_FIELD, MAX_HOTWORDS)?;
     let model = src.field("model")?.unwrap_or_default();
+    let speaker_recovery =
+      parse_bool("speaker_recovery", src.field("speaker_recovery")?.as_deref())?.unwrap_or(false);
     let diarize_flag = parse_bool("diarize", src.field("diarize")?.as_deref())?.unwrap_or(false);
     let explicit_embeddings =
       parse_bool("include_embeddings", src.field("include_embeddings")?.as_deref())?;
@@ -339,10 +343,20 @@ impl TranscribeRequest {
       window,
       channel,
       separate,
+      speaker_recovery,
       format,
       speakers,
       stream_true,
     })
+  }
+
+  fn validate_recovery(&self) -> Res<()> {
+    if self.speaker_recovery
+      && (!self.format.is_diarized() || self.language.as_deref() != Some("en"))
+    {
+      return Err(fail(400, "speaker_recovery requires diarized_json and language=en"));
+    }
+    Ok(())
   }
 
   /// Validates cross-field rules that require the complete multipart form (reusing a pre-file
@@ -355,6 +369,7 @@ impl TranscribeRequest {
     if self.stream_true {
       return Err(fail(400, "stream=true is not supported: the response holds the whole text"));
     }
+    self.validate_recovery()?;
     if matches!(self.speakers, SpeakerRequest::PendingEmbeddings) {
       return Err(fail(400, "include_embeddings requires response_format=diarized_json"));
     }
