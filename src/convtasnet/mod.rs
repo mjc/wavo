@@ -124,8 +124,84 @@ fn competitor_reference(
   Ok(local)
 }
 
+const MIN_ENERGY_RATIO: f64 = 0.1;
+const MIN_VOICE_ADVANTAGE: f64 = 0.08;
+const FRAME_SAMPLES: usize = 20 * 16;
+const BIN_SAMPLES: usize = 100 * 16;
+const MIN_OVERLAP_POWER_RATIO: f64 = 0.1;
+const MIN_ACTIVE_FRAMES: usize = 3;
+const MIN_VALLEY_BINS: usize = 5;
+
 fn preference(delta: f64) -> Option<usize> {
-  (delta.is_finite() && delta.abs() >= 0.08).then_some(usize::from(delta < 0.))
+  (delta.is_finite() && delta.abs() >= MIN_VOICE_ADVANTAGE).then_some(usize::from(delta < 0.))
+}
+
+// Reject low-energy normalized outputs unless the target voice itself clears the margin.
+fn weak_energy_match(selected: usize, voice: Option<f64>, levels: [f64; 2], power: f64) -> bool {
+  let advantage = voice.map(|delta| if selected == 0 { delta } else { -delta });
+  levels[selected] < MIN_ENERGY_RATIO * power
+    && !advantage.is_some_and(|adv| adv.is_finite() && adv >= MIN_VOICE_ADVANTAGE)
+}
+
+fn has_quiet_valley(span: &[f32]) -> bool {
+  let bins: Vec<f64> =
+    span.as_chunks::<BIN_SAMPLES>().0.iter().map(|c| energy(c) / BIN_SAMPLES as f64).collect();
+  if bins.len() < MIN_VALLEY_BINS + 2 {
+    return false;
+  }
+  let mean = bins.iter().sum::<f64>() / bins.len() as f64;
+  if mean <= 0.0 {
+    return true;
+  }
+  let threshold = 0.25 * mean;
+  let (Some(first), Some(last)) =
+    (bins.iter().position(|&e| e >= threshold), bins.iter().rposition(|&e| e >= threshold))
+  else {
+    return true;
+  };
+  let mut longest = 0usize;
+  let mut run = 0usize;
+  for &e in &bins[first..=last] {
+    if e < threshold {
+      run += 1;
+      longest = longest.max(run);
+    } else {
+      run = 0;
+    }
+  }
+  let active_span = last - first + 1;
+  longest >= MIN_VALLEY_BINS && longest * 2 >= active_span
+}
+
+// Runtime-only, gain-invariant check that diarizer-overlapping frames carry
+// sustained speech rather than silence or two sparse separated bursts.
+fn has_simultaneous_speech(
+  audio: &[f32],
+  region: Range<usize>,
+  power: f64,
+  overlaps: &[Range<usize>],
+) -> bool {
+  let mut overlap_frames = Vec::new();
+  for range in overlaps {
+    let span = &audio[range.clone()];
+    if has_quiet_valley(span) {
+      return false;
+    }
+    for frame in span.as_chunks::<FRAME_SAMPLES>().0 {
+      overlap_frames.push(energy(frame) / FRAME_SAMPLES as f64);
+    }
+  }
+  if overlap_frames.len() < MIN_ACTIVE_FRAMES {
+    return false;
+  }
+  let overlap_mean = overlap_frames.iter().sum::<f64>() / overlap_frames.len() as f64;
+  let region_mean = power / region.len() as f64;
+  if overlap_mean < MIN_OVERLAP_POWER_RATIO * region_mean {
+    return false;
+  }
+  let active_frames =
+    overlap_frames.iter().filter(|&&e| e >= MIN_OVERLAP_POWER_RATIO * overlap_mean).count();
+  active_frames >= MIN_ACTIVE_FRAMES
 }
 
 // Positive evidence favors source zero. A voice confined to the interruption
@@ -163,13 +239,23 @@ fn prepare<'a>(pcm: &'a [f32], turns: &[Turn], target: Turn) -> Result<Option<Wi
   let window = target.start_ms.saturating_sub(600)..target.end_ms.saturating_add(600).min(end);
   let mut other = None;
   let mut overlap = 0;
+  let mut overlap_spans: Vec<Range<usize>> = Vec::new();
   for s in spans.iter().filter(|s| s.start_ms < window.end && s.end_ms > window.start) {
     for &id in &s.speakers {
       if id != target.speaker {
         if other.replace(id).is_some_and(|prev| prev != id) {
           return Ok(None);
         }
-        overlap += s.end_ms.min(target.end_ms).saturating_sub(s.start_ms.max(target.start_ms));
+        let start = s.start_ms.max(target.start_ms);
+        let stop = s.end_ms.min(target.end_ms);
+        if start < stop {
+          overlap += stop - start;
+          let range = samples(start - window.start, stop - window.start);
+          match overlap_spans.last_mut() {
+            Some(prev) if prev.end == range.start => prev.end = range.end,
+            _ => overlap_spans.push(range),
+          }
+        }
       }
     }
   }
@@ -183,6 +269,9 @@ fn prepare<'a>(pcm: &'a [f32], turns: &[Turn], target: Turn) -> Result<Option<Wi
     bail!("non-finite audio in separation window")
   }
   if power < 1e-10 * region.len() as f64 {
+    return Ok(None);
+  }
+  if !has_simultaneous_speech(audio, region.clone(), power, &overlap_spans) {
     return Ok(None);
   }
   let mut reference = enrollment(pcm, &spans, target.speaker, window.clone());
@@ -254,7 +343,9 @@ impl TargetSpeakerExtractor {
       };
       (compare(&reference)?, compare(&competitor)?)
     };
-    Ok(choose(voice, timing, rival).map(|i| stems[i][region].to_vec()))
+    let selected =
+      choose(voice, timing, rival).filter(|&i| !weak_energy_match(i, voice, levels, power));
+    Ok(selected.map(|i| stems[i][region].to_vec()))
   }
 }
 
