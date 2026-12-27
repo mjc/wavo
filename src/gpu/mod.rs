@@ -22,8 +22,10 @@ mod probes;
 mod source;
 mod tiers;
 
-pub(crate) use device::Vram;
-use device::{AdapterFacts, Forced, KernelPlan, Metal8Gemm, choose_kernels, detect_vram_bytes};
+use device::{
+  AdapterFacts, Forced, KernelPlan, Metal8Gemm, choose_kernels, detect_vram_bytes, request_device,
+};
+pub(crate) use device::{Vram, set_background_gpu_priority};
 pub use device::{debug_kernels, debug_tiers};
 pub use groups::Groups;
 pub use info::{
@@ -293,28 +295,32 @@ impl Gpu {
     let max_lds = max_lds_cap.map_or(supported.max_compute_workgroup_storage_size, |cap| {
       supported.max_compute_workgroup_storage_size.min(cap)
     });
-    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-      required_features: features,
-      required_limits: wgpu::Limits {
-        max_immediate_size: 32,
-        max_buffer_size: supported.max_buffer_size,
-        max_storage_buffer_binding_size: supported.max_storage_buffer_binding_size,
-        max_compute_workgroup_storage_size: max_lds,
-        // Compute-only: don't fail on mobile drivers (e.g. PowerVR) reporting < 16.
-        max_inter_stage_shader_variables: 16.min(supported.max_inter_stage_shader_variables),
+    let (device, queue) = request_device(
+      adapter,
+      adapter_info,
+      &wgpu::DeviceDescriptor {
+        required_features: features,
+        required_limits: wgpu::Limits {
+          max_immediate_size: 32,
+          max_buffer_size: supported.max_buffer_size,
+          max_storage_buffer_binding_size: supported.max_storage_buffer_binding_size,
+          max_compute_workgroup_storage_size: max_lds,
+          // Compute-only: don't fail on mobile drivers (e.g. PowerVR) reporting < 16.
+          max_inter_stage_shader_variables: 16.min(supported.max_inter_stage_shader_variables),
+          ..Default::default()
+        },
+        // SAFETY: cooperative matrices are only used by the bundled kernels, after a probe.
+        experimental_features: if plan.fast_tier().is_some() {
+          unsafe { wgpu::ExperimentalFeatures::enabled() }
+        } else {
+          wgpu::ExperimentalFeatures::disabled()
+        },
+        // Vulkan suballocates from smaller blocks (8–64 MiB, not 128–256): ~200 MiB less for
+        // GigaAM on an Intel iGPU at the same speed. Metal ignores it.
+        memory_hints: wgpu::MemoryHints::MemoryUsage,
         ..Default::default()
       },
-      // SAFETY: cooperative matrices are only used by the bundled kernels, after a probe.
-      experimental_features: if plan.fast_tier().is_some() {
-        unsafe { wgpu::ExperimentalFeatures::enabled() }
-      } else {
-        wgpu::ExperimentalFeatures::disabled()
-      },
-      // Vulkan suballocates from smaller blocks (8–64 MiB, not 128–256): ~200 MiB less for
-      // GigaAM on an Intel iGPU at the same speed. Metal ignores it.
-      memory_hints: wgpu::MemoryHints::MemoryUsage,
-      ..Default::default()
-    }))?;
+    )?;
     let failure = Arc::new(Mutex::new(None));
     let f = failure.clone();
     device.on_uncaptured_error(Arc::new(move |e| fail(&f, e.to_string())));
