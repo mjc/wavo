@@ -2,12 +2,8 @@
 //! Canary-1B-v2: log-mel frontend on the CPU, FastConformer encoder (8× conv subsampling, relative
 //! positions) on the GPU or the CPU, and an 8-layer pre-LN encoder-decoder Transformer decoder:
 //! causal self-attention with a K/V cache, cross-attention over the encoder output, a ReLU FFN,
-//! sinusoidal positions and a separate output head. The decoder is prompted with Canary's special
-//! tokens for the source and target language, so one model transcribes (ASR) and translates speech
-//! into text (S2TT) across English and 24 European languages, Russian included.
-//!
-//! This model is wired into [`crate::Model`] for ASR (`Options::language`, defaulting to English
-//! when unset).
+//! sinusoidal positions and a separate output head. For transcription the decoder uses the same
+//! language token for source and target. The language defaults to English when available.
 
 mod cpu;
 mod decoder;
@@ -21,7 +17,7 @@ use crate::parakeet::frontend::{Frontend, MELS, check as check_frontend};
 use crate::sentencepiece::{self, Tokenizer};
 use crate::{Token, Transcript};
 
-/// The tokens of the prompt `Prompt::tokens` builds.
+/// Length of the transcription prompt built by `Ids::prompt`.
 const PROMPT_TOKENS: usize = 9;
 
 /// The language codes a Canary file knows and their tokens, in `general.languages` order.
@@ -158,12 +154,8 @@ struct Ids {
   start: usize,
   context: usize,
   pnc: usize,
-  nopnc: usize,
-  itn: usize,
   noitn: usize,
-  timestamp: usize,
   notimestamp: usize,
-  diarize: usize,
   nodiarize: usize,
   emotion: usize,
   languages: Languages,
@@ -178,12 +170,8 @@ impl Ids {
       start: u("startoftranscript")?,
       context: u("startofcontext")?,
       pnc: u("pnc")?,
-      nopnc: u("nopnc")?,
-      itn: u("itn")?,
       noitn: u("noitn")?,
-      timestamp: u("timestamp")?,
       notimestamp: u("notimestamp")?,
-      diarize: u("diarize")?,
       nodiarize: u("nodiarize")?,
       emotion: g.optional::<u32>("stt.canary.special.emo_undefined_id")?.map_or_else(
         || vocab.iter().position(|p| *p == "<|emo:undefined|>").unwrap_or(usize::MAX),
@@ -217,12 +205,12 @@ impl Ids {
       ids.start,
       ids.context,
       ids.pnc,
-      ids.nopnc,
-      ids.itn,
+      u("nopnc")?,
+      u("itn")?,
       ids.noitn,
-      ids.timestamp,
+      u("timestamp")?,
       ids.notimestamp,
-      ids.diarize,
+      u("diarize")?,
       ids.nodiarize,
       ids.emotion,
       g.get::<u32>("tokenizer.ggml.unknown_token_id")? as usize,
@@ -245,38 +233,19 @@ impl Ids {
       Err(Error::Language(format!("language {code:?}: not one of the model's: {list}")))
     }
   }
-}
 
-/// The special-token prompt Canary reads before the text: the switches the caller can set.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Prompt {
-  pnc: bool,
-  itn: bool,
-  timestamps: bool,
-  diarize: bool,
-}
-
-impl Default for Prompt {
-  fn default() -> Self {
-    Self { pnc: true, itn: false, timestamps: false, diarize: false }
-  }
-}
-
-impl Prompt {
-  /// `[startofcontext, startoftranscript, emo:undefined, source, target, pnc, itn, timestamp,
-  /// diarize]`, each switch as its on or off token.
-  fn tokens(self, ids: &Ids, source: usize, target: usize) -> Vec<usize> {
-    let pick = |on: bool, yes: usize, no: usize| if on { yes } else { no };
-    vec![
-      ids.context,
-      ids.start,
-      ids.emotion,
-      source,
-      target,
-      pick(self.pnc, ids.pnc, ids.nopnc),
-      pick(self.itn, ids.itn, ids.noitn),
-      pick(self.timestamps, ids.timestamp, ids.notimestamp),
-      pick(self.diarize, ids.diarize, ids.nodiarize),
+  /// Canary transcribes when both language slots have the same token.
+  fn prompt(&self, language: usize) -> [usize; PROMPT_TOKENS] {
+    [
+      self.context,
+      self.start,
+      self.emotion,
+      language,
+      language,
+      self.pnc,
+      self.noitn,
+      self.notimestamp,
+      self.nodiarize,
     ]
   }
 }
@@ -300,7 +269,6 @@ pub struct Canary {
   /// Tokens left out of the result: unknown and control ones.
   special: Vec<bool>,
   ids: Ids,
-  prompt: Prompt,
 }
 
 impl Canary {
@@ -328,7 +296,7 @@ impl Canary {
     let tok = Tokenizer::new(&vocab).spelling(&types, scores);
     let backend =
       Compute::new(target.try_into()?, |gpu| gpu_model(gpu, g, &cfg), || cpu_model(g, &cfg))?;
-    Ok(Self { backend, frontend: Frontend::new(), tok, special, ids, prompt: Prompt::default() })
+    Ok(Self { backend, frontend: Frontend::new(), tok, special, ids })
   }
 
   /// Where the encoder and decoder run: a GPU and the API it reaches it through, or the CPU.
@@ -350,32 +318,11 @@ impl Canary {
         .map(|(c, _)| c.as_str())
         .ok_or_else(|| Error::Model("general.languages lists no language".into()))?,
     };
-    let id = self.ids.language(chosen)?;
-    self.run(pcm, id, id, language, chosen)
-  }
-
-  /// Translates speech in `source` into text in `target` (both codes of `general.languages`).
-  #[allow(dead_code)]
-  pub fn translate(&self, pcm: &[f32], source: &str, target: &str) -> Result<Transcript> {
-    let (s, t) = (self.ids.language(source)?, self.ids.language(target)?);
-    self.run(pcm, s, t, Some(target), target)
-  }
-
-  /// Encodes `pcm`, decodes greedily from the prompt of `source` to `target`, and returns the
-  /// text with `reported` when empty or `Some(chosen)` when speech was decoded.
-  fn run(
-    &self,
-    pcm: &[f32],
-    source: usize,
-    target: usize,
-    reported: Option<&str>,
-    chosen: &str,
-  ) -> Result<Transcript> {
-    let prompt = self.prompt.tokens(&self.ids, source, target);
+    let prompt = self.ids.prompt(self.ids.language(chosen)?);
     let mel = self.frontend.compute(pcm);
     let t = encoder_frames(mel.len() / MELS);
     if mel.is_empty() || t == 0 {
-      return Ok(Transcript { language: reported.map(str::to_string), ..Default::default() });
+      return Ok(Transcript { language: language.map(str::to_string), ..Default::default() });
     }
     let generated = match &self.backend {
       Compute::Gpu(b) => {
@@ -459,12 +406,8 @@ mod tests {
       start: 4,
       context: 7,
       pnc: 5,
-      nopnc: 6,
-      itn: 8,
       noitn: 9,
-      timestamp: 10,
       notimestamp: 11,
-      diarize: 12,
       nodiarize: 13,
       emotion: 16,
       languages: vec![("en".into(), 64), ("ru".into(), 157)],
@@ -475,12 +418,11 @@ mod tests {
   fn prompt_order() {
     let ids = ids();
     assert_eq!(
-      Prompt::default().tokens(&ids, 64, 64),
+      ids.prompt(64),
       [7, 4, 16, 64, 64, 5, 9, 11, 13],
       "context, transcript, emotion, source, target, pnc, noitn, notimestamp, nodiarize"
     );
-    let prompt = Prompt { pnc: false, itn: true, timestamps: true, diarize: true };
-    assert_eq!(prompt.tokens(&ids, 64, 157), [7, 4, 16, 64, 157, 6, 8, 10, 12]);
+    assert_eq!(ids.prompt(157), [7, 4, 16, 157, 157, 5, 9, 11, 13]);
   }
 
   #[test]
