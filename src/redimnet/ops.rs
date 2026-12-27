@@ -568,13 +568,14 @@ pub(super) fn run_tc(
 
 pub(super) fn astp_pool(
   x: &[f32],
-  t: usize,
+  logits: &mut [f32],
   dim: usize,
   l1: &Linear,
   l2: &Linear,
   sc: &mut AstpScratch,
   parallel: bool,
 ) {
+  let t = x.len() / dim;
   // Row-major mean/std passes avoid strided column reads over `[t][dim]`.
   sc.sum_x.resize(dim, 0.0);
   sc.sum_x.fill(0.0);
@@ -611,14 +612,8 @@ pub(super) fn astp_pool(
 
   let chunk = linear_chunk(t);
   let in_dim = dim * 3;
-  sc.logits.resize(t * dim, 0.0);
-  let (ctx_mean, ctx_std, logits, x_chunk_sc, h_chunk_sc) = (
-    &sc.ctx_mean[..dim],
-    &sc.ctx_std[..dim],
-    &mut sc.logits[..t * dim],
-    &mut sc.x_chunk,
-    &mut sc.h_chunk,
-  );
+  let (ctx_mean, ctx_std, x_chunk_sc, h_chunk_sc) =
+    (&sc.ctx_mean[..dim], &sc.ctx_std[..dim], &mut sc.x_chunk, &mut sc.h_chunk);
   let run_logits =
     |x_chunk: &mut Vec<f32>, h_chunk: &mut Vec<f32>, (src, dst): (&[f32], &mut [f32])| {
       let n = src.len() / dim;

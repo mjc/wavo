@@ -707,7 +707,7 @@ fn projected_stages_match_unbanded_across_band_boundaries() {
   stage.blocks = (0..3).map(|_| det_resblock(&mut seed, stage.hc)).collect();
   stage.proj = Some(det_linear(&mut seed, stage.hc, stage.in_c));
 
-  assert!(model.activation_len(540, false) < model.activation_len(540, true));
+  assert!(model.activation_len(540, true) < model.activation_len(540, false));
 
   // 130 output rows leave just two rows after the first band. The second
   // band's overlap also tests padding close to the real end of the clip.
@@ -715,6 +715,11 @@ fn projected_stages_match_unbanded_across_band_boundaries() {
   for frames in [540, 260, 252] {
     let pcm = det_vec(&mut seed, frames * model::HOP_LEN + WIN_LEN, 0.5);
     let expected = model.embed(&pcm).unwrap();
+    let streamed = model.embed_clip(&pcm, &mut sc).unwrap();
+    assert_eq!(
+      streamed.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+      expected.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+    );
     let got = model.embed_with_scratch(&pcm, &mut sc).unwrap();
     assert_eq!(
       got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),

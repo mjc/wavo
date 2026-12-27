@@ -1571,3 +1571,27 @@ overlap frames at the inner edge. Attention and pooling still see the entire cli
 - Single speaker, ten warm calls per build, median (minimum) in ms. 264 (255) /
   262 (256) / 264 (254). The 12-ID baseline medians drifted by 23% and by 10% on
   repeat, so those runs could not establish a timing difference.
+
+### ReDimNet2+ speaker workspace (2026-12-27)
+
+Same F32 model, machine and 133-ID replay. Both relinking paths run one clip at a
+time across six cores. They borrow single spans, concatenate multiple spans into one
+reusable buffer and reuse the head output for pooling logits. Speaker-change batches
+retain their existing speaker-level parallelism.
+
+- Hot Lap with heaptrack, two passes. Peak live heap was 580.8 MB with six workspaces
+  (`f3223a32`), 213.2 MB with one workspace and 172.2 MB after removing the duplicate
+  audio and logits. The remaining workspace accounted for 65.2 MB and the reservoir
+  for 36.2 MB. Allocations rose from 8,010 to 173,130 with parallelism inside clips.
+- Unprofiled baseline / shared / baseline before sharing the same logic with buffered uploads. Peak process RSS
+  was 563 / 173 / 564 MiB. Clustering took 20.55 / 22.13 / 20.45 s. All three runs
+  merged 133 IDs into seven with byte-identical utterances and profiles.
+- Ten warm calls per build, median (minimum) in ms. Twelve IDs took 1900 (1797) /
+  1947 (1918) / 1892 (1792). One ID took 272 (258) / 268 (257) / 270 (257).
+  All outputs matched. These measurements exclude the transcription server.
+- Isolated MOSS servers on the Radeon 760M, one process per build. Sent jfk as
+  verbose JSON, then jfk and the 92 s nemotron-diar 8-speaker mix as diarized JSON
+  with embeddings. Peak RSS after the mix was 623 MiB on `f1bad9fe`, 502 MiB with
+  only the streaming change and 221 MiB after sharing the workspace on buffered
+  uploads. All three response bodies matched byte for byte across builds. The GPU
+  was shared with other work, so these runs measure memory only.

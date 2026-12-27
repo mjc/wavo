@@ -144,7 +144,6 @@ pub(super) struct AstpScratch {
   pub(super) var_sum: Vec<f64>,
   pub(super) ctx_mean: Vec<f32>,
   pub(super) ctx_std: Vec<f32>,
-  pub(super) logits: Vec<f32>,
   pub(super) x_chunk: Vec<f32>,
   pub(super) h_chunk: Vec<f32>,
   pub(super) mx: Vec<f32>,
@@ -172,6 +171,13 @@ fn frames(n: usize) -> usize {
   (raw / TIME_STRIDE).max(1) * TIME_STRIDE
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Execution {
+  Single,
+  AcrossSpeakers,
+  Relink,
+}
+
 struct StageWorkspace {
   band: usize,
   work: usize,
@@ -179,13 +185,13 @@ struct StageWorkspace {
 }
 
 impl Stage {
-  fn workspace(&self, t: usize, cf: usize, parallel: bool) -> StageWorkspace {
+  fn workspace(&self, t: usize, cf: usize, banded: bool) -> StageWorkspace {
     let rows = t / self.kt;
     let width = self.out_f * self.hc;
-    // Split only the wide projections when several speakers run at once. Two
+    // Split the wide projections for bounded workspace reuse. Two
     // bands bring their peak below the pooling head's on six-second clips.
     // A minimum band size keeps short clips whole and scratch growth monotonic.
-    let band = if !parallel && self.proj.is_some() && width > self.kt * cf {
+    let band = if banded && self.proj.is_some() && width > self.kt * cf {
       rows.div_ceil(2).max(128).min(rows)
     } else {
       rows
@@ -202,14 +208,14 @@ impl Stage {
 impl SpeakerEmbedder {
   /// Each stage keeps its output for later skip connections. Its convolution and
   /// residual temporaries occupy the unused tail until the next stage starts.
-  pub(super) fn activation_len(&self, t: usize, parallel: bool) -> usize {
+  pub(super) fn activation_len(&self, t: usize, banded: bool) -> usize {
     let full = t * self.cf;
     let mut retained = full;
     let mut peak = 0;
     for st in &self.stages {
       let rows = t / st.kt;
       retained += rows * self.cf;
-      let size = st.workspace(t, self.cf, parallel);
+      let size = st.workspace(t, self.cf, banded);
       peak = peak.max(retained + size.work + size.hidden);
     }
     let head = t * self.pool_dim;
@@ -219,7 +225,7 @@ impl SpeakerEmbedder {
   /// Limit concurrent backbone storage. Short clips still use all available cores.
   pub(super) fn embedding_workers(&self, samples: usize) -> usize {
     const BUDGET: usize = (512 << 20) / size_of::<f32>();
-    (BUDGET / self.activation_len(frames(samples), false)).clamp(1, cpu::threads())
+    (BUDGET / self.activation_len(frames(samples), true)).clamp(1, cpu::threads())
   }
 
   /// Extracts a 192-dimensional L2-normalized speaker embedding from 16 kHz mono PCM.
@@ -229,23 +235,34 @@ impl SpeakerEmbedder {
   /// Returns [`Error::Model`](crate::Error::Model) if `pcm` is empty.
   pub fn embed(&self, pcm: &[f32]) -> Result<Vec<f32>> {
     let mut sc = EmbedScratch::default();
-    self.embed_inner(pcm, &mut sc, true)
+    self.embed_inner(pcm, &mut sc, Execution::Single)
   }
 
   /// Single-threaded embedding path that reuses `sc` across calls so speaker-level parallelism in
-  /// [`relink_speakers`] can keep one worker per speaker without nested thread pools or repeated
-  /// allocations.
+  /// [`super::relink::embed_jobs`] can keep one worker per speaker without nested thread pools or
+  /// repeated allocations.
   pub(super) fn embed_with_scratch(&self, pcm: &[f32], sc: &mut EmbedScratch) -> Result<Vec<f32>> {
-    self.embed_inner(pcm, sc, false)
+    self.embed_inner(pcm, sc, Execution::AcrossSpeakers)
   }
 
-  fn embed_inner(&self, pcm: &[f32], sc: &mut EmbedScratch, parallel: bool) -> Result<Vec<f32>> {
+  pub(super) fn embed_clip(&self, pcm: &[f32], sc: &mut EmbedScratch) -> Result<Vec<f32>> {
+    self.embed_inner(pcm, sc, Execution::Relink)
+  }
+
+  fn embed_inner(
+    &self,
+    pcm: &[f32],
+    sc: &mut EmbedScratch,
+    execution: Execution,
+  ) -> Result<Vec<f32>> {
+    let parallel = execution != Execution::AcrossSpeakers;
+    let banded = execution != Execution::Single;
     if pcm.is_empty() {
       bail!("cannot embed empty audio");
     }
     let t = self.frontend(pcm, sc);
     let tcf = t * self.cf;
-    let len = self.activation_len(t, parallel);
+    let len = self.activation_len(t, banded);
     if sc.activations.len() < len {
       sc.activations.resize(len, 0.0);
     }
@@ -265,7 +282,7 @@ impl SpeakerEmbedder {
       let t_out = t / st.kt;
       let (out, tail) = free.split_at_mut(t_out * self.cf);
       free = tail;
-      let size = st.workspace(t, self.cf, parallel);
+      let size = st.workspace(t, self.cf, banded);
       let (work, hidden) = free.split_at_mut(size.work);
       let width = st.out_f * st.hc;
       let halo = 2 * st.blocks.len();
@@ -312,7 +329,7 @@ impl SpeakerEmbedder {
     let pooled = &mut work[..pooled_len];
     to1d_into(head, t, self.final_f, HEAD_OUT, pooled);
     let stats_len = self.pool_dim * 2;
-    astp_pool(pooled, t, self.pool_dim, &self.pool_l1, &self.pool_l2, &mut sc.astp, parallel);
+    astp_pool(pooled, head, self.pool_dim, &self.pool_l1, &self.pool_l2, &mut sc.astp, parallel);
     affine_last(&mut sc.astp.stats[..stats_len], stats_len, &self.emb_bn_scale, &self.emb_bn_shift);
     let emb = linear_one(&sc.astp.stats[..stats_len], &self.emb);
     Ok(UnitVec::from_raw(emb, "redimnet embedding")?.into_vec())
