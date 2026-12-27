@@ -308,6 +308,7 @@ mod canary;
 mod canary_qwen;
 mod cohere;
 mod conformer;
+mod convtasnet;
 mod cpu;
 mod dbs_tiger;
 mod error;
@@ -350,6 +351,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use ane::{ComputeTarget, Target};
+pub use convtasnet::TargetSpeakerExtractor;
 use error::bail;
 pub use error::{Error, Result};
 #[doc(hidden)]

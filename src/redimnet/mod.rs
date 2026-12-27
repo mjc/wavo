@@ -27,13 +27,14 @@ use model::{
 #[cfg(test)]
 use ops::{gelu_exact, to1d, to2d};
 pub use recovery::RecoveredSpeech;
+#[cfg(test)]
+pub(crate) use relink::cluster_embeddings;
 use relink::collect_clean_spans;
+pub(crate) use relink::cosine;
 #[cfg(test)]
 use relink::{
   SpeakerObservations, build_speaker_profiles, embed_jobs, relink_from_reservoir, relink_speakers,
 };
-#[cfg(test)]
-pub(crate) use relink::{cluster_embeddings, cosine};
 pub use reservoir::SpanReservoir;
 #[cfg(test)]
 use types::DEFAULT_CLUSTER_COS;
