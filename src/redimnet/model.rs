@@ -135,7 +135,6 @@ pub(super) struct TcScratch {
   pub(super) k: Vec<f32>,
   pub(super) v: Vec<f32>,
   pub(super) ctx: Vec<f32>,
-  pub(super) exp: Vec<f32>,
   pub(super) scores: Vec<f32>,
 }
 
@@ -161,20 +160,41 @@ pub(super) struct EmbedScratch {
   pub(super) frame: Vec<f32>,
   pub(super) pow: Vec<f32>,
   pub(super) spec: Vec<f32>,
-  pub(super) outs: Vec<Vec<f32>>,
-  pub(super) agg: Vec<f32>,
-  pub(super) h: Vec<f32>,
-  pub(super) mid: Vec<f32>,
-  pub(super) y1d: Vec<f32>,
-  pub(super) head_out: Vec<f32>,
-  pub(super) pooled_seq: Vec<f32>,
+  activations: Vec<f32>,
   pub(super) patch: Vec<f32>,
   pub(super) tmp: Vec<f32>,
   pub(super) tc: TcScratch,
   pub(super) astp: AstpScratch,
 }
 
+fn frames(n: usize) -> usize {
+  let raw = (n + HOP_LEN).saturating_sub(WIN_LEN) / HOP_LEN + 1;
+  (raw / TIME_STRIDE).max(1) * TIME_STRIDE
+}
+
 impl SpeakerEmbedder {
+  /// Each stage keeps its output for later skip connections. Its convolution and
+  /// residual temporaries occupy the unused tail until the next stage starts.
+  fn activation_len(&self, t: usize) -> usize {
+    let full = t * self.cf;
+    let mut retained = full;
+    let mut peak = 0;
+    for st in &self.stages {
+      let rows = t / st.kt;
+      retained += rows * self.cf;
+      let hidden = rows * st.out_f * st.hc;
+      peak = peak.max(retained + full.max(hidden) + hidden);
+    }
+    let head = t * self.pool_dim;
+    peak.max(retained + full.max(head) + head)
+  }
+
+  /// Limit concurrent backbone storage. Short clips still use all available cores.
+  pub(super) fn embedding_workers(&self, samples: usize) -> usize {
+    const BUDGET: usize = (512 << 20) / size_of::<f32>();
+    (BUDGET / self.activation_len(frames(samples))).clamp(1, cpu::threads())
+  }
+
   /// Extracts a 192-dimensional L2-normalized speaker embedding from 16 kHz mono PCM.
   ///
   /// # Errors
@@ -197,34 +217,37 @@ impl SpeakerEmbedder {
       bail!("cannot embed empty audio");
     }
     let t = self.frontend(pcm, sc);
-    let n_outs = self.stages.len() + 1;
-    sc.outs.resize_with(n_outs, Vec::new);
-    let stem_len = t * self.base_f * self.base_c;
-    sc.outs[0].resize(stem_len, 0.0);
+    let tcf = t * self.cf;
+    let len = self.activation_len(t);
+    if sc.activations.len() < len {
+      sc.activations.resize(len, 0.0);
+    }
+    let (stem, mut free) = sc.activations.split_at_mut(tcf);
     conv2d_same_1_to_c(
       &sc.spec[..t * N_MELS],
       FrameGrid { t, f: self.base_f },
       &self.stem,
       self.base_c,
-      &mut sc.outs[0][..stem_len],
+      stem,
       parallel,
     );
-    layernorm_last(&mut sc.outs[0][..stem_len], self.base_c, &self.stem.ln);
-    // Backbone `to1d` / `to2d` permute to `[F][C]`, matching our `[T][F][C]` layout with no copy.
-    let tcf = t * self.cf;
-    sc.agg.resize(tcf, 0.0);
-
-    for (si, st) in self.stages.iter().enumerate() {
-      aggregate_stages(&sc.outs[..=si], &st.agg, t, self.cf, &mut sc.agg[..tcf], parallel);
+    layernorm_last(stem, self.base_c, &self.stem.ln);
+    let mut outs: Vec<&[f32]> = Vec::with_capacity(self.stages.len() + 1);
+    outs.push(stem);
+    for st in &self.stages {
       let t_out = t / st.kt;
       let h_len = t_out * st.out_f * st.hc;
-      sc.h.resize(h_len, 0.0);
-      conv2d_down(&sc.agg[..tcf], t_out, st, &mut sc.h[..h_len], &mut sc.patch, parallel);
-      sc.mid.resize(h_len, 0.0);
+      let (out, tail) = free.split_at_mut(t_out * self.cf);
+      free = tail;
+      let (work, hidden) = free.split_at_mut(tcf.max(h_len));
+      aggregate_stages(&outs, &st.agg, t, self.cf, &mut work[..tcf], parallel);
+      // Without a projection the convolution writes the stage output directly.
+      let h = if st.proj.is_some() { &mut hidden[..h_len] } else { &mut out[..] };
+      conv2d_down(&work[..tcf], t_out, st, h, &mut sc.patch, parallel);
       for blk in &st.blocks {
         run_resblock(
-          &mut sc.h[..h_len],
-          &mut sc.mid[..h_len],
+          h,
+          &mut work[..h_len],
           FrameGrid { t: t_out, f: st.out_f },
           blk,
           &mut sc.patch,
@@ -232,56 +255,22 @@ impl SpeakerEmbedder {
           parallel,
         );
       }
-      let y1d_len = match &st.proj {
-        Some(lin) => {
-          let len = t_out * st.out_f * lin.out_dim;
-          sc.y1d.resize(len, 0.0);
-          linear_seq_into(&sc.h[..h_len], lin, &mut sc.y1d[..len], parallel);
-          len
-        }
-        None => {
-          std::mem::swap(&mut sc.y1d, &mut sc.h);
-          h_len
-        }
-      };
-      run_tc(&mut sc.y1d[..y1d_len], t_out, &st.tc, &mut sc.tc, parallel);
-      // Nearest-neighbor upsample along time back to `t`.
-      if st.kt == 1 {
-        std::mem::swap(&mut sc.outs[si + 1], &mut sc.y1d);
-      } else {
-        let dst = &mut sc.outs[si + 1];
-        dst.resize(tcf, 0.0);
-        for fr in 0..t {
-          let src = &sc.y1d[(fr / st.kt) * self.cf..][..self.cf];
-          dst[fr * self.cf..(fr + 1) * self.cf].copy_from_slice(src);
-        }
+      if let Some(lin) = &st.proj {
+        linear_seq_into(&hidden[..h_len], lin, out, parallel);
       }
+      run_tc(out, t_out, &st.tc, &mut sc.tc, &mut work[..t_out * self.cf], parallel);
+      outs.push(out);
     }
 
-    // Final stage aggregation -> 2D head -> reshape `[C][F]` for ASTP pooling -> embedding.
-    aggregate_stages(&sc.outs[..n_outs], &self.fin_agg, t, self.cf, &mut sc.agg[..tcf], parallel);
-    let head_len = t * self.final_f * HEAD_OUT;
-    sc.head_out.resize(head_len, 0.0);
-    linear_seq_into(&sc.agg[..tcf], &self.head, &mut sc.head_out[..head_len], parallel);
     let pooled_len = t * self.pool_dim;
-    sc.pooled_seq.resize(pooled_len, 0.0);
-    to1d_into(
-      &sc.head_out[..head_len],
-      t,
-      self.final_f,
-      HEAD_OUT,
-      &mut sc.pooled_seq[..pooled_len],
-    );
+    let (work, head) = free.split_at_mut(tcf.max(pooled_len));
+    let head = &mut head[..pooled_len];
+    aggregate_stages(&outs, &self.fin_agg, t, self.cf, &mut work[..tcf], parallel);
+    linear_seq_into(&work[..tcf], &self.head, head, parallel);
+    let pooled = &mut work[..pooled_len];
+    to1d_into(head, t, self.final_f, HEAD_OUT, pooled);
     let stats_len = self.pool_dim * 2;
-    astp_pool(
-      &sc.pooled_seq[..pooled_len],
-      t,
-      self.pool_dim,
-      &self.pool_l1,
-      &self.pool_l2,
-      &mut sc.astp,
-      parallel,
-    );
+    astp_pool(pooled, t, self.pool_dim, &self.pool_l1, &self.pool_l2, &mut sc.astp, parallel);
     affine_last(&mut sc.astp.stats[..stats_len], stats_len, &self.emb_bn_scale, &self.emb_bn_shift);
     let emb = linear_one(&sc.astp.stats[..stats_len], &self.emb);
     Ok(UnitVec::from_raw(emb, "redimnet embedding")?.into_vec())
@@ -357,8 +346,7 @@ impl SpeakerEmbedder {
       sc.pe.push(pcm[i] - self.preemph * pcm[i - 1]);
     }
 
-    let t_raw = (n + HOP_LEN).saturating_sub(WIN_LEN) / HOP_LEN + 1;
-    let t = (t_raw / TIME_STRIDE).max(1) * TIME_STRIDE;
+    let t = frames(n);
     let pad = HOP_LEN / 2;
 
     sc.spec.resize(t * N_MELS, 0.0);

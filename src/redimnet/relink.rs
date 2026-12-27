@@ -188,7 +188,7 @@ pub(super) fn collect_clean_spans(
 }
 
 /// Embeds `(raw_idx, clip)` jobs: uses the multi-threaded single-clip path for 1 job, or
-/// runs 1 speaker per worker via `cpu::par_each` with per-worker [`EmbedScratch`] reuse for >= 2
+/// runs a bounded group of workers with per-worker [`EmbedScratch`] reuse for >= 2
 /// jobs, preserving exact `raw_idx` ordering in `embs`.
 pub(super) fn embed_jobs(
   embedder: &SpeakerEmbedder,
@@ -203,11 +203,17 @@ pub(super) fn embed_jobs(
     }
     _ => {
       let mut slots: Vec<Option<Result<Vec<f32>>>> = (0..jobs.len()).map(|_| None).collect();
-      cpu::par_each(
-        jobs.iter().zip(slots.iter_mut()),
+      // Start with each worker's largest clip so its buffers never have to grow
+      // geometrically on a later job. Keep results in the original speaker order.
+      let mut work: Vec<_> = jobs.iter().map(|(_, clip)| clip.as_ref()).zip(&mut slots).collect();
+      work.sort_unstable_by_key(|(clip, _)| std::cmp::Reverse(clip.len()));
+      let longest = work[0].0.len();
+      cpu::par_each_n(
+        embedder.embedding_workers(longest),
+        work.into_iter(),
         EmbedScratch::default,
-        |sc, ((_, clip), slot)| {
-          *slot = Some(embedder.embed_with_scratch(clip.as_ref(), sc));
+        |sc, (clip, slot)| {
+          *slot = Some(embedder.embed_with_scratch(clip, sc));
         },
       );
       for ((idx, _), slot) in jobs.iter().zip(slots) {

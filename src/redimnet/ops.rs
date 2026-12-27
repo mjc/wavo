@@ -18,7 +18,7 @@ pub(super) fn span_3(k: usize, f: usize) -> (usize, usize, usize) {
 /// Computes `dst[fr][d] = sum_j st_agg[j][d] * outs[j][fr][d]` across frame bands, avoiding a
 /// separate zero-fill pass by initializing from `outs[0]`.
 pub(super) fn aggregate_stages(
-  outs: &[Vec<f32>],
+  outs: &[&[f32]],
   weights: &[f32],
   t: usize,
   cf: usize,
@@ -40,10 +40,13 @@ pub(super) fn aggregate_stages(
     }
     for (j, prev) in outs.iter().enumerate().skip(1) {
       let w = &weights[j * cf..(j + 1) * cf];
-      let sj = &prev[fr0 * cf..][..rows * cf];
+      // Read the original row for each nearest-neighbor repeat instead of storing
+      // full-rate copies of the downsampled stages for the entire clip.
+      let stride = t * cf / prev.len();
       for r in 0..rows {
         let drow = &mut dst_band[r * cf..(r + 1) * cf];
-        let srow = &sj[r * cf..(r + 1) * cf];
+        let src = (fr0 + r) / stride;
+        let srow = &prev[src * cf..][..cf];
         for ((d, &s), &wv) in drow.iter_mut().zip(srow).zip(w) {
           *d += s * wv;
         }
@@ -418,6 +421,7 @@ pub(super) fn run_tc(
   t: usize,
   tc: &TimeContext,
   sc: &mut TcScratch,
+  exp: &mut [f32],
   parallel: bool,
 ) {
   let dim = tc.red.out_dim;
@@ -429,8 +433,7 @@ pub(super) fn run_tc(
   sc.k.resize(td, 0.0);
   sc.v.resize(td, 0.0);
   sc.ctx.resize(td, 0.0);
-  sc.exp.resize(x.len(), 0.0);
-  let (h, dw, pw, q, k, v, ctx, exp, scores_sc) = (
+  let (h, dw, pw, q, k, v, ctx, scores_sc) = (
     &mut sc.h[..td],
     &mut sc.dw[..td],
     &mut sc.pw[..td],
@@ -438,7 +441,6 @@ pub(super) fn run_tc(
     &mut sc.k[..td],
     &mut sc.v[..td],
     &mut sc.ctx[..td],
-    &mut sc.exp[..x.len()],
     &mut sc.scores,
   );
 

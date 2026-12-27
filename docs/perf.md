@@ -1539,3 +1539,19 @@ job using ~8.7 cores), `redimnet2-plus-F32.gguf`, `real_model_separates_speakers
   chunk, and reused `scratch`/`mid` across blocks: `404.6 ms` (`5.16 s` total, `load 179.5 ms`,
   4.5× faster than baseline; profiled stages: `blk 188–270`, `tc 51–82`, `down 17–34`,
   `pool 11–27`, `stem 4.5–10.4 ms`).
+
+### ReDimNet2+ speaker clustering memory (2026-12-27)
+
+On a Ryzen 5 8600G, ran two consecutive calls to `_relink_reservoir` with profiles enabled
+and ReDimNet2+ F32. The synthetic reservoir held 133 sparse speaker IDs, each with 1–6 s
+of audio sampled from jfk, ru-long, german, fleurs-en and fleurs-fr. Linux VmHWM covers
+the clustering test process, excluding the transcription server and GPU.
+
+- Baseline (`9d244a7c`), six workers: 2027 MiB peak, 1115 MiB RSS after pass two, 22.2/22.8 s.
+- Keep skip outputs at their native frame rates, reuse one activation buffer per worker,
+  and process longer clips first. A 256 MiB activation budget allowed three workers and
+  used 414 MiB peak, 157 MiB after pass two, 35.7/36.4 s.
+- Kept a 512 MiB activation budget per batch, allowing six workers here: 696 MiB peak,
+  187 MiB after pass two, 28.0/27.8 s. The baseline rerun immediately afterward took
+  27.7 s. Host load varied. All runs produced identical remapped utterances, membership
+  and raw and merged embeddings.

@@ -347,7 +347,7 @@ fn synthetic_embedder() -> SpeakerEmbedder {
     proj: Some(det_linear(&mut seed, s0_hc, cf)),
     tc: det_tc(&mut seed, cf, 4),
   };
-  // Stage 1: kt=1, proj=None, 0 ResBlocks; exercises zero-copy swaps for both proj and upsample.
+  // Stage 1: kt=1, proj=None, 0 ResBlocks; writes the convolution directly to the skip output.
   let s1_hc = cf;
   let s1 = Stage {
     agg: det_vec(&mut seed, 2 * cf, 0.5),
@@ -653,4 +653,26 @@ fn identical_voice_corrects_fragmentation_without_changing_source() {
     model.speaker_changes(&vec![0.0; pcm.len()], &unknown, &[]).unwrap(),
     [SpeakerChange::Unknown; 2]
   );
+}
+
+#[test]
+fn aggregate_reads_each_stage_at_its_own_frame_rate() {
+  // Some bands start partway through a four-frame repeat.
+  let frames = 148;
+  let stem: Vec<_> = (0..frames * 2).map(|n| n as f32).collect();
+  let half: Vec<_> = (0..frames).map(|n| n as f32 + 1.0).collect();
+  let quarter: Vec<_> = (0..frames / 2).map(|n| n as f32 - 1.0).collect();
+  let weights = [1., 2., 3., 4., 5., 6.];
+  for parallel in [false, true] {
+    let mut out = vec![f32::NAN; frames * 2];
+    ops::aggregate_stages(&[&stem, &half, &quarter], &weights, frames, 2, &mut out, parallel);
+    for t in 0..frames {
+      for c in 0..2 {
+        let want = stem[t * 2 + c] * weights[c]
+          + half[(t / 2) * 2 + c] * weights[2 + c]
+          + quarter[(t / 4) * 2 + c] * weights[4 + c];
+        assert_eq!(out[t * 2 + c], want);
+      }
+    }
+  }
 }

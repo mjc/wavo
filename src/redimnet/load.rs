@@ -4,7 +4,7 @@ use std::path::Path;
 
 use super::model::{
   AttnBlock, CX_KERNELS, ConvNeXt1d, HEAD_OUT, LayerNorm, Linear, N_FREQ, N_HEAD, N_MELS, ResBlock,
-  SpeakerEmbedder, Stage, Stem, TimeContext, WIN_LEN,
+  SpeakerEmbedder, Stage, Stem, TIME_STRIDE, TimeContext, WIN_LEN,
 };
 use super::types::EMB_DIM;
 use crate::cpu;
@@ -145,6 +145,9 @@ impl SpeakerEmbedder {
       let sp = format!("s{si}");
       let kf = kf_list[si];
       let kt = kt_list[si];
+      if !TIME_STRIDE.is_multiple_of(kt) {
+        bail!("redimnet: s{si} time stride {kt} does not divide {TIME_STRIDE}");
+      }
       if !cur_f.is_multiple_of(kf) {
         bail!("redimnet: s{si} f={cur_f} not divisible by kf={kf}");
       }
