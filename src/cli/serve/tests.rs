@@ -153,6 +153,7 @@ fn upload_state_transitions_and_late_fields() {
     hotwords: None,
     window: Window::Auto,
     clean: false,
+    parakeet_recovery: false,
     diarize: false,
   };
   let make_used = || Used {
@@ -161,6 +162,7 @@ fn upload_state_transitions_and_late_fields() {
     hotwords: used.hotwords.clone(),
     window: used.window,
     clean: used.clean,
+    parakeet_recovery: used.parakeet_recovery,
     diarize: used.diarize,
   };
 
@@ -662,6 +664,7 @@ fn streamed_fields_match_or_reject() {
     hotwords: None,
     window: Window::Auto,
     clean: false,
+    parakeet_recovery: false,
     diarize: false,
   };
   let parse = |pairs: &[(&str, &str)]| {
@@ -677,6 +680,9 @@ fn streamed_fields_match_or_reject() {
     check_streamed_effective(&used, whisper, false, true, &whisper_langs, &req, routed)
   };
 
+  let late = check(&[("parakeet_recovery", "true")], Some(whisper), false).unwrap_err();
+  assert_eq!(late.status, 400);
+  assert!(late.message.contains("parakeet_recovery"));
   // The same fields, sent before or after the file, are fine.
   assert_eq!(check(&[("model", "whisper-tiny"), ("language", "en")], Some(whisper), false), Ok(()));
   // A default model name or an alias routing to the same model is no contradiction.
@@ -690,6 +696,7 @@ fn streamed_fields_match_or_reject() {
       hotwords: None,
       window: Window::Auto,
       clean: false,
+      parakeet_recovery: false,
       diarize: false,
     }
   };
@@ -749,6 +756,7 @@ fn streamed_fields_match_or_reject() {
     hotwords: None,
     window: Window::Auto,
     clean: false,
+    parakeet_recovery: false,
     diarize: false,
   };
   let auto_en = parse(&[("model", "parakeet-v3"), ("language", "en")]);
@@ -871,6 +879,25 @@ fn window_eliminates_zero_and_max_sentinels() {
   // window_ms takes precedence over segment.
   assert_eq!(Window::parse(Some("0"), Some("15")).unwrap(), Window::Whole);
   assert_eq!(Window::parse(Some("8000"), Some("15")).unwrap().segment_ms(), Some(8_000));
+}
+
+#[test]
+fn parakeet_recovery_is_opt_in_on_both_routes() {
+  let defaults = RequestDefaults::default();
+  assert!(!wavo::Options::default().parakeet_recovery);
+  assert!(!TranscribeRequest::from_query("", defaults).unwrap().to_options(&[]).parakeet_recovery);
+  for flag in ["true", "false", "invalid"] {
+    let fields = [("parakeet_recovery".into(), flag.as_bytes().to_vec())];
+    let form = TranscribeRequest::from_form(&fields, defaults, true, true);
+    let query = TranscribeRequest::from_query(&format!("parakeet_recovery={flag}"), defaults);
+    for parsed in [form, query] {
+      if flag == "invalid" {
+        assert_eq!(parsed.unwrap_err().status, 400);
+      } else {
+        assert_eq!(parsed.unwrap().to_options(&[]).parakeet_recovery, flag == "true");
+      }
+    }
+  }
 }
 
 #[test]

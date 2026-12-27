@@ -104,6 +104,22 @@ Speed is how many times faster than `whisper-turbo`, on the same clips of the sa
 
 `gigaam-multilingual-v2` tells its languages apart itself and takes no language option. Moonshine and Qwen3-ASR give no timestamps, and Cohere Transcribe times only its pieces of up to 35 s, not words; with `--clean` it leaves out fillers, repetitions and false starts. Qwen3-ASR names the language it hears when it isn't given one. `moss-transcribe` runs on GPU, CPU and Apple's Neural Engine (encoder and adaptor), times speaker-attributed segments natively (without `nemotron-diarization`) along with non-speech acoustic events, accepts optional language and hotword hints, and splits long audio into overlapping 120 s windows by default (encoded in 30 s chunks on ANE too). `nemotron-diarization` writes no text: it tells up to 8 speakers apart for `--diarize`. Nor does `gigaam-vad`, GigaAM's voice activity detector: it finds the speech that `--vad` cuts long audio into. Nor does `redimnet2-plus`, a ReDimNet2+ speaker-embedding model (`Soothsayer-CK/redimnet2-plus`, Apache-2.0) run on the CPU by `--cluster-speakers` to merge returning speaker IDs across scenes on long recordings. Full names, such as `parakeet-tdt-0.6b-v3`, and a path to a `.gguf` work too.
 
+## Recording level and Parakeet Ultra
+
+Use the original recording when you can. Changing the volume can change which words `parakeet-ultra` recognizes, especially if you save a quieter copy as 16-bit audio. Turning it back up cannot restore detail lost to rounding.
+
+Wavo estimates one level per chunk from its louder passages. It uses that estimate to adjust the floor in Parakeet Ultra's log-mel features. This preserves the volume differences between speakers in the chunk and leaves the audio used for speaker identification unchanged.
+
+Wavo uses −24 dBFS RMS as an internal reference. You don't need to set your recording to that level. Wavo gradually reduces the adjustment below −48 dBFS RMS and keeps the original floor at −60 dBFS RMS and below.
+
+## Recovering skipped speech in Parakeet Ultra
+
+By default, Ultra advances past repeated token pairs when the decoder stalls on one frame. You can also ask it to retry likely gaps and stalled repetitions with `wavo run parakeet-ultra meeting.wav --parakeet-recovery`. Retries cost extra time and can add words the speaker never said.
+
+For HTTP, send `parakeet_recovery=true` before `file` on `/v1/audio/transcriptions` or in the query on `/asr`. Choose `model=parakeet-ultra`. Both routes and the CLI reject recovery with hotwords. Send an empty `hotwords` field to clear server defaults.
+
+In Rust, set `Options::parakeet_recovery` to `true`. Other models and calls with hotwords skip retries.
+
 ## Translation
 
 Three text-to-text models translate text, transcripts and subtitles offline, as a model kind beside the speech models:

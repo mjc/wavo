@@ -10,6 +10,7 @@ mod cpu;
 mod decoder;
 mod encoder;
 pub(crate) mod frontend;
+mod gaps;
 #[cfg(any(test, feature = "cli"))]
 pub(crate) mod multitalker;
 
@@ -123,10 +124,40 @@ impl Parakeet {
     self.backend.device()
   }
 
-  pub fn transcribe(&self, pcm: &[f32], boost: Option<&Boost>) -> Result<Transcript> {
-    let mel = self.frontend.compute(pcm);
+  #[cfg(feature = "cli")]
+  pub fn supports_recovery(&self) -> bool {
+    self.kestrel
+  }
+
+  pub fn transcribe(
+    &self,
+    pcm: &[f32],
+    boost: Option<&Boost>,
+    options: &crate::Options,
+  ) -> Result<Transcript> {
+    let mel =
+      if self.kestrel { self.frontend.compute_ultra(pcm) } else { self.frontend.compute(pcm) };
+    let mut tokens = self.decode_mel(mel, boost)?;
+    // A hotword bonus could make two independent crops agree on a word that wasn't spoken.
+    if self.kestrel && options.parakeet_recovery && options.hotwords.is_empty() {
+      gaps::recover(pcm, &mut tokens, |clip, retry| {
+        let mel = match retry {
+          // Both sentence cuts already share one gain. Keep their floors identical.
+          gaps::Retry::Sentence => self.frontend.compute(clip),
+          gaps::Retry::Repeat => self.frontend.compute_repeat(clip),
+        };
+        self.decode_mel(mel, None)
+      })?;
+    }
+    let text = tokens.iter().map(|t| t.piece.as_str()).collect::<String>().replace('▁', " ");
+    // Runs of spaces collapse to one, and the ends are trimmed.
+    let text = text.split(' ').filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
+    Ok(Transcript { text, tokens, language: None, ..Default::default() })
+  }
+
+  fn decode_mel(&self, mel: Vec<f32>, boost: Option<&Boost>) -> Result<Vec<Token>> {
     if mel.is_empty() {
-      return Ok(Transcript::default());
+      return Ok(Vec::new());
     }
     // kestrel also masks the subsampling at its valid length, pcm.len() / HOP: all but the last.
     let valid = mel.len() / MELS - self.kestrel as usize;
@@ -141,13 +172,11 @@ impl Parakeet {
         .filter(|&(id, _)| !self.special[id as usize])
         .map(|(id, frame)| (id as usize, frame))
         .unzip();
-    let tokens: Vec<Token> = (ids.iter().zip(frames).zip(self.tok.pieces(&ids)))
-      .map(|((&id, frame), piece)| Token { id: id as u32, piece, start_ms: frame * FRAME_MS })
-      .collect();
-    let text = tokens.iter().map(|t| t.piece.as_str()).collect::<String>().replace('▁', " ");
-    // Runs of spaces collapse to one, and the ends are trimmed.
-    let text = text.split(' ').filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
-    Ok(Transcript { text, tokens, language: None, ..Default::default() })
+    Ok(
+      (ids.iter().zip(frames).zip(self.tok.pieces(&ids)))
+        .map(|((&id, frame), piece)| Token { id: id as u32, piece, start_ms: frame * FRAME_MS })
+        .collect(),
+    )
   }
 }
 

@@ -650,6 +650,19 @@ pub struct Options {
   /// # Ok::<(), wavo::Error>(())
   /// ```
   pub hotwords: Vec<String>,
+  /// Retry suspected missing sentences and stalled repetitions in Parakeet Ultra.
+  /// Off by default. A retry can add words and increase latency. Other models and
+  /// requests with nonempty [hotwords](Self::hotwords) skip retries.
+  ///
+  /// ```no_run
+  /// let model = wavo::Model::load("parakeet-ultra-Q8_0.gguf")?;
+  /// let mut options = wavo::Options::default();
+  /// options.parakeet_recovery = true;
+  /// # let pcm = vec![0.0f32; 16_000];
+  /// let transcript = model.transcribe_with(&pcm, &options)?;
+  /// # Ok::<(), wavo::Error>(())
+  /// ```
+  pub parakeet_recovery: bool,
   /// A clean transcript, without fillers (`um`, `uh`), repetitions and false starts: Cohere
   /// Transcribe writes one when told to. `false`, the default, keeps every word as spoken; the
   /// other families ignore it and always do.
@@ -1246,7 +1259,7 @@ impl Model {
 
     let mut transcript = match &self.family {
       Family::Gigaam(m) => m.transcribe(pcm, boost)?,
-      Family::Parakeet(m) => m.transcribe(pcm, boost)?,
+      Family::Parakeet(m) => m.transcribe(pcm, boost, options)?,
       Family::Whisper(m) => {
         let (mut t, i) = m.transcribe(pcm, language)?;
         t.language = i.map(|i| self.languages[i].clone());
@@ -1603,6 +1616,13 @@ impl Model {
       Family::Moss(m) => m.probe_batched(pcm),
       _ => self.transcribe(pcm),
     }
+  }
+
+  /// Check the loaded encoder even for a custom model path.
+  #[cfg(feature = "cli")]
+  #[doc(hidden)]
+  pub fn _supports_parakeet_recovery(&self) -> bool {
+    matches!(&self.family, Family::Parakeet(m) if m.supports_recovery())
   }
 
   /// Whether [`Self::_transcribe_batch`] runs multiple single-window clips together on the GPU.
