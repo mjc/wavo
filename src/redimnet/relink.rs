@@ -3,11 +3,8 @@
 use std::collections::HashMap;
 
 use super::model::{EmbedScratch, SpeakerEmbedder};
-use super::reservoir::SpanReservoir;
-use super::types::{
-  MAX_EMBED_SAMPLES, MAX_EMBED_SPANS, MIN_EMBED_SAMPLES, SpeakerMember, SpeakerProfile,
-  SpeakerTable, UnitVec,
-};
+use super::reservoir::{SpanReservoir, SpeakerClip};
+use super::types::{SpeakerMember, SpeakerProfile, SpeakerTable, UnitVec};
 use crate::error::Result;
 use crate::speakers::agglomerate;
 use crate::{AcousticEvent, Utterance, cpu};
@@ -225,18 +222,15 @@ pub(super) fn embed_jobs(
 }
 
 /// Shared relinking flow for full-PCM and streaming-reservoir clip sources: builds the compact
-/// speaker table, delegates job preparation to `prepare`, embeds jobs, clusters, remaps IDs, and
+/// speaker table, embeds borrowed clips, clusters, remaps IDs, and
 /// optionally builds canonical [`SpeakerProfile`]s.
-fn relink_with_jobs(
+fn relink_with_jobs<'a>(
   embedder: &SpeakerEmbedder,
   utterances: &mut [Utterance],
   events: &mut [AcousticEvent],
   min_cos: f64,
   want_profiles: bool,
-  prepare: impl FnOnce(
-    &[Utterance],
-    &SpeakerTable,
-  ) -> (Vec<u64>, Vec<Vec<(u32, u32)>>, Vec<(usize, Vec<f32>)>),
+  prepare: impl FnOnce(&[Utterance], &SpeakerTable) -> Vec<SpeakerClip<'a>>,
 ) -> Result<((usize, usize), Vec<SpeakerProfile>)> {
   let table = SpeakerTable::from_slices(utterances, events);
   if table.is_empty() {
@@ -256,9 +250,25 @@ fn relink_with_jobs(
     return Ok(((before, before), Vec::new()));
   }
 
-  let (clean_ms, sampled_spans, jobs) = prepare(utterances, &table);
   let mut embs: Vec<Option<Vec<f32>>> = vec![None; n];
-  embed_jobs(embedder, &jobs, &mut embs)?;
+  let clips = prepare(utterances, &table);
+  let mut clean_ms = vec![0; n];
+  let mut jobs = Vec::new();
+  for (idx, clip) in clips.iter().enumerate() {
+    clean_ms[idx] = clip.clean_ms();
+    if clean_ms[idx] > 0 {
+      jobs.push((idx, clip));
+    }
+  }
+  // Reuse one workspace, largest clip first. Parallelize within each clip so
+  // the number of cores doesn't multiply the memory held by a long upload.
+  jobs.sort_unstable_by_key(|(_, clip)| std::cmp::Reverse(clip.len()));
+  let mut sc = EmbedScratch::default();
+  let mut buf = Vec::new();
+  for (idx, clip) in jobs {
+    embs[idx] = Some(embedder.embed_clip(clip.pcm(&mut buf), &mut sc)?);
+  }
+  let sampled_spans = clips.into_iter().map(|clip| clip.spans).collect();
 
   finish_relink(
     utterances,
@@ -290,38 +300,17 @@ pub(super) fn relink_speakers(
   want_profiles: bool,
 ) -> Result<((usize, usize), Vec<SpeakerProfile>)> {
   relink_with_jobs(embedder, utterances, events, min_cos, want_profiles, |utterances, table| {
-    let n = table.len();
-    let mut spans = collect_clean_spans(utterances, table);
-    let mut clean_ms: Vec<u64> = vec![0; n];
-    let mut sampled_spans: Vec<Vec<(u32, u32)>> = Vec::with_capacity(n);
-    let mut jobs: Vec<(usize, Vec<f32>)> = Vec::new();
-    for (idx, sp) in spans.iter_mut().enumerate() {
-      sp.sort_by_key(|&(a, b)| std::cmp::Reverse(b.saturating_sub(a)));
-      let mut clip = Vec::new();
-      let mut used = Vec::new();
-      for &(a_ms, b_ms) in sp.iter().take(MAX_EMBED_SPANS) {
-        let a = (a_ms as usize).saturating_mul(16).min(pcm.len());
-        let b = (b_ms as usize).saturating_mul(16).min(pcm.len());
-        if b <= a {
-          continue;
-        }
-        let take = (b - a).min(MAX_EMBED_SAMPLES.saturating_sub(clip.len()));
-        if take == 0 {
-          break;
-        }
-        clip.extend_from_slice(&pcm[a..a + take]);
-        used.push((a_ms, a_ms.saturating_add((take / 16) as u32)));
-        if clip.len() >= MAX_EMBED_SAMPLES {
-          break;
-        }
-      }
-      if clip.len() >= MIN_EMBED_SAMPLES {
-        clean_ms[idx] = (clip.len() / 16) as u64;
-        jobs.push((idx, clip));
-      }
-      sampled_spans.push(used);
-    }
-    (clean_ms, sampled_spans, jobs)
+    collect_clean_spans(utterances, table)
+      .into_iter()
+      .map(|mut spans| {
+        spans.sort_by_key(|&(a, b)| std::cmp::Reverse(b.saturating_sub(a)));
+        SpeakerClip::from_spans(spans.into_iter().map(|(start, end)| {
+          let a = (start as usize).saturating_mul(16).min(pcm.len());
+          let b = (end as usize).saturating_mul(16).min(pcm.len());
+          (start, &pcm[a..b])
+        }))
+      })
+      .collect()
   })
 }
 
@@ -335,19 +324,7 @@ pub(super) fn relink_from_reservoir(
   want_profiles: bool,
 ) -> Result<((usize, usize), Vec<SpeakerProfile>)> {
   relink_with_jobs(embedder, utterances, events, min_cos, want_profiles, |_, table| {
-    let n = table.len();
-    let clips = reservoir.build_clips_for(table.ids());
-    let mut clean_ms: Vec<u64> = Vec::with_capacity(n);
-    let mut sampled_spans: Vec<Vec<(u32, u32)>> = Vec::with_capacity(n);
-    let mut jobs: Vec<(usize, Vec<f32>)> = Vec::new();
-    for (idx, clip) in clips.into_iter().enumerate() {
-      clean_ms.push(clip.clean_ms);
-      sampled_spans.push(clip.spans);
-      if let Some(pcm) = clip.pcm {
-        jobs.push((idx, pcm));
-      }
-    }
-    (clean_ms, sampled_spans, jobs)
+    table.ids().iter().map(|&raw| reservoir.borrow_clip(raw)).collect()
   })
 }
 

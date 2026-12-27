@@ -434,7 +434,7 @@ fn upload_state_transitions_and_late_fields() {
 #[test]
 #[ignore = "requires the cached redimnet2-plus model"]
 fn profiles_include_event_only_speakers() {
-  let embedder = load_cached(crate::CLUSTERER, crate::load_clusterer).unwrap();
+  let embedder = load_cached(crate::CLUSTERER, |p| crate::load_clusterer(p, Backend::Cpu)).unwrap();
   let mut t = wavo::Transcript::default();
   let mut event = wavo::AcousticEvent::default();
   (event.speaker, event.label) = (Some(7), "laughter".into());

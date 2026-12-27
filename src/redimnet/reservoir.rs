@@ -4,10 +4,7 @@
 
 use std::collections::HashMap;
 
-use super::{
-  MAX_EMBED_SAMPLES, MAX_EMBED_SPANS, MIN_EMBED_SAMPLES, RawSpeaker, SpeakerTable,
-  collect_clean_spans,
-};
+use super::{MAX_EMBED_SAMPLES, MAX_EMBED_SPANS, RawSpeaker, SpeakerTable, collect_clean_spans};
 use crate::{AcousticEvent, Utterance};
 
 /// One clean non-overlapping audio span stored for a raw speaker ID.
@@ -96,34 +93,6 @@ impl SpeakerBucket {
     }
     self.spans.truncate(keep_count);
   }
-
-  /// Concatenates retained spans up to [`MAX_EMBED_SAMPLES`], returning `(pcm, used_ranges)`.
-  fn build_clip(&self, clip: &mut Vec<f32>) -> Vec<(u32, u32)> {
-    clip.clear();
-    let want = self
-      .spans
-      .iter()
-      .take(MAX_EMBED_SPANS)
-      .map(|s| s.pcm.len())
-      .sum::<usize>()
-      .min(MAX_EMBED_SAMPLES);
-    if clip.capacity() < want {
-      clip.reserve_exact(want);
-    }
-    let mut used = Vec::new();
-    for s in self.spans.iter().take(MAX_EMBED_SPANS) {
-      let take = s.pcm.len().min(MAX_EMBED_SAMPLES.saturating_sub(clip.len()));
-      if take == 0 {
-        break;
-      }
-      clip.extend_from_slice(&s.pcm[..take]);
-      used.push((s.start_ms, s.start_ms.saturating_add((take / 16) as u32)));
-      if clip.len() >= MAX_EMBED_SAMPLES {
-        break;
-      }
-    }
-    used
-  }
 }
 
 /// Bounded per-speaker reservoir of clean non-overlapping audio spans collected while streaming.
@@ -136,11 +105,60 @@ pub struct SpanReservoir {
   buckets: HashMap<u32, SpeakerBucket>,
 }
 
-/// Prepared embedding clip extracted from a [`SpanReservoir`] for one raw speaker slot.
-pub(crate) struct ReservoirClip {
-  pub(crate) clean_ms: u64,
-  pub(crate) spans: Vec<(u32, u32)>,
-  pub(crate) pcm: Option<Vec<f32>>,
+/// A clip borrows samples until inference. Short clips keep their ranges for
+/// profile metadata, even if there is too little speech to produce an embedding.
+#[derive(Default)]
+pub(super) struct SpeakerClip<'a> {
+  parts: [&'a [f32]; MAX_EMBED_SPANS],
+  pub(super) spans: Vec<(u32, u32)>,
+}
+
+impl<'a> SpeakerClip<'a> {
+  /// Caller supplies spans in descending order of their original duration.
+  pub(super) fn from_spans(spans: impl Iterator<Item = (u32, &'a [f32])>) -> Self {
+    let mut clip = Self::default();
+    let mut remaining = MAX_EMBED_SAMPLES;
+    for (start, pcm) in spans.take(MAX_EMBED_SPANS) {
+      let take = pcm.len().min(remaining);
+      if take == 0 {
+        continue;
+      }
+      clip.parts[clip.spans.len()] = &pcm[..take];
+      clip.spans.push((start, start.saturating_add((take / 16) as u32)));
+      remaining -= take;
+      if remaining == 0 {
+        break;
+      }
+    }
+    clip
+  }
+
+  pub(super) fn len(&self) -> usize {
+    self.parts.iter().map(|p| p.len()).sum()
+  }
+
+  pub(super) fn clean_ms(&self) -> u64 {
+    let n = self.len();
+    if n < super::MIN_EMBED_SAMPLES { 0 } else { (n / 16) as u64 }
+  }
+
+  pub(super) fn pcm<'b>(&'b self, scratch: &'b mut Vec<f32>) -> &'b [f32] {
+    if self.spans.len() == 1 {
+      return self.parts[0];
+    }
+    scratch.clear();
+    scratch.reserve_exact(self.len());
+    for part in &self.parts {
+      scratch.extend_from_slice(part);
+    }
+    scratch
+  }
+}
+
+impl SpeakerBucket {
+  fn clip(&self) -> SpeakerClip<'_> {
+    SpeakerClip::from_spans(self.spans.iter().map(|s| (s.start_ms, s.pcm.as_slice())))
+  }
 }
 
 impl SpanReservoir {
@@ -200,38 +218,25 @@ impl SpanReservoir {
     self.buckets = merged;
   }
 
-  fn extract_clip(&self, speaker: u32, buf: &mut Vec<f32>) -> ReservoirClip {
-    let Some(bucket) = self.buckets.get(&speaker) else {
-      return ReservoirClip { clean_ms: 0, spans: Vec::new(), pcm: None };
-    };
-    let spans = bucket.build_clip(buf);
-    if buf.len() >= MIN_EMBED_SAMPLES {
-      ReservoirClip { clean_ms: (buf.len() / 16) as u64, spans, pcm: Some(std::mem::take(buf)) }
-    } else {
-      ReservoirClip { clean_ms: 0, spans, pcm: None }
-    }
+  pub(super) fn borrow_clip(&self, speaker: RawSpeaker) -> SpeakerClip<'_> {
+    self.buckets.get(&speaker.0).map_or_else(SpeakerClip::default, SpeakerBucket::clip)
   }
 
-  /// Extracts prepared embedding clips for each speaker slot `0..n`.
   #[cfg(test)]
-  pub(crate) fn build_clips(&self, n: usize) -> Vec<ReservoirClip> {
-    let mut out = Vec::with_capacity(n);
-    let mut buf = Vec::new();
-    for i in 0..n {
-      out.push(self.extract_clip(i as u32, &mut buf));
-    }
-    out
+  pub(crate) fn build_clips(&self, n: usize) -> Vec<TestClip> {
+    (0..n)
+      .map(|i| {
+        let clip = self.borrow_clip(RawSpeaker(i as u32));
+        TestClip { clean_ms: clip.clean_ms(), spans: clip.spans }
+      })
+      .collect()
   }
+}
 
-  /// Extracts prepared embedding clips for each raw speaker ID in `ids`.
-  pub(crate) fn build_clips_for(&self, ids: &[RawSpeaker]) -> Vec<ReservoirClip> {
-    let mut out = Vec::with_capacity(ids.len());
-    let mut buf = Vec::new();
-    for &raw in ids {
-      out.push(self.extract_clip(raw.0, &mut buf));
-    }
-    out
-  }
+#[cfg(test)]
+pub(crate) struct TestClip {
+  pub(crate) clean_ms: u64,
+  pub(crate) spans: Vec<(u32, u32)>,
 }
 
 #[cfg(test)]
@@ -257,8 +262,10 @@ mod tests {
     assert_eq!(b.spans[0].start_ms, 12000);
     assert_eq!(b.spans[1].start_ms, 0);
 
-    let mut clip = Vec::new();
-    let used = b.build_clip(&mut clip);
+    let mut scratch = Vec::new();
+    let view = b.clip();
+    let clip = view.pcm(&mut scratch);
+    let used = view.spans.as_slice();
     assert_eq!(clip.len(), MAX_EMBED_SAMPLES);
     assert_eq!(used, vec![(12000, 17000), (0, 1000)]);
     assert!(clip[..5 * 16_000].iter().all(|&v| v == 4.0));
@@ -293,16 +300,71 @@ mod tests {
   }
 
   #[test]
-  fn push_and_build_clips_for_handles_huge_sparse_id() {
+  fn push_and_borrow_clip_handles_huge_sparse_id() {
     let mut r = SpanReservoir::new();
     let pcm = vec![1.0f32; 2 * 16_000];
     let big = u32::MAX - 1;
     r.push(big, 0, 2000, &pcm);
     assert_eq!(r.buckets.len(), 1);
-    let clips = r.build_clips_for(&[RawSpeaker(big)]);
-    assert_eq!(clips.len(), 1);
-    assert_eq!(clips[0].clean_ms, 2000);
-    assert_eq!(clips[0].spans, vec![(0, 2000)]);
+    let clip = r.borrow_clip(RawSpeaker(big));
+    let spans = clip.spans.as_slice();
+    assert_eq!(clip.len(), 2 * 16_000);
+    assert_eq!(spans, vec![(0, 2000)]);
+  }
+
+  #[test]
+  fn borrow_clip_zero_copy_single_span_and_ordered_multi_span_scratch_reuse() {
+    let mut r = SpanReservoir::new();
+
+    // Single-span clip is borrowed directly without touching scratch.
+    let single: Vec<f32> = (0..2 * 16_000).map(|i| i as f32).collect();
+    r.push(0, 1000, 3000, &single);
+    let stored_ptr = r.buckets[&0].spans[0].pcm.as_ptr();
+    let view = r.borrow_clip(RawSpeaker(0));
+    let spans = view.spans.as_slice();
+    assert_eq!(spans, vec![(1000, 3000)]);
+    let mut scratch = Vec::new();
+    let pcm = view.pcm(&mut scratch);
+    assert_eq!(pcm.as_ptr(), stored_ptr);
+    assert_eq!(pcm, single.as_slice());
+    assert_eq!(scratch.capacity(), 0);
+
+    // Three-span clip keeps descending `orig_len` order and caps the final span to 6 s.
+    let short: Vec<f32> = (0..1_500 * 16).map(|i| 100_000.0 + i as f32).collect();
+    let long: Vec<f32> = (0..3_000 * 16).map(|i| 200_000.0 + i as f32).collect();
+    let mid: Vec<f32> = (0..2_000 * 16).map(|i| 300_000.0 + i as f32).collect();
+    r.push(1, 0, 1_500, &short);
+    r.push(1, 4_000, 7_000, &long);
+    r.push(1, 8_000, 10_000, &mid);
+
+    let view3 = r.borrow_clip(RawSpeaker(1));
+    let spans3 = view3.spans.as_slice();
+    assert_eq!(spans3, vec![(4_000, 7_000), (8_000, 10_000), (0, 1_000)]);
+    assert_eq!(view3.len(), MAX_EMBED_SAMPLES);
+    let mut expected3 = Vec::with_capacity(MAX_EMBED_SAMPLES);
+    expected3.extend_from_slice(&long);
+    expected3.extend_from_slice(&mid);
+    expected3.extend_from_slice(&short[..1_000 * 16]);
+    assert_eq!(view3.pcm(&mut scratch), expected3.as_slice());
+    assert_eq!(scratch.capacity(), MAX_EMBED_SAMPLES);
+    let scratch_ptr = scratch.as_ptr();
+
+    // A shorter two-span clip reuses the exact same scratch allocation in exact order.
+    let a: Vec<f32> = (0..1_000 * 16).map(|i| -1.0 - i as f32).collect();
+    let b: Vec<f32> = (0..1_500 * 16).map(|i| -100_000.0 - i as f32).collect();
+    r.push(2, 2_000, 3_000, &a);
+    r.push(2, 5_000, 6_500, &b);
+
+    let view2 = r.borrow_clip(RawSpeaker(2));
+    let spans2 = view2.spans.as_slice();
+    assert_eq!(spans2, vec![(5_000, 6_500), (2_000, 3_000)]);
+    assert_eq!(view2.len(), 2_500 * 16);
+    let mut expected2 = Vec::with_capacity(2_500 * 16);
+    expected2.extend_from_slice(&b);
+    expected2.extend_from_slice(&a);
+    assert_eq!(view2.pcm(&mut scratch), expected2.as_slice());
+    assert!(std::ptr::eq(scratch.as_ptr(), scratch_ptr));
+    assert_eq!(scratch.capacity(), MAX_EMBED_SAMPLES);
   }
 
   #[test]
@@ -322,8 +384,10 @@ mod tests {
     assert!(total_len <= MAX_EMBED_SAMPLES, "total_len={total_len}");
     assert!(total_cap <= MAX_EMBED_SAMPLES, "total_cap={total_cap}");
 
-    let mut clip = Vec::new();
-    let used = b.build_clip(&mut clip);
+    let mut scratch = Vec::new();
+    let view = b.clip();
+    let clip = view.pcm(&mut scratch);
+    let used = view.spans.as_slice();
     assert_eq!(clip.len(), MAX_EMBED_SAMPLES);
     assert_eq!(used, vec![(0, 5_990), (10_000, 10_010)]);
     assert!(clip[..95_840].iter().all(|&v| v == 1.0));
@@ -340,7 +404,9 @@ mod tests {
     assert_eq!(total_len, MAX_EMBED_SAMPLES);
     assert!(total_cap <= MAX_EMBED_SAMPLES, "total_cap={total_cap}");
 
-    let used = b.build_clip(&mut clip);
+    let view = b.clip();
+    let clip = view.pcm(&mut scratch);
+    let used = view.spans.as_slice();
     assert_eq!(used, vec![(20_000, 25_999), (0, 1)]);
     assert!(clip[..95_984].iter().all(|&v| v == 3.0));
     assert!(clip[95_984..].iter().all(|&v| v == 1.0));
@@ -353,18 +419,21 @@ mod tests {
     src.push(0, 5_990, &s1);
     src.push(10_000, 15_990, &s2);
     dst.merge_from(src);
-    let used = dst.build_clip(&mut clip);
+    let view = dst.clip();
+    let clip = view.pcm(&mut scratch);
+    let used = view.spans.as_slice();
     assert_eq!(used, vec![(0, 5_990), (10_000, 10_010)]);
     assert!(clip[95_840..].iter().all(|&v| v == 2.0));
+  }
 
-    // `extract_clip` moves `buf` out instead of cloning it when >= MIN_EMBED_SAMPLES.
+  #[test]
+  fn short_spans_preserve_ranges_without_embedding() {
     let mut r = SpanReservoir::new();
-    r.push(0, 0, 5_990, &s1);
-    r.push(0, 10_000, 15_990, &s2);
-    let mut buf = Vec::new();
-    let extracted = r.extract_clip(0, &mut buf);
-    assert!(buf.is_empty());
-    assert_eq!(extracted.clean_ms, 6_000);
-    assert_eq!(extracted.pcm.as_ref().map(Vec::len), Some(MAX_EMBED_SAMPLES));
+    r.push(0, 1000, 1010, &[0.2; 160]);
+    let clips = r.build_clips(2);
+    assert_eq!(clips[0].clean_ms, 0);
+    assert_eq!(clips[0].spans, [(1000, 1010)]);
+    assert_eq!(clips[1].clean_ms, 0);
+    assert!(clips[1].spans.is_empty());
   }
 }

@@ -15,19 +15,19 @@ pub(super) fn span_3(k: usize, f: usize) -> (usize, usize, usize) {
   }
 }
 
-/// Computes `dst[fr][d] = sum_j st_agg[j][d] * outs[j][fr][d]` across frame bands, avoiding a
+/// Aggregates skip outputs for a band starting at full-rate frame `start`, avoiding a
 /// separate zero-fill pass by initializing from `outs[0]`.
 pub(super) fn aggregate_stages(
   outs: &[&[f32]],
   weights: &[f32],
-  t: usize,
+  start: usize,
   cf: usize,
   dst: &mut [f32],
   parallel: bool,
 ) {
-  let band = (t / (cpu::threads() * 2)).clamp(4, 64);
+  let band = (dst.len() / cf / (cpu::threads() * 2)).clamp(4, 64);
   let run = |(bi, dst_band): (usize, &mut [f32])| {
-    let fr0 = bi * band;
+    let fr0 = start + bi * band;
     let rows = dst_band.len() / cf;
     let w0 = &weights[..cf];
     let s0 = &outs[0][fr0 * cf..][..rows * cf];
@@ -42,7 +42,7 @@ pub(super) fn aggregate_stages(
       let w = &weights[j * cf..(j + 1) * cf];
       // Read the original row for each nearest-neighbor repeat instead of storing
       // full-rate copies of the downsampled stages for the entire clip.
-      let stride = t * cf / prev.len();
+      let stride = outs[0].len() / prev.len();
       for r in 0..rows {
         let drow = &mut dst_band[r * cf..(r + 1) * cf];
         let src = (fr0 + r) / stride;
@@ -568,13 +568,14 @@ pub(super) fn run_tc(
 
 pub(super) fn astp_pool(
   x: &[f32],
-  t: usize,
+  logits: &mut [f32],
   dim: usize,
   l1: &Linear,
   l2: &Linear,
   sc: &mut AstpScratch,
   parallel: bool,
 ) {
+  let t = x.len() / dim;
   // Row-major mean/std passes avoid strided column reads over `[t][dim]`.
   sc.sum_x.resize(dim, 0.0);
   sc.sum_x.fill(0.0);
@@ -611,14 +612,8 @@ pub(super) fn astp_pool(
 
   let chunk = linear_chunk(t);
   let in_dim = dim * 3;
-  sc.logits.resize(t * dim, 0.0);
-  let (ctx_mean, ctx_std, logits, x_chunk_sc, h_chunk_sc) = (
-    &sc.ctx_mean[..dim],
-    &sc.ctx_std[..dim],
-    &mut sc.logits[..t * dim],
-    &mut sc.x_chunk,
-    &mut sc.h_chunk,
-  );
+  let (ctx_mean, ctx_std, x_chunk_sc, h_chunk_sc) =
+    (&sc.ctx_mean[..dim], &sc.ctx_std[..dim], &mut sc.x_chunk, &mut sc.h_chunk);
   let run_logits =
     |x_chunk: &mut Vec<f32>, h_chunk: &mut Vec<f32>, (src, dst): (&[f32], &mut [f32])| {
       let n = src.len() / dim;

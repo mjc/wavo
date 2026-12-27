@@ -399,6 +399,30 @@ impl<'a> Pass<'a> {
     self.dispatch_typed_shared::<I>(kernel, bgl, bind, &params, [1, 1, 1]);
   }
 
+  /// Dispatches a custom compute pipeline with its explicit bind-group layout, reusing the
+  /// pass's bind-group cache, pipeline deduplication, and active compute pass.
+  ///
+  /// `pipeline` must outlive this `Pass` (matching `last_pipeline`). `params` must have a
+  /// byte length that is a multiple of 4 and at most 32 (`max_immediate_size`).
+  pub(crate) fn dispatch_custom(
+    &mut self,
+    pipeline: &Pipeline,
+    bgl: &wgpu::BindGroupLayout,
+    buffers: &[&Buffer],
+    params: &[u8],
+    grid: [u32; 3],
+  ) {
+    if grid.contains(&0) {
+      return;
+    }
+    debug_assert!(
+      params.len().is_multiple_of(4) && params.len() <= 32,
+      "dispatch_custom: immediate size {} must be a multiple of 4 and <= 32",
+      params.len()
+    );
+    self.run_with_bytes(pipeline, bgl, buffers, params, grid);
+  }
+
   pub(super) fn run_with_bytes(
     &mut self,
     kernel: &Pipeline,

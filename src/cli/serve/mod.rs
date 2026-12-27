@@ -114,7 +114,7 @@ struct Server {
   speakers: Slot<wavo::Diarizer>,
   /// The voice activity detector, loaded at start with `--vad` or on demand for `vad=true`.
   detector: Slot<wavo::Vad>,
-  /// The speaker-embedding model for `--cluster-speakers` (CPU only, zero GPU VRAM).
+  /// The speaker-embedding model for `--cluster-speakers`.
   clusterer: Slot<wavo::SpeakerEmbedder>,
   /// The translation model, loaded on demand for `POST /asr?task=translate`.
   translator: Arc<Slot<wavo::Translator>>,
@@ -302,11 +302,10 @@ pub fn serve(args: &[&str]) -> Result<()> {
     false => None,
   };
   let clusterer = match cluster_speakers {
-    true => Some(Arc::new(crate::load_clusterer(&crate::model_path(
-      crate::CLUSTERER,
-      download,
-      Backend::Cpu,
-    )?)?)),
+    true => Some(Arc::new(crate::load_clusterer(
+      &crate::model_path(crate::CLUSTERER, download, Backend::Gpu)?,
+      on,
+    )?)),
     false => None,
   };
   let device = models[0].model.device().clone();

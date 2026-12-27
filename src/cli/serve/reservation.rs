@@ -132,6 +132,7 @@ impl Server {
     self.extra = std::sync::Mutex::new(super::Extra { last: None, used: Vec::new() });
     self.speakers.clear();
     self.detector.clear();
+    self.clusterer.clear();
     self.translator.clear();
     self.separator.clear();
     self.aligner.clear();

@@ -1555,3 +1555,66 @@ the clustering test process, excluding the transcription server and GPU.
   187 MiB after pass two, 28.0/27.8 s. The baseline rerun immediately afterward took
   27.7 s. Host load varied. All runs produced identical remapped utterances, membership
   and raw and merged embeddings.
+
+### ReDimNet2+ projected convolution bands (2026-12-27)
+
+Same Ryzen 5 8600G, six workers, F32 model and 133-ID reservoir as above. Split the
+two widest projected stages into at most two bands. Each residual block consumes two
+overlap frames at the inner edge. Attention and pooling still see the entire clip.
+
+- Hot Lap with heaptrack, two consecutive passes per build. Peak live heap fell from
+  716.8 MB (`f1bad9fe`) to 580.8 MB. The workers' activation buffers accounted for
+  527.3 MB and 391.4 MB respectively. RSS after pass two stayed near 191 MiB.
+- Unprofiled baseline / bands / baseline, one full replay each. Peak process RSS was
+  693 / 564 / 693 MiB and elapsed time was 21.33 / 21.60 / 21.28 s. Remapped utterances,
+  speaker membership and raw and merged embeddings matched byte for byte.
+- Single speaker, ten warm calls per build, median (minimum) in ms. 264 (255) /
+  262 (256) / 264 (254). The 12-ID baseline medians drifted by 23% and by 10% on
+  repeat, so those runs could not establish a timing difference.
+
+### ReDimNet2+ speaker workspace (2026-12-27)
+
+Same F32 model, machine and 133-ID replay. Both relinking paths run one clip at a
+time across six cores. They borrow single spans, concatenate multiple spans into one
+reusable buffer and reuse the head output for pooling logits. Speaker-change batches
+retain their existing speaker-level parallelism.
+
+- Hot Lap with heaptrack, two passes. Peak live heap was 580.8 MB with six workspaces
+  (`f3223a32`), 213.2 MB with one workspace and 172.2 MB after removing the duplicate
+  audio and logits. The remaining workspace accounted for 65.2 MB and the reservoir
+  for 36.2 MB. Allocations rose from 8,010 to 173,130 with parallelism inside clips.
+- Unprofiled baseline / shared / baseline before sharing the same logic with buffered uploads. Peak process RSS
+  was 563 / 173 / 564 MiB. Clustering took 20.55 / 22.13 / 20.45 s. All three runs
+  merged 133 IDs into seven with byte-identical utterances and profiles.
+- Ten warm calls per build, median (minimum) in ms. Twelve IDs took 1900 (1797) /
+  1947 (1918) / 1892 (1792). One ID took 272 (258) / 268 (257) / 270 (257).
+  All outputs matched. These measurements exclude the transcription server.
+- Isolated MOSS servers on the Radeon 760M, one process per build. Sent jfk as
+  verbose JSON, then jfk and the 92 s nemotron-diar 8-speaker mix as diarized JSON
+  with embeddings. Peak RSS after the mix was 623 MiB on `f1bad9fe`, 502 MiB with
+  only the streaming change and 221 MiB after sharing the workspace on buffered
+  uploads. All three response bodies matched byte for byte across builds. The GPU
+  was shared with other work, so these runs measure memory only.
+
+### ReDimNet2+ F32 GPU inference (2026-12-27)
+
+Ryzen 5 8600G and Radeon 760M, Vulkan. The CPU computes the mel features and clusters
+the normalized vectors. The GPU runs the convolutional stages, time context, pooling
+and embedding projection. Loading CPU weights before uploading them peaked at
+172.2 MB RSS in the HTTP replay above. Loading directly from GGUF peaked at 116.5 MB.
+Skipping unrelated fast-tier probes brought the peak to 109.0 MB.
+
+- With `MALLOC_ARENA_MAX=2 MALLOC_TRIM_THRESHOLD_=131072`, the HTTP process peaked
+  at 90.5 MB. Restricting the Vulkan loader to the Radeon ICD as well
+  (`VK_DRIVER_FILES=/run/opengl-driver/share/vulkan/icd.d/radeon_icd.x86_64.json`
+  on this machine) gave 84.9 MB. All fields outside embedding arrays matched the
+  CPU responses exactly. Maximum serialized component difference was 0.000001.
+- In the separate 133-ID clustering test, the allocator settings alone gave
+  102.5 MB peak RSS. Hot Lap with heaptrack measured 49.7 MB peak live heap over
+  two passes. With the Radeon ICD selected as well, two unprofiled passes peaked
+  at 98.6 MB RSS and took 26.06 / 25.50 s. CPU and GPU produced the same seven
+  clusters, utterances and member ranges. Minimum cosine over all 140 embeddings
+  exceeded 0.99999999.
+- The 760M was shared. Eight-speaker clustering varied from 1.55 to 3.86 s across
+  the last three configurations. These runs establish memory use and output
+  agreement, not a speed improvement. RSS excludes device memory.
