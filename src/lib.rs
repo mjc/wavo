@@ -408,7 +408,9 @@ impl Aligner {
     self.0.device()
   }
 }
-pub use redimnet::{SpeakerEmbedder, SpeakerMember, SpeakerProfile};
+pub use redimnet::{
+  ChangeConfidence, SpeakerChange, SpeakerEmbedder, SpeakerMember, SpeakerProfile,
+};
 pub use speakers::{AcousticEvent, Turn, Utterance};
 pub use split::split;
 pub use translate::{TranslateOptions, Translator};

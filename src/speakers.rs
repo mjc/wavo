@@ -213,7 +213,7 @@ pub(crate) mod uncertain;
 
 /// Per speaker, the milliseconds of `turns` that overlap `start..end`, in first-seen order:
 /// speakers with no overlap are left out.
-fn overlaps(turns: &[Turn], start: u32, end: u32) -> Vec<(u32, u32)> {
+pub(crate) fn overlaps(turns: &[Turn], start: u32, end: u32) -> Vec<(u32, u32)> {
   let overlap = |t: &Turn| end.min(t.end_ms).saturating_sub(start.max(t.start_ms));
   let mut by: Vec<(u32, u32)> = Vec::new();
   for t in turns {

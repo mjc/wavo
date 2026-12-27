@@ -1,6 +1,7 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
 //! ReDimNet2+ speaker embedding extraction and cross-segment speaker relinking.
 
+mod change;
 mod load;
 mod model;
 mod ops;
@@ -13,6 +14,7 @@ use std::collections::HashMap;
 #[cfg(test)]
 use std::path::Path;
 
+pub use change::{ChangeConfidence, SpeakerChange};
 #[cfg(test)]
 use load::{fold_depthwise_affine, pack_down_w};
 pub use model::SpeakerEmbedder;

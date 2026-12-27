@@ -192,13 +192,13 @@ pub(super) fn collect_clean_spans(
 /// jobs, preserving exact `raw_idx` ordering in `embs`.
 pub(super) fn embed_jobs(
   embedder: &SpeakerEmbedder,
-  jobs: &[(usize, Vec<f32>)],
+  jobs: &[(usize, impl AsRef<[f32]> + Sync)],
   embs: &mut [Option<Vec<f32>>],
 ) -> Result<()> {
   match jobs {
     [] => Ok(()),
     [(idx, clip)] => {
-      embs[*idx] = Some(embedder.embed(clip)?);
+      embs[*idx] = Some(embedder.embed(clip.as_ref())?);
       Ok(())
     }
     _ => {
@@ -207,7 +207,7 @@ pub(super) fn embed_jobs(
         jobs.iter().zip(slots.iter_mut()),
         EmbedScratch::default,
         |sc, ((_, clip), slot)| {
-          *slot = Some(embedder.embed_with_scratch(clip, sc));
+          *slot = Some(embedder.embed_with_scratch(clip.as_ref(), sc));
         },
       );
       for ((idx, _), slot) in jobs.iter().zip(slots) {
