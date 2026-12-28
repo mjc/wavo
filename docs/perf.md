@@ -798,6 +798,15 @@ two numbers (A/B/A, warm median unless stated), kept or rejected and why.
 
 ### CPU encoders
 
+- 2026-12-28, Ryzen 5 8600G, AVX512-VNNI, six physical cores, Q8_0. Split each i16
+  activation into two bytes for `vpdpbusd`, subtract the high-byte offset and combine the
+  integer sums before applying the original scales per 32 values. All seven clips matched
+  the existing `vpdpwssd` path byte for byte in JSON. Warm medians in ms, original / split /
+  original, 10 calls each: GigaAM v3 `ru-short` 130.8 / 144.4 / 130.4, Parakeet v3 `jfk`
+  208.2 / 227.6 / 204.2, Ultra `jfk` 205.1 / 224.5 / 204.0. Reversing the order confirmed
+  the slowdown. Two other trials, a 12×16 i16 tile and cache-line alignment with paired
+  f32 panels, gave no consistent gain across models. Rejected all three.
+
 - 2026-11-21, all models, Apple M1 (4P + 4E, `aarch64-apple-darwin`, `FEAT_DotProd`):
   - Split-byte exact 16-bit `sdot` Q8_0 GEMM (`q = hi * 256 + lo`, `hi` in `-127..=127`, `lo` in
     `-128..=127`, scale `max / 32639`, two `sdot` passes per 32-weight block with `sum_hi << 8`,
