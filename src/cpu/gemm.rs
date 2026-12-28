@@ -102,19 +102,23 @@ impl Linear {
     let any_data = ws.iter().any(super::super::gguf::Tensor::has_data);
     let w = match ws[0].ty {
       Type::Q8_0 => {
-        let q8 = Q8::new(&ws.iter().collect::<Vec<_>>())?;
-        if q8.k != k {
-          bail!("linear layer: Q8_0 rows are {} wide, not {k}", q8.k);
-        }
         #[cfg(target_arch = "x86_64")]
         if prepack && any_data && super::x86::vnni().is_some() {
-          Weights::Q8Packed(x86::pack_q8_i8_all(&q8, n))
+          Weights::Q8Packed(x86::stream_q8_i8_packed(ws, n, k)?)
         } else {
+          let q8 = Q8::new(&ws.iter().collect::<Vec<_>>())?;
+          if q8.k != k {
+            bail!("linear layer: Q8_0 rows are {} wide, not {k}", q8.k);
+          }
           Weights::Q8(q8)
         }
         #[cfg(not(target_arch = "x86_64"))]
         {
           let _ = prepack;
+          let q8 = Q8::new(&ws.iter().collect::<Vec<_>>())?;
+          if q8.k != k {
+            bail!("linear layer: Q8_0 rows are {} wide, not {k}", q8.k);
+          }
           Weights::Q8(q8)
         }
       }
@@ -180,6 +184,12 @@ impl Linear {
         Weights::Q8Packed(packed) => {
           // SAFETY: panel `p` is in bounds (zero-padded past `n`) and CPU has AVX2+FMA.
           return unsafe { x86::pack_q8_packed_f32_avx2(packed, k, p, out) };
+        }
+        Weights::F16(w)
+          if NR * p + NR <= self.n && k.is_multiple_of(8) && super::x86::avx2_f16c() =>
+        {
+          // SAFETY: full 16-row panel is in bounds, `k` is a multiple of 8, and CPU has AVX2+F16C.
+          return unsafe { x86::pack_f16_f32_avx2(w, k, NR * p, out) };
         }
         _ => {}
       }
@@ -670,7 +680,7 @@ pub fn gemv_argmax(x: &[f32], l: &Linear) -> u32 {
 #[inline(always)]
 fn to_half(x: f32) -> f32 {
   let b = x.to_bits();
-  let normal = f32::from_bits((b + 0xfff + ((b >> 13) & 1)) & 0xffff_e000);
+  let normal = f32::from_bits(b.wrapping_add(0xfff).wrapping_add((b >> 13) & 1) & 0xffff_e000);
   if x.abs() < f32::from_bits(0x3880_0000) {
     (x * 16_777_216.0).round_ties_even() / 16_777_216.0
   } else {
@@ -680,12 +690,49 @@ fn to_half(x: f32) -> f32 {
 
 fn to_half_slice(src: &[f32], dst: &mut [f32]) {
   #[cfg(target_arch = "x86_64")]
+  if super::x86::avx2_f16c() {
+    // SAFETY: CPU has AVX2, FMA, and F16C.
+    return unsafe { to_half_slice_f16c(src, dst) };
+  }
+  #[cfg(target_arch = "x86_64")]
   if super::x86::avx2() {
     // SAFETY: CPU has AVX2 and FMA.
     return unsafe { to_half_slice_avx2(src, dst) };
   }
   for (d, &s) in dst.iter_mut().zip(src) {
     *d = to_half(s);
+  }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,f16c")]
+fn to_half_slice_f16c(src: &[f32], dst: &mut [f32]) {
+  use std::arch::x86_64::*;
+  let n = src.len().min(dst.len());
+  let n8 = n / 8 * 8;
+  let abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fff_ffff));
+  let max_f16 = _mm256_set1_ps(65504.0);
+  let sp = src.as_ptr();
+  let dp = dst.as_mut_ptr();
+  let mut i = 0;
+  while i < n8 {
+    // SAFETY: 8 f32 reads from `src` and 8 f32 writes to `dst` below `n8 <= n`.
+    unsafe {
+      let v = _mm256_loadu_ps(sp.add(i));
+      let ok = _mm256_cmp_ps::<_CMP_LT_OQ>(_mm256_and_ps(v, abs_mask), max_f16);
+      if _mm256_movemask_ps(ok) == 0xff {
+        let h = _mm256_cvtps_ph::<_MM_FROUND_TO_NEAREST_INT>(v);
+        _mm256_storeu_ps(dp.add(i), _mm256_cvtph_ps(h));
+      } else {
+        for j in 0..8 {
+          *dp.add(i + j) = to_half(*sp.add(i + j));
+        }
+      }
+    }
+    i += 8;
+  }
+  for j in n8..n {
+    dst[j] = to_half(src[j]);
   }
 }
 
@@ -1076,7 +1123,11 @@ fn jobs_f32(
   kb: usize,
 ) {
   let (n, k) = (l.n, l.k);
-  let grid = TileGrid::by_bytes(n, m, MR, NR, 4 * kb, false);
+  #[cfg(target_arch = "x86_64")]
+  let use_avx512 = super::x86::avx512f();
+  #[cfg(not(target_arch = "x86_64"))]
+  let use_avx512 = false;
+  let grid = TileGrid::by_bytes(n, m, MR, NR, 4 * kb, use_avx512);
   let c = Out(c.as_mut_ptr());
   let b_need = grid.per_group * kb;
   grid.run(|ps, rows| {
@@ -1085,6 +1136,7 @@ fn jobs_f32(
       let (b, wide) = &mut *scratch;
       super::ensure_len(b, b_need, 0.0);
       super::ensure_len(wide, k, 0.0);
+      let count = ps.len();
       for (i, p) in ps.clone().enumerate() {
         l.pack(p, &mut b[i * kb..][..kb], &mut wide[..k]);
       }
@@ -1093,12 +1145,32 @@ fn jobs_f32(
       for row in (r0..r1).step_by(MR) {
         let a_rows = clamped_rows(a, k_stride, k, row, r1);
         let tile_rows = row..(row + MR).min(r1);
-        for (i, p) in ps.clone().enumerate() {
+        let mut i = 0;
+        #[cfg(target_arch = "x86_64")]
+        if use_avx512 {
+          while i + 1 < count {
+            let p0 = ps.start + i;
+            let p1 = p0 + 1;
+            // SAFETY: CPU has AVX-512F and both packed panels are in bounds.
+            let (acc0, acc1) = unsafe {
+              x86::tile_f32_avx512_x2(a_rows, &b[i * kb..][..kb], &b[(i + 1) * kb..][..kb], k)
+            };
+            // SAFETY: jobs write disjoint tiles of `c`, rows r0..r1 of their panels' columns.
+            unsafe {
+              finish_tile(c, &acc0, tile_rows.clone(), NR * p0, n, &l.bias, epilogue);
+              finish_tile(c, &acc1, tile_rows.clone(), NR * p1, n, &l.bias, epilogue);
+            }
+            i += 2;
+          }
+        }
+        while i < count {
+          let p = ps.start + i;
           let acc = tile(a_rows, &b[i * kb..][..kb], k);
           // SAFETY: jobs write disjoint tiles of `c`, rows r0..r1 of their panels' columns.
           unsafe {
             finish_tile(c, &acc, tile_rows.clone(), NR * p, n, &l.bias, epilogue);
           }
+          i += 1;
         }
       }
     });
@@ -1466,8 +1538,69 @@ mod x86 {
 
   use super::{MR, NR, Q8, Q8Packed};
 
+  /// Streams stacked `Q8_0` tensors directly into `[panel][k / 2][NR][2]` `i8` weights and
+  /// `[panel][k / 32][NR]` `f32` scales through a 16-row L1 scratch buffer, avoiding a full
+  /// intermediate row-major `Q8` allocation.
+  pub fn stream_q8_i8_packed(ws: &[super::Tensor], n: usize, k: usize) -> super::Result<Q8Packed> {
+    if !k.is_multiple_of(32) {
+      super::bail!("Q8_0 rows of {k} weights are not a multiple of 32");
+    }
+    if ws.iter().any(|t| t.dims[0] != k) {
+      super::bail!("linear layer: Q8_0 rows are {} wide, not {k}", ws[0].dims[0]);
+    }
+    let blocks = k / 32;
+    let panels = n.div_ceil(NR);
+    let kq = k * NR;
+    let kd = blocks * NR;
+    let mut q = vec![0i8; panels * kq];
+    let mut d = vec![0.0f32; panels * kd];
+    let mut row_q = vec![0i8; NR * k];
+    let mut row_d = vec![0.0f32; NR * blocks];
+    let use_avx2 = crate::cpu::x86::avx2();
+    let mut panel = 0usize;
+    let mut row_in_panel = 0usize;
+    let mut blk_in_row = 0usize;
+
+    for t in ws {
+      t.read(34 << 15, |_, piece| {
+        for b in piece.as_chunks::<34>().0 {
+          row_d[row_in_panel * blocks + blk_in_row] =
+            half::f16::from_le_bytes([b[0], b[1]]).to_f32();
+          let dst = &mut row_q[row_in_panel * k + blk_in_row * 32..][..32];
+          // SAFETY: `i8` and `u8` have identical size and alignment (1); reading 32 bytes from `b[2..34]`.
+          let src = unsafe { std::slice::from_raw_parts(b[2..].as_ptr().cast::<i8>(), 32) };
+          dst.copy_from_slice(src);
+          blk_in_row += 1;
+          if blk_in_row == blocks {
+            blk_in_row = 0;
+            row_in_panel += 1;
+            if row_in_panel == NR {
+              let pq = &mut q[panel * kq..][..kq];
+              let pd = &mut d[panel * kd..][..kd];
+              if use_avx2 {
+                // SAFETY: `row_q` holds `NR * k` i8s, `row_d` holds `NR * blocks` f32s, and CPU has AVX2.
+                unsafe { pack_q8_i8_rows_avx2(&row_q, &row_d, k, pq, pd) };
+              } else {
+                pack_q8_i8_rows_scalar(&row_q, &row_d, k, NR, pq, pd);
+              }
+              panel += 1;
+              row_in_panel = 0;
+            }
+          }
+        }
+      })?;
+    }
+    if row_in_panel > 0 {
+      let pq = &mut q[panel * kq..][..kq];
+      let pd = &mut d[panel * kd..][..kd];
+      pack_q8_i8_rows_scalar(&row_q, &row_d, k, row_in_panel, pq, pd);
+    }
+    Ok(Q8Packed { q, d })
+  }
+
   /// Packs all `n` rows of `w` once into `[panel][k / 2][NR][2]` `i8` weights and
   /// `[panel][k / 32][NR]` `f32` scales, zero-padding rows `>= n`.
+  #[cfg(test)]
   pub fn pack_q8_i8_all(w: &Q8, n: usize) -> Q8Packed {
     let k = w.k;
     let panels = n.div_ceil(NR);
@@ -1481,7 +1614,17 @@ mod x86 {
       let pd = &mut d[p * kd..][..kd];
       if NR * p + NR <= n && use_avx2 {
         // SAFETY: full 16-row panel is in bounds and CPU has AVX2.
-        unsafe { pack_q8_i8_full_avx2(w, NR * p, pq, pd) };
+        unsafe {
+          let row0 = NR * p;
+          let blocks = k / 32;
+          pack_q8_i8_rows_avx2(
+            &w.q[row0 * k..][..NR * k],
+            &w.d[row0 * blocks..][..NR * blocks],
+            k,
+            pq,
+            pd,
+          );
+        }
       } else {
         pack_q8_i8_scalar(w, n, p, pq, pd);
       }
@@ -1489,38 +1632,56 @@ mod x86 {
     Q8Packed { q, d }
   }
 
-  pub(super) fn pack_q8_i8_scalar(w: &Q8, n: usize, p: usize, q: &mut [i8], d: &mut [f32]) {
-    let k = w.k;
+  fn pack_q8_i8_rows_scalar(
+    wq: &[i8],
+    wd: &[f32],
+    k: usize,
+    valid: usize,
+    q: &mut [i8],
+    d: &mut [f32],
+  ) {
     let blocks = k / 32;
-    for j in 0..NR {
-      let row = NR * p + j;
-      if row >= n {
-        continue;
-      }
+    for j in 0..valid {
       for (l, w_pair) in
-        q.as_chunks_mut::<{ 2 * NR }>().0.iter_mut().zip(w.q[row * k..][..k].as_chunks::<2>().0)
+        q.as_chunks_mut::<{ 2 * NR }>().0.iter_mut().zip(wq[j * k..][..k].as_chunks::<2>().0)
       {
         l[2 * j] = w_pair[0];
         l[2 * j + 1] = w_pair[1];
       }
-      for (dst, &src) in d.iter_mut().skip(j).step_by(NR).zip(&w.d[row * blocks..][..blocks]) {
+      for (dst, &src) in d.iter_mut().skip(j).step_by(NR).zip(&wd[j * blocks..][..blocks]) {
         *dst = src;
       }
     }
   }
 
-  /// AVX2-vectorized packing of a full 16-row panel into `[k / 2][16][2]` `i8` and `[k / 32][16]`
-  /// `f32` scales: transposes 4 rows × 16 bytes into 8 × 8-byte stores using `unpacklo/hi_epi16`,
-  /// `unpacklo/hi_epi32`, and `unpacklo/hi_epi64`.
-  #[target_feature(enable = "avx2")]
-  fn pack_q8_i8_full_avx2(w: &Q8, row0: usize, q: &mut [i8], d: &mut [f32]) {
+  #[cfg(test)]
+  pub(super) fn pack_q8_i8_scalar(w: &Q8, n: usize, p: usize, q: &mut [i8], d: &mut [f32]) {
     let k = w.k;
+    let blocks = k / 32;
+    let row0 = NR * p;
+    let valid = (n - row0).min(NR);
+    pack_q8_i8_rows_scalar(
+      &w.q[row0 * k..][..valid * k],
+      &w.d[row0 * blocks..][..valid * blocks],
+      k,
+      valid,
+      q,
+      d,
+    );
+  }
+
+  /// AVX2-vectorized packing of a full 16-row panel `[NR][k]` into `[k / 2][16][2]` `i8` and
+  /// `[k / 32][16]` `f32` scales: transposes 4 rows × 16 bytes into 8 × 8-byte stores using
+  /// `unpacklo/hi_epi16`, `unpacklo/hi_epi32`, and `unpacklo/hi_epi64`.
+  #[target_feature(enable = "avx2")]
+  fn pack_q8_i8_rows_avx2(wq: &[i8], wd: &[f32], k: usize, q: &mut [i8], d: &mut [f32]) {
+    let blocks = k / 32;
     let qp = q.as_mut_ptr();
     for j0 in (0..NR).step_by(4) {
-      let r0 = row0 + j0;
-      // SAFETY: `r0 + 3 < n`, `k` is a multiple of 32, and `q` has `k * NR` i8s.
+      // SAFETY: `wq` has `NR * k` i8s, `wd` has `NR * blocks` f32s, `k` is a multiple of 32, and
+      // `q` has `k * NR` i8s.
       unsafe {
-        let wp = [0, 1, 2, 3].map(|j| w.q.as_ptr().add((r0 + j) * k));
+        let wp = [0, 1, 2, 3].map(|j| wq.as_ptr().add((j0 + j) * k));
         for kk in (0..k).step_by(16) {
           let pair0 = kk / 2;
           let v0 = _mm_loadu_si128(wp[0].add(kk).cast());
@@ -1545,7 +1706,50 @@ mod x86 {
           _mm_storel_epi64(base.add(12 * NR).cast(), u3);
           _mm_storel_epi64(base.add(14 * NR).cast(), _mm_unpackhi_epi64(u3, u3));
         }
-        super::pack_scales_4::<NR>(w, r0, j0, d);
+        for j in 0..4 {
+          let src = &wd[(j0 + j) * blocks..][..blocks];
+          for (blk, &s) in src.iter().enumerate() {
+            *d.get_unchecked_mut(blk * NR + j0 + j) = s;
+          }
+        }
+      }
+    }
+  }
+
+  /// AVX2 + F16C packing of a full 16-row `F16` panel into `[k][16]` `f32`, converting 4 rows ×
+  /// 8 `f16`s at a time and transposing in-lane into contiguous 16-byte stores.
+  #[target_feature(enable = "avx2,f16c")]
+  pub fn pack_f16_f32_avx2(w: &[half::f16], k: usize, row0: usize, out: &mut [f32]) {
+    let op = out.as_mut_ptr();
+    let wp_base: *const u16 = w.as_ptr().cast();
+    for j0 in (0..NR).step_by(4) {
+      let r0 = row0 + j0;
+      // SAFETY: `r0 + 3 < n`, `k` is a multiple of 8, and `out` has `k * NR` floats.
+      unsafe {
+        let wp = [0, 1, 2, 3].map(|j| wp_base.add((r0 + j) * k));
+        for kk in (0..k).step_by(8) {
+          let v0 = _mm256_cvtph_ps(_mm_loadu_si128(wp[0].add(kk).cast()));
+          let v1 = _mm256_cvtph_ps(_mm_loadu_si128(wp[1].add(kk).cast()));
+          let v2 = _mm256_cvtph_ps(_mm_loadu_si128(wp[2].add(kk).cast()));
+          let v3 = _mm256_cvtph_ps(_mm_loadu_si128(wp[3].add(kk).cast()));
+          let t0 = _mm256_unpacklo_ps(v0, v1);
+          let t1 = _mm256_unpackhi_ps(v0, v1);
+          let t2 = _mm256_unpacklo_ps(v2, v3);
+          let t3 = _mm256_unpackhi_ps(v2, v3);
+          let r0v = _mm256_shuffle_ps::<0x44>(t0, t2);
+          let r1v = _mm256_shuffle_ps::<0xEE>(t0, t2);
+          let r2v = _mm256_shuffle_ps::<0x44>(t1, t3);
+          let r3v = _mm256_shuffle_ps::<0xEE>(t1, t3);
+          let base = op.add(kk * NR + j0);
+          _mm_storeu_ps(base, _mm256_castps256_ps128(r0v));
+          _mm_storeu_ps(base.add(NR), _mm256_castps256_ps128(r1v));
+          _mm_storeu_ps(base.add(2 * NR), _mm256_castps256_ps128(r2v));
+          _mm_storeu_ps(base.add(3 * NR), _mm256_castps256_ps128(r3v));
+          _mm_storeu_ps(base.add(4 * NR), _mm256_extractf128_ps::<1>(r0v));
+          _mm_storeu_ps(base.add(5 * NR), _mm256_extractf128_ps::<1>(r1v));
+          _mm_storeu_ps(base.add(6 * NR), _mm256_extractf128_ps::<1>(r2v));
+          _mm_storeu_ps(base.add(7 * NR), _mm256_extractf128_ps::<1>(r3v));
+        }
       }
     }
   }
@@ -3129,6 +3333,63 @@ mod tests {
     for r in 0..super::MR {
       for c in 0..super::NR {
         assert_eq!(a[r][c].to_bits(), b[r][c].to_bits(), "{label} r={r} c={c}");
+      }
+    }
+  }
+
+  #[cfg(target_arch = "x86_64")]
+  #[test]
+  fn f16c_pack_and_to_half_slice_are_bit_exact() {
+    if !crate::cpu::x86::avx2_f16c() {
+      return;
+    }
+    let mut vals = vec![
+      0.0f32,
+      -0.0,
+      1.0,
+      -1.0,
+      f32::from_bits(0x3880_0000),
+      f32::from_bits(0x387f_ffff),
+      f32::from_bits(0x3380_0000),
+      f32::from_bits(0x3300_0001),
+      65504.0,
+      -65504.0,
+      65519.99,
+      65520.0,
+      -65520.0,
+      1.0e10,
+      -1.0e10,
+      f32::INFINITY,
+      f32::NEG_INFINITY,
+      f32::NAN,
+    ];
+    for i in 0..64 {
+      vals.push((i as f32 - 31.5) * 0.375);
+    }
+    let mut got = vec![0.0f32; vals.len()];
+    // SAFETY: checked `avx2_f16c()` above.
+    unsafe { super::to_half_slice_f16c(&vals, &mut got) };
+    for (i, (&x, &g)) in vals.iter().zip(&got).enumerate() {
+      let w = super::to_half(x);
+      if w.is_nan() {
+        assert!(g.is_nan(), "idx {i}: expected NaN, got {g}");
+      } else {
+        assert_eq!(g.to_bits(), w.to_bits(), "idx {i}: x={x:e} got={g:e} want={w:e}");
+      }
+    }
+
+    let (n, k) = (32, 64);
+    let w: Vec<f16> =
+      (0..n * k).map(|i| f16::from_f32(((i * 37 % 41) as f32 - 20.0) * 0.125)).collect();
+    for p in 0..2 {
+      let mut got_p = vec![0.0f32; k * super::NR];
+      // SAFETY: full 16-row panel in bounds, `k` is a multiple of 8, and `avx2_f16c()` is true.
+      unsafe { super::x86::pack_f16_f32_avx2(&w, k, p * super::NR, &mut got_p) };
+      for j in 0..super::NR {
+        for kk in 0..k {
+          let want = w[(p * super::NR + j) * k + kk].to_f32();
+          assert_eq!(got_p[kk * super::NR + j].to_bits(), want.to_bits(), "p={p} j={j} kk={kk}");
+        }
       }
     }
   }

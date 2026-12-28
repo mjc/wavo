@@ -931,6 +931,12 @@ mod x86 {
     avx2() && is_x86_feature_detected!("f16c")
   }
 
+  /// AVX2 + FMA + F16C for F16 panel packing and `to_half_slice`, unless `WAVO_KERNELS=portable`.
+  pub fn avx2_f16c() -> bool {
+    static OK: OnceLock<bool> = OnceLock::new();
+    *OK.get_or_init(|| !super::portable_forced() && f16c())
+  }
+
   pub fn avx512f() -> bool {
     avx2() && is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("avx512dq")
   }

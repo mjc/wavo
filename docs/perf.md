@@ -798,6 +798,26 @@ two numbers (A/B/A, warm median unless stated), kept or rejected and why.
 
 ### CPU encoders
 
+- 2026-12-28, Ryzen 5 8600G, AVX512-VNNI + F16C, six physical cores (`taskset -c 0-5`), Q8_0.
+  Bit-exact optimizations combined (`main` / candidate / `main`, warm median ms, `-n 10` short /
+  `-n 5` long, all nine CPU JSON outputs byte-identical across GigaAM, Parakeet, Whisper, and
+  Moonshine):
+  - Kept: lazy capped `linear_pos` projection cache (`MAX_CACHED_T = 512`) in `cpu::conformer`,
+    streaming `Linear::for_gemm` `Q8_0` prepacking into `[panel][k / 2][16][2]` `i8` panels with
+    in-register `_mm512_cvtepi8_epi16` (`vpmovsxbw`, zero extra steady-state RAM, cutting load
+    overhead from +42 ms to +8 ms vs two-pass packing), AVX2+F16C `pack_f16_f32_avx2` + paired
+    AVX-512F `tile_f32_avx512_x2` in `jobs_f32`, and bit-exact F16C `to_half_slice`.
+    Combined A/B/A warm medians (load ms): GigaAM v3 `ru-short` `132.2 / 126.0 / 132.3` (−4.7%,
+    load `46.3 → 49.0`), `ru-long` `430.5 / 418.4 / 429.2` (−2.7%, load `44.9 → 47.3`); Parakeet
+    v3 `jfk` `210.6 / 180.6 / 214.1` (−15.0%, load `75.6 → 83.5`), `dots` `670.3 / 606.6 / 662.2`
+    (−9.0%, load `74.5 → 79.5`); Parakeet Ultra `jfk` `206.3 / 175.5 / 204.8` (−14.6%, load
+    `72.4 → 84.9`), `dots` `664.2 / 602.9 / 649.5` (−8.2%).
+  - Rejected (all bit-exact): prepacked `F16` `u16` panels with in-tile `vcvtph2ps` (−2.1% on
+    Parakeet `jfk`, but +0.3% on `dots` and +0.9–1.5% slower on GigaAM `ru-long` from repeated
+    in-loop conversions); `4×48` 3-panel AVX512-VNNI tile (+7.8% slower on GigaAM `ru-short`,
+    `133.3 → 143.6 ms`, from 50% more weight reads); strided `6×32` AVX512-VNNI + fused 16-wide
+    AVX-512 `finish` (−0.4% to −0.6% across models, too small for +900 lines).
+
 - 2026-12-28, Ryzen 5 8600G, AVX512-VNNI, six physical cores, Q8_0. Split each i16
   activation into two bytes for `vpdpbusd`, subtract the high-byte offset and combine the
   integer sums before applying the original scales per 32 values. All seven clips matched
