@@ -445,30 +445,25 @@ impl Decoder {
         continue;
       }
       let out_len = st[6] as usize;
-      if out_len > 0 {
-        let raw_pairs = gpu.run(&mut s.read_groups, &s.out, &s.out_read, out_len * 2, |_| {})?;
-        for pair in raw_pairs.as_chunks::<2>().0 {
-          out.push((pair[0].to_bits(), pair[1].to_bits()));
-        }
-      }
       let t = st[0] as usize;
       let left = st[5] as usize;
-      if t >= frames || (global && left == 0) {
+      let done = t >= frames || (global && left == 0);
+      if out_len == 0 {
         break;
       }
-      // `out` filled up before the clip ended: keep the last 4 pairs for ABABA cycle checks.
-      let tail = out.len().min(4);
-      let mut tail_words = Vec::with_capacity(tail * 2);
-      for &(tok, fr) in &out[out.len() - tail..] {
-        tail_words.push(f32::from_bits(tok));
-        tail_words.push(f32::from_bits(fr));
+      let raw_pairs = gpu.run(&mut s.read_groups, &s.out, &s.out_read, out_len * 2, |_| {})?;
+      // Only the global budget checks for ABABA cycles across output buffer boundaries.
+      let keep = if global && !done { 4 } else { 0 };
+      let history = flush_gpu_output(&mut out, &raw_pairs, keep);
+      if done {
+        break;
       }
-      if !tail_words.is_empty() {
-        gpu.write(&s.out, &tail_words);
+      if !history.is_empty() {
+        gpu.write(&s.out, history);
       }
       let mut resume = self.init_gpu_state(frames, s.max_out, gd.tok_wgs);
       resume[..16].copy_from_slice(&st);
-      resume[6] = tail as u32;
+      resume[6] = keep as u32;
       resume[7] = 0;
       gpu.write(&s.st, &resume.map(f32::from_bits));
     }
@@ -610,6 +605,16 @@ fn choose(
   (token, argmax(durations))
 }
 
+/// Append completed token/frame pairs. The GPU returns the retained history again on the next
+/// readback, so it must appear only in that later batch.
+fn flush_gpu_output<'a>(out: &mut Vec<(u32, u32)>, words: &'a [f32], keep: usize) -> &'a [f32] {
+  let (completed, history) = words.split_at(words.len() - 2 * keep);
+  for &[token, frame] in completed.as_chunks::<2>().0 {
+    out.push((token.to_bits(), frame.to_bits()));
+  }
+  history
+}
+
 /// In ABABA, the last AB and the proposed A must all be on the current frame.
 /// The first pair can come from real speech on preceding frames.
 fn repeats_pair(out: &[(u32, u32)], frame: usize, token: usize) -> bool {
@@ -671,6 +676,19 @@ mod tests {
   use crate::hotwords::Boost;
 
   const BLANK: usize = 9;
+
+  #[test]
+  fn gpu_output_retains_cycle_history_without_repeating_tokens() {
+    let mut out = Vec::new();
+    let first = [8, 0, 1, 1, 2, 1, 1, 2, 2, 2].map(f32::from_bits);
+    let history = super::flush_gpu_output(&mut out, &first, 4);
+    assert_eq!(history, &first[2..]);
+    let mut next = history.to_vec();
+    next.extend([7, 3].map(f32::from_bits));
+    let history = super::flush_gpu_output(&mut out, &next, 4);
+    assert!(super::flush_gpu_output(&mut out, history, 0).is_empty());
+    assert_eq!(out, [(8, 0), (1, 1), (2, 1), (1, 2), (2, 2), (7, 3)]);
+  }
 
   /// Per decision: the frame, and the token passed to the predictor.
   type Calls = Vec<(usize, Option<usize>)>;

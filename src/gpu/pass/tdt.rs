@@ -36,7 +36,8 @@ impl Pass<'_> {
     let b = tdt_bundle(self.gpu);
     let params = tdt::TdtGemvCondParams {
       k: l.k as u32,
-      n: l.n as u32,
+      // The predictor output can be 32-wide even when its weight storage is padded to 64.
+      n: l.width() as u32,
       add_bias: add_bias as u32,
       a_off: (a_off / 4) as u32,
     };
