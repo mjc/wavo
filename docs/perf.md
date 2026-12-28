@@ -798,6 +798,32 @@ two numbers (A/B/A, warm median unless stated), kept or rejected and why.
 
 ### CPU encoders
 
+- 2026-12-28, Ryzen 5 8600G (Zen 4, AVX512-VNNI + F16C, `taskset -c 0-5`) and Ryzen 9 5950X
+  (Zen 3, AVX2 + FMA + F16C, 16 threads), Q8_0. Combined second pass vs `8b955756` (all 10 CPU
+  JSON outputs on 8600G and 9 on 5950X byte-identical; all 34 cached `_cpu` model fixtures and
+  `WAVO_KERNELS=portable` smoke fixtures exact):
+  - Kept: 13-bit × 13-bit (`±8191`, overflow-proof `32 * 8191² < i32::MAX`) per-32 `vpdpwssd`
+    GEMM (`Weights::F16Vnni`) for `F16` encoder layers (pointwise convs; ~2.5× lower error vs
+    exact f32 than binary16 rounding); AVX2 4×8 `panels_into`, single-panel AVX-512F
+    `tile_f32_avx512`, and single-clip cached pre-paneled `pos` in `PosCache`; fused
+    `layer_norm`/`rms_norm` into GEMM activation prep (`gemm_norm`); 16-wide AVX-512F `finish` +
+    AVX2/AVX-512 `conv_glu` and `rope`; and 256-bit AVX2+F16C `pack_q8_f32_f16c` for non-VNNI
+    `Q8_0` panels.
+    8600G A/B/A warm medians (`8b955756` / candidate / `8b955756`, ms, load unchanged): GigaAM v3
+    `ru-short` `124.8 / 116.4 / 125.2` (−6.9%), `ru-long` `418.6 / 396.6 / 425.2` (−6.0%);
+    Parakeet v3 `jfk` `177.3 / 157.4 / 174.6` (−10.5%), `dots` `591.9 / 535.7 / 592.1` (−9.5%);
+    Parakeet Ultra `jfk` `177.4 / 157.9 / 174.8` (−10.3%), `dots` `593.2 / 534.9 / 601.2`
+    (−10.4%); Whisper Turbo `jfk` `2817.3 / 2741.7 / 2818.3` (−2.7%); Nemotron diarization
+    `690.7 / 681.1 / 696.6` (−1.8%).
+    5950X warm medians (A/B/A and reversed B/A/B, ms): GigaAM v3 `ru-short` `180.1 → 173.7`
+    (−3.5%; B/A/B `180.4 → 169.7`, −5.9%, min `161.2 → 147.8`, −8.3%), `ru-long` `546.2 → 499.8`
+    (−8.5%); Parakeet v3 `jfk` `218.0 → 213.8` (−1.9%; B/A/B min `209.1 → 192.7`, −7.8%), `dots`
+    `722.6 → 682.0` (−5.6%); Parakeet Ultra `jfk` `213.0 → 202.8` (−4.8%), `dots` `717.2 → 685.3`
+    (−4.4%); Whisper Turbo `jfk` B/A/B `3198.9 → 3054.1` (−4.5%).
+  - Rejected: `GEMM_F32_SHARED_B` upfront parallel B-panel prepacking across `jobs_f32` row splits
+    (triggered on GigaAM `n = 768` on 5950X and regressed `ru-short` min by +5.4%, `152.2 → 160.3`
+    ms, from an extra pool barrier and evicting panels from per-core L2).
+
 - 2026-12-28, Ryzen 5 8600G, AVX512-VNNI + F16C, six physical cores (`taskset -c 0-5`), Q8_0.
   Bit-exact optimizations combined (`main` / candidate / `main`, warm median ms, `-n 10` short /
   `-n 5` long, all nine CPU JSON outputs byte-identical across GigaAM, Parakeet, Whisper, and
