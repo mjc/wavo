@@ -209,6 +209,10 @@ impl Linear {
     if super::x86::avx2() {
       match &self.w {
         Weights::Q8(q8) if NR * p + NR <= self.n => {
+          if super::x86::avx2_f16c() {
+            // SAFETY: full 16-row panel is in bounds and CPU has AVX2+FMA+F16C.
+            return unsafe { x86::pack_q8_f32_f16c(q8, NR * p, out) };
+          }
           // SAFETY: full 16-row panel is in bounds and CPU has AVX2+FMA.
           return unsafe { x86::pack_q8_f32_avx2(q8, NR * p, out) };
         }
@@ -2483,6 +2487,82 @@ mod x86 {
     }
   }
 
+  /// AVX2 + F16C packing of a full 16-row Q8_0 panel into `[k][16]` rounded to f16 (`to_half`),
+  /// transposing 4 rows × 8 floats in-lane for contiguous 16-byte stores. When every scale in a
+  /// 4-row block has `|d| < 511.0` (`|q * d| < 65408.0 < 65504.0`), hardware F16C round-trip is
+  /// bit-exact with `to_half`; otherwise that block falls back to `to_half_m128`.
+  #[target_feature(enable = "avx2,fma,f16c")]
+  pub fn pack_q8_f32_f16c(w: &Q8, row0: usize, out: &mut [f32]) {
+    let k = w.k;
+    let blocks = k / 32;
+    let op = out.as_mut_ptr();
+    for j0 in (0..NR).step_by(4) {
+      let r0 = row0 + j0;
+      // SAFETY: `r0 + 3 < n`, `k` is a multiple of 32, and `out` has `k * NR` floats.
+      unsafe {
+        let wp = [0, 1, 2, 3].map(|j| w.q.as_ptr().add((r0 + j) * k));
+        let dp = [0, 1, 2, 3].map(|j| w.d.as_ptr().add((r0 + j) * blocks));
+        for blk in 0..blocks {
+          let d = [0, 1, 2, 3].map(|j| *dp[j].add(blk));
+          if d.iter().all(|s| s.abs() < 511.0) {
+            let sd = d.map(|s| _mm256_set1_ps(s));
+            for sub in 0..4 {
+              let kk = blk * 32 + sub * 8;
+              let mut vf = [_mm256_setzero_ps(); 4];
+              for j in 0..4 {
+                let raw = _mm_loadl_epi64(wp[j].add(kk).cast());
+                let v = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(raw)), sd[j]);
+                vf[j] = _mm256_cvtph_ps(_mm256_cvtps_ph::<_MM_FROUND_TO_NEAREST_INT>(v));
+              }
+              let t0 = _mm256_unpacklo_ps(vf[0], vf[1]);
+              let t1 = _mm256_unpackhi_ps(vf[0], vf[1]);
+              let t2 = _mm256_unpacklo_ps(vf[2], vf[3]);
+              let t3 = _mm256_unpackhi_ps(vf[2], vf[3]);
+              let r0v = _mm256_shuffle_ps::<0x44>(t0, t2);
+              let r1v = _mm256_shuffle_ps::<0xEE>(t0, t2);
+              let r2v = _mm256_shuffle_ps::<0x44>(t1, t3);
+              let r3v = _mm256_shuffle_ps::<0xEE>(t1, t3);
+              let base = op.add(kk * NR + j0);
+              _mm_storeu_ps(base, _mm256_castps256_ps128(r0v));
+              _mm_storeu_ps(base.add(NR), _mm256_castps256_ps128(r1v));
+              _mm_storeu_ps(base.add(2 * NR), _mm256_castps256_ps128(r2v));
+              _mm_storeu_ps(base.add(3 * NR), _mm256_castps256_ps128(r3v));
+              _mm_storeu_ps(base.add(4 * NR), _mm256_extractf128_ps::<1>(r0v));
+              _mm_storeu_ps(base.add(5 * NR), _mm256_extractf128_ps::<1>(r1v));
+              _mm_storeu_ps(base.add(6 * NR), _mm256_extractf128_ps::<1>(r2v));
+              _mm_storeu_ps(base.add(7 * NR), _mm256_extractf128_ps::<1>(r3v));
+            }
+          } else {
+            let sd = d.map(|s| _mm_set1_ps(s));
+            for sub in 0..8 {
+              let kk = blk * 32 + sub * 4;
+              let mut vf = [_mm_setzero_ps(); 4];
+              for j in 0..4 {
+                let raw = wp[j].add(kk).cast::<i32>().read_unaligned();
+                let v =
+                  _mm_mul_ps(_mm_cvtepi32_ps(_mm_cvtepi8_epi32(_mm_cvtsi32_si128(raw))), sd[j]);
+                vf[j] = to_half_m128(v);
+              }
+              let t0 = _mm_unpacklo_ps(vf[0], vf[1]);
+              let t1 = _mm_unpackhi_ps(vf[0], vf[1]);
+              let t2 = _mm_unpacklo_ps(vf[2], vf[3]);
+              let t3 = _mm_unpackhi_ps(vf[2], vf[3]);
+              let r0v = _mm_movelh_ps(t0, t2);
+              let r1v = _mm_movehl_ps(t2, t0);
+              let r2v = _mm_movelh_ps(t1, t3);
+              let r3v = _mm_movehl_ps(t3, t1);
+              let base = op.add(kk * NR + j0);
+              _mm_storeu_ps(base, r0v);
+              _mm_storeu_ps(base.add(NR), r1v);
+              _mm_storeu_ps(base.add(2 * NR), r2v);
+              _mm_storeu_ps(base.add(3 * NR), r3v);
+            }
+          }
+        }
+      }
+    }
+  }
+
   /// AVX2-vectorized f32 packing of a full 16-row Q8_0 panel into `[k][16]` rounded to f16
   /// (`to_half`), transposing 4 rows × 4 floats in registers for contiguous 16-byte stores.
   #[target_feature(enable = "avx2,fma")]
@@ -4661,6 +4741,79 @@ mod tests {
       unsafe { super::finish_avx2(&mut via_avx2, &acc, &bias_mix, Epilogue::Gelu) };
       for i in 0..len {
         assert_eq!(via_dispatch[i].to_bits(), via_avx2[i].to_bits(), "gelu len={len} i={i}");
+      }
+    }
+  }
+
+  #[cfg(target_arch = "x86_64")]
+  #[test]
+  fn pack_q8_f32_f16c_matches_avx2_and_scalar_bit_exact() {
+    if !crate::cpu::x86::avx2_f16c() {
+      return;
+    }
+    let scales: [f32; 22] = [
+      0.0,
+      -0.0,
+      0.125,
+      -0.125,
+      1.0 / 3.0,
+      1e-7,
+      -1e-7,
+      1e-5,
+      -1e-5,
+      510.0,
+      -510.0,
+      510.99,
+      511.0,
+      511.5,
+      -511.5,
+      600.0,
+      -600.0,
+      1e5,
+      -1e5,
+      f32::INFINITY,
+      f32::NEG_INFINITY,
+      f32::NAN,
+    ];
+    let n = super::NR;
+    let blocks = scales.len() * 2;
+    let k = blocks * 32;
+    let mut q = vec![0i8; n * k];
+    let mut d = vec![0.0f32; n * blocks];
+    for row in 0..n {
+      for blk in 0..blocks {
+        // First half: identical scale across all 4 rows in each group (hits fast F16C path for
+        // every in-range scale); second half: mixed scales across rows (hits fallback path too).
+        d[row * blocks + blk] = if blk < scales.len() {
+          scales[blk]
+        } else {
+          scales[(blk - scales.len() + row) % scales.len()]
+        };
+        for i in 0..32 {
+          q[row * k + blk * 32 + i] = ((row * 32 + i) as u8) as i8;
+        }
+      }
+    }
+    let q8 = super::Q8 { k, q, d };
+    let mut got = vec![0.0f32; k * super::NR];
+    let mut want = vec![0.0f32; k * super::NR];
+    // SAFETY: full 16-row panel is in bounds and `avx2_f16c()` was checked above.
+    unsafe {
+      super::x86::pack_q8_f32_f16c(&q8, 0, &mut got);
+      super::x86::pack_q8_f32_avx2(&q8, 0, &mut want);
+    }
+    for j in 0..super::NR {
+      for kk in 0..k {
+        let idx = kk * super::NR + j;
+        let g = got[idx];
+        let w = want[idx];
+        let s = super::to_half(q8.q[j * k + kk] as f32 * q8.d[j * blocks + kk / 32]);
+        assert_eq!(g.to_bits(), w.to_bits(), "avx2 mismatch j={j} kk={kk}: {g:e} vs {w:e}");
+        if s.is_nan() {
+          assert!(g.is_nan(), "scalar mismatch j={j} kk={kk}: expected NaN, got {g:e}");
+        } else {
+          assert_eq!(g.to_bits(), s.to_bits(), "scalar mismatch j={j} kk={kk}: {g:e} vs {s:e}");
+        }
       }
     }
   }
