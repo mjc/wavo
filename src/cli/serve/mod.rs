@@ -11,6 +11,8 @@
 //! chose at start unless the host opts into GPU reservations.
 //! On Linux, set `WAVO_GPU_RESERVATION_DIR` to a cgroup v2 directory to use the integrated GPU
 //! while any child is populated and for 60s afterward. An explicit GPU selection takes precedence.
+//! To leave launcher-only sessions idle, set `WAVO_GPU_RESERVATION_IGNORE` to a colon-separated
+//! list of exact executable basenames. Each process in the session is checked independently.
 //! `--hotwords`, `--clean` and `--vad` set defaults for requests that omit
 //! `hotwords`, `clean` or `vad`; `window_ms` (or `segment` in seconds; `0` for one pass) overrides
 //! the window length. `POST /asr` also accepts `output=verbose_json|diarized_json` and query
