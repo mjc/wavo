@@ -41,6 +41,21 @@ pub(super) struct Slot<T> {
   inner: Mutex<Option<Entry<T>>>,
 }
 
+/// Returns already-freed interior heap pages to the OS after model load on glibc Linux.
+/// Does not evict loaded models or caches.
+pub(super) fn trim_heap() {
+  #[cfg(all(target_os = "linux", target_env = "gnu"))]
+  {
+    unsafe extern "C" {
+      fn malloc_trim(pad: usize) -> std::ffi::c_int;
+    }
+    // SAFETY: standard glibc call with no pointer arguments.
+    unsafe {
+      malloc_trim(0);
+    }
+  }
+}
+
 impl<T> Slot<T> {
   pub(super) fn new(name: impl Into<Cow<'static, str>>, item: Option<Arc<T>>) -> Self {
     Self { name: name.into(), inner: Mutex::new(item.map(Entry::new)) }
@@ -54,6 +69,7 @@ impl<T> Slot<T> {
     }
 
     let item = load()?;
+    trim_heap();
     guard.replace(Entry::new(item.clone()));
     Ok(item)
   }
@@ -101,6 +117,7 @@ impl<T> Extra<T> {
       None => {
         self.last = None;
         let loaded = load()?;
+        trim_heap();
         self.used.push(Arc::downgrade(&loaded));
         loaded
       }
@@ -112,6 +129,7 @@ impl<T> Extra<T> {
 
 pub(super) fn load(info: &'static ModelInfo, path: &Path, on: Backend) -> Result<Arc<Loaded>> {
   let (model, timed) = (crate::load(path, on)?, models::timed(path));
+  trim_heap();
   Ok(Arc::new(Loaded { info, model, timed }))
 }
 

@@ -21,7 +21,9 @@ use crate::gguf::{Gguf, TensorFile};
 use crate::gpu::{ArenaSlot, Buffer, Epilogue, Gpu, Groups, Linear};
 use crate::transformer::{self, rope_table};
 use crate::whisper::frontend::{Frontend, HOP, N_FFT};
-use crate::whisper::tokenizer::{self, Merges, Tokenizer};
+#[cfg(test)]
+use crate::whisper::tokenizer::Tokenizer;
+use crate::whisper::tokenizer::{self, Merges};
 
 pub(crate) const ALIGNER_ARCH: &str = "qwen3_forced_aligner";
 /// The longest encoder chunk a file may set, in mel frames (30 s); Qwen3-ForcedAligner's are 100.
@@ -268,11 +270,10 @@ impl ForcedAligner {
       bail!("decoder.max_position_embeddings must be >= 3, got {context}");
     }
 
+    #[cfg(test)]
     let tok = Tokenizer::new(g)?;
+    g.check("tokenizer.ggml.model", &["gpt2"])?;
     let vocab = u("decoder.vocab_size")?;
-    if tok.len() != vocab {
-      bail!("vocabulary of {} tokens, decoder.vocab_size {vocab}", tok.len());
-    }
     let audio_start = g.get::<u32>(&key("audio_start_token_id"))?;
     let audio_end = g.get::<u32>(&key("audio_end_token_id"))?;
     let audio_pad = g.get::<u32>(&key("audio_token_id"))?;
@@ -280,11 +281,15 @@ impl ForcedAligner {
     if [audio_start, audio_end, audio_pad, timestamp_id].iter().any(|&id| id as usize >= vocab) {
       bail!("aligner special token id out of vocabulary ({vocab})");
     }
-    if tok.find("<timestamp>") != Some(timestamp_id as usize) {
-      bail!("<timestamp> vocab id does not match timestamp_token_id {timestamp_id}");
+    {
+      let tokens = g.array::<&str>("tokenizer.ggml.tokens")?;
+      if tokens.len() != vocab {
+        bail!("vocabulary of {} tokens, decoder.vocab_size {vocab}", tokens.len());
+      }
+      if tokens.iter().rposition(|&t| t == "<timestamp>") != Some(timestamp_id as usize) {
+        bail!("<timestamp> vocab id does not match timestamp_token_id {timestamp_id}");
+      }
     }
-    #[cfg(not(test))]
-    drop(tok);
 
     let listed = g.array::<&str>("general.languages")?;
     if listed.is_empty() {
@@ -329,17 +334,16 @@ impl ForcedAligner {
         classify_head: CpuLinear::new(&[head_tensor], Vec::new())?,
       })
     };
+    // Build merges before GPU weight upload so its temporary token/merge HashMap (~8 MiB) is
+    // freed before staging and pipeline buffers allocate, cutting load-time peak RSS.
+    let merges = Merges::new(g)?;
     let target = target.try_into()?;
-    let (merges, backend) = std::thread::scope(|s| {
-      let merges = s.spawn(|| Merges::new(g));
-      let backend = Compute::new(target, gpu, cpu);
-      (merges.join().unwrap(), backend)
-    });
+    let backend = Compute::new(target, gpu, cpu)?;
     Ok(Self {
       frontend,
       #[cfg(test)]
       tok,
-      merges: merges?,
+      merges,
       languages,
       audio_start,
       audio_end,
@@ -351,7 +355,7 @@ impl ForcedAligner {
       positions,
       theta,
       hd: lm_cfg.hd,
-      backend: backend?,
+      backend,
     })
   }
 

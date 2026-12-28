@@ -100,11 +100,64 @@ struct MergeRule {
 
 const _: () = assert!(size_of::<MergeRule>() == 16);
 
+const COMPACT_BITS: u32 = 18;
+const COMPACT_LIMIT: usize = 1 << COMPACT_BITS;
+const MASK_18: u64 = (1u64 << COMPACT_BITS) - 1;
+const MASK_36: u64 = (1u64 << (2 * COMPACT_BITS)) - 1;
+
+/// Packs `(a, b, rank, merged)` (each `< 2^18`) into 9 bytes:
+/// bytes 0..8 hold `b[0..18] | a[18..36] | rank[36..54] | merged[54..64]` LE,
+/// byte 8 holds `merged[64..72]`.
+#[inline]
+fn pack_compact(a: u32, b: u32, rank: u32, merged: u32) -> [u8; 9] {
+  let lo = (u64::from(a) << COMPACT_BITS)
+    | u64::from(b)
+    | (u64::from(rank) << 36)
+    | (u64::from(merged) << 54);
+  let mut out = [0u8; 9];
+  out[..8].copy_from_slice(&lo.to_le_bytes());
+  out[8] = (merged >> 10) as u8;
+  out
+}
+
+#[inline]
+fn compact_key(entry: &[u8; 9]) -> u64 {
+  let mut bytes = [0u8; 8];
+  bytes.copy_from_slice(&entry[..8]);
+  u64::from_le_bytes(bytes) & MASK_36
+}
+
+#[inline]
+fn unpack_compact(entry: &[u8; 9]) -> (u32, u32) {
+  let mut bytes = [0u8; 8];
+  bytes.copy_from_slice(&entry[..8]);
+  let lo = u64::from_le_bytes(bytes);
+  let rank = ((lo >> 36) & MASK_18) as u32;
+  let merged = (((lo >> 54) & 0x3ff) | (u64::from(entry[8]) << 10)) as u32;
+  (rank, merged)
+}
+
+enum MergeTable {
+  /// 9 bytes per rule when every token id and merge rank fits in 18 bits (262,144).
+  Compact(Vec<[u8; 9]>),
+  /// 16 bytes per rule fallback for larger vocabularies or merge tables.
+  Wide(Vec<MergeRule>),
+}
+
+impl MergeTable {
+  #[cfg(test)]
+  fn len(&self) -> usize {
+    match self {
+      Self::Compact(v) => v.len(),
+      Self::Wide(v) => v.len(),
+    }
+  }
+}
+
 /// The merges of `tokenizer.ggml.merges`, to encode text as the reference's tokenizer does.
 pub struct Merges {
-  /// Sorted merge rules (unique by `pair`, keeping lowest `rank`): 16 bytes each, no hash-table
-  /// slack.
-  pairs: Vec<MergeRule>,
+  /// Sorted merge rules (unique by `(a, b)`, keeping lowest `rank`), no hash-table slack.
+  pairs: MergeTable,
   /// The token of each byte, or `NO_TOKEN` when absent in a partial vocabulary.
   bytes: [u32; 256],
 }
@@ -113,10 +166,11 @@ impl Merges {
   /// The merges of a vocabulary with Qwen2's pre-tokenizer.
   pub fn new(g: &Gguf) -> Result<Self> {
     g.check("tokenizer.ggml.pre", &["qwen2"])?;
-    Self::from_raw(
-      &g.array::<&str>("tokenizer.ggml.tokens")?,
-      &g.array::<&str>("tokenizer.ggml.merges")?,
-    )
+    let tokens = g.array::<&str>("tokenizer.ggml.tokens")?;
+    let (ids, bytes, tokens_len) = Self::index_tokens(&tokens, true)?;
+    drop(tokens);
+    let merges = g.array::<&str>("tokenizer.ggml.merges")?;
+    Self::build_from_index(ids, bytes, tokens_len, &merges)
   }
 
   /// Builds merge tables directly from raw GPT-2 vocabulary pieces and space-separated merge rules.
@@ -131,11 +185,16 @@ impl Merges {
   }
 
   fn from_raw_inner(tokens: &[&str], merges: &[&str], require_all_bytes: bool) -> Result<Self> {
+    let (ids, bytes, tokens_len) = Self::index_tokens(tokens, require_all_bytes)?;
+    Self::build_from_index(ids, bytes, tokens_len, merges)
+  }
+
+  fn index_tokens<'a>(
+    tokens: &[&'a str],
+    require_all_bytes: bool,
+  ) -> Result<(HashMap<&'a str, u32>, [u32; 256], usize)> {
     if u32::try_from(tokens.len()).is_err() {
       bail!("vocabulary exceeds u32::MAX tokens");
-    }
-    if u32::try_from(merges.len()).is_err() {
-      bail!("merges exceed u32::MAX entries");
     }
     let mut ids = HashMap::with_capacity(tokens.len());
     for (&t, id) in tokens.iter().zip(0u32..) {
@@ -153,28 +212,76 @@ impl Merges {
     if require_all_bytes && bytes.contains(&NO_TOKEN) {
       bail!("a byte has no token");
     }
-    let mut pairs = Vec::with_capacity(merges.len());
-    let mut joined = String::new();
-    for (m, rank) in merges.iter().zip(0u32..) {
-      let Some((a, b)) = m.split_once(' ') else { bail!("merge {m:?} is not a pair") };
-      joined.clear();
-      joined.push_str(a);
-      joined.push_str(b);
-      let (Some(&a), Some(&b), Some(&merged)) = (ids.get(a), ids.get(b), ids.get(joined.as_str()))
-      else {
-        bail!("merge {m:?} of tokens not in the vocabulary");
-      };
-      pairs.push(MergeRule { pair: PairKey::new(a, b), rank, merged });
+    Ok((ids, bytes, tokens.len()))
+  }
+
+  fn build_from_index(
+    ids: HashMap<&str, u32>,
+    bytes: [u32; 256],
+    tokens_len: usize,
+    merges: &[&str],
+  ) -> Result<Self> {
+    if u32::try_from(merges.len()).is_err() {
+      bail!("merges exceed u32::MAX entries");
     }
-    pairs.sort_unstable_by_key(|r| (r.pair, r.rank));
-    pairs.dedup_by_key(|r| r.pair);
-    pairs.shrink_to_fit();
+    let compact = tokens_len <= COMPACT_LIMIT && merges.len() <= COMPACT_LIMIT;
+    let mut joined = String::new();
+    let pairs = if compact {
+      let mut out = Vec::with_capacity(merges.len());
+      for (m, rank) in merges.iter().zip(0u32..) {
+        let Some((a, b)) = m.split_once(' ') else { bail!("merge {m:?} is not a pair") };
+        joined.clear();
+        joined.push_str(a);
+        joined.push_str(b);
+        let (Some(&a), Some(&b), Some(&merged)) =
+          (ids.get(a), ids.get(b), ids.get(joined.as_str()))
+        else {
+          bail!("merge {m:?} of tokens not in the vocabulary");
+        };
+        out.push(pack_compact(a, b, rank, merged));
+      }
+      drop(ids);
+      out.sort_unstable_by_key(|r| (compact_key(r), unpack_compact(r).0));
+      out.dedup_by_key(|r| compact_key(r));
+      out.shrink_to_fit();
+      MergeTable::Compact(out)
+    } else {
+      let mut out = Vec::with_capacity(merges.len());
+      for (m, rank) in merges.iter().zip(0u32..) {
+        let Some((a, b)) = m.split_once(' ') else { bail!("merge {m:?} is not a pair") };
+        joined.clear();
+        joined.push_str(a);
+        joined.push_str(b);
+        let (Some(&a), Some(&b), Some(&merged)) =
+          (ids.get(a), ids.get(b), ids.get(joined.as_str()))
+        else {
+          bail!("merge {m:?} of tokens not in the vocabulary");
+        };
+        out.push(MergeRule { pair: PairKey::new(a, b), rank, merged });
+      }
+      drop(ids);
+      out.sort_unstable_by_key(|r| (r.pair, r.rank));
+      out.dedup_by_key(|r| r.pair);
+      out.shrink_to_fit();
+      MergeTable::Wide(out)
+    };
     Ok(Self { pairs, bytes })
   }
 
   fn lookup(&self, a: u32, b: u32) -> Option<MergeRule> {
-    let i = self.pairs.binary_search_by_key(&PairKey::new(a, b), |r| r.pair).ok()?;
-    Some(self.pairs[i])
+    let pair = PairKey::new(a, b);
+    match &self.pairs {
+      MergeTable::Compact(v) => {
+        let key = (u64::from(a) << COMPACT_BITS) | u64::from(b);
+        let i = v.binary_search_by_key(&key, compact_key).ok()?;
+        let (rank, merged) = unpack_compact(&v[i]);
+        Some(MergeRule { pair, rank, merged })
+      }
+      MergeTable::Wide(v) => {
+        let i = v.binary_search_by_key(&pair, |r| r.pair).ok()?;
+        Some(v[i])
+      }
+    }
   }
 
   /// The tokens of `text`: each piece of `pieces(text)` from its bytes, merging the pair of the
@@ -467,5 +574,21 @@ mod tests {
     m.encode_piece("aaa", &mut out);
     m.encode_piece("aaaa", &mut out);
     assert_eq!(out, [99, 5, 0, 5, 5]);
+  }
+
+  #[test]
+  fn compact_merge_entry_round_trips_18bit_limits() {
+    let max = (COMPACT_LIMIT - 1) as u32;
+    for (a, b, rank, merged) in [
+      (0, 0, 0, 0),
+      (max, 0, max, 1),
+      (0, max, 1, max),
+      (152_063, 151_386, 151_386, 152_063),
+      (max, max, max, max),
+    ] {
+      let packed = pack_compact(a, b, rank, merged);
+      assert_eq!(compact_key(&packed), (u64::from(a) << COMPACT_BITS) | u64::from(b));
+      assert_eq!(unpack_compact(&packed), (rank, merged));
+    }
   }
 }

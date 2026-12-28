@@ -1206,6 +1206,21 @@ plus first call.
 
 ### Memory
 
+- 2026-12-27, four-model `wavo serve` warm floor (Parakeet Ultra, MOSS, ReDimNet2+, Qwen3-FA on
+  AMD Radeon 760M, RADV PHOENIX, `MALLOC_ARENA_MAX=2 MALLOC_TRIM_THRESHOLD_=131072`): streamed
+  Parakeet `pred.embed.weight` (`5761 KiB`) via `gguf::TensorFile`, packed `Merges` rules into
+  9 bytes for 18-bit vocabs/ranks (`2365 → 1331 KiB` each for MOSS and Qwen3-FA) while dropping
+  `tokens` before loading `merges` and `ids` before sorting, validated Qwen3-FA `<timestamp>`
+  directly from `tokenizer.ggml.tokens` before GPU weight upload, and called `malloc_trim(0)`
+  after model load on glibc Linux (`slots.rs`). Shortened `combined.py` (`profile.py`,
+  `target/combined-rss/wavo` at `6f6d8de9` vs `cand1b`): warm 4-model `VmRSS` `103920 → 94072 KiB`
+  (`96.3 MB` decimal, `−9848 KiB`), `RssAnon` `59036 → 50804 KiB` (`−8232 KiB`), `VmHWM`
+  `119076 → 102672 KiB` (`−16404 KiB`); `parakeet1`, `speaker`, and all 4 alignment outputs matched
+  byte for byte. Isolated `parakeet-ultra` `jfk.wav` 10-call warm A/B/A median/min: `588.7 / 468.0`,
+  `531.8 / 482.2`, `584.5 / 514.0 ms` (drift 0.7%, same text). Kept. Rejected moving Parakeet
+  `joint.out.weight` (`5764 KiB`) to synchronous per-frame GPU `gemv` + `argmax` (`cand2`):
+  `VmRSS` `91556 KiB` / `VmHWM` `100140 KiB`, but 160 round trips slowed `jfk.wav` from
+  `566.6 / 579.0` to `2424.3 ms` (4.2× slower).
 - 2026-12-27, Qwen3-ForcedAligner-0.6B (`Q8_0`), AMD Radeon 760M (RADV PHOENIX,
   `MALLOC_ARENA_MAX=2 MALLOC_TRIM_THRESHOLD_=131072`): replaced `OnGpu::embed: CpuLinear`
   (`152068 KiB` `Q8::q` + `19012 KiB` `Q8::d` + `594 KiB` `bias` in anonymous RAM) with

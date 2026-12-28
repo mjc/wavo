@@ -168,7 +168,7 @@ impl Parakeet {
     };
 
     let (ids, frames): (Vec<usize>, Vec<u32>) =
-      (self.decoder.decode(&enc, width, boost).into_iter())
+      (self.decoder.decode(&enc, width, boost)?.into_iter())
         .filter(|&(id, _)| !self.special[id as usize])
         .map(|(id, frame)| (id as usize, frame))
         .unzip();

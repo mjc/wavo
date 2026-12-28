@@ -11,8 +11,38 @@
 
 use crate::cpu::{Matrix, argmax, matvecs_into};
 use crate::error::{Result, bail};
-use crate::gguf::Gguf;
+use crate::gguf::{Gguf, TensorFile};
 use crate::hotwords::Boost;
+
+/// Embedding table streamed row-by-row from the GGUF file when file-backed.
+enum EmbedTable {
+  File(TensorFile),
+  Memory(Matrix),
+}
+
+impl EmbedTable {
+  fn load(g: &Gguf, name: &str, width: usize, rows: usize) -> Result<Self> {
+    let t = g.tensor(name, &[width, rows])?;
+    if let Some(file) = t.row_file()? {
+      Ok(Self::File(file))
+    } else {
+      Ok(Self::Memory(Matrix::new(&t)?))
+    }
+  }
+
+  fn row_into(&self, row: usize, raw: &mut Vec<u8>, out: &mut [f32]) -> Result<()> {
+    match self {
+      Self::File(file) => file.row_into(row, raw, out),
+      Self::Memory(mat) => {
+        if row >= mat.len() {
+          bail!("parakeet embedding row {row} out of bounds ({})", mat.len());
+        }
+        mat.row_into(row, out);
+        Ok(())
+      }
+    }
+  }
+}
 
 pub struct Decoder {
   hidden: usize,
@@ -24,7 +54,7 @@ pub struct Decoder {
   /// How many symbols the search may emit: per frame, or over the whole clip.
   budget: SymbolBudget,
   /// `[classes][hidden]`
-  embed: Matrix,
+  embed: EmbedTable,
   lstm: Vec<Lstm>,
   /// `[joint][hidden]`
   pred_w: Matrix,
@@ -99,7 +129,7 @@ impl Decoder {
       blank,
       durations: durations.into_iter().map(|d| d as usize).collect(),
       budget,
-      embed: q("pred.embed.weight", &[hidden, classes])?,
+      embed: EmbedTable::load(g, "pred.embed.weight", hidden, classes)?,
       lstm,
       pred_w: q("joint.pred.weight", &[hidden, joint])?,
       pred_b: t("joint.pred.bias", &[joint])?,
@@ -111,15 +141,21 @@ impl Decoder {
   /// Greedy search over `enc`, rows of `width` that start with the joint's encoder projection
   /// (with bias), biased by `boost`. Returns `(token, frame)` pairs. The first predictor input and
   /// state are zeros.
-  pub fn decode(&self, enc: &[f32], width: usize, boost: Option<&Boost>) -> Vec<(u32, u32)> {
+  pub fn decode(
+    &self,
+    enc: &[f32],
+    width: usize,
+    boost: Option<&Boost>,
+  ) -> Result<Vec<(u32, u32)>> {
     if width == 0 {
-      return Vec::new();
+      return Ok(Vec::new());
     }
     let j = self.joint;
     let state_len = 2 * self.lstm.len() * self.hidden;
     let mut sc = DecoderScratch {
       state: vec![0.0; state_len],
       next: vec![0.0; state_len],
+      raw: Vec::new(),
       x: vec![0.0; self.hidden],
       gx: vec![0.0; 4 * self.hidden],
       gh: vec![0.0; 4 * self.hidden],
@@ -127,26 +163,37 @@ impl Decoder {
       z: vec![0.0; j],
       logits: vec![0.0; self.out_w.len()],
     };
-    self.predict(None, &mut sc);
+    self.predict(None, &mut sc)?;
     let mut at = boost.map_or(0, Boost::start);
-    greedy(enc.len() / width, self.blank, &self.durations, self.budget, |t, emitted| {
+    let mut err = None;
+    let out = greedy(enc.len() / width, self.blank, &self.durations, self.budget, |t, emitted| {
+      if err.is_some() {
+        return (self.blank, 0);
+      }
       if let Some(token) = emitted {
         std::mem::swap(&mut sc.state, &mut sc.next);
-        self.predict(Some(token), &mut sc);
+        if let Err(e) = self.predict(Some(token), &mut sc) {
+          err = Some(e);
+          return (self.blank, 0);
+        }
         at = boost.map_or(0, |b| b.next(at, token));
       }
       self.joint(&enc[t * width..][..j], &mut sc, boost.map(|b| (b, at)))
-    })
+    });
+    if let Some(e) = err {
+      return Err(e);
+    }
+    Ok(out)
   }
 
   /// One step of the LSTM layers from `sc.state` (per layer h, then c) on the embedding of `token`,
   /// or zeros. Writes the next state to `sc.next` and the joint's predictor projection to
   /// `sc.pred`.
-  fn predict(&self, token: Option<usize>, sc: &mut DecoderScratch) {
+  fn predict(&self, token: Option<usize>, sc: &mut DecoderScratch) -> Result<()> {
     let n = self.hidden;
     match token {
       None => sc.x.fill(0.0),
-      Some(t) => self.embed.row_into(t, &mut sc.x),
+      Some(t) => self.embed.row_into(t, &mut sc.raw, &mut sc.x)?,
     }
     for ((l, s), out) in
       self.lstm.iter().zip(sc.state.chunks_exact(2 * n)).zip(sc.next.chunks_exact_mut(2 * n))
@@ -167,6 +214,7 @@ impl Decoder {
     for (d, b) in sc.pred.iter_mut().zip(&self.pred_b) {
       *d += b;
     }
+    Ok(())
   }
 
   /// The joint's token and duration index for one frame, with `boost` in its state.
@@ -190,6 +238,7 @@ impl Decoder {
 struct DecoderScratch {
   state: Vec<f32>,
   next: Vec<f32>,
+  raw: Vec<u8>,
   x: Vec<f32>,
   gx: Vec<f32>,
   gh: Vec<f32>,
