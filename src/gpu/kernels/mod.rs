@@ -16,6 +16,7 @@ pub(super) mod gemma4;
 pub(super) mod ops_test;
 pub(super) mod qwen35;
 pub(super) mod qwen3_batch;
+pub(super) mod tdt;
 pub(super) mod tiger;
 pub(super) mod zap;
 
@@ -420,6 +421,7 @@ pub(super) const ALL: &[&crate::gpu::kernel::Def] = concat_defs!(
   decode::ALL,
   qwen35::ALL,
   qwen3_batch::ALL,
+  tdt::ALL,
   tiger::ALL,
   ops_test::ALL,
 );

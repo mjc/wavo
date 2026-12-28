@@ -27,6 +27,7 @@ use super::kernels::gemma4::Gemma4;
 use super::kernels::ops_test::OpsTest;
 use super::kernels::qwen3_batch::Qwen3Batch;
 use super::kernels::qwen35::Qwen35;
+use super::kernels::tdt::Tdt;
 use super::kernels::tiger::Tiger;
 use super::kernels::zap::Zap;
 use super::kernels::{self, FlashCausal, OpsKernels, SoftmaxKernel};
@@ -345,6 +346,8 @@ pub(super) struct Portable {
   pub(super) zap: OnceLock<Zap>,
   /// Compiled on first use: only Cohere Transcribe needs them.
   pub(super) cohere: OnceLock<Cohere>,
+  /// Compiled on first use: only Parakeet TDT GPU decoding needs them.
+  pub(super) tdt: OnceLock<Tdt>,
   /// Compiled on first use: only Qwen3.5 hybrid translation models need them.
   pub(super) qwen35: OnceLock<Qwen35>,
   /// Compiled on first use: only Gemma 3 translation models need them.
@@ -486,6 +489,7 @@ impl Portable {
         decoder: OnceLock::new(),
         zap: OnceLock::new(),
         cohere: OnceLock::new(),
+        tdt: OnceLock::new(),
         qwen35: OnceLock::new(),
         gemma3: OnceLock::new(),
         qwen3_batch: OnceLock::new(),

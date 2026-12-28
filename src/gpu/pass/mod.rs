@@ -21,6 +21,7 @@ mod gemma3;
 mod gemma4;
 mod qwen35;
 mod qwen3_batch;
+mod tdt;
 mod tiger;
 mod zap;
 

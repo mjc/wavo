@@ -20,7 +20,7 @@ use frontend::{Frontend, MELS};
 
 use crate::ane::{Backend, Target};
 use crate::conformer::{self, Attention};
-use crate::error::{Error, Result, bail};
+use crate::error::{Result, bail};
 use crate::gguf::Gguf;
 use crate::gpu::half;
 use crate::hotwords::{self, Boost};
@@ -102,14 +102,16 @@ impl Parakeet {
       .map(|i| matches!(types[i], 2 | 3) || i == unk || vocab[i] == "<unk>")
       .collect();
 
-    // The decoder loads on the CPU while the GPU starts and the encoder uploads.
-    let (backend, decoder) = std::thread::scope(|s| {
-      let decoder = s.spawn(|| Decoder::new(g, vocab.len(), blank));
-      let gpu = |gpu: &_| Encoder::new(gpu, g, cfg, ch, joint);
-      let cpu = || cpu::Encoder::new(g, config(g)?.0, ch, joint);
-      let backend = Backend::new(target, gpu, cpu)?;
-      Ok::<_, Error>((backend, decoder.join().unwrap()?))
-    })?;
+    let backend = Backend::new(
+      target,
+      |gpu| Encoder::new(gpu, g, cfg, ch, joint),
+      || cpu::Encoder::new(g, config(g)?.0, ch, joint),
+    )?;
+    let gpu = match &backend {
+      Backend::Gpu(pair) => Some(&pair.0),
+      _ => None,
+    };
+    let decoder = Decoder::new(g, vocab.len(), blank, gpu)?;
     let scores = g.optional_array::<f32>("tokenizer.ggml.scores")?;
     let tok = Tokenizer::new(&vocab).spelling(&types, scores);
     Ok(Self { backend, frontend: Frontend::new(), decoder, tok, special, kestrel })
@@ -161,17 +163,31 @@ impl Parakeet {
     }
     // kestrel also masks the subsampling at its valid length, pcm.len() / HOP: all but the last.
     let valid = mel.len() / MELS - self.kestrel as usize;
-    let (enc, width) = match &self.backend {
-      Backend::Gpu(gpu) => gpu.1.run(&gpu.0, &mel, valid)?,
-      Backend::Ane(model) => ane::run(model, &mel, valid)?,
-      Backend::Cpu(encoder) => encoder.run(&mel, valid),
+    let raw = match &self.backend {
+      Backend::Gpu(gpu) if self.decoder.is_gpu() => {
+        gpu.1.run_device(&gpu.0, &mel, valid, |enc, frames, width, cap| {
+          self.decoder.decode_gpu(&gpu.0, enc, frames, width, cap, boost)
+        })?
+      }
+      Backend::Gpu(gpu) => {
+        let (enc, width) = gpu.1.run(&gpu.0, &mel, valid)?;
+        self.decoder.decode(&enc, width, boost)?
+      }
+      Backend::Ane(model) => {
+        let (enc, width) = ane::run(model, &mel, valid)?;
+        self.decoder.decode(&enc, width, boost)?
+      }
+      Backend::Cpu(encoder) => {
+        let (enc, width) = encoder.run(&mel, valid);
+        self.decoder.decode(&enc, width, boost)?
+      }
     };
 
-    let (ids, frames): (Vec<usize>, Vec<u32>) =
-      (self.decoder.decode(&enc, width, boost)?.into_iter())
-        .filter(|&(id, _)| !self.special[id as usize])
-        .map(|(id, frame)| (id as usize, frame))
-        .unzip();
+    let (ids, frames): (Vec<usize>, Vec<u32>) = raw
+      .into_iter()
+      .filter(|&(id, _)| !self.special[id as usize])
+      .map(|(id, frame)| (id as usize, frame))
+      .unzip();
     Ok(
       (ids.iter().zip(frames).zip(self.tok.pieces(&ids)))
         .map(|((&id, frame), piece)| Token { id: id as u32, piece, start_ms: frame * FRAME_MS })

@@ -1206,6 +1206,26 @@ plus first call.
 
 ### Memory
 
+- 2026-12-27, Parakeet Ultra batched GPU-resident TDT decoder (`src/gpu/kernels/tdt.wgsl`,
+  `GPU_TDT_BATCH = 64`), AMD Radeon 760M (RADV PHOENIX, `MALLOC_ARENA_MAX=2
+  MALLOC_TRIM_THRESHOLD_=131072`): replaced the CPU decoder weights (`13414 KiB`: `joint.out`
+  `5764 KiB`, four LSTM `Wx`/`Wh` `7200 KiB`, `joint.pred` `450 KiB`) on 2-layer Q8_0 GPU models
+  with portable GPU kernels (`tdt_embed`, `tdt_gemv_cond`, `tdt_lstm_update`, `tdt_joint_out`,
+  `tdt_step`) executed directly over the GPU-resident encoder buffer, flushing `out` only on
+  overflow while preserving the last 4 pairs for ABABA cycle checks; hotwords read raw logits per
+  decision so `Boost` ranks identically. Isolated `wavo serve parakeet-ultra` A/B/A/B against
+  `5440f37e` (exact JSON on all clips; light live `wavo-serve` alignment traffic across all four
+  phases): `jfk` (11 s, n=15) `137.9 / 143.9 / 143.1 / 137.7 ms` (`cand/base_min = 0.998×`),
+  `dots` (35.3 s, n=7) `311.6 / 335.5 / 325.3 / 312.8 ms` (`1.004×`), `whole-earth` (84 s, n=5)
+  `774.4 / 786.3 / 779.7 / 793.4 ms` (`1.015×`); `RssAnon` `26704 → 13748 KiB`, `VmRSS`
+  `71592 → 58980 KiB`, `VmHWM` `84652 → 72524 KiB`. Full 43-min four-model `combined.py`
+  (`target/combined-rss-r2/wavo` at `5440f37e` vs `target/combined-rss-tdt/wavo`): warm 4-model
+  `VmRSS` `95608 → 83576 KiB` (`−12032 KiB`), `RssAnon` `49680 → 37448 KiB` (`−12232 KiB`),
+  `VmHWM` `104264 → 92104 KiB` (`−12160 KiB`); 2615.9 s `long` replay `193.36 → 185.58 s`,
+  peak `VmHWM` `108956 → 95872 KiB` (`98.2 MB` decimal, `−13084 KiB`, under `100 MB` decimal),
+  post-`long` `VmRSS` `100012 → 86616 KiB`; `parakeet.json`, `speaker.json`, `long.json`, and all
+  8 forced alignments byte-identical to `5440f37e`. Kept.
+
 - 2026-12-27, four-model `wavo serve` warm floor (Parakeet Ultra, MOSS, ReDimNet2+, Qwen3-FA on
   AMD Radeon 760M, RADV PHOENIX, `MALLOC_ARENA_MAX=2 MALLOC_TRIM_THRESHOLD_=131072`): streamed
   Parakeet `pred.embed.weight` (`5761 KiB`) via `gguf::TensorFile`, packed `Merges` rules into

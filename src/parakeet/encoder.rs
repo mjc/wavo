@@ -78,6 +78,33 @@ impl Encoder {
     Ok((out, width))
   }
 
+  /// Like [`run`](Self::run), keeping the encoder output resident on the GPU and passing
+  /// `(enc_buf, frames, width, enc_cap)` to `f`.
+  pub(super) fn run_device<R>(
+    &self,
+    gpu: &Gpu,
+    mel: &[f32],
+    valid: usize,
+    f: impl FnOnce(&Buffer, usize, usize, usize) -> Result<R>,
+  ) -> Result<R> {
+    let mel_frames = mel.len() / MELS;
+    let (t, width) = (encoder_frames(mel_frames), self.joint.width());
+    let all = half(half(half(mel_frames)));
+    let mut arena =
+      self.arena.get_or_rebuild(|a| a.frames >= all, || self.arena(gpu, all.next_multiple_of(64)));
+    let a = arena.as_mut().expect("the arena is built when missing");
+    gpu.write(&a.mel, mel);
+    let start_row = a.frames - t;
+    let rows = pos_rows(t);
+    debug_assert!(start_row + rows <= pos_rows(a.frames));
+    let pos = PosSlice { table: &a.pos_table, start_row, rows };
+    let frames = [mel_frames, valid];
+    let _ = gpu.run(&mut a.groups, &a.out, &a.read, 1, |p| {
+      self.record(p, &a.bufs, pos, &a.mel, &a.out, frames)
+    })?;
+    f(&a.out, t, width, a.frames)
+  }
+
   /// `frames` are the mel frames and the valid ones of them; `pos` selects this call's rows from
   /// the arena's position table.
   fn record(
