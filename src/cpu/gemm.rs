@@ -1746,9 +1746,21 @@ impl<T> Out<T> {
 /// `c = epilogue(acc + bias)`, as long as `c`.
 fn finish(c: &mut [f32], acc: &[f32], bias: &[f32], epilogue: Epilogue) {
   #[cfg(target_arch = "x86_64")]
-  if super::x86::avx2() {
-    // SAFETY: the CPU has AVX2 and FMA.
-    return unsafe { finish_avx2(c, acc, bias, epilogue) };
+  {
+    if c.len() >= 16
+      && matches!(
+        epilogue,
+        Epilogue::Bias | Epilogue::Relu | Epilogue::Residual(_) | Epilogue::Silu
+      )
+      && super::x86::avx512f()
+    {
+      // SAFETY: the CPU has AVX-512F (and AVX2+FMA).
+      return unsafe { finish_avx512(c, acc, bias, epilogue) };
+    }
+    if super::x86::avx2() {
+      // SAFETY: the CPU has AVX2 and FMA.
+      return unsafe { finish_avx2(c, acc, bias, epilogue) };
+    }
   }
   finish_scalar(c, acc, bias, epilogue);
 }
@@ -1774,6 +1786,72 @@ fn finish_scalar(c: &mut [f32], acc: &[f32], bias: &[f32], epilogue: Epilogue) {
 #[target_feature(enable = "avx2,fma")]
 fn finish_avx2(c: &mut [f32], acc: &[f32], bias: &[f32], epilogue: Epilogue) {
   finish_scalar(c, acc, bias, epilogue);
+}
+
+/// 16-wide AVX-512F epilogue for `Bias`, `Relu`, `Residual`, and `Silu`; tails and other
+/// epilogues delegate to `finish_avx2`.
+///
+/// # Safety
+/// Caller must verify `super::x86::avx512f()` (which implies AVX2+FMA+AVX-512F).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+fn finish_avx512(c: &mut [f32], acc: &[f32], bias: &[f32], epilogue: Epilogue) {
+  use std::arch::x86_64::*;
+
+  let n = c.len().min(acc.len()).min(bias.len());
+  let n16 = n / 16 * 16;
+  let (cp, ap, bp) = (c.as_mut_ptr(), acc.as_ptr(), bias.as_ptr());
+  match epilogue {
+    Epilogue::Bias => {
+      for i in (0..n16).step_by(16) {
+        // SAFETY: `i + 16 <= n16 <= n`.
+        unsafe {
+          let v = _mm512_add_ps(_mm512_loadu_ps(ap.add(i)), _mm512_loadu_ps(bp.add(i)));
+          _mm512_storeu_ps(cp.add(i), v);
+        }
+      }
+    }
+    Epilogue::Relu => {
+      let zero = _mm512_setzero_ps();
+      for i in (0..n16).step_by(16) {
+        // SAFETY: `i + 16 <= n16 <= n`; `zero` as src2 matches `f32::max(v, 0.0)` on NaN/-0.0.
+        unsafe {
+          let v = _mm512_add_ps(_mm512_loadu_ps(ap.add(i)), _mm512_loadu_ps(bp.add(i)));
+          _mm512_storeu_ps(cp.add(i), _mm512_max_ps(v, zero));
+        }
+      }
+    }
+    Epilogue::Residual(alpha) => {
+      let va = _mm512_set1_ps(alpha);
+      for i in (0..n16).step_by(16) {
+        // SAFETY: `i + 16 <= n16 <= n`; separate mul + add matches Rust's `*c += alpha * v`.
+        unsafe {
+          let v = _mm512_add_ps(_mm512_loadu_ps(ap.add(i)), _mm512_loadu_ps(bp.add(i)));
+          let prev = _mm512_loadu_ps(cp.add(i));
+          _mm512_storeu_ps(cp.add(i), _mm512_add_ps(prev, _mm512_mul_ps(va, v)));
+        }
+      }
+    }
+    Epilogue::Silu => {
+      let sign = _mm512_set1_epi32(i32::MIN);
+      let one = _mm512_set1_ps(1.0);
+      for i in (0..n16).step_by(16) {
+        // SAFETY: `i + 16 <= n16 <= n`; `_mm512_xor_epi32` requires only AVX-512F.
+        unsafe {
+          let v = _mm512_add_ps(_mm512_loadu_ps(ap.add(i)), _mm512_loadu_ps(bp.add(i)));
+          let neg = _mm512_castsi512_ps(_mm512_xor_epi32(_mm512_castps_si512(v), sign));
+          let e = ops::exp_avx512(neg);
+          _mm512_storeu_ps(cp.add(i), _mm512_div_ps(v, _mm512_add_ps(one, e)));
+        }
+      }
+    }
+    _ => {
+      return finish_avx2(c, acc, bias, epilogue);
+    }
+  }
+  if n16 < n {
+    finish_avx2(&mut c[n16..n], &acc[n16..n], &bias[n16..n], epilogue);
+  }
 }
 
 /// `MR` rows of `a` times a panel `b` `[k][NR]`.
@@ -4509,6 +4587,80 @@ mod tests {
             );
           }
         }
+      }
+    }
+  }
+
+  #[cfg(target_arch = "x86_64")]
+  #[test]
+  fn finish_avx512_matches_avx2_bit_exact() {
+    if !crate::cpu::x86::avx512f() {
+      return;
+    }
+    let edges = [
+      -100.0f32,
+      -87.0,
+      -86.999,
+      -12.5,
+      -1.0,
+      -f32::from_bits(0x007f_ffff),
+      -f32::from_bits(0x0000_0001),
+      -0.0,
+      0.0,
+      f32::from_bits(0x0000_0001),
+      f32::from_bits(0x007f_ffff),
+      0.5,
+      1.0,
+      12.5,
+      88.0,
+      100.0,
+      f32::NEG_INFINITY,
+      f32::INFINITY,
+      f32::NAN,
+      -f32::NAN,
+    ];
+    let epilogues = [
+      Epilogue::Bias,
+      Epilogue::Relu,
+      Epilogue::Residual(0.5),
+      Epilogue::Residual(1.0),
+      Epilogue::Silu,
+    ];
+    for &len in &[1usize, 7, 15, 16, 17, 32, 37] {
+      let acc: Vec<f32> = (0..len).map(|i| edges[i % edges.len()]).collect();
+      let bias_zero = vec![0.0f32; len];
+      let bias_mix: Vec<f32> = (0..len).map(|i| (i % 9) as f32 * 0.25 - 1.0).collect();
+      let c_init: Vec<f32> = (0..len).map(|i| (i % 11) as f32 * 0.5 - 2.5).collect();
+      for (bi, bias) in [&bias_zero, &bias_mix].into_iter().enumerate() {
+        for (ei, &epilogue) in epilogues.iter().enumerate() {
+          let mut want = c_init.clone();
+          let mut got = c_init.clone();
+          // SAFETY: `avx512f()` implies AVX2+FMA.
+          unsafe {
+            super::finish_avx2(&mut want, &acc, bias, epilogue);
+            super::finish_avx512(&mut got, &acc, bias, epilogue);
+          }
+          for i in 0..len {
+            assert_eq!(
+              got[i].to_bits(),
+              want[i].to_bits(),
+              "len={len} bi={bi} ei={ei} i={i}: got={} ({:#x}) want={} ({:#x})",
+              got[i],
+              got[i].to_bits(),
+              want[i],
+              want[i].to_bits()
+            );
+          }
+        }
+      }
+      // Exercise public `finish` dispatch including non-AVX-512 epilogue fallback.
+      let mut via_dispatch = c_init.clone();
+      let mut via_avx2 = c_init;
+      super::finish(&mut via_dispatch, &acc, &bias_mix, Epilogue::Gelu);
+      // SAFETY: `avx512f()` implies AVX2+FMA.
+      unsafe { super::finish_avx2(&mut via_avx2, &acc, &bias_mix, Epilogue::Gelu) };
+      for i in 0..len {
+        assert_eq!(via_dispatch[i].to_bits(), via_avx2[i].to_bits(), "gelu len={len} i={i}");
       }
     }
   }

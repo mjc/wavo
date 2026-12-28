@@ -590,7 +590,6 @@ pub fn layer_norm_eps(
     let jobs = x.chunks(rows * cols).zip(y.chunks_mut(rows * cols));
     return par_each(jobs, || (), |_, (x, y)| layer_norm_rows(x, w, b, y, eps));
   };
-  let half = hd / 2;
   let jobs = x.chunks(rows * cols).zip(y.chunks_mut(rows * cols)).zip(yr.chunks_mut(rows * cols));
   let jobs = jobs.zip(table.chunks(rows * hd));
   par_each(
@@ -598,20 +597,67 @@ pub fn layer_norm_eps(
     || (),
     |_, (((x, y), yr), table)| {
       layer_norm_rows(x, w, b, y, eps);
-      for ((y, yr), t) in y.chunks_exact(cols).zip(yr.chunks_exact_mut(cols)).zip(table.chunks(hd))
-      {
-        let (cos, sin) = t.split_at(half);
-        for (y, yr) in y.chunks_exact(hd).zip(yr.chunks_exact_mut(hd)) {
-          let (y0, y1) = y.split_at(half);
-          let (r0, r1) = yr.split_at_mut(half);
-          for i in 0..half {
-            r0[i] = y0[i] * cos[i] - y1[i] * sin[i];
-            r1[i] = y1[i] * cos[i] + y0[i] * sin[i];
-          }
-        }
+      #[cfg(target_arch = "x86_64")]
+      if super::x86::avx2() {
+        // SAFETY: the CPU has AVX2 and FMA.
+        return unsafe { rope_rows_avx2(y, yr, table, cols, hd) };
       }
+      rope_rows_scalar(y, yr, table, cols, hd);
     },
   );
+}
+
+#[inline(always)]
+fn rope_rows_scalar(y: &[f32], yr: &mut [f32], table: &[f32], cols: usize, hd: usize) {
+  let half = hd / 2;
+  for ((y, yr), t) in y.chunks_exact(cols).zip(yr.chunks_exact_mut(cols)).zip(table.chunks(hd)) {
+    let (cos, sin) = t.split_at(half);
+    for (y, yr) in y.chunks_exact(hd).zip(yr.chunks_exact_mut(hd)) {
+      let (y0, y1) = y.split_at(half);
+      let (r0, r1) = yr.split_at_mut(half);
+      for i in 0..half {
+        r0[i] = y0[i] * cos[i] - y1[i] * sin[i];
+        r1[i] = y1[i] * cos[i] + y0[i] * sin[i];
+      }
+    }
+  }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+fn rope_rows_avx2(y: &[f32], yr: &mut [f32], table: &[f32], cols: usize, hd: usize) {
+  use std::arch::x86_64::*;
+
+  let half = hd / 2;
+  let half8 = half / 8 * 8;
+  for ((y, yr), t) in y.chunks_exact(cols).zip(yr.chunks_exact_mut(cols)).zip(table.chunks(hd)) {
+    let (cos, sin) = t.split_at(half);
+    for (y, yr) in y.chunks_exact(hd).zip(yr.chunks_exact_mut(hd)) {
+      let (y0, y1) = y.split_at(half);
+      let (r0, r1) = yr.split_at_mut(half);
+      for i in (0..half8).step_by(8) {
+        // SAFETY: `i + 8 <= half8 <= half`; separate mul + sub/add matches scalar without FMA.
+        unsafe {
+          let v0 = _mm256_loadu_ps(y0.as_ptr().add(i));
+          let v1 = _mm256_loadu_ps(y1.as_ptr().add(i));
+          let vc = _mm256_loadu_ps(cos.as_ptr().add(i));
+          let vs = _mm256_loadu_ps(sin.as_ptr().add(i));
+          _mm256_storeu_ps(
+            r0.as_mut_ptr().add(i),
+            _mm256_sub_ps(_mm256_mul_ps(v0, vc), _mm256_mul_ps(v1, vs)),
+          );
+          _mm256_storeu_ps(
+            r1.as_mut_ptr().add(i),
+            _mm256_add_ps(_mm256_mul_ps(v1, vc), _mm256_mul_ps(v0, vs)),
+          );
+        }
+      }
+      for i in half8..half {
+        r0[i] = y0[i] * cos[i] - y1[i] * sin[i];
+        r1[i] = y1[i] * cos[i] + y0[i] * sin[i];
+      }
+    }
+  }
 }
 
 /// RMS norm of the rows of `x` into `y`, both `[rows][w.len()]`: `x · w / √(mean(x²) + eps)`.
@@ -855,16 +901,23 @@ pub fn conv_glu(
   let ch = bias.len();
   let (t, kernel) = (y.len() / ch, taps.len() / ch);
   let rows = chunk(t);
+  #[cfg(target_arch = "x86_64")]
+  let (use_avx512, use_avx2) = (ch >= 16 && super::x86::avx512f(), super::x86::avx2());
   par_each(
     h.chunks_mut(rows * 2 * ch),
     || (),
     |_, h| {
-      for h in h.chunks_exact_mut(2 * ch) {
-        let (x, gate) = h.split_at_mut(ch);
-        for (x, gate) in x.iter_mut().zip(&*gate) {
-          *x /= 1.0 + exp(-gate);
-        }
+      #[cfg(target_arch = "x86_64")]
+      if use_avx512 {
+        // SAFETY: the CPU has AVX-512F and AVX2+FMA.
+        return unsafe { conv_glu_gate_avx512(h, ch) };
       }
+      #[cfg(target_arch = "x86_64")]
+      if use_avx2 {
+        // SAFETY: the CPU has AVX2+FMA.
+        return unsafe { conv_glu_gate_avx2(h, ch) };
+      }
+      conv_glu_gate_scalar(h, ch);
     },
   );
   let h = &*h;
@@ -872,24 +925,250 @@ pub fn conv_glu(
     y.chunks_mut(rows * ch).enumerate(),
     || vec![0.0; ch],
     |acc, (j, y)| {
-      for (i, y) in y.chunks_exact_mut(ch).enumerate() {
-        let i = j * rows + i;
-        acc.copy_from_slice(bias);
-        for (k, taps) in taps.chunks_exact(ch).enumerate() {
-          // Source frame plus the padding.
-          let Some(src) = (i + k).checked_sub(kernel / 2).filter(|&s| s < t) else { continue };
-          for ((a, w), x) in acc.iter_mut().zip(taps).zip(&h[src * 2 * ch..][..ch]) {
-            *a += w * x;
-          }
-        }
-
-        let (mean, rstd) = if layer_norm { moments(acc) } else { (0.0, 1.0) };
-        for (((y, a), g), b) in y.iter_mut().zip(&*acc).zip(g).zip(beta) {
-          *y = silu((a - mean) * rstd * g + b);
-        }
+      let row0 = j * rows;
+      #[cfg(target_arch = "x86_64")]
+      if use_avx512 {
+        // SAFETY: the CPU has AVX-512F and AVX2+FMA.
+        return unsafe {
+          conv_glu_conv_avx512(h, (taps, bias), (g, beta), layer_norm, y, acc, (t, kernel, row0))
+        };
       }
+      #[cfg(target_arch = "x86_64")]
+      if use_avx2 {
+        // SAFETY: the CPU has AVX2+FMA.
+        return unsafe {
+          conv_glu_conv_avx2(h, (taps, bias), (g, beta), layer_norm, y, acc, (t, kernel, row0))
+        };
+      }
+      conv_glu_conv_scalar(h, (taps, bias), (g, beta), layer_norm, y, acc, (t, kernel, row0));
     },
   );
+}
+
+#[inline(always)]
+fn conv_glu_gate_scalar(h: &mut [f32], ch: usize) {
+  for h in h.chunks_exact_mut(2 * ch) {
+    let (x, gate) = h.split_at_mut(ch);
+    for (x, gate) in x.iter_mut().zip(&*gate) {
+      *x /= 1.0 + exp(-gate);
+    }
+  }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+fn conv_glu_gate_avx2(h: &mut [f32], ch: usize) {
+  use std::arch::x86_64::*;
+
+  let ch8 = ch / 8 * 8;
+  let one = _mm256_set1_ps(1.0);
+  let neg_zero = _mm256_set1_ps(-0.0);
+  for h in h.chunks_exact_mut(2 * ch) {
+    let (x, gate) = h.split_at_mut(ch);
+    let (xp, gp) = (x.as_mut_ptr(), gate.as_ptr());
+    for c in (0..ch8).step_by(8) {
+      // SAFETY: `c + 8 <= ch8 <= ch`; `x` and `gate` are disjoint halves of `h`.
+      unsafe {
+        let neg = _mm256_xor_ps(_mm256_loadu_ps(gp.add(c)), neg_zero);
+        let denom = _mm256_add_ps(one, exp_avx2(neg));
+        _mm256_storeu_ps(xp.add(c), _mm256_div_ps(_mm256_loadu_ps(xp.add(c)), denom));
+      }
+    }
+    for (x, gate) in x[ch8..].iter_mut().zip(&gate[ch8..]) {
+      *x /= 1.0 + exp(-gate);
+    }
+  }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,avx512f")]
+fn conv_glu_gate_avx512(h: &mut [f32], ch: usize) {
+  use std::arch::x86_64::*;
+
+  let ch16 = ch / 16 * 16;
+  let one = _mm512_set1_ps(1.0);
+  let sign = _mm512_set1_epi32(i32::MIN);
+  for h in h.chunks_exact_mut(2 * ch) {
+    let (x, gate) = h.split_at_mut(ch);
+    let (xp, gp) = (x.as_mut_ptr(), gate.as_ptr());
+    for c in (0..ch16).step_by(16) {
+      // SAFETY: `c + 16 <= ch16 <= ch`; `_mm512_xor_epi32` requires only AVX-512F.
+      unsafe {
+        let neg = _mm512_castsi512_ps(_mm512_xor_epi32(
+          _mm512_castps_si512(_mm512_loadu_ps(gp.add(c))),
+          sign,
+        ));
+        let denom = _mm512_add_ps(one, exp_avx512(neg));
+        _mm512_storeu_ps(xp.add(c), _mm512_div_ps(_mm512_loadu_ps(xp.add(c)), denom));
+      }
+    }
+    for (x, gate) in x[ch16..].iter_mut().zip(&gate[ch16..]) {
+      *x /= 1.0 + exp(-gate);
+    }
+  }
+}
+
+#[inline(always)]
+fn conv_glu_conv_scalar(
+  h: &[f32],
+  (taps, bias): (&[f32], &[f32]),
+  (g, beta): (&[f32], &[f32]),
+  layer_norm: bool,
+  y: &mut [f32],
+  acc: &mut [f32],
+  (t, kernel, row0): (usize, usize, usize),
+) {
+  let ch = bias.len();
+  for (i, y) in y.chunks_exact_mut(ch).enumerate() {
+    let i = row0 + i;
+    acc.copy_from_slice(bias);
+    for (k, taps) in taps.chunks_exact(ch).enumerate() {
+      // Source frame plus the padding.
+      let Some(src) = (i + k).checked_sub(kernel / 2).filter(|&s| s < t) else { continue };
+      for ((a, w), x) in acc.iter_mut().zip(taps).zip(&h[src * 2 * ch..][..ch]) {
+        *a += w * x;
+      }
+    }
+
+    let (mean, rstd) = if layer_norm { moments(acc) } else { (0.0, 1.0) };
+    for (((y, a), g), b) in y.iter_mut().zip(&*acc).zip(g).zip(beta) {
+      *y = silu((a - mean) * rstd * g + b);
+    }
+  }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+fn conv_glu_conv_avx2(
+  h: &[f32],
+  (taps, bias): (&[f32], &[f32]),
+  (g, beta): (&[f32], &[f32]),
+  layer_norm: bool,
+  y: &mut [f32],
+  acc: &mut [f32],
+  (t, kernel, row0): (usize, usize, usize),
+) {
+  use std::arch::x86_64::*;
+
+  let ch = bias.len();
+  let ch8 = ch / 8 * 8;
+  let out_n = ch.min(g.len()).min(beta.len());
+  let out8 = out_n / 8 * 8;
+  let one = _mm256_set1_ps(1.0);
+  let neg_zero = _mm256_set1_ps(-0.0);
+  for (i, y) in y.chunks_exact_mut(ch).enumerate() {
+    let i = row0 + i;
+    acc.copy_from_slice(bias);
+    let ap = acc.as_mut_ptr();
+    for (k, taps) in taps.chunks_exact(ch).enumerate() {
+      let Some(src) = (i + k).checked_sub(kernel / 2).filter(|&s| s < t) else { continue };
+      let tp = taps.as_ptr();
+      let xp = h[src * 2 * ch..][..ch].as_ptr();
+      for c in (0..ch8).step_by(8) {
+        // SAFETY: `c + 8 <= ch8 <= ch`; separate mul + add matches scalar without FMA.
+        unsafe {
+          let a = _mm256_loadu_ps(ap.add(c));
+          let prod = _mm256_mul_ps(_mm256_loadu_ps(tp.add(c)), _mm256_loadu_ps(xp.add(c)));
+          _mm256_storeu_ps(ap.add(c), _mm256_add_ps(a, prod));
+        }
+      }
+      for ((a, w), x) in
+        acc[ch8..].iter_mut().zip(&taps[ch8..]).zip(&h[src * 2 * ch + ch8..][..ch - ch8])
+      {
+        *a += w * x;
+      }
+    }
+
+    let (mean, rstd) = if layer_norm { moments(acc) } else { (0.0, 1.0) };
+    let vmean = _mm256_set1_ps(mean);
+    let vrstd = _mm256_set1_ps(rstd);
+    let (ap, gp, bp, yp) = (acc.as_ptr(), g.as_ptr(), beta.as_ptr(), y.as_mut_ptr());
+    for c in (0..out8).step_by(8) {
+      // SAFETY: `c + 8 <= out8 <= out_n <= min(ch, g.len(), beta.len())`.
+      unsafe {
+        let a = _mm256_loadu_ps(ap.add(c));
+        let v = _mm256_add_ps(
+          _mm256_mul_ps(_mm256_mul_ps(_mm256_sub_ps(a, vmean), vrstd), _mm256_loadu_ps(gp.add(c))),
+          _mm256_loadu_ps(bp.add(c)),
+        );
+        let neg = _mm256_xor_ps(v, neg_zero);
+        let denom = _mm256_add_ps(one, exp_avx2(neg));
+        _mm256_storeu_ps(yp.add(c), _mm256_div_ps(v, denom));
+      }
+    }
+    for (((y, a), g), b) in
+      y[out8..].iter_mut().zip(&acc[out8..]).zip(&g[out8..]).zip(&beta[out8..])
+    {
+      *y = silu((a - mean) * rstd * g + b);
+    }
+  }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,avx512f")]
+fn conv_glu_conv_avx512(
+  h: &[f32],
+  (taps, bias): (&[f32], &[f32]),
+  (g, beta): (&[f32], &[f32]),
+  layer_norm: bool,
+  y: &mut [f32],
+  acc: &mut [f32],
+  (t, kernel, row0): (usize, usize, usize),
+) {
+  use std::arch::x86_64::*;
+
+  let ch = bias.len();
+  let ch16 = ch / 16 * 16;
+  let out_n = ch.min(g.len()).min(beta.len());
+  let out16 = out_n / 16 * 16;
+  let one = _mm512_set1_ps(1.0);
+  let sign = _mm512_set1_epi32(i32::MIN);
+  for (i, y) in y.chunks_exact_mut(ch).enumerate() {
+    let i = row0 + i;
+    acc.copy_from_slice(bias);
+    let ap = acc.as_mut_ptr();
+    for (k, taps) in taps.chunks_exact(ch).enumerate() {
+      let Some(src) = (i + k).checked_sub(kernel / 2).filter(|&s| s < t) else { continue };
+      let tp = taps.as_ptr();
+      let xp = h[src * 2 * ch..][..ch].as_ptr();
+      for c in (0..ch16).step_by(16) {
+        // SAFETY: `c + 16 <= ch16 <= ch`; separate mul + add matches scalar without FMA.
+        unsafe {
+          let a = _mm512_loadu_ps(ap.add(c));
+          let prod = _mm512_mul_ps(_mm512_loadu_ps(tp.add(c)), _mm512_loadu_ps(xp.add(c)));
+          _mm512_storeu_ps(ap.add(c), _mm512_add_ps(a, prod));
+        }
+      }
+      for ((a, w), x) in
+        acc[ch16..].iter_mut().zip(&taps[ch16..]).zip(&h[src * 2 * ch + ch16..][..ch - ch16])
+      {
+        *a += w * x;
+      }
+    }
+
+    let (mean, rstd) = if layer_norm { moments(acc) } else { (0.0, 1.0) };
+    let vmean = _mm512_set1_ps(mean);
+    let vrstd = _mm512_set1_ps(rstd);
+    let (ap, gp, bp, yp) = (acc.as_ptr(), g.as_ptr(), beta.as_ptr(), y.as_mut_ptr());
+    for c in (0..out16).step_by(16) {
+      // SAFETY: `c + 16 <= out16 <= out_n <= min(ch, g.len(), beta.len())`.
+      unsafe {
+        let a = _mm512_loadu_ps(ap.add(c));
+        let v = _mm512_add_ps(
+          _mm512_mul_ps(_mm512_mul_ps(_mm512_sub_ps(a, vmean), vrstd), _mm512_loadu_ps(gp.add(c))),
+          _mm512_loadu_ps(bp.add(c)),
+        );
+        let neg = _mm512_castsi512_ps(_mm512_xor_epi32(_mm512_castps_si512(v), sign));
+        let denom = _mm512_add_ps(one, exp_avx512(neg));
+        _mm512_storeu_ps(yp.add(c), _mm512_div_ps(v, denom));
+      }
+    }
+    for (((y, a), g), b) in
+      y[out16..].iter_mut().zip(&acc[out16..]).zip(&g[out16..]).zip(&beta[out16..])
+    {
+      *y = silu((a - mean) * rstd * g + b);
+    }
+  }
 }
 
 /// Query rows per step of `attention`: 24 queries × 1504 keys = 144 KiB so `keys + vals + s`
@@ -1280,6 +1559,78 @@ mod exp_poly {
   pub const EXP_BIAS: i32 = 0x4B40_0000 - 127;
 }
 
+/// 8-wide AVX2 `e^x` matching [`exp`] bit-for-bit (strict mul/add/sub, no FMA).
+///
+/// # Safety
+/// Caller must verify AVX2 support.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+pub(crate) unsafe fn exp_avx2(x: std::arch::x86_64::__m256) -> std::arch::x86_64::__m256 {
+  use std::arch::x86_64::*;
+
+  // `max(lo, x)` then `min(hi, ..)` keeps `x` as src2 so NaN passes through like `f32::clamp`.
+  let x = _mm256_min_ps(
+    _mm256_set1_ps(exp_poly::HI_CLAMP),
+    _mm256_max_ps(_mm256_set1_ps(exp_poly::LO_CLAMP), x),
+  );
+  let magic = _mm256_set1_ps(exp_poly::MAGIC);
+  let t = _mm256_add_ps(_mm256_mul_ps(x, _mm256_set1_ps(exp_poly::LOG2_E)), magic);
+  let n = _mm256_sub_ps(t, magic);
+  let r = _mm256_add_ps(
+    _mm256_sub_ps(x, _mm256_mul_ps(n, _mm256_set1_ps(-exp_poly::LN2_HI))),
+    _mm256_mul_ps(n, _mm256_set1_ps(exp_poly::LN2_LO)),
+  );
+  let p =
+    _mm256_add_ps(_mm256_mul_ps(_mm256_set1_ps(exp_poly::C5), r), _mm256_set1_ps(exp_poly::C4));
+  let p = _mm256_add_ps(_mm256_mul_ps(p, r), _mm256_set1_ps(exp_poly::C3));
+  let p = _mm256_add_ps(_mm256_mul_ps(p, r), _mm256_set1_ps(exp_poly::C2));
+  let p = _mm256_add_ps(_mm256_mul_ps(p, r), _mm256_set1_ps(exp_poly::C1));
+  let p = _mm256_add_ps(_mm256_mul_ps(p, r), _mm256_set1_ps(exp_poly::C0));
+  let p = _mm256_mul_ps(_mm256_mul_ps(p, r), r);
+  let scale = _mm256_castsi256_ps(_mm256_slli_epi32::<23>(_mm256_sub_epi32(
+    _mm256_castps_si256(t),
+    _mm256_set1_epi32(exp_poly::EXP_BIAS),
+  )));
+  _mm256_mul_ps(_mm256_add_ps(_mm256_add_ps(p, r), _mm256_set1_ps(1.0)), scale)
+}
+
+/// 16-wide AVX-512F `e^x` matching [`exp`] bit-for-bit (strict mul/add/sub, no FMA).
+///
+/// # Safety
+/// Caller must verify AVX-512F support.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[inline]
+pub(crate) unsafe fn exp_avx512(x: std::arch::x86_64::__m512) -> std::arch::x86_64::__m512 {
+  use std::arch::x86_64::*;
+
+  // `max(lo, x)` then `min(hi, ..)` keeps `x` as src2 so NaN passes through like `f32::clamp`.
+  let x = _mm512_min_ps(
+    _mm512_set1_ps(exp_poly::HI_CLAMP),
+    _mm512_max_ps(_mm512_set1_ps(exp_poly::LO_CLAMP), x),
+  );
+  let magic = _mm512_set1_ps(exp_poly::MAGIC);
+  let t = _mm512_add_ps(_mm512_mul_ps(x, _mm512_set1_ps(exp_poly::LOG2_E)), magic);
+  let n = _mm512_sub_ps(t, magic);
+  let r = _mm512_add_ps(
+    _mm512_sub_ps(x, _mm512_mul_ps(n, _mm512_set1_ps(-exp_poly::LN2_HI))),
+    _mm512_mul_ps(n, _mm512_set1_ps(exp_poly::LN2_LO)),
+  );
+  let p =
+    _mm512_add_ps(_mm512_mul_ps(_mm512_set1_ps(exp_poly::C5), r), _mm512_set1_ps(exp_poly::C4));
+  let p = _mm512_add_ps(_mm512_mul_ps(p, r), _mm512_set1_ps(exp_poly::C3));
+  let p = _mm512_add_ps(_mm512_mul_ps(p, r), _mm512_set1_ps(exp_poly::C2));
+  let p = _mm512_add_ps(_mm512_mul_ps(p, r), _mm512_set1_ps(exp_poly::C1));
+  let p = _mm512_add_ps(_mm512_mul_ps(p, r), _mm512_set1_ps(exp_poly::C0));
+  let p = _mm512_mul_ps(_mm512_mul_ps(p, r), r);
+  let scale = _mm512_castsi512_ps(_mm512_slli_epi32::<23>(_mm512_sub_epi32(
+    _mm512_castps_si512(t),
+    _mm512_set1_epi32(exp_poly::EXP_BIAS),
+  )));
+  _mm512_mul_ps(_mm512_add_ps(_mm512_add_ps(p, r), _mm512_set1_ps(1.0)), scale)
+}
+
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[inline(always)]
 fn softmax_tail_max(tail: &[f32], mut max: f32, scale: f32) -> f32 {
@@ -1547,6 +1898,217 @@ pub fn group_norm(x: &mut [f32], (w, b): (&[f32], &[f32]), eps: f32) {
   for row in x.chunks_exact_mut(w.len()) {
     for ((x, w), b) in row.iter_mut().zip(w).zip(b) {
       *x = (*x - mean) * rstd * w + b;
+    }
+  }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod tests {
+  use super::*;
+
+  fn edge_values() -> Vec<f32> {
+    let mut vals = vec![
+      -100.0,
+      -87.0,
+      -86.999,
+      -12.5,
+      -1.0,
+      -1e-38,
+      f32::from_bits(0x007f_ffff),
+      f32::from_bits(0x0000_0001),
+      -f32::from_bits(0x0000_0001),
+      -0.0,
+      0.0,
+      1e-38,
+      0.25,
+      1.0,
+      12.5,
+      87.999,
+      88.0,
+      100.0,
+      f32::NEG_INFINITY,
+      f32::INFINITY,
+      f32::NAN,
+      -f32::NAN,
+    ];
+    for i in 0..128 {
+      vals.push((i as f32 - 63.5) * 0.73);
+    }
+    vals
+  }
+
+  fn assert_bits_eq(got: &[f32], want: &[f32], label: &str) {
+    assert_eq!(got.len(), want.len(), "{label}: len mismatch");
+    for (i, (&g, &w)) in got.iter().zip(want).enumerate() {
+      assert_eq!(
+        g.to_bits(),
+        w.to_bits(),
+        "{label} [{i}]: got={g} ({:#x}) want={w} ({:#x})",
+        g.to_bits(),
+        w.to_bits()
+      );
+    }
+  }
+
+  #[test]
+  fn exp_simd_matches_scalar_bit_exact() {
+    let vals = edge_values();
+    let mut padded = vals.clone();
+    padded.resize(vals.len().next_multiple_of(16), 0.0);
+    if crate::cpu::x86::avx2() {
+      let mut got = vec![0.0f32; padded.len()];
+      for i in (0..padded.len()).step_by(8) {
+        // SAFETY: checked `avx2()`.
+        unsafe {
+          let v = std::arch::x86_64::_mm256_loadu_ps(padded.as_ptr().add(i));
+          std::arch::x86_64::_mm256_storeu_ps(got.as_mut_ptr().add(i), exp_avx2(v));
+        }
+      }
+      let want: Vec<f32> = padded.iter().map(|&x| exp(x)).collect();
+      assert_bits_eq(&got, &want, "exp_avx2");
+    }
+    if crate::cpu::x86::avx512f() {
+      let mut got = vec![0.0f32; padded.len()];
+      for i in (0..padded.len()).step_by(16) {
+        // SAFETY: checked `avx512f()`.
+        unsafe {
+          let v = std::arch::x86_64::_mm512_loadu_ps(padded.as_ptr().add(i));
+          std::arch::x86_64::_mm512_storeu_ps(got.as_mut_ptr().add(i), exp_avx512(v));
+        }
+      }
+      let want: Vec<f32> = padded.iter().map(|&x| exp(x)).collect();
+      assert_bits_eq(&got, &want, "exp_avx512");
+    }
+  }
+
+  #[test]
+  fn rope_avx2_matches_scalar_bit_exact() {
+    if !crate::cpu::x86::avx2() {
+      return;
+    }
+    let edges = edge_values();
+    for &(heads, hd, rows) in &[(1, 14, 3), (2, 16, 4), (3, 30, 5), (4, 64, 7)] {
+      let cols = heads * hd;
+      let y: Vec<f32> = (0..rows * cols).map(|i| edges[i % edges.len()]).collect();
+      let table: Vec<f32> = (0..rows * hd).map(|i| ((i * 37 % 101) as f32 - 50.0) * 0.02).collect();
+      let mut want = vec![0.0f32; rows * cols];
+      let mut got = vec![0.0f32; rows * cols];
+      rope_rows_scalar(&y, &mut want, &table, cols, hd);
+      // SAFETY: checked `avx2()`.
+      unsafe { rope_rows_avx2(&y, &mut got, &table, cols, hd) };
+      assert_bits_eq(&got, &want, &format!("rope heads={heads} hd={hd} rows={rows}"));
+    }
+  }
+
+  fn assert_bits_eq_allow_nan_payload(got: &[f32], want: &[f32], label: &str) {
+    assert_eq!(got.len(), want.len(), "{label}: len mismatch");
+    for (i, (&g, &w)) in got.iter().zip(want).enumerate() {
+      if g.is_nan() && w.is_nan() {
+        continue;
+      }
+      assert_eq!(
+        g.to_bits(),
+        w.to_bits(),
+        "{label} [{i}]: got={g} ({:#x}) want={w} ({:#x})",
+        g.to_bits(),
+        w.to_bits()
+      );
+    }
+  }
+
+  #[test]
+  fn conv_glu_simd_matches_scalar_bit_exact() {
+    let edges = edge_values();
+    let finite_edges: Vec<f32> = edges.iter().copied().filter(|x| x.is_finite()).collect();
+    let shapes = [
+      (1, 1, 1),
+      (3, 7, 3),
+      (4, 8, 5),
+      (5, 9, 3),
+      (4, 15, 7),
+      (6, 16, 3),
+      (5, 17, 5),
+      (4, 32, 15),
+      (7, 37, 9),
+      (5, 64, 15),
+    ];
+    for &(t, ch, kernel) in &shapes {
+      let taps: Vec<f32> = (0..kernel * ch).map(|i| ((i * 19 % 53) as f32 - 26.0) * 0.05).collect();
+      let bias: Vec<f32> = (0..ch).map(|i| ((i * 13 % 29) as f32 - 14.0) * 0.1).collect();
+      let g: Vec<f32> = (0..ch).map(|i| 0.5 + (i % 11) as f32 * 0.1).collect();
+      let beta: Vec<f32> = (0..ch).map(|i| (i % 7) as f32 * 0.2 - 0.6).collect();
+      for (pass, pool, allow_nan_payload) in
+        [("finite", &finite_edges, false), ("edges", &edges, true)]
+      {
+        let h_init: Vec<f32> = (0..t * 2 * ch).map(|i| pool[i % pool.len()]).collect();
+        for layer_norm in [false, true] {
+          let mut h_scalar = h_init.clone();
+          let mut y_scalar = vec![0.0f32; t * ch];
+          let mut acc_scalar = vec![0.0f32; ch];
+          conv_glu_gate_scalar(&mut h_scalar, ch);
+          conv_glu_conv_scalar(
+            &h_scalar,
+            (&taps, &bias),
+            (&g, &beta),
+            layer_norm,
+            &mut y_scalar,
+            &mut acc_scalar,
+            (t, kernel, 0),
+          );
+
+          if crate::cpu::x86::avx2() {
+            let mut h_got = h_init.clone();
+            let mut y_got = vec![0.0f32; t * ch];
+            let mut acc_got = vec![0.0f32; ch];
+            // SAFETY: checked `avx2()`.
+            unsafe {
+              conv_glu_gate_avx2(&mut h_got, ch);
+              conv_glu_conv_avx2(
+                &h_got,
+                (&taps, &bias),
+                (&g, &beta),
+                layer_norm,
+                &mut y_got,
+                &mut acc_got,
+                (t, kernel, 0),
+              );
+            }
+            let lbl = format!("conv_glu_avx2 {pass} t={t} ch={ch} k={kernel} ln={layer_norm}");
+            assert_bits_eq(&h_got, &h_scalar, &format!("{lbl} gate"));
+            if allow_nan_payload {
+              assert_bits_eq_allow_nan_payload(&y_got, &y_scalar, &format!("{lbl} conv"));
+            } else {
+              assert_bits_eq(&y_got, &y_scalar, &format!("{lbl} conv"));
+            }
+          }
+
+          if crate::cpu::x86::avx512f() {
+            let mut h_got = h_init.clone();
+            let mut y_got = vec![0.0f32; t * ch];
+            let mut acc_got = vec![0.0f32; ch];
+            // SAFETY: checked `avx512f()`.
+            unsafe {
+              conv_glu_gate_avx512(&mut h_got, ch);
+              conv_glu_conv_avx512(
+                &h_got,
+                (&taps, &bias),
+                (&g, &beta),
+                layer_norm,
+                &mut y_got,
+                &mut acc_got,
+                (t, kernel, 0),
+              );
+            }
+            let lbl = format!("conv_glu_avx512 {pass} t={t} ch={ch} k={kernel} ln={layer_norm}");
+            assert_bits_eq(&h_got, &h_scalar, &format!("{lbl} gate"));
+            if allow_nan_payload {
+              assert_bits_eq_allow_nan_payload(&y_got, &y_scalar, &format!("{lbl} conv"));
+            } else {
+              assert_bits_eq(&y_got, &y_scalar, &format!("{lbl} conv"));
+            }
+          }
+        }
+      }
     }
   }
 }
