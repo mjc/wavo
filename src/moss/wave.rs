@@ -25,20 +25,30 @@ use crate::lanes::{
 use crate::qwen3::lm::{Buffers as LmBuffers, Lm, PrefillLane};
 use crate::transformer::rope_table;
 
-/// Input for a `Pending` wave item: borrowed PCM from a transcription wave, or precomputed mel
-/// frames owned by a piggybacked probe.
+/// Input for a `Pending` wave item: borrowed PCM from a transcription wave (optionally paired
+/// with mel frames precomputed during GPU wait), or precomputed mel frames owned by a piggybacked
+/// probe.
 enum PendingInput<'a> {
+  Pcm(&'a [f32]),
+  Precomputed { pcm: &'a [f32], mel: Vec<f32> },
+  Mel(Vec<f32>),
+}
+
+/// Mel source retained by an `Active` lane during GPU decode. Transcription windows keep only the
+/// borrowed PCM slice and drop the ~2 MiB mel buffer immediately after uploading it to the GPU,
+/// recomputing once at `collapse` for speaker profiles; probes retain their owned mel for retries.
+enum ActiveMel<'a> {
   Pcm(&'a [f32]),
   Mel(Vec<f32>),
 }
 
 /// Lifecycle of one window inside a batched GPU wave:
-/// `Pending` (queued PCM slice or precomputed mel) -> `Active` (mel frames and decode guard in a
-/// slot) -> `Done` (mel frames dropped, compact speaker profiles stored).
+/// `Pending` (queued PCM slice or precomputed mel) -> `Active` (decode guard in a slot, without
+/// retaining uploaded window mel frames) -> `Done` (compact speaker profiles stored).
 enum WindowState<'a> {
   Pending(PendingInput<'a>),
   Active {
-    mel: Vec<f32>,
+    audio: ActiveMel<'a>,
     guard: DecodeGuard<'a>,
     out: Vec<u32>,
   },
@@ -258,25 +268,59 @@ impl PrefillBatch<'_, '_> {
 }
 
 impl Moss {
-  /// Transitions a `Pending` wave item to `Active`, computing mel frames only for borrowed PCM
-  /// and moving precomputed probe mel frames in without copying.
-  fn activate<'a, 'b>(&'a self, item: &'b mut WaveItem<'a>) -> &'b [f32] {
+  /// Precomputes mel frames for a queued PCM window while the CPU waits on the GPU.
+  fn precompute_pending(&self, item: &mut WaveItem<'_>) {
+    if !matches!(item.state, WindowState::Pending(PendingInput::Pcm(_))) {
+      return;
+    }
+    let WindowState::Pending(PendingInput::Pcm(pcm)) =
+      std::mem::replace(&mut item.state, WindowState::Empty)
+    else {
+      unreachable!();
+    };
+    let mel = self.compute_window_mel(pcm);
+    item.state = WindowState::Pending(PendingInput::Precomputed { pcm, mel });
+  }
+
+  /// Transitions a `Pending` wave item to `Active` and invokes `upload` with its mel frames.
+  /// Transcription windows drop their ~2 MiB mel buffer immediately after `upload` returns,
+  /// avoiding `lanes × ~2 MiB` of dead host RSS while the GPU decodes.
+  fn activate_and_upload<'a>(&'a self, item: &mut WaveItem<'a>, upload: impl FnOnce(&[f32])) {
     if matches!(item.state, WindowState::Pending(_)) {
-      let mel = match std::mem::replace(&mut item.state, WindowState::Empty) {
-        WindowState::Pending(PendingInput::Pcm(pcm)) => self.compute_window_mel(pcm),
-        WindowState::Pending(PendingInput::Mel(mel)) => mel,
+      let (mel, audio) = match std::mem::replace(&mut item.state, WindowState::Empty) {
+        WindowState::Pending(PendingInput::Pcm(pcm)) => {
+          (self.compute_window_mel(pcm), ActiveMel::Pcm(pcm))
+        }
+        WindowState::Pending(PendingInput::Precomputed { pcm, mel }) => (mel, ActiveMel::Pcm(pcm)),
+        WindowState::Pending(PendingInput::Mel(mel)) => {
+          upload(&mel);
+          let guard = DecodeGuard::new(
+            &self.tok,
+            self.cfg.eos_token_id,
+            item.budget,
+            Some(item.max_duration_ms.get()),
+          );
+          item.state = WindowState::Active { audio: ActiveMel::Mel(mel), guard, out: Vec::new() };
+          return;
+        }
         _ => unreachable!(),
       };
+      upload(&mel);
+      drop(mel);
       let guard = DecodeGuard::new(
         &self.tok,
         self.cfg.eos_token_id,
         item.budget,
         Some(item.max_duration_ms.get()),
       );
-      item.state = WindowState::Active { mel, guard, out: Vec::new() };
+      item.state = WindowState::Active { audio, guard, out: Vec::new() };
+      return;
     }
     match &item.state {
-      WindowState::Active { mel, .. } => mel,
+      WindowState::Active { audio: ActiveMel::Mel(mel), .. } => upload(mel),
+      WindowState::Active { audio: ActiveMel::Pcm(pcm), .. } => {
+        upload(&self.compute_window_mel(pcm));
+      }
       WindowState::Done(_) | WindowState::Retry => {
         unreachable!("finished wave item re-entered a GPU slot")
       }
@@ -284,15 +328,15 @@ impl Moss {
     }
   }
 
-  /// Collapses an `Active` wave item into `Done(WindowOutput)`, freeing its mel frames and decode
-  /// state immediately. Piggybacked probes send their transcript (or retry request on scaled
-  /// budget exhaustion) straight to their reply channel. Returns `true` when a probe slot was
-  /// collapsed so the wave can recycle its entry.
+  /// Collapses an `Active` wave item into `Done(WindowOutput)`, freeing its decode state
+  /// immediately. Piggybacked probes send their transcript (or retry request on scaled budget
+  /// exhaustion) straight to their reply channel. Returns `true` when a probe slot was collapsed
+  /// so the wave can recycle its entry.
   fn collapse(&self, item: &mut WaveItem<'_>) -> bool {
     if let Source::Probe(reply) = &mut item.source {
       if let Some(tx) = reply.take() {
         let retry_mel = match &mut item.state {
-          WindowState::Active { mel, guard, out }
+          WindowState::Active { audio: ActiveMel::Mel(mel), guard, out }
             if guard.should_retry(out.len(), item.max_budget) =>
           {
             Some(std::mem::take(mel))
@@ -321,14 +365,18 @@ impl Moss {
     }
     let output = match &item.state {
       WindowState::Active { guard, out, .. } if guard.should_retry(out.len(), item.max_budget) => {
-        // Drop mel frames now and retry at `max_budget` via the single-window path once the wave
-        // finishes, keeping batched and singleton decode semantics identical.
+        // Retry at `max_budget` via the single-window path once the wave finishes, keeping batched
+        // and singleton decode semantics identical.
         item.state = WindowState::Retry;
         return false;
       }
-      WindowState::Active { mel, out, .. } => {
-        self.finish_window(item.clip_ms, item.max_duration_ms, out, mel)
-      }
+      WindowState::Active { audio, out, .. } => match audio {
+        ActiveMel::Mel(mel) => self.finish_window(item.clip_ms, item.max_duration_ms, out, mel),
+        ActiveMel::Pcm(pcm) => {
+          let mel = self.compute_window_mel(pcm);
+          self.finish_window(item.clip_ms, item.max_duration_ms, out, &mel)
+        }
+      },
       WindowState::Pending(_) | WindowState::Empty => self.empty_output(),
       WindowState::Done(_) | WindowState::Retry => return false,
     };
@@ -353,9 +401,13 @@ impl Moss {
   fn finish_item(&self, item: WaveItem<'_>) -> WindowOutput {
     match item.state {
       WindowState::Done(output) => output,
-      WindowState::Active { mel, out, .. } => {
-        self.finish_window(item.clip_ms, item.max_duration_ms, &out, &mel)
-      }
+      WindowState::Active { audio, out, .. } => match audio {
+        ActiveMel::Mel(mel) => self.finish_window(item.clip_ms, item.max_duration_ms, &out, &mel),
+        ActiveMel::Pcm(pcm) => {
+          let mel = self.compute_window_mel(pcm);
+          self.finish_window(item.clip_ms, item.max_duration_ms, &out, &mel)
+        }
+      },
       WindowState::Pending(_) | WindowState::Retry | WindowState::Empty => self.empty_output(),
     }
   }
@@ -384,8 +436,9 @@ impl Moss {
   ) {
     let (mel_frames, mels) = (self.cfg.frontend.nb_max_frames, self.cfg.audio.mel_bins);
     for slot in slots {
-      let mel = self.activate(&mut items[slot.item]);
-      gpu.write_at(&enc.enc_mels, slot.mel * mel_frames * mels, mel);
+      self.activate_and_upload(&mut items[slot.item], |mel| {
+        gpu.write_at(&enc.enc_mels, slot.mel * mel_frames * mels, mel);
+      });
     }
   }
 
@@ -861,8 +914,9 @@ impl<'a> WavePrefill<'a, '_> {
     id_src: &Buffer,
     id_base: usize,
   ) -> Result<()> {
-    let mel = self.moss.activate(w);
-    self.batched.gpu.write(&self.enc.enc_mels, mel);
+    self.moss.activate_and_upload(w, |mel| {
+      self.batched.gpu.write(&self.enc.enc_mels, mel);
+    });
     let w: &WaveItem<'a> = w;
     let chunk_enc = self.chunk_encoder();
     self.batched.gpu.run(groups, self.ids, self.read, 1, |pass| {
@@ -1022,10 +1076,8 @@ impl SpeculativeLoop for MossWaveLoop<'_, '_, '_> {
     // now, so refilling their lanes later is a move rather than an FFT. A probe that steals a slot
     // first just leaves the precomputed frames parked in its item.
     for &wi in self.order[*self.next_order..].iter().take(2) {
-      if self.items[wi].budget > 0
-        && matches!(self.items[wi].state, WindowState::Pending(PendingInput::Pcm(_)))
-      {
-        let _ = self.prefill.moss.activate(&mut self.items[wi]);
+      if self.items[wi].budget > 0 {
+        self.prefill.moss.precompute_pending(&mut self.items[wi]);
       }
     }
   }

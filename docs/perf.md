@@ -1632,3 +1632,34 @@ Skipping unrelated fast-tier probes brought the peak to 109.0 MB.
 - The 760M was shared. Eight-speaker clustering varied from 1.55 to 3.86 s across
   the last three configurations. These runs establish memory use and output
   agreement, not a speed improvement. RSS excludes device memory.
+
+### MOSS rolling stream buffer and active mel lifetime (2026-12-27)
+
+Ryzen 5 8600G and Radeon 760M (Vulkan, `MALLOC_ARENA_MAX=2 MALLOC_TRIM_THRESHOLD_=131072
+VK_DRIVER_FILES=/run/opengl-driver/share/vulkan/icd.d/radeon_icd.x86_64.json`). Isolated
+`wavo serve moss-transcribe` on a 2615.9 s (83,708,844 B) mono 16 kHz PCM16 WAV built from
+`3rd/transcribe.cpp/samples/` (`nemotron3-diar-8spk-mix`, `dots-full`, `death`, `love-loss`,
+`whole-earth`), uploaded with Mondegreen's field order (`model`, `response_format=diarized_json`,
+`language=en`, `include_embeddings=true`, `file`).
+
+- Root cause: `REFILL_WAVES = 8` with `REFILL_BYTES = 256 << 20` gave `stream_batch_cap =
+  52,160,000` samples (`203,750 KiB`, mapped `203,752 KiB`) on 8 lanes × 60 s and waited for 64
+  ready windows (~53.3 min), so `reserve_stream_buf` mapped the full region at 460 s and buffered
+  all 2615.9 s of decoded f32 PCM (`163,496 KiB` resident) until `finish_with_reservoir`.
+- Baseline (`~/.local/lib/wavo/wavo`, `89896a60`, cold): `251,700 KiB` `VmHWM` (`257.7 MB`),
+  `203,020 KiB` peak `RssAnon`, `163,496 / 203,752 KiB` peak anonymous mapping, `213.35 s`.
+- One-wave cap with `extend_stream_buf` (cold): `111,808 KiB` `VmHWM` (`114.5 MB`),
+  `64,420 KiB` peak `RssAnon`, `24,076 / 28,752 KiB` peak anonymous mapping, `194.58 s`. Output
+  matched baseline byte for byte (634 segments, 10 speakers).
+- Dropping each transcription window's ~1.92 MB mel buffer after GPU upload and recomputing once
+  at `collapse` (cold): `101,588 KiB` `VmHWM` (`104.0 MB` / `99.2 MiB`), `49,848 KiB` peak
+  `RssAnon`, `24,076 / 28,752 KiB` peak anonymous mapping, `191.49 s` (`96,456 KiB` peak
+  sampled `VmRSS`). Same text, segments, events, duration, speaker IDs, `speech_ms`, `clean_ms`
+  and `merged_from`; only two equal-length `SpanReservoir` `HashMap` ties (`S2` 4.94 s, `S8`
+  6.00 s) differed across processes.
+- Warm second run after `nemotron3-diar-8spk-mix` (RedimNet2+ resident): `109,568 KiB` `VmHWM`
+  (`112.2 MB`), `61,840 KiB` peak `RssAnon`, `24,076 / 28,752 KiB` peak anonymous mapping,
+  `425.48 s` (shared GPU). `nemotron3-diar-8spk-mix` matched `target/lowrss-f3223/http-radv-mix.json`
+  byte for byte (`81.1 MB` `VmHWM`). Late `include_embeddings=true` returned HTTP 400 and
+  `window_ms=0` on `jfk` returned HTTP 200. The 760M was shared with live service traffic, so
+  wall times establish no speed gain; RSS excludes device memory.

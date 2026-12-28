@@ -175,61 +175,40 @@ fn cut_rest(
     .collect()
 }
 
-/// Sub-waves of ready windows a rolling stream queues before blocking on inference, so
-/// `on_gpu_group` refills lanes as they finish instead of draining 8->1 at every wave's tail.
-/// It matches `transcribe_long`'s wave of 8 sub-waves, so a full episode runs in one wave.
-const REFILL_WAVES: usize = 8;
-
-/// Cap on the queued refill samples in bytes, so wide lanes or long windows cut [`REFILL_WAVES`]
-/// back instead of holding `lanes * waves * base` audio without bound. At 256 MiB and a 60 s
-/// window (`base_max` 800k samples) 8 lanes queue 8 waves (about 209 MB) and 16 lanes 5 waves
-/// (about 260 MB); at 120 s (`base_max` 1.76M) 8 lanes queue 4 waves (about 233 MB) and 16 lanes
-/// 2 waves (about 233 MB). It bounds the host sample buffer only, not the model or its KV cache.
-const REFILL_BYTES: usize = 256 << 20;
-
-/// The refill sub-waves queued for `target_lanes` lanes: [`REFILL_WAVES`], fewer when that many
-/// would hold more than [`REFILL_BYTES`], and never none.
-fn refill_waves(target_lanes: usize, base_max: usize) -> usize {
-  let wave_bytes = target_lanes.saturating_mul(base_max).saturating_mul(std::mem::size_of::<f32>());
-  if wave_bytes == 0 {
-    return REFILL_WAVES;
-  }
-  (REFILL_BYTES / wave_bytes).clamp(1, REFILL_WAVES)
-}
-
-/// The rolling buffer's cap in samples for `target_lanes` lanes: [`refill_waves`] waves of base
-/// pieces plus one window of overlap, never under two default windows.
+/// Cap the rolling host sample buffer at one wave of base pieces plus one outer window of
+/// overlap so long uploads flush continuously instead of accumulating the entire recording
+/// before inference. (Non-streaming `transcribe_long` already owns `pcm` and still queues
+/// `batch * 8` windows per continuous wave.)
 fn stream_batch_cap(target_lanes: usize, base_max: usize, window_samples: usize) -> usize {
-  let waves = target_lanes
-    .saturating_mul(refill_waves(target_lanes, base_max))
-    .saturating_mul(base_max)
-    .saturating_add(window_samples);
-  (2 * super::WINDOW_MS as usize * 16).max(window_samples).max(waves)
+  let one_wave = target_lanes.saturating_mul(base_max).saturating_add(window_samples);
+  (2 * super::WINDOW_MS as usize * 16).max(window_samples).max(one_wave)
 }
 
-/// Whether a rolling stream blocks on a wave now: enough queued windows to keep lanes fed across
-/// sub-waves, or the buffer at its cap (so memory stays bounded when lanes are slower).
+/// Whether a rolling stream blocks on a wave now: one full batch of ready windows, or the buffer
+/// at its cap (so memory stays bounded when cuts lag or lanes are wide).
 fn stream_ready_to_run(
   ready: usize,
   buf_len: usize,
-  refill_lanes: usize,
+  target_lanes: usize,
   batch_cap: usize,
 ) -> bool {
-  ready >= refill_lanes || buf_len >= batch_cap
+  ready >= target_lanes || buf_len >= batch_cap
 }
 
-/// Reserves the full buffer cap once the buffer is near one wave, so a long upload allocates and
-/// copies once instead of doubling (29 MiB -> 58 MiB) right before draining; short clips never
-/// reach one wave and keep their small buffer.
-fn reserve_stream_buf(buf: &mut Vec<f32>, one_wave: usize, batch_cap: usize) {
-  if buf.len() >= one_wave && buf.capacity() < batch_cap {
-    buf.reserve_exact(batch_cap - buf.len());
+/// Extends `buf` with `samples`, capping geometric growth at `limit` so the rolling buffer never
+/// doubles past one wave right before draining.
+fn extend_stream_buf(buf: &mut Vec<f32>, samples: &[f32], limit: usize) {
+  let need = buf.len().saturating_add(samples.len());
+  if need > buf.capacity() {
+    let grow = buf.capacity().max(65_536).saturating_mul(2).min(limit).max(need);
+    buf.reserve_exact(grow - buf.len());
   }
+  buf.extend_from_slice(samples);
 }
 
 /// Hands `samples` to `buf` without copying when `buf` is empty and `samples` is at least as large
-/// as the capacity `buf` keeps: the producer's buffer moves in. A pre-sized multi-wave buffer
-/// survives, because a smaller `samples` is copied into it instead of replacing it.
+/// as the capacity `buf` keeps: the producer's buffer moves in. A pre-sized buffer survives,
+/// because a smaller `samples` is copied into it instead of replacing it.
 fn handoff_samples(buf: &mut Vec<f32>, samples: Vec<f32>) {
   if buf.is_empty() && samples.capacity() >= buf.capacity() {
     *buf = samples;
@@ -1364,7 +1343,7 @@ impl StreamWindow {
 
 /// A rolling long-audio MOSS transcription: samples are pushed as they arrive, and overlapping
 /// windows are cut at pauses and stitched as [`transcribe_long`] does, keeping a bounded buffer
-/// of a few waves of audio in memory. Created by `Model::_stream`.
+/// of at most one wave of audio in memory. Created by `Model::_stream`.
 pub struct Stream {
   window: StreamWindow,
   /// The whole-audio sample of `buf[0]`.
@@ -1377,8 +1356,8 @@ pub struct Stream {
   stitcher: Stitcher,
   language: Option<String>,
   hotwords: Vec<String>,
-  /// Cached `batch_limit` target lanes for the resolved `window_ms`, so `flush_ready` does not
-  /// re-encode the prompt suffix on every decoded audio chunk.
+  /// Cached `batch_limit` target lanes for the resolved `window_ms`, so `push` and `flush_ready`
+  /// do not re-encode the prompt suffix on every decoded audio chunk.
   target_lanes: Option<usize>,
   /// The first token of each piece, for subtitles.
   starts: Vec<usize>,
@@ -1396,8 +1375,8 @@ impl Stream {
     capture_spans: bool,
   ) -> Self {
     let lang = language.map(str::to_string);
-    // Start empty so the first owned handoff moves its buffer in; `reserve_stream_buf` sizes a
-    // multi-wave buffer once the stream reaches one wave.
+    // Start empty so the first owned handoff moves its buffer in; once `target_lanes` is known,
+    // `extend_stream_buf` caps growth at one wave.
     let buf = Vec::new();
     Self {
       window: StreamWindow::new(window_ms, auto),
@@ -1426,13 +1405,27 @@ impl Stream {
 
   /// Appends samples, running ready windows in batches once enough audio or lanes accumulate.
   pub fn push(&mut self, moss: &Moss, samples: &[f32]) -> Result<()> {
-    self.buf.extend_from_slice(samples);
+    match self.target_lanes {
+      Some(lanes) => {
+        let geom = self.window.geom();
+        let cap = stream_batch_cap(lanes, geom.base_max, geom.window_samples());
+        extend_stream_buf(&mut self.buf, samples, cap);
+      }
+      None => self.buf.extend_from_slice(samples),
+    }
     self.flush_ready(moss)
   }
 
   /// As [`Self::push`], moving `samples` into the buffer when empty to avoid a double copy.
   pub fn push_owned(&mut self, moss: &Moss, samples: Vec<f32>) -> Result<()> {
-    handoff_samples(&mut self.buf, samples);
+    match self.target_lanes {
+      Some(lanes) if !(self.buf.is_empty() && samples.capacity() >= self.buf.capacity()) => {
+        let geom = self.window.geom();
+        let cap = stream_batch_cap(lanes, geom.base_max, geom.window_samples());
+        extend_stream_buf(&mut self.buf, &samples, cap);
+      }
+      _ => handoff_samples(&mut self.buf, samples),
+    }
     self.flush_ready(moss)
   }
 
@@ -1473,15 +1466,11 @@ impl Stream {
         n
       }
     };
-    // Queue several waves so the GPU's lane refill has windows to pull as lanes finish, and
-    // reserve their buffer up front: near one wave the Vec would otherwise double right before
-    // the wave drains it.
+    // Run one full wave of `target_lanes` windows (or flush when the rolling buffer reaches its
+    // one-wave cap) so long uploads stream continuously with bounded host memory.
     let window_samples = geom.window_samples();
     let batch_cap = stream_batch_cap(target_lanes, geom.base_max, window_samples);
-    let one_wave = target_lanes.saturating_mul(geom.base_max).saturating_add(window_samples);
-    reserve_stream_buf(&mut self.buf, one_wave, batch_cap);
-    let refill_lanes = target_lanes.saturating_mul(refill_waves(target_lanes, geom.base_max));
-    if !stream_ready_to_run(self.ready.len(), self.buf.len(), refill_lanes, batch_cap) {
+    if !stream_ready_to_run(self.ready.len(), self.buf.len(), target_lanes, batch_cap) {
       return Ok(());
     }
     let drain = last.samples.end - 2 * geom.half;

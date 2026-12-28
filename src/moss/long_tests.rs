@@ -110,62 +110,36 @@ fn streaming_windows_match_plan_windows() {
 }
 
 #[test]
-fn stream_queues_refill_waves_and_presizes_its_buffer() {
+fn stream_bounds_buffer_to_one_wave() {
   let (base, window, lanes) = (800_000usize, 960_000usize, 8usize);
   let cap = stream_batch_cap(lanes, base, window);
   let one = lanes * base + window;
-  assert!(cap > one, "refill queues more than one wave");
-  assert!(cap <= refill_waves(lanes, base) * one, "and no more than the waves it waits for");
-  // Short windows keep the old 2x default-window floor.
+  assert_eq!(cap, one, "8 lanes x 60s window caps at one wave (~29.4 MB)");
+  // Short windows keep the 2x default-window floor.
   assert_eq!(stream_batch_cap(2, 1_000, window), 2 * super::super::WINDOW_MS as usize * 16);
 
-  // A wave runs only once the refill queue is full or the buffer hits its cap.
-  let refill = lanes * refill_waves(lanes, base);
-  assert!(!stream_ready_to_run(lanes, one, refill, cap));
-  assert!(stream_ready_to_run(refill, 0, refill, cap));
-  assert!(stream_ready_to_run(0, cap, refill, cap));
+  // A wave runs once one full batch of lanes is ready or the buffer hits its cap.
+  assert!(!stream_ready_to_run(lanes - 1, one - 1, lanes, cap));
+  assert!(stream_ready_to_run(lanes, 0, lanes, cap));
+  assert!(stream_ready_to_run(0, cap, lanes, cap));
 
-  // A short clip keeps its buffer; near one wave the multi-wave cap is reserved once.
-  let mut short = Vec::with_capacity(4_096);
-  short.extend(std::iter::repeat_n(0.0, window));
-  let small = short.capacity();
-  reserve_stream_buf(&mut short, one, cap);
-  assert_eq!(short.capacity(), small);
+  // A 43.6-minute upload (52 windows) flushes well before completion instead of accumulating.
+  let long_upload_samples = (2615.9 * 16_000.0) as usize;
+  assert!(cap < long_upload_samples, "one-wave cap must flush before full 2615.9s PCM");
 
-  let mut long = Vec::new();
-  long.extend(std::iter::repeat_n(0.0, one));
-  reserve_stream_buf(&mut long, one, cap);
-  let reserved = long.capacity();
-  assert_eq!(reserved, cap, "reserves batch_cap without double-adding window_samples");
-  reserve_stream_buf(&mut long, one, cap);
-  assert_eq!(long.capacity(), reserved, "the reserve is a no-op once sized");
-}
-
-#[test]
-fn refill_waves_stay_within_the_byte_cap() {
-  let window = 960_000usize;
-  for base in [800_000usize, 1_760_000] {
-    for lanes in [8usize, 16] {
-      let waves = refill_waves(lanes, base);
-      let queued = lanes * waves * base * 4;
-      assert!((1..=REFILL_WAVES).contains(&waves));
-      assert!(queued <= REFILL_BYTES, "{lanes} lanes, {base} base: {queued} bytes");
-      assert!(
-        waves == REFILL_WAVES || lanes * (waves + 1) * base * 4 > REFILL_BYTES,
-        "another wave would not fit"
-      );
-      let cap = stream_batch_cap(lanes, base, window);
-      assert!(cap <= REFILL_BYTES / 4 + window, "the rolling buffer stays capped");
-    }
+  // `extend_stream_buf` stops geometric doubling at `cap` instead of jumping 15 MB -> 30.7 MB.
+  let mut buf = Vec::with_capacity(2 * super::super::WINDOW_MS as usize * 16);
+  buf.resize(buf.capacity(), 0.0);
+  let chunk = vec![0.0f32; 16_000];
+  extend_stream_buf(&mut buf, &chunk, cap);
+  assert!(buf.capacity() <= cap, "capacity {} exceeded cap {cap}", buf.capacity());
+  let capped = buf.capacity();
+  while buf.len() < cap {
+    let take = chunk.len().min(cap - buf.len());
+    extend_stream_buf(&mut buf, &chunk[..take], cap);
   }
-
-  // The wave that removes the 8->1 drains still fits 8 lanes of a 60 s window; 16 lanes queue
-  // fewer waves to stay in the same budget, but more than the old two.
-  assert_eq!(refill_waves(8, 800_000), REFILL_WAVES);
-  assert!(refill_waves(16, 800_000) < refill_waves(8, 800_000));
-  assert!(refill_waves(16, 800_000) > 2);
-  // A huge base still queues one wave, so a wave always runs.
-  assert_eq!(refill_waves(16, 1 << 30), 1);
+  assert_eq!(buf.capacity(), cap, "reaches exact one-wave cap without overshooting");
+  assert!(buf.capacity() >= capped);
 }
 
 #[test]
