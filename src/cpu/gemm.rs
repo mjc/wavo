@@ -58,11 +58,21 @@ struct Q8Packed {
   d: Vec<f32>,
 }
 
+#[cfg(target_arch = "x86_64")]
+struct F16Vnni {
+  /// `[panels][k / 2][NR][2]` signed i16 weights in `[-8191, 8191]`, zero-padded past row `n`.
+  q: Vec<i16>,
+  /// `[panels][k / 32][NR]` f32 block scales, zero-padded past row `n`.
+  d: Vec<f32>,
+}
+
 enum Weights {
   Q8(Q8),
   #[cfg(target_arch = "x86_64")]
   Q8Packed(Q8Packed),
   F16(Vec<f16>),
+  #[cfg(target_arch = "x86_64")]
+  F16Vnni(F16Vnni),
   F32(Vec<f32>),
 }
 
@@ -123,14 +133,33 @@ impl Linear {
         }
       }
       Type::F16 => {
-        let mut w = if any_data { Vec::with_capacity(n * k) } else { Vec::new() };
-        for t in ws {
-          t.read(2 << 20, |_, piece| {
-            w.extend(piece.as_chunks::<2>().0.iter().map(|b| f16::from_le_bytes(*b)));
-          })?;
+        #[cfg(target_arch = "x86_64")]
+        if prepack
+          && any_data
+          && k.is_multiple_of(32)
+          && super::x86::vnni().is_some()
+          && let Some(packed) = x86::stream_f16_vnni(ws, n, k)?
+        {
+          Weights::F16Vnni(packed)
+        } else {
+          let mut w = if any_data { Vec::with_capacity(n * k) } else { Vec::new() };
+          for t in ws {
+            t.read(2 << 20, |_, piece| {
+              w.extend(piece.as_chunks::<2>().0.iter().map(|b| f16::from_le_bytes(*b)));
+            })?;
+          }
+          Weights::F16(w)
         }
-
-        Weights::F16(w)
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+          let mut w = if any_data { Vec::with_capacity(n * k) } else { Vec::new() };
+          for t in ws {
+            t.read(2 << 20, |_, piece| {
+              w.extend(piece.as_chunks::<2>().0.iter().map(|b| f16::from_le_bytes(*b)));
+            })?;
+          }
+          Weights::F16(w)
+        }
       }
       _ => {
         let w = if any_data {
@@ -166,6 +195,8 @@ impl Linear {
       #[cfg(target_arch = "x86_64")]
       Weights::Q8Packed(p) => p.row_into(k, r, out),
       Weights::F16(w) => super::f16_to_f32(&w[r * k..][..k], out),
+      #[cfg(target_arch = "x86_64")]
+      Weights::F16Vnni(p) => p.row_into(k, r, out),
       Weights::F32(w) => out.copy_from_slice(&w[r * k..][..k]),
     }
   }
@@ -239,6 +270,26 @@ impl Linear {
             out[j] = *w;
           }
         }
+        #[cfg(target_arch = "x86_64")]
+        Weights::F16Vnni(packed) => {
+          let blocks = k / 32;
+          let pq = &packed.q[p * k * NR..][..k * NR];
+          let pd = &packed.d[p * blocks * NR..][..blocks * NR];
+          for ((q_blk, &d), out_blk) in pq
+            .as_chunks::<{ 32 * NR }>()
+            .0
+            .iter()
+            .zip(pd.iter().skip(j).step_by(NR))
+            .zip(out.as_chunks_mut::<{ 32 * NR }>().0)
+          {
+            for (q_pair, out_pair) in
+              q_blk.as_chunks::<{ 2 * NR }>().0.iter().zip(out_blk.as_chunks_mut::<{ 2 * NR }>().0)
+            {
+              out_pair[j] = to_half(q_pair[2 * j] as f32 * d);
+              out_pair[NR + j] = to_half(q_pair[2 * j + 1] as f32 * d);
+            }
+          }
+        }
         Weights::F32(w) => {
           for (w, out) in w[row * k..][..k].iter().zip(out.as_chunks_mut::<NR>().0) {
             out[j] = to_half(*w);
@@ -285,15 +336,17 @@ pub fn gemm(a: &[f32], l: &Linear, c: &mut [f32], m: usize, epilogue: Epilogue) 
     return;
   }
   #[cfg(target_arch = "x86_64")]
-  let vnni_w = match &l.w {
-    Weights::Q8(q8) => Some(VnniWeights::RowMajor(q8)),
-    Weights::Q8Packed(p) => Some(VnniWeights::Packed(p)),
+  let vnni_plan = match &l.w {
+    Weights::Q8(q8) if allows_i16_q8(k, l.n, epilogue) => Some((VnniWeights::RowMajor(q8), false)),
+    Weights::Q8Packed(p) if allows_i16_q8(k, l.n, epilogue) => {
+      Some((VnniWeights::Packed(p), false))
+    }
+    Weights::F16Vnni(p) => Some((VnniWeights::PackedI16(p), true)),
     _ => None,
   };
   #[cfg(target_arch = "x86_64")]
-  if let Some(vw) = vnni_w
+  if let Some((vw, q13)) = vnni_plan
     && let Some(vnni) = super::x86::vnni()
-    && allows_i16_q8(k, l.n, epilogue)
   {
     // Pad row stride by 1 cache line (32 i16 = 64 B) so power-of-2 `k` rows never alias L1d sets.
     let k_stride = k + 32;
@@ -312,7 +365,11 @@ pub fn gemm(a: &[f32], l: &Linear, c: &mut [f32], m: usize, epilogue: Epilogue) 
         unsafe {
           let qs = q_ptr.slice_mut(row * k_stride, k);
           let ds = d_ptr.slice_mut(row * d_stride, d_stride);
-          x86::quantize(&a[row * k..][..k], qs, ds);
+          if q13 {
+            x86::quantize_scaled(&a[row * k..][..k], qs, ds, x86::Q13_MAX);
+          } else {
+            x86::quantize(&a[row * k..][..k], qs, ds);
+          }
         }
       });
       let (aq, ad) = (&q[..q_need], &d[..d_need]);
@@ -438,6 +495,39 @@ impl Q8Packed {
 }
 
 #[cfg(target_arch = "x86_64")]
+impl F16Vnni {
+  fn row_into(&self, k: usize, r: usize, out: &mut [f32]) {
+    let panel = r / NR;
+    let j = r % NR;
+    let blocks = k / 32;
+    let pq = &self.q[panel * k * NR..][..k * NR];
+    let pd = &self.d[panel * blocks * NR..][..blocks * NR];
+    for ((out_blk, q_blk), &d_blk) in out[..k]
+      .as_chunks_mut::<32>()
+      .0
+      .iter_mut()
+      .zip(pq.as_chunks::<{ 32 * NR }>().0)
+      .zip(pd.iter().skip(j).step_by(NR))
+    {
+      for (out_pair, q_pair) in
+        out_blk.as_chunks_mut::<2>().0.iter_mut().zip(q_blk.as_chunks::<{ 2 * NR }>().0)
+      {
+        out_pair[0] = q_pair[2 * j] as f32 * d_blk;
+        out_pair[1] = q_pair[2 * j + 1] as f32 * d_blk;
+      }
+    }
+  }
+
+  fn rows(&self, k: usize, r0: usize, x: &[f32], out: &mut [f32]) {
+    let mut row = vec![0.0; k];
+    for (i, o) in out.iter_mut().enumerate() {
+      self.row_into(k, r0 + i, &mut row);
+      *o = dot(&row, &x[..k]);
+    }
+  }
+}
+
+#[cfg(target_arch = "x86_64")]
 enum GemvVnni<'a> {
   None,
   Avx512(&'a [i16], &'a [f32]),
@@ -523,6 +613,8 @@ pub fn gemv(x: &[f32], l: &Linear, c: &mut [f32], epilogue: Epilogue) {
               *o = dot_f32_f16(x, w);
             }
           }
+          #[cfg(target_arch = "x86_64")]
+          Weights::F16Vnni(p) => p.rows(k, r0, x, c),
           Weights::F32(w) => {
             for (o, w) in c.iter_mut().zip(w[r0 * k..].chunks_exact(k)) {
               *o = dot(w, x);
@@ -551,6 +643,8 @@ pub fn gemv(x: &[f32], l: &Linear, c: &mut [f32], epilogue: Epilogue) {
               *a = dot_f32_f16(x, w);
             }
           }
+          #[cfg(target_arch = "x86_64")]
+          Weights::F16Vnni(p) => p.rows(k, row, x, acc),
           Weights::F32(w) => {
             for (a, w) in acc.iter_mut().zip(w[row * k..].chunks_exact(k)) {
               *a = dot(w, x);
@@ -637,6 +731,8 @@ pub fn gemv_argmax(x: &[f32], l: &Linear) -> u32 {
               *a = dot_f32_f16(x, w);
             }
           }
+          #[cfg(target_arch = "x86_64")]
+          Weights::F16Vnni(p) => p.rows(k, row, x, acc),
           Weights::F32(w) => {
             for (a, w) in acc.iter_mut().zip(w[row * k..].chunks_exact(k)) {
               *a = dot(w, x);
@@ -861,6 +957,7 @@ struct VnniArgs<'a> {
 enum VnniWeights<'a> {
   RowMajor(&'a Q8),
   Packed(&'a Q8Packed),
+  PackedI16(&'a F16Vnni),
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -925,6 +1022,75 @@ fn jobs_vnni(l: &Linear, weights: VnniWeights<'_>, c: &mut [f32], args: VnniArgs
                     k,
                   ),
                   super::x86::Vnni::Avx512 => x86::tile_i16_packed_evex(
+                    a,
+                    ad_r,
+                    &packed.q[p * kq..][..kq],
+                    &packed.d[p * kd..][..kd],
+                    k,
+                  ),
+                }
+              }
+            };
+            // SAFETY: jobs write disjoint tiles of `c`, rows r0..r1 of their panels' columns.
+            unsafe {
+              finish_tile(c, &acc, tile_rows.clone(), NR * p, n, &l.bias, epilogue);
+            }
+            p += 1;
+          }
+        }
+      });
+    }
+    VnniWeights::PackedI16(packed) => {
+      let bytes = 2 * kq + 4 * kd;
+      let use_avx512 = vnni == super::x86::Vnni::Avx512 && super::x86::avx512f();
+      let grid = TileGrid::by_bytes(n, m, MR, NR, bytes, use_avx512);
+      grid.run(|ps, rows| {
+        let (r0, r1) = (rows.start, rows.end);
+        for row in (r0..r1).step_by(MR) {
+          let a = clamped_rows(aq, k_stride, k, row, r1);
+          let ad_r = clamped_rows(ad, d_stride, d_stride, row, r1);
+          let tile_rows = row..(row + MR).min(r1);
+          let mut p = ps.start;
+          if use_avx512 {
+            while p + 1 < ps.end {
+              let p1 = p + 1;
+              // SAFETY: CPU has AVX512F + AVX512VNNI + AVX512VL and panels are in bounds.
+              let (acc0, acc1) = unsafe {
+                x86::tile_i16_avx512_x2(
+                  a,
+                  ad_r,
+                  &packed.q[p * kq..][..kq],
+                  &packed.d[p * kd..][..kd],
+                  &packed.q[p1 * kq..][..kq],
+                  &packed.d[p1 * kd..][..kd],
+                  k,
+                )
+              };
+              // SAFETY: jobs write disjoint tiles of `c`, rows r0..r1 of their panels' columns.
+              unsafe {
+                finish_tile(c, &acc0, tile_rows.clone(), NR * p, n, &l.bias, epilogue);
+                finish_tile(c, &acc1, tile_rows.clone(), NR * p1, n, &l.bias, epilogue);
+              }
+              p += 2;
+            }
+          }
+          while p < ps.end {
+            // SAFETY: the CPU has this VNNI.
+            let acc = unsafe {
+              if use_avx512 {
+                x86::tile_i16_avx512(
+                  a,
+                  ad_r,
+                  &packed.q[p * kq..][..kq],
+                  &packed.d[p * kd..][..kd],
+                  k,
+                )
+              } else {
+                match vnni {
+                  super::x86::Vnni::Avx => {
+                    x86::tile_i16(a, ad_r, &packed.q[p * kq..][..kq], &packed.d[p * kd..][..kd], k)
+                  }
+                  super::x86::Vnni::Avx512 => x86::tile_i16_evex(
                     a,
                     ad_r,
                     &packed.q[p * kq..][..kq],
@@ -1536,7 +1702,237 @@ unsafe fn pack_scales_4<const N: usize>(w: &Q8, r0: usize, j0: usize, d: &mut [f
 mod x86 {
   use std::arch::x86_64::*;
 
-  use super::{MR, NR, Q8, Q8Packed};
+  use super::{F16Vnni, MR, NR, Q8, Q8Packed};
+
+  /// Per-32 signed integer bound for 13-bit × 13-bit `vpdpwssd`: `32 * 8191^2 = 2,146,959,392 <
+  /// i32::MAX`, guaranteeing zero `i32` wraparound for any inputs.
+  pub const Q13_MAX: f32 = 8191.0;
+  const Q13_MAX_I16: i16 = 8191;
+
+  /// Streams stacked `F16` tensors into `[panel][k / 2][NR][2]` `i16` weights scaled per 32
+  /// elements to `[-8191, 8191]` and `[panel][k / 32][NR]` `f32` scales through a 16-row L1
+  /// scratch buffer. Returns `Ok(None)` if any weight is non-finite so the caller falls back to
+  /// `Weights::F16`.
+  pub fn stream_f16_vnni(
+    ws: &[super::Tensor],
+    n: usize,
+    k: usize,
+  ) -> super::Result<Option<F16Vnni>> {
+    let blocks = k / 32;
+    let panels = n.div_ceil(NR);
+    let kq = k * NR;
+    let kd = blocks * NR;
+    let mut q = vec![0i16; panels * kq];
+    let mut d = vec![0.0f32; panels * kd];
+    let mut row_q = vec![0i16; NR * k];
+    let mut row_d = vec![0.0f32; NR * blocks];
+    let use_avx2 = crate::cpu::x86::avx2();
+    let use_f16c = crate::cpu::x86::avx2_f16c();
+    let mut panel = 0usize;
+    let mut row_in_panel = 0usize;
+    let mut blk_in_row = 0usize;
+    let mut non_finite = false;
+    let mut rem = [0u8; 64];
+    let mut rem_len = 0usize;
+
+    let mut push_block = |blk_bytes: &[u8; 64]| -> bool {
+      let dst_q = &mut row_q[row_in_panel * k + blk_in_row * 32..][..32];
+      let scale = if use_f16c {
+        // SAFETY: `blk_bytes` is 64 bytes, `dst_q` is 32 i16s, and CPU has AVX2+FMA+F16C.
+        unsafe { quantize_f16_block_avx2(blk_bytes.as_ptr(), dst_q.as_mut_ptr()) }
+      } else {
+        quantize_f16_block_scalar(blk_bytes, dst_q.try_into().unwrap())
+      };
+      let Some(scale) = scale else {
+        return false;
+      };
+      row_d[row_in_panel * blocks + blk_in_row] = scale;
+      blk_in_row += 1;
+      if blk_in_row == blocks {
+        blk_in_row = 0;
+        row_in_panel += 1;
+        if row_in_panel == NR {
+          let pq = &mut q[panel * kq..][..kq];
+          let pd = &mut d[panel * kd..][..kd];
+          if use_avx2 {
+            // SAFETY: `row_q` holds `NR * k` i16s, `row_d` holds `NR * blocks` f32s, and CPU has AVX2.
+            unsafe { pack_i16_rows_avx2(&row_q, &row_d, k, pq, pd) };
+          } else {
+            pack_i16_rows_scalar(&row_q, &row_d, k, NR, pq, pd);
+          }
+          panel += 1;
+          row_in_panel = 0;
+        }
+      }
+      true
+    };
+
+    for t in ws {
+      t.read(64 << 15, |_, mut piece| {
+        while !piece.is_empty() && !non_finite {
+          if rem_len == 0 && piece.len() >= 64 {
+            let (full, tail) = piece.as_chunks::<64>();
+            for b in full {
+              if !push_block(b) {
+                non_finite = true;
+                return;
+              }
+            }
+            piece = tail;
+          } else {
+            let take = (64 - rem_len).min(piece.len());
+            rem[rem_len..rem_len + take].copy_from_slice(&piece[..take]);
+            rem_len += take;
+            piece = &piece[take..];
+            if rem_len == 64 {
+              let full = rem;
+              rem_len = 0;
+              if !push_block(&full) {
+                non_finite = true;
+                return;
+              }
+            }
+          }
+        }
+      })?;
+      if non_finite {
+        return Ok(None);
+      }
+    }
+    if row_in_panel > 0 {
+      let pq = &mut q[panel * kq..][..kq];
+      let pd = &mut d[panel * kd..][..kd];
+      pack_i16_rows_scalar(&row_q, &row_d, k, row_in_panel, pq, pd);
+    }
+    Ok(Some(F16Vnni { q, d }))
+  }
+
+  fn quantize_f16_block_scalar(src: &[u8; 64], dst_q: &mut [i16; 32]) -> Option<f32> {
+    let mut vals = [0.0f32; 32];
+    let mut max = 0.0f32;
+    for (v, b) in vals.iter_mut().zip(src.as_chunks::<2>().0) {
+      let x = half::f16::from_le_bytes(*b).to_f32();
+      if !x.is_finite() {
+        return None;
+      }
+      *v = x;
+      max = max.max(x.abs());
+    }
+    let d = max / Q13_MAX;
+    let id = if max > 0.0 { Q13_MAX / max } else { 0.0 };
+    for (q, &x) in dst_q.iter_mut().zip(&vals) {
+      *q = (x * id).round_ties_even().clamp(-Q13_MAX, Q13_MAX) as i16;
+    }
+    Some(d)
+  }
+
+  #[target_feature(enable = "avx2,fma,f16c")]
+  unsafe fn quantize_f16_block_avx2(src: *const u8, dst_q: *mut i16) -> Option<f32> {
+    let exp_mask = _mm256_set1_epi16(0x7c00);
+    let abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(i32::MAX));
+    let lo_lim = _mm256_set1_epi16(-Q13_MAX_I16);
+    let hi_lim = _mm256_set1_epi16(Q13_MAX_I16);
+    // SAFETY: caller guarantees `src` has 64 readable bytes and `dst_q` has 32 writable i16s.
+    unsafe {
+      let h0 = _mm256_loadu_si256(src.cast());
+      let h1 = _mm256_loadu_si256(src.add(32).cast());
+      let nf0 = _mm256_cmpeq_epi16(_mm256_and_si256(h0, exp_mask), exp_mask);
+      let nf1 = _mm256_cmpeq_epi16(_mm256_and_si256(h1, exp_mask), exp_mask);
+      if _mm256_movemask_epi8(_mm256_or_si256(nf0, nf1)) != 0 {
+        return None;
+      }
+      let v0 = _mm256_cvtph_ps(_mm256_castsi256_si128(h0));
+      let v1 = _mm256_cvtph_ps(_mm256_extracti128_si256::<1>(h0));
+      let v2 = _mm256_cvtph_ps(_mm256_castsi256_si128(h1));
+      let v3 = _mm256_cvtph_ps(_mm256_extracti128_si256::<1>(h1));
+      let m0 = _mm256_max_ps(_mm256_and_ps(v0, abs_mask), _mm256_and_ps(v1, abs_mask));
+      let m1 = _mm256_max_ps(_mm256_and_ps(v2, abs_mask), _mm256_and_ps(v3, abs_mask));
+      let m = _mm256_max_ps(m0, m1);
+      let m = _mm_max_ps(_mm256_castps256_ps128(m), _mm256_extractf128_ps::<1>(m));
+      let m = _mm_max_ps(m, _mm_movehl_ps(m, m));
+      let max = _mm_cvtss_f32(_mm_max_ss(m, _mm_shuffle_ps::<1>(m, m)));
+      let d = max / Q13_MAX;
+      let id = _mm256_set1_ps(if max > 0.0 { Q13_MAX / max } else { 0.0 });
+      let i0 = _mm256_cvtps_epi32(_mm256_mul_ps(v0, id));
+      let i1 = _mm256_cvtps_epi32(_mm256_mul_ps(v1, id));
+      let i2 = _mm256_cvtps_epi32(_mm256_mul_ps(v2, id));
+      let i3 = _mm256_cvtps_epi32(_mm256_mul_ps(v3, id));
+      let lo = _mm256_permute4x64_epi64::<0b11_01_10_00>(_mm256_packs_epi32(i0, i1));
+      let hi = _mm256_permute4x64_epi64::<0b11_01_10_00>(_mm256_packs_epi32(i2, i3));
+      let lo = _mm256_min_epi16(_mm256_max_epi16(lo, lo_lim), hi_lim);
+      let hi = _mm256_min_epi16(_mm256_max_epi16(hi, lo_lim), hi_lim);
+      _mm256_storeu_si256(dst_q.cast(), lo);
+      _mm256_storeu_si256(dst_q.add(16).cast(), hi);
+      Some(d)
+    }
+  }
+
+  fn pack_i16_rows_scalar(
+    wq: &[i16],
+    wd: &[f32],
+    k: usize,
+    valid: usize,
+    q: &mut [i16],
+    d: &mut [f32],
+  ) {
+    let blocks = k / 32;
+    for j in 0..valid {
+      for (l, w_pair) in
+        q.as_chunks_mut::<{ 2 * NR }>().0.iter_mut().zip(wq[j * k..][..k].as_chunks::<2>().0)
+      {
+        l[2 * j] = w_pair[0];
+        l[2 * j + 1] = w_pair[1];
+      }
+      for (dst, &src) in d.iter_mut().skip(j).step_by(NR).zip(&wd[j * blocks..][..blocks]) {
+        *dst = src;
+      }
+    }
+  }
+
+  /// AVX2-vectorized packing of a full 16-row `i16` panel `[NR][k]` into `[k / 2][16][2]` `i16`
+  /// and `[k / 32][16]` `f32` scales: transposes 4 rows × 8 i32-pairs in registers.
+  #[target_feature(enable = "avx2")]
+  fn pack_i16_rows_avx2(wq: &[i16], wd: &[f32], k: usize, q: &mut [i16], d: &mut [f32]) {
+    let blocks = k / 32;
+    let qp = q.as_mut_ptr();
+    for j0 in (0..NR).step_by(4) {
+      // SAFETY: `wq` has `NR * k` i16s, `wd` has `NR * blocks` f32s, `k` is a multiple of 32, and
+      // `q` has `k * NR` i16s.
+      unsafe {
+        let wp = [0, 1, 2, 3].map(|j| wq.as_ptr().add((j0 + j) * k));
+        for kk in (0..k).step_by(16) {
+          let pair0 = kk / 2;
+          let v0 = _mm256_loadu_si256(wp[0].add(kk).cast());
+          let v1 = _mm256_loadu_si256(wp[1].add(kk).cast());
+          let v2 = _mm256_loadu_si256(wp[2].add(kk).cast());
+          let v3 = _mm256_loadu_si256(wp[3].add(kk).cast());
+          let t0 = _mm256_unpacklo_epi32(v0, v1);
+          let t1 = _mm256_unpackhi_epi32(v0, v1);
+          let t2 = _mm256_unpacklo_epi32(v2, v3);
+          let t3 = _mm256_unpackhi_epi32(v2, v3);
+          let u0 = _mm256_unpacklo_epi64(t0, t2);
+          let u1 = _mm256_unpackhi_epi64(t0, t2);
+          let u2 = _mm256_unpacklo_epi64(t1, t3);
+          let u3 = _mm256_unpackhi_epi64(t1, t3);
+          let base = qp.add(pair0 * 2 * NR + 2 * j0);
+          _mm_storeu_si128(base.cast(), _mm256_castsi256_si128(u0));
+          _mm_storeu_si128(base.add(2 * NR).cast(), _mm256_castsi256_si128(u1));
+          _mm_storeu_si128(base.add(4 * NR).cast(), _mm256_castsi256_si128(u2));
+          _mm_storeu_si128(base.add(6 * NR).cast(), _mm256_castsi256_si128(u3));
+          _mm_storeu_si128(base.add(8 * NR).cast(), _mm256_extracti128_si256::<1>(u0));
+          _mm_storeu_si128(base.add(10 * NR).cast(), _mm256_extracti128_si256::<1>(u1));
+          _mm_storeu_si128(base.add(12 * NR).cast(), _mm256_extracti128_si256::<1>(u2));
+          _mm_storeu_si128(base.add(14 * NR).cast(), _mm256_extracti128_si256::<1>(u3));
+        }
+        for j in 0..4 {
+          let src = &wd[(j0 + j) * blocks..][..blocks];
+          for (blk, &s) in src.iter().enumerate() {
+            *d.get_unchecked_mut(blk * NR + j0 + j) = s;
+          }
+        }
+      }
+    }
+  }
 
   /// Streams stacked `Q8_0` tensors directly into `[panel][k / 2][NR][2]` `i8` weights and
   /// `[panel][k / 32][NR]` `f32` scales through a 16-row L1 scratch buffer, avoiding a full
@@ -1772,6 +2168,36 @@ mod x86 {
         // packs interleaves 128-bit lanes: 0..4 8..12 4..8 12..16, back in order by permute.
         let lo = _mm256_permute4x64_epi64::<0b11_01_10_00>(_mm256_packs_epi32(i[0], i[1]));
         let hi = _mm256_permute4x64_epi64::<0b11_01_10_00>(_mm256_packs_epi32(i[2], i[3]));
+        _mm256_storeu_si256(q.as_mut_ptr().cast(), lo);
+        _mm256_storeu_si256(q.as_mut_ptr().add(16).cast(), hi);
+      }
+    }
+  }
+
+  /// Rows `x` per 32 values as i16 `q` clamped to `[-scale_max, scale_max]` and scale
+  /// `d = max|x| / scale_max`.
+  #[target_feature(enable = "avx2,fma")]
+  pub fn quantize_scaled(x: &[f32], q: &mut [i16], d: &mut [f32], scale_max: f32) {
+    debug_assert!(scale_max.is_finite() && (1.0..=32767.0).contains(&scale_max));
+    let abs = _mm256_castsi256_ps(_mm256_set1_epi32(i32::MAX));
+    let lo_lim = _mm256_set1_epi16(-(scale_max as i16));
+    let hi_lim = _mm256_set1_epi16(scale_max as i16);
+    for ((x, q), d) in x.as_chunks::<32>().0.iter().zip(q.as_chunks_mut::<32>().0).zip(d) {
+      // SAFETY: four loads of 8 of the 32 floats; two stores of 16 of the 32 i16.
+      unsafe {
+        let v: [__m256; 4] = std::array::from_fn(|i| _mm256_loadu_ps(x.as_ptr().add(8 * i)));
+        let m = v.iter().fold(_mm256_setzero_ps(), |m, v| _mm256_max_ps(m, _mm256_and_ps(*v, abs)));
+        let m = _mm_max_ps(_mm256_castps256_ps128(m), _mm256_extractf128_ps::<1>(m));
+        let m = _mm_max_ps(m, _mm_movehl_ps(m, m));
+        let max = _mm_cvtss_f32(_mm_max_ss(m, _mm_shuffle_ps::<1>(m, m)));
+        *d = max / scale_max;
+        let id = _mm256_set1_ps(if max > 0.0 { scale_max / max } else { 0.0 });
+        let i = v.map(|v| _mm256_cvtps_epi32(_mm256_mul_ps(v, id)));
+        // packs interleaves 128-bit lanes: 0..4 8..12 4..8 12..16, back in order by permute.
+        let lo = _mm256_permute4x64_epi64::<0b11_01_10_00>(_mm256_packs_epi32(i[0], i[1]));
+        let hi = _mm256_permute4x64_epi64::<0b11_01_10_00>(_mm256_packs_epi32(i[2], i[3]));
+        let lo = _mm256_min_epi16(_mm256_max_epi16(lo, lo_lim), hi_lim);
+        let hi = _mm256_min_epi16(_mm256_max_epi16(hi, lo_lim), hi_lim);
         _mm256_storeu_si256(q.as_mut_ptr().cast(), lo);
         _mm256_storeu_si256(q.as_mut_ptr().add(16).cast(), hi);
       }
@@ -3106,6 +3532,10 @@ mod tests {
           assert_eq!((q.q.capacity(), q.d.capacity()), (0, 0), "{name}")
         }
         super::Weights::F16(w) => assert_eq!(w.capacity(), 0, "{name}"),
+        #[cfg(target_arch = "x86_64")]
+        super::Weights::F16Vnni(q) => {
+          assert_eq!((q.q.capacity(), q.d.capacity()), (0, 0), "{name}")
+        }
         super::Weights::F32(w) => assert_eq!(w.capacity(), 0, "{name}"),
       }
     }
@@ -3391,6 +3821,188 @@ mod tests {
           assert_eq!(got_p[kk * super::NR + j].to_bits(), want.to_bits(), "p={p} j={j} kk={kk}");
         }
       }
+    }
+  }
+
+  #[test]
+  fn f16_vnni_overflow_stress() {
+    let (k, n, m) = (128, 32, 7);
+    for &(sa, sw) in &[(1.0f32, 1.0f32), (-1.0, 1.0), (1.0, -1.0), (-1.0, -1.0)] {
+      let w: Vec<f32> =
+        (0..n * k).map(|i| sw * if (i + i / k) % 2 == 0 { 100.0 } else { -100.0 }).collect();
+      let f16s: Vec<u8> = w.iter().flat_map(|v| f16::from_f32(*v).to_le_bytes()).collect();
+      let a: Vec<f32> =
+        (0..m * k).map(|i| sa * if (i + i / k) % 2 == 0 { 100.0 } else { -100.0 }).collect();
+      let g = Gguf::with_tensors(&[("w", &[k, n], Type::F16, &f16s)]);
+      let l_gemm = super::Linear::for_gemm(&[g.tensor("w", &[k, n]).unwrap()], vec![]).unwrap();
+      let mut c = vec![0.0; m * n];
+      super::gemm(&a, &l_gemm, &mut c, m, Epilogue::Bias);
+      let want = naive(&a, &w, k);
+      for (i, (&got, &w)) in c.iter().zip(&want).enumerate() {
+        let rel = (got - w).abs() / w.abs().max(1.0);
+        assert!(rel < 5e-4, "signs=({sa},{sw}) i={i}: got={got} want={w} rel={rel:e}");
+      }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    if crate::cpu::x86::vnni().is_some() {
+      let tricky = [
+        8191.0f32, -8191.0, 8191.0, 8191.0, -8191.0, -8191.0, 8190.5, -8190.5, 8191.0, 8191.0,
+        -8191.0, 8191.0, 0.0, -0.0, 1e-3, -1e-3, 8191.0, 8191.0, 8191.0, 8191.0, -8191.0, -8191.0,
+        -8191.0, -8191.0, 8191.0, -8191.0, 8191.0, -8191.0, 8191.0, 8191.0, 8191.0, 8191.0,
+      ];
+      let mut q = [0i16; 32];
+      let mut d = [0.0f32; 1];
+      // SAFETY: `vnni().is_some()` implies AVX2+FMA.
+      unsafe { super::x86::quantize_scaled(&tricky, &mut q, &mut d, super::x86::Q13_MAX) };
+      for &v in &q {
+        assert!((-8191..=8191).contains(&v), "quantized value {v} out of [-8191, 8191]");
+      }
+    }
+  }
+
+  #[test]
+  fn f16_vnni_accuracy_and_epilogues() {
+    let (n, m) = (40, 13);
+    let epilogues = [Epilogue::Bias, Epilogue::Residual(1.0), Epilogue::Silu];
+    for &k in &[64usize, 256, 768] {
+      let mut state = 0x9e37_79b9_7f4a_7c15u64 ^ (k as u64);
+      let mut next_f32 = || {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let u = ((state >> 40) as f32) / ((1u32 << 24) as f32);
+        u * 2.0 - 1.0
+      };
+      let w_f16: Vec<f16> = (0..n * k).map(|_| f16::from_f32(next_f32() * 0.5)).collect();
+      let w_f32: Vec<f32> = w_f16.iter().map(|v| v.to_f32()).collect();
+      let f16s: Vec<u8> = w_f16.iter().flat_map(|v| v.to_le_bytes()).collect();
+      // Compare `F16Vnni` against exact `f32` dot on raw `f32` activations (where `Linear::new`
+      // incurs its own `f16` activation rounding of ~2e-4), and directly against `Linear::new` on
+      // `f16`-exact activations (zero activation rounding in `Linear::new`).
+      let a_f32: Vec<f32> = (0..m * k).map(|_| next_f32() * 2.0).collect();
+      let a_f16: Vec<f32> = a_f32.iter().map(|&v| f16::from_f32(v).to_f32()).collect();
+      let bias: Vec<f32> = (0..n).map(|i| (i as f32 * 0.03) - 0.5).collect();
+      let g = Gguf::with_tensors(&[("w", &[k, n], Type::F16, &f16s)]);
+      let t = g.tensor("w", &[k, n]).unwrap();
+      let l_new = super::Linear::new(std::slice::from_ref(&t), bias.clone()).unwrap();
+      let l_gemm = super::Linear::for_gemm(&[t], bias).unwrap();
+      #[cfg(target_arch = "x86_64")]
+      if crate::cpu::x86::vnni().is_some() {
+        assert!(matches!(l_gemm.w, super::Weights::F16Vnni(_)));
+      } else {
+        assert!(matches!(l_gemm.w, super::Weights::F16(_)));
+      }
+      let raw_exact = naive(&a_f32, &w_f32, k);
+      for (ei, &epilogue) in epilogues.iter().enumerate() {
+        let init: Vec<f32> = (0..m * n).map(|i| (i % 11) as f32 * 0.1 - 0.5).collect();
+
+        // Raw `f32` activations vs exact `f32` reference.
+        let mut c_exact = init.clone();
+        let mut c_gemm_f32 = init.clone();
+        super::gemm(&a_f32, &l_gemm, &mut c_gemm_f32, m, epilogue);
+        for (i, (&dot, &b)) in raw_exact.iter().zip(l_new.bias.iter().cycle()).enumerate() {
+          super::finish(&mut c_exact[i..i + 1], &[dot], &[b], epilogue);
+        }
+        let max_exact = c_exact.iter().fold(0.0f32, |mx, &v| mx.max(v.abs())).max(1.0);
+        let err_f32 =
+          c_exact.iter().zip(&c_gemm_f32).fold(0.0f32, |mx, (&w, &g)| mx.max((g - w).abs()));
+        assert!(
+          err_f32 <= 2e-4 * max_exact,
+          "f32 ref k={k} ep={ei}: err={err_f32:e} max={max_exact:e} ratio={:e}",
+          err_f32 / max_exact
+        );
+
+        // `f16`-exact activations vs `Linear::new` (`F16` baseline).
+        let mut c_new = init.clone();
+        let mut c_gemm = init;
+        super::gemm(&a_f16, &l_new, &mut c_new, m, epilogue);
+        super::gemm(&a_f16, &l_gemm, &mut c_gemm, m, epilogue);
+        let max_want = c_new.iter().fold(0.0f32, |mx, &v| mx.max(v.abs())).max(1.0);
+        let max_err = c_new.iter().zip(&c_gemm).fold(0.0f32, |mx, (&w, &g)| mx.max((g - w).abs()));
+        assert!(
+          max_err <= 2e-4 * max_want,
+          "k={k} epilogue={ei}: max_err={max_err:e} max_want={max_want:e} ratio={:e}",
+          max_err / max_want
+        );
+      }
+    }
+  }
+
+  #[test]
+  fn f16_vnni_row_pack_gemv_and_nonfinite_fallback() {
+    let (k, n) = (96, 40);
+    let w_f16: Vec<f16> = (0..n * k)
+      .map(|i: usize| {
+        f16::from_f32((((i.wrapping_mul(7919) ^ (i >> 2)) % 197) as f32 - 98.0) / 32.0)
+      })
+      .collect();
+    let f16s: Vec<u8> = w_f16.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let bias: Vec<f32> = (0..n).map(|i| i as f32 * 0.05 - 0.7).collect();
+    let g = Gguf::with_tensors(&[("w", &[k, n], Type::F16, &f16s)]);
+    let t = g.tensor("w", &[k, n]).unwrap();
+    let l_new = super::Linear::new(std::slice::from_ref(&t), bias.clone()).unwrap();
+    let l_gemm = super::Linear::for_gemm(&[t], bias).unwrap();
+
+    // `row_into`
+    let mut r_new = vec![0.0; k];
+    let mut r_gemm = vec![0.0; k];
+    for r in 0..n {
+      l_new.row_into(r, &mut r_new);
+      l_gemm.row_into(r, &mut r_gemm);
+      let max_r = r_new.iter().fold(0.0f32, |m, &v| m.max(v.abs())).max(1.0);
+      for i in 0..k {
+        assert!(
+          (r_gemm[i] - r_new[i]).abs() <= 2e-4 * max_r,
+          "row_into r={r} i={i}: {} vs {}",
+          r_gemm[i],
+          r_new[i]
+        );
+      }
+    }
+
+    // `Linear::pack`
+    let mut p_new = vec![0.0; k * super::NR];
+    let mut p_gemm = vec![0.0; k * super::NR];
+    let mut wide = vec![0.0; k];
+    for p in 0..n.div_ceil(super::NR) {
+      l_new.pack(p, &mut p_new, &mut wide);
+      l_gemm.pack(p, &mut p_gemm, &mut wide);
+      for i in 0..k * super::NR {
+        assert!(
+          (p_gemm[i] - p_new[i]).abs() <= 2e-3,
+          "pack p={p} i={i}: {} vs {}",
+          p_gemm[i],
+          p_new[i]
+        );
+      }
+    }
+
+    // `gemv` and `gemv_argmax`
+    let x: Vec<f32> = (0..k).map(|i| ((i * 29 % 43) as f32 - 21.0) / 16.0).collect();
+    let mut y_new = vec![0.0; n];
+    let mut y_gemm = vec![0.0; n];
+    super::gemv(&x, &l_new, &mut y_new, Epilogue::Bias);
+    super::gemv(&x, &l_gemm, &mut y_gemm, Epilogue::Bias);
+    let max_y = y_new.iter().fold(0.0f32, |m, &v| m.max(v.abs())).max(1.0);
+    for i in 0..n {
+      assert!(
+        (y_gemm[i] - y_new[i]).abs() <= 2e-4 * max_y,
+        "gemv i={i}: {} vs {}",
+        y_gemm[i],
+        y_new[i]
+      );
+    }
+    assert_eq!(super::gemv_argmax(&x, &l_gemm), super::gemv_argmax(&x, &l_new));
+
+    // Non-finite weights fall back to `Weights::F16`.
+    for &(bad, idx) in
+      &[(f16::INFINITY, 17), (f16::NEG_INFINITY, 16 * k + 5), (f16::NAN, (n - 1) * k + k - 1)]
+    {
+      let mut bad_w = w_f16.clone();
+      bad_w[idx] = bad;
+      let bad_bytes: Vec<u8> = bad_w.iter().flat_map(|v| v.to_le_bytes()).collect();
+      let g = Gguf::with_tensors(&[("w", &[k, n], Type::F16, &bad_bytes)]);
+      let l = super::Linear::for_gemm(&[g.tensor("w", &[k, n]).unwrap()], vec![]).unwrap();
+      assert!(matches!(l.w, super::Weights::F16(_)), "bad={bad} idx={idx}");
     }
   }
 
