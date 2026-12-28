@@ -1209,23 +1209,22 @@ plus first call.
 - 2026-12-27, `smaps` file-backed RSS trace and MOSS/Whisper mel transient (`src/whisper/frontend.rs`,
   `src/moss/{encoder,plan,wave}.rs`), AMD Radeon 760M (RADV PHOENIX, `MALLOC_ARENA_MAX=2
   MALLOC_TRIM_THRESHOLD_=131072`): traced `combined.py` with `uk-long` hotwords at `210e8467`
-  (`target/combined-rss-smaps/`). `90%+` of `RssFile` comes from three files: `libLLVM.so.21.1`
-  (`17228 KiB`: `15104 Private_Clean`, `2124 Anon`), the `wavo` binary (`12952 KiB`: `12300
-  Private_Clean`, `644 Anon`), and `libvulkan_radeon.so` (`4256 KiB`: `3364 Private_Clean`,
-  `436 Anon`). Within that single run, kernel reclaim dropped `libLLVM.so.21.1` from `21620 KiB`
-  at startup to `17220 KiB` at peak and `1164 KiB` (`0 Private_Clean`) after `long`, dragging
-  `RssFile` down to `5968 KiB` (explaining large `RssFile` swings, though `smaps` was not captured
-  for `combined-rss-unified`'s earlier `51408 KiB` run). During `long`, `[heap]` stayed flat
-  (`13988 → 13992 KiB`) while `[anon]` spiked `+7.6–10.6 MiB` (`RssAnon 38640 → 49216 KiB`).
+  (`target/combined-rss-smaps/`). Three mappings accounted for `31232 KiB` of the warm
+  `38676 KiB` of `RssFile` after subtracting their anonymous pages. LLVM contributed
+  `15104 KiB`, Wavo `12308 KiB` and the Radeon Vulkan driver `3820 KiB`. LLVM's private
+  clean pages fell to zero after the long request. The earlier `combined-rss-unified` run
+  had no per-file trace. During `long`, total `RssAnon` rose from `38640` to `49216 KiB`.
   Removed `padded = vec![0.0; len + N_FFT]` (`1876.5 KiB`) from `whisper::frontend::compute_into`
   using a `6 KiB` per-thread stack span buffer with exact reflect-padding (verified bit-for-bit),
   added `pub(crate) fn compute_i16_into`, and dropped `chunk_f32` (`1875 KiB`) in `moss/wave.rs`
   (`0 KiB` for in-memory `Pcm16`, `937.5 KiB` `chunk_i16` for stored `Pcm16`). Re-running the
-  43-min `combined.py` with `uk-long` hotwords (`target/combined-rss-mel/`, rock-steady
-  `RssFile 43316–43488 KiB`, all 5 JSONs byte-identical to `210e8467` and `5440f37e`, all 8
-  alignments exact): peak **`VmHWM 92192 KiB` (`94.4 MB` decimal, `90.0 MiB` binary)**,
-  `VmHWM − RssFile = 48864 KiB` (down from `51216 KiB` in `combined-rss-unified` and
-  `51528 KiB` in `combined-rss-boost-hot`, `−2352 to −2664 KiB`). Kept.
+  43-min `combined.py` with `uk-long` hotwords (`target/combined-rss-mel/`) gave a process
+  peak of **`VmHWM 92192 KiB` (`94.4 MB` decimal)**. The highest simultaneous sample was
+  `92116 KiB` (`48772 KiB` anonymous and `43344 KiB` file-backed). Sampled peak anonymous
+  RSS fell by `444 KiB` between the two traced runs. File residency and memory pressure
+  differed, so the change in total peak RSS cannot isolate the effect of these buffers.
+  All five JSON responses matched `210e8467` byte for byte. The three responses available
+  for `5440f37e` also matched. All eight alignment checks passed.
 
 - 2026-12-27, Parakeet GPU TDT unified `tdt_step` (`src/gpu/kernels/tdt.wgsl`, uniform `has_boost`
   + `count`, zeroed 4-word dummy `boost` binding when unboosted), AMD Radeon 760M (RADV PHOENIX,
