@@ -17,7 +17,7 @@ use super::{cpu, sinusoids};
 use crate::ane::{Compute, Target};
 use crate::cpu::gemm::{Linear as CpuLinear, gemm as cpu_gemm};
 use crate::error::{Result, bail};
-use crate::gguf::Gguf;
+use crate::gguf::{Gguf, TensorFile};
 use crate::gpu::{ArenaSlot, Buffer, Epilogue, Gpu, Groups, Linear};
 use crate::transformer::{self, rope_table};
 use crate::whisper::frontend::{Frontend, HOP, N_FFT};
@@ -28,6 +28,8 @@ pub(crate) const ALIGNER_ARCH: &str = "qwen3_forced_aligner";
 const MAX_CHUNK: usize = 3000;
 /// Maximum `<timestamp>` rows classified per GPU pass (256 × 5056 × 4 B ≈ 5.2 MB logits).
 const DEFAULT_TS_BATCH: usize = 256;
+/// Maximum suffix embedding rows staged per GPU upload (64 × 1024 × 4 B = 256 KiB).
+const EMBED_CHUNK_ROWS: usize = 64;
 /// Default bounded alignment window duration (60 s keeps LM KV/activation VRAM modest).
 const DEFAULT_MAX_WINDOW_MS: u32 = 60_000;
 /// Default bounded prompt length per alignment window (audio rows + text + `<timestamp>` slots).
@@ -89,10 +91,42 @@ pub(crate) struct WordSpan {
   pub end_ms: u32,
 }
 
+/// Embedding table kept off the GPU and out of anonymous RAM when file-backed.
+enum EmbedTable {
+  File(TensorFile),
+  Memory(CpuLinear),
+}
+
+impl EmbedTable {
+  fn load(g: &Gguf, name: &str, width: usize, vocab: usize) -> Result<Self> {
+    let t = g.tensor(name, &[width, vocab])?;
+    if let Some(file) = t.row_file()? {
+      Ok(Self::File(file))
+    } else {
+      Ok(Self::Memory(CpuLinear::new(&[t], Vec::new())?))
+    }
+  }
+
+  fn row_into(&self, row: usize, raw: &mut Vec<u8>, out: &mut [f32]) -> Result<()> {
+    match self {
+      Self::File(file) => file.row_into(row, raw, out),
+      Self::Memory(lin) => {
+        if row >= lin.n {
+          bail!("embedding row {row} out of bounds ({})", lin.n);
+        }
+        lin.row_into(row, out);
+        Ok(())
+      }
+    }
+  }
+}
+
 struct OnGpu {
   encoder: Encoder,
   lm: Lm,
-  embed: CpuLinear,
+  embed: EmbedTable,
+  /// Pre-decoded `<timestamp>` embedding row (appears twice per word).
+  ts_embed: Vec<f32>,
   classify_head: Linear,
   arena: ArenaSlot<Arena>,
 }
@@ -113,6 +147,7 @@ struct Arena {
   ts_cap: usize,
   ts_out: Buffer,
   ts_read: Buffer,
+  embed_raw: Vec<u8>,
   embed_row: Vec<f32>,
   embed_suffix: Vec<f32>,
   pos_copies: Vec<(usize, usize, usize)>,
@@ -248,6 +283,8 @@ impl ForcedAligner {
     if tok.find("<timestamp>") != Some(timestamp_id as usize) {
       bail!("<timestamp> vocab id does not match timestamp_token_id {timestamp_id}");
     }
+    #[cfg(not(test))]
+    drop(tok);
 
     let listed = g.array::<&str>("general.languages")?;
     if listed.is_empty() {
@@ -264,21 +301,23 @@ impl ForcedAligner {
     let positions = sinusoids(d, encoder::Config::rows(enc.chunk));
 
     let gpu = |gpu: &Gpu| {
-      let (encoder, lm, embed, classify_head) = std::thread::scope(|s| {
+      let embed = EmbedTable::load(g, "dec.token_embd.weight", width, vocab)?;
+      let mut raw = Vec::new();
+      let mut ts_embed = vec![0.0; width];
+      embed.row_into(timestamp_id as usize, &mut raw, &mut ts_embed)?;
+      let (encoder, lm, classify_head) = std::thread::scope(|s| {
         let encoder = s.spawn(|| Encoder::load(gpu, g, enc, blocks));
-        let embed = s.spawn(|| {
-          CpuLinear::new(&[g.tensor("dec.token_embd.weight", &[width, vocab])?], Vec::new())
-        });
         let classify_head = s.spawn(|| {
           gpu.linear(&[g.tensor("dec.classify_head.weight", &[width, classify_num])?], &[])
         });
         let lm = Lm::load_without_embed(gpu, g, lm_cfg, vocab);
-        (encoder.join().unwrap(), lm, embed.join().unwrap(), classify_head.join().unwrap())
+        (encoder.join().unwrap(), lm, classify_head.join().unwrap())
       });
       Ok(OnGpu {
         encoder: encoder?,
         lm: lm?,
-        embed: embed?,
+        embed,
+        ts_embed,
         classify_head: classify_head?,
         arena: ArenaSlot::new(),
       })
@@ -459,6 +498,7 @@ impl ForcedAligner {
           ts_cap: cap,
           ts_out: gpu.buffer(cap),
           ts_read: gpu.readback(cap),
+          embed_raw: Vec::new(),
           embed_row: vec![0.0; d],
           embed_suffix: Vec::new(),
           pos_copies: Vec::new(),
@@ -469,13 +509,22 @@ impl ForcedAligner {
     );
     let a = arena.as_mut().expect("the arena is built when missing");
     gpu.write(&a.enc.mel, mel);
-    on.embed.row_into(self.audio_start as usize, &mut a.embed_row);
+    on.embed.row_into(self.audio_start as usize, &mut a.embed_raw, &mut a.embed_row)?;
     gpu.write(&a.lm.x, &a.embed_row);
-    a.embed_suffix.resize(s * d, 0.0);
-    for (dst, &id) in a.embed_suffix.chunks_exact_mut(d).zip(suffix) {
-      on.embed.row_into(id as usize, dst);
+    let chunk_rows = s.min(EMBED_CHUNK_ROWS);
+    a.embed_suffix.resize(chunk_rows * d, 0.0);
+    for (chunk_idx, chunk) in suffix.chunks(EMBED_CHUNK_ROWS).enumerate() {
+      let base = chunk_idx * EMBED_CHUNK_ROWS;
+      let buf = &mut a.embed_suffix[..chunk.len() * d];
+      for (dst, &id) in buf.chunks_exact_mut(d).zip(chunk) {
+        if id == self.timestamp_id {
+          dst.copy_from_slice(&on.ts_embed);
+        } else {
+          on.embed.row_into(id as usize, &mut a.embed_raw, dst)?;
+        }
+      }
+      gpu.write_at(&a.lm.x, (1 + t_enc + base) * d, buf);
     }
-    gpu.write_at(&a.lm.x, (1 + t_enc) * d, &a.embed_suffix);
 
     let enc_rows = encoder::Config::rows(self.enc.chunk);
     a.pos_copies.clear();
@@ -902,6 +951,62 @@ mod tests {
     let mut with_nan = vec![0.0f32; SILENCE_FRAME];
     with_nan[10] = f32::NAN;
     assert!(!is_silent(&with_nan, DEFAULT_SILENCE_RMS));
+  }
+
+  #[test]
+  fn file_backed_embed_table_matches_cpu_linear_bit_for_bit() {
+    let (width, rows) = (64usize, 5usize);
+    let mut data = Vec::with_capacity(rows * (width / 32) * 34);
+    for r in 0..rows {
+      for blk in 0..(width / 32) {
+        let scale = 0.03125f32 * (r as f32 + 1.0) + 0.015625 * blk as f32;
+        data.extend_from_slice(&half::f16::from_f32(scale).to_le_bytes());
+        for i in 0..32usize {
+          let q = ((r * 17 + blk * 31 + i * 7) % 255) as i32 - 127;
+          data.push((q as i8) as u8);
+        }
+      }
+    }
+    let bytes = Builder::default()
+      .str("general.architecture", ALIGNER_ARCH)
+      .raw("dec.token_embd.weight", &[width, rows], 8, data)
+      .build();
+    let path = std::env::temp_dir().join(format!(
+      "wavo-align-embed-test-{}-{}.gguf",
+      std::process::id(),
+      std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    ));
+    std::fs::write(&path, &bytes).unwrap();
+    let g = Gguf::open(&path).unwrap();
+    let embed = EmbedTable::load(&g, "dec.token_embd.weight", width, rows).unwrap();
+    assert!(matches!(embed, EmbedTable::File(_)));
+    let mem =
+      CpuLinear::new(&[g.tensor("dec.token_embd.weight", &[width, rows]).unwrap()], Vec::new())
+        .unwrap();
+    drop(g);
+    let _ = std::fs::remove_file(&path);
+
+    // Works after Gguf is dropped and even after the path is unlinked on Unix.
+    let mut raw = Vec::new();
+    let mut got = vec![0.0f32; width];
+    let mut want = vec![0.0f32; width];
+    for r in [rows - 1, 0, 2, 2, 3] {
+      embed.row_into(r, &mut raw, &mut got).unwrap();
+      mem.row_into(r, &mut want);
+      assert_eq!(
+        got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        "row {r}"
+      );
+    }
+    assert!(embed.row_into(rows, &mut raw, &mut got).is_err());
+
+    // Header-only GGUF falls back cleanly to in-memory (empty) linear table.
+    let header_only = parse(bytes).unwrap().without_data();
+    assert!(matches!(
+      EmbedTable::load(&header_only, "dec.token_embd.weight", width, rows).unwrap(),
+      EmbedTable::Memory(_)
+    ));
   }
 
   /// Real-weight verification harness (set `WAVO_ALIGNER_GGUF` and run with `--ignored

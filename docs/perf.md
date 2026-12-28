@@ -1206,6 +1206,20 @@ plus first call.
 
 ### Memory
 
+- 2026-12-27, Qwen3-ForcedAligner-0.6B (`Q8_0`), AMD Radeon 760M (RADV PHOENIX,
+  `MALLOC_ARENA_MAX=2 MALLOC_TRIM_THRESHOLD_=131072`): replaced `OnGpu::embed: CpuLinear`
+  (`152068 KiB` `Q8::q` + `19012 KiB` `Q8::d` + `594 KiB` `bias` in anonymous RAM) with
+  `gguf::TensorFile` positioned row reads (`EmbedTable::File`), cached the `<timestamp>` row
+  (`4 KiB`), capped `Arena::embed_suffix` staging at 64 rows (`256 KiB`), and dropped the temporary
+  `Tokenizer` before loading merges and weights. Isolated `wavo serve --aligner` repeated short
+  English `POST /v1/audio/alignments` (production `~/.local/lib/wavo/wavo` vs candidate, A/B/A
+  runs with `EXACTNESS MISMATCHES: []`): `VmRSS` `256800 / 85496 / 255920 KiB`, `RssAnon`
+  `210188 / 39016 / 210192 KiB`, `VmHWM` `263272 / 97484 / 262740 KiB` (first run: `VmRSS`
+  `256884 / 86984 / 256740`, `RssAnon` `210336 / 39236 / 210328`, `VmHWM`
+  `263412 / 100052 / 263152 KiB`). Production `wavo-serve` was actively serving bursts on the same
+  760M while `moonshine.service` reserved the discrete RX 5700 XT, so latency varied (first run
+  `candidate_B` vs `baseline_A2` warm medians: `jfk` `248.5 / 236.4`, `turn-complete`
+  `160.2 / 166.9`, `turn-incomplete-long` `245.3 / 246.5`, `silence` `0.77 / 0.69 ms`). Kept.
 - 2026-10-10, all models, `MemoryHints::MemoryUsage`: Vulkan suballocates from 8–64 MiB blocks
   instead of 128–256; Metal ignores it. N100 iGPU buffers 529 → 324 (ru) / 436 (ru-long), 914 →
   777 (jfk) / 810 MiB (dots), speed within 0.35%, load and RSS unchanged; M2 unchanged; fixtures

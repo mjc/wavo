@@ -287,6 +287,19 @@ impl Source {
       file.read_exact(buf)
     }
   }
+
+  /// Duplicates the underlying file descriptor so a reader can outlive [`Gguf`].
+  fn try_clone(&self) -> std::io::Result<Self> {
+    #[cfg(any(unix, windows))]
+    {
+      Ok(Self { file: self.file.try_clone()? })
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+      let file = self.file.lock().unwrap_or_else(|e| e.into_inner());
+      Ok(Self { file: std::sync::Mutex::new(file.try_clone()?) })
+    }
+  }
 }
 
 /// Fills `buf` from `offset` with `read`, which may read short or be interrupted.
@@ -644,6 +657,26 @@ impl Tensor<'_> {
     Ok(())
   }
 
+  /// Returns a positioned reader for row-aligned 2D file-backed tensors, letting callers decode
+  /// individual rows on demand without keeping the tensor resident in anonymous RAM.
+  pub(crate) fn row_file(&self) -> Result<Option<TensorFile>> {
+    let Some(file) = &self.gguf.file else { return Ok(None) };
+    let [width, rows] = self.dims else { return Ok(None) };
+    let layout = self.ty.layout();
+    if *width == 0 || *rows == 0 || !width.is_multiple_of(layout.elems) {
+      return Ok(None);
+    }
+    let row_bytes = (width / layout.elems) * layout.bytes;
+    Ok(Some(TensorFile {
+      file: file.try_clone()?,
+      ty: self.ty,
+      width: *width,
+      rows: *rows,
+      row_bytes,
+      start: self.start as u64,
+    }))
+  }
+
   pub fn to_f32(&self) -> Result<Vec<f32>> {
     if !self.has_data() {
       return Ok(vec![0.0; self.len()]);
@@ -658,6 +691,42 @@ impl Tensor<'_> {
       decode(block, values);
     }
     Ok(out)
+  }
+}
+
+/// Owned positioned reader over a 2D row-aligned file-backed tensor.
+pub(crate) struct TensorFile {
+  file: Source,
+  ty: Type,
+  width: usize,
+  rows: usize,
+  row_bytes: usize,
+  start: u64,
+}
+
+impl TensorFile {
+  /// Reads and decodes row `row` into `out[..width]`, reusing `raw` as the read buffer.
+  pub(crate) fn row_into(&self, row: usize, raw: &mut Vec<u8>, out: &mut [f32]) -> Result<()> {
+    if row >= self.rows {
+      bail!("tensor row {row} out of bounds ({})", self.rows);
+    }
+    if out.len() < self.width {
+      bail!("tensor row output has {} floats, needs {}", out.len(), self.width);
+    }
+    raw.resize(self.row_bytes, 0);
+    let offset = (row as u64)
+      .checked_mul(self.row_bytes as u64)
+      .and_then(|o| self.start.checked_add(o))
+      .ok_or_else(|| Error::Model("tensor row offset overflows u64".into()))?;
+    self.file.read_at(raw, offset)?;
+    let layout = self.ty.layout();
+    let decode = self.ty.decode();
+    for (block, values) in
+      raw.chunks_exact(layout.bytes).zip(out[..self.width].chunks_exact_mut(layout.elems))
+    {
+      decode(block, values);
+    }
+    Ok(())
   }
 }
 
