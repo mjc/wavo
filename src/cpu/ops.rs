@@ -556,6 +556,24 @@ fn rms_norm_rows_avx2(x: &[f32], w: &[f32], y: &mut [f32], eps: f32) {
   rms_norm_rows_scalar(x, w, y, eps);
 }
 
+pub(super) fn layer_norm_rows(x: &[f32], w: &[f32], b: &[f32], y: &mut [f32], eps: f32) {
+  #[cfg(target_arch = "x86_64")]
+  if super::x86::avx2() {
+    // SAFETY: the CPU has AVX2 and FMA.
+    return unsafe { layer_norm_rows_avx2(x, w, b, y, eps) };
+  }
+  layer_norm_rows_scalar(x, w, b, y, eps);
+}
+
+pub(super) fn rms_norm_rows(x: &[f32], w: &[f32], y: &mut [f32], eps: f32) {
+  #[cfg(target_arch = "x86_64")]
+  if super::x86::avx2() {
+    // SAFETY: the CPU has AVX2 and FMA.
+    return unsafe { rms_norm_rows_avx2(x, w, y, eps) };
+  }
+  rms_norm_rows_scalar(x, w, y, eps);
+}
+
 /// LayerNorm (with caller-supplied `eps`) of the rows of `x` into `y`, both `[rows][w.len()]`;
 /// with `rope` (a table `[t][cos | sin]` of head_dim / 2 frequencies each, `yr`, head_dim) also
 /// the same with rotary embedding (NEOX split-half rotation inside each head) into `yr`.
@@ -568,17 +586,9 @@ pub fn layer_norm_eps(
 ) {
   let cols = w.len();
   let rows = chunk(x.len() / cols);
-  let norm = |x: &[f32], y: &mut [f32]| {
-    #[cfg(target_arch = "x86_64")]
-    if super::x86::avx2() {
-      // SAFETY: the CPU has AVX2 and FMA.
-      return unsafe { layer_norm_rows_avx2(x, w, b, y, eps) };
-    }
-    layer_norm_rows_scalar(x, w, b, y, eps);
-  };
   let Some((table, yr, hd)) = rope else {
     let jobs = x.chunks(rows * cols).zip(y.chunks_mut(rows * cols));
-    return par_each(jobs, || (), |_, (x, y)| norm(x, y));
+    return par_each(jobs, || (), |_, (x, y)| layer_norm_rows(x, w, b, y, eps));
   };
   let half = hd / 2;
   let jobs = x.chunks(rows * cols).zip(y.chunks_mut(rows * cols)).zip(yr.chunks_mut(rows * cols));
@@ -587,7 +597,7 @@ pub fn layer_norm_eps(
     jobs,
     || (),
     |_, (((x, y), yr), table)| {
-      norm(x, y);
+      layer_norm_rows(x, w, b, y, eps);
       for ((y, yr), t) in y.chunks_exact(cols).zip(yr.chunks_exact_mut(cols)).zip(table.chunks(hd))
       {
         let (cos, sin) = t.split_at(half);
@@ -607,21 +617,17 @@ pub fn layer_norm_eps(
 /// RMS norm of the rows of `x` into `y`, both `[rows][w.len()]`: `x · w / √(mean(x²) + eps)`.
 pub fn rms_norm(x: &[f32], w: &[f32], y: &mut [f32], eps: f32) {
   let cols = w.len();
-  let run = |x: &[f32], y: &mut [f32]| {
-    #[cfg(target_arch = "x86_64")]
-    if super::x86::avx2() {
-      // SAFETY: the CPU has AVX2 and FMA.
-      return unsafe { rms_norm_rows_avx2(x, w, y, eps) };
-    }
-    rms_norm_rows_scalar(x, w, y, eps);
-  };
   let total_rows = x.len() / cols;
   if total_rows < 8 {
-    run(x, y);
+    rms_norm_rows(x, w, y, eps);
     return;
   }
   let rows = chunk(total_rows);
-  par_each(x.chunks(rows * cols).zip(y.chunks_mut(rows * cols)), || (), |_, (x, y)| run(x, y));
+  par_each(
+    x.chunks(rows * cols).zip(y.chunks_mut(rows * cols)),
+    || (),
+    |_, (x, y)| rms_norm_rows(x, w, y, eps),
+  );
 }
 
 /// The RMS norm of each attention head in place, as the GPU's `head_norm`: in each row of `x`

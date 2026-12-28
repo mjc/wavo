@@ -4,10 +4,10 @@
 
 use std::sync::{Mutex, PoisonError};
 
-use super::gemm::{Linear, NR, gemm};
+use super::gemm::{Linear, NR, Norm, gemm, gemm_norm};
 use super::ops::{
   attention, conv_glu, head_norm, layer_norm, pack_pos_panels, relative_attention,
-  relative_attention_with_pos_panels, rms_norm, silu,
+  relative_attention_with_pos_panels, silu,
 };
 use super::par_each;
 use crate::conformer::{Attention, Config, SubsamplingKind, batch_norm};
@@ -164,6 +164,13 @@ fn n(c: &Channels) -> (&[f32], &[f32]) {
   (&c.0, &c.1)
 }
 
+fn norm_cfg<'a>(c: &Config, w: &'a Channels) -> Norm<'a> {
+  match c.rms {
+    Some(eps) => Norm::Rms { w: &w.0, eps },
+    None => Norm::Layer { w: &w.0, b: &w.1, eps: 1e-5 },
+  }
+}
+
 impl Block {
   fn load(g: &Gguf, c: &Config, i: usize) -> Result<Self> {
     let (d, f) = (c.d, c.d_ff);
@@ -255,27 +262,22 @@ impl Block {
     let (d, f) = (c.d, c.d_ff);
     let Buffers { x, y, h, qk, yr } = b;
     let (y, h) = (&mut y[..t * d], &mut h[..t * f]);
-    let norm = |x: &[f32], w: &Channels, y: &mut [f32]| match c.rms {
-      Some(eps) => rms_norm(x, &w.0, y, eps),
-      None => layer_norm(x, n(w), y, None),
-    };
     let ffn =
-      |x: &mut [f32], y: &[f32], h: &mut [f32], qk: &mut [f32], [up, down]: &[Linear; 2]| {
+      |x: &mut [f32], nw: &Channels, h: &mut [f32], qk: &mut [f32], [up, down]: &[Linear; 2]| {
         if c.gated {
           let gu = &mut qk[..t * 2 * f];
-          gemm(y, up, gu, t, Epilogue::Bias);
+          gemm_norm(x, norm_cfg(c, nw), up, gu, t, Epilogue::Bias);
           for (h, gu) in h.chunks_exact_mut(f).zip(gu.chunks_exact(2 * f)) {
             let (u, g) = gu.split_at(f);
             h.iter_mut().zip(u).zip(g).for_each(|((h, u), g)| *h = silu(*g) * u);
           }
         } else {
-          gemm(y, up, h, t, Epilogue::Silu);
+          gemm_norm(x, norm_cfg(c, nw), up, h, t, Epilogue::Silu);
         }
         gemm(h, down, x, t, Epilogue::Residual(0.5));
       };
 
-    norm(x, &self.norm_ff1, y);
-    ffn(x, y, h, qk, &self.ff1);
+    ffn(x, &self.norm_ff1, h, qk, &self.ff1);
 
     match &self.mhsa {
       Mhsa::Rotary { qk: w, v: wv } => {
@@ -289,8 +291,8 @@ impl Block {
       Mhsa::Relative { qkv, pos: wp, uv, pos_cache } => {
         let qkv_out = &mut qk[..t * 3 * d];
         let rows = pos_rows(t);
-        layer_norm(x, n(&self.norm_attn), y, None);
-        gemm(y, qkv, qkv_out, t, Epilogue::Bias);
+        let ln_attn = Norm::Layer { w: &self.norm_attn.0, b: &self.norm_attn.1, eps: 1e-5 };
+        gemm_norm(x, ln_attn, qkv, qkv_out, t, Epilogue::Bias);
         if t > MAX_CACHED_T {
           let p = &mut yr[..rows * d];
           gemm(pos, wp, p, rows, Epilogue::Bias);
@@ -303,8 +305,7 @@ impl Block {
       }
       Mhsa::Normed { qkv, norms } => {
         let qkv_out = &mut qk[..t * 3 * d];
-        norm(x, &self.norm_attn, y);
-        gemm(y, qkv, qkv_out, t, Epilogue::Bias);
+        gemm_norm(x, norm_cfg(c, &self.norm_attn), qkv, qkv_out, t, Epilogue::Bias);
         let eps = c.rms.unwrap_or(0.0);
         head_norm(qkv_out, [3 * d, 0, c.heads], &norms.0, eps, Some(pos));
         head_norm(qkv_out, [3 * d, d, c.heads], &norms.1, eps, Some(pos));
@@ -315,13 +316,11 @@ impl Block {
     gemm(y, &self.out, x, t, Epilogue::Residual(1.0));
 
     let pw1 = &mut qk[..t * 2 * d];
-    norm(x, &self.norm_conv, y);
-    gemm(y, &self.pw1, pw1, t, Epilogue::Bias);
+    gemm_norm(x, norm_cfg(c, &self.norm_conv), &self.pw1, pw1, t, Epilogue::Bias);
     conv_glu(pw1, n(&self.dw), n(&self.conv_norm), c.conv_norm == ConvNorm::LayerNorm, y);
     gemm(y, &self.pw2, x, t, Epilogue::Residual(1.0));
 
-    norm(x, &self.norm_ff2, y);
-    ffn(x, y, h, qk, &self.ff2);
+    ffn(x, &self.norm_ff2, h, qk, &self.ff2);
 
     // The block output is norm_out(x), not the residual stream.
     if let Some(out) = &self.norm_out {

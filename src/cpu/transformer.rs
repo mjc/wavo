@@ -5,7 +5,7 @@
 
 use half::f16;
 
-use super::gemm::{Linear, gemm, gemv};
+use super::gemm::{Linear, Norm as GemmNorm, gemm, gemm_norm, gemv};
 use super::ops::{attend, attention, head_norm, layer_norm, rms_norm, rope, silu};
 use crate::error::Result;
 use crate::gguf::Gguf;
@@ -129,8 +129,8 @@ impl Encoder {
     let mut qkv = vec![0.0; t * 3 * d];
     let mut h = vec![0.0; t * c.d_ff];
     for k in &self.blocks {
-      layer_norm(&x, n(&k.norm_attn), &mut y, None);
-      gemm(&y, &k.qkv, &mut qkv, t, Epilogue::Bias);
+      let ln_attn = GemmNorm::Layer { w: &k.norm_attn.0, b: &k.norm_attn.1, eps: 1e-5 };
+      gemm_norm(&x, ln_attn, &k.qkv, &mut qkv, t, Epilogue::Bias);
       if let Some(table) = table {
         let crate::transformer::Position::Rope { dims, neox } = c.position else { unreachable!() };
         rope(&mut qkv, table, [c.heads, hd, dims], neox);
@@ -138,8 +138,8 @@ impl Encoder {
 
       attention(&qkv, 3 * d, &qkv[2 * d..], 3 * d, &mut y, t, c.heads);
       gemm(&y, &k.out, &mut x, t, Epilogue::Residual(1.0));
-      layer_norm(&x, n(&k.norm_ffn), &mut y, None);
-      gemm(&y, &k.fc1, &mut h, t, Epilogue::Gelu);
+      let ln_ffn = GemmNorm::Layer { w: &k.norm_ffn.0, b: &k.norm_ffn.1, eps: 1e-5 };
+      gemm_norm(&x, ln_ffn, &k.fc1, &mut h, t, Epilogue::Gelu);
       gemm(&h, &k.fc2, &mut x, t, Epilogue::Residual(1.0));
     }
 

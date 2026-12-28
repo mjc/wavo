@@ -310,30 +310,108 @@ fn allows_i16_q8(k: usize, n: usize, epilogue: Epilogue) -> bool {
   !(k > 2 * n && matches!(epilogue, Epilogue::Residual(alpha) if alpha > 0.5))
 }
 
-/// Runs `f(row)` for every row in `0..m`, split into `~4 * threads` contiguous chunks.
-fn par_row_chunks(m: usize, f: impl Fn(usize) + Sync) {
+/// Activation normalization fused into [`gemm_norm`]'s row-preparation pass.
+#[derive(Clone, Copy)]
+pub enum Norm<'a> {
+  Layer { w: &'a [f32], b: &'a [f32], eps: f32 },
+  Rms { w: &'a [f32], eps: f32 },
+}
+
+impl Norm<'_> {
+  #[inline]
+  fn check(&self, k: usize) {
+    match *self {
+      Self::Layer { w, b, .. } => {
+        assert_eq!(w.len(), k, "gemm_norm: layer norm weight has {} values, expected {k}", w.len());
+        assert_eq!(b.len(), k, "gemm_norm: layer norm bias has {} values, expected {k}", b.len());
+      }
+      Self::Rms { w, .. } => {
+        assert_eq!(w.len(), k, "gemm_norm: rms norm weight has {} values, expected {k}", w.len());
+      }
+    }
+  }
+
+  #[inline]
+  fn apply_row(&self, x: &[f32], y: &mut [f32]) {
+    match *self {
+      Self::Layer { w, b, eps } => ops::layer_norm_rows(x, w, b, y, eps),
+      Self::Rms { w, eps } => ops::rms_norm_rows(x, w, y, eps),
+    }
+  }
+}
+
+/// Runs `f(row, row_slice)` for every row in `0..m`, split into `~4 * threads` contiguous chunks.
+/// When `norm` is `Some`, each worker normalizes row `row` of `a` into its own L1-hot `Vec<f32>`
+/// scratch buffer before calling `f`.
+fn par_prep_rows(
+  a: &[f32],
+  k: usize,
+  m: usize,
+  norm: Option<Norm<'_>>,
+  f: impl Fn(usize, &[f32]) + Sync,
+) {
   let rows = m.div_ceil(4 * super::threads()).max(1);
   let chunks = m.div_ceil(rows);
-  par_range(
-    chunks,
-    || (),
-    |_, ci| {
-      let r0 = ci * rows;
-      for row in r0..(r0 + rows).min(m) {
-        f(row);
-      }
-    },
-  );
+  match norm {
+    Some(norm) => par_range(
+      chunks,
+      || vec![0.0f32; k],
+      |tmp, ci| {
+        let r0 = ci * rows;
+        for row in r0..(r0 + rows).min(m) {
+          norm.apply_row(&a[row * k..][..k], tmp);
+          f(row, tmp);
+        }
+      },
+    ),
+    None => par_range(
+      chunks,
+      || (),
+      |_, ci| {
+        let r0 = ci * rows;
+        for row in r0..(r0 + rows).min(m) {
+          f(row, &a[row * k..][..k]);
+        }
+      },
+    ),
+  }
 }
 
 /// `c = epilogue(a·Wᵀ + b)` for `m` rows of `a` `[m][k]` into `c` `[m][n]`.
 pub fn gemm(a: &[f32], l: &Linear, c: &mut [f32], m: usize, epilogue: Epilogue) {
+  gemm_inner(a, None, l, c, m, epilogue);
+}
+
+/// `c = epilogue(norm(x)·Wᵀ + b)` for `m` rows of `x` `[m][k]` into `c` `[m][n]`, fusing row
+/// normalization directly into each worker's activation preparation pass.
+pub fn gemm_norm(
+  x: &[f32],
+  norm: Norm<'_>,
+  l: &Linear,
+  c: &mut [f32],
+  m: usize,
+  epilogue: Epilogue,
+) {
+  gemm_inner(x, Some(norm), l, c, m, epilogue);
+}
+
+fn gemm_inner(
+  a: &[f32],
+  norm: Option<Norm<'_>>,
+  l: &Linear,
+  c: &mut [f32],
+  m: usize,
+  epilogue: Epilogue,
+) {
   let k = l.k;
   let out = m.checked_mul(l.n).expect("gemm: m * n overflows usize");
   assert!(c.len() >= out, "gemm: c has {} values, needs {out}", c.len());
   // No rows, columns or summed dimension: nothing to compute (and no `Out` to write).
   if m == 0 || k == 0 || l.n == 0 {
     return;
+  }
+  if let Some(norm) = &norm {
+    norm.check(k);
   }
   #[cfg(target_arch = "x86_64")]
   let vnni_plan = match &l.w {
@@ -360,15 +438,15 @@ pub fn gemm(a: &[f32], l: &Linear, c: &mut [f32], m: usize, epilogue: Epilogue) 
       super::ensure_len(d, d_need, 0.0);
       let q_ptr = Out(q.as_mut_ptr());
       let d_ptr = Out(d.as_mut_ptr());
-      par_row_chunks(m, |row| {
-        // SAFETY: disjoint row slices of `q` and `d`.
+      par_prep_rows(a, k, m, norm, |row, row_a| {
+        // SAFETY: disjoint row slices of `q` and `d`, and `vnni().is_some()` implies AVX2+FMA.
         unsafe {
           let qs = q_ptr.slice_mut(row * k_stride, k);
           let ds = d_ptr.slice_mut(row * d_stride, d_stride);
           if q13 {
-            x86::quantize_scaled(&a[row * k..][..k], qs, ds, x86::Q13_MAX);
+            x86::quantize_scaled(row_a, qs, ds, x86::Q13_MAX);
           } else {
-            x86::quantize(&a[row * k..][..k], qs, ds);
+            x86::quantize(row_a, qs, ds);
           }
         }
       });
@@ -396,13 +474,13 @@ pub fn gemm(a: &[f32], l: &Linear, c: &mut [f32], m: usize, epilogue: Epilogue) 
       let ah_ptr = Out(ah.as_mut_ptr());
       let al_ptr = Out(al.as_mut_ptr());
       let ad_ptr = Out(ad.as_mut_ptr());
-      par_row_chunks(m, |row| {
+      par_prep_rows(a, k, m, norm, |row, row_a| {
         // SAFETY: disjoint row slices of `ah`, `al`, and `ad`, and `dotprod` was checked.
         unsafe {
           let hs = ah_ptr.slice_mut(row * k_stride, k);
           let ls = al_ptr.slice_mut(row * k_stride, k);
           let ds = ad_ptr.slice_mut(row * d_stride, d_stride);
-          neon::quantize_i16(&a[row * k..][..k], hs, ls, ds);
+          neon::quantize_i16(row_a, hs, ls, ds);
         }
       });
       jobs_dotprod(
@@ -425,10 +503,10 @@ pub fn gemm(a: &[f32], l: &Linear, c: &mut [f32], m: usize, epilogue: Epilogue) 
       let mut a_buf = cell.borrow_mut();
       super::ensure_len(&mut a_buf, a_need, 0);
       let a_ptr = Out(a_buf.as_mut_ptr());
-      par_row_chunks(m, |row| {
+      par_prep_rows(a, k, m, norm, |row, row_a| {
         // SAFETY: disjoint row slices of `a_buf` and CPU has `fp16`.
         let dst = unsafe { a_ptr.slice_mut(row * k_stride, k) };
-        if !unsafe { neon::f32_to_f16_checked(&a[row * k..][..k], dst) } {
+        if !unsafe { neon::f32_to_f16_checked(row_a, dst) } {
           overflow.store(true, std::sync::atomic::Ordering::Relaxed);
         }
       });
@@ -451,10 +529,10 @@ pub fn gemm(a: &[f32], l: &Linear, c: &mut [f32], m: usize, epilogue: Epilogue) 
     let mut a_buf = cell.borrow_mut();
     super::ensure_len(&mut a_buf, a_need, 0.0);
     let a_ptr = Out(a_buf.as_mut_ptr());
-    par_row_chunks(m, |row| {
+    par_prep_rows(a, k, m, norm, |row, row_a| {
       // SAFETY: disjoint row slices of `a_buf`.
       let dst = unsafe { a_ptr.slice_mut(row * k_stride, k) };
-      to_half_slice(&a[row * k..][..k], dst);
+      to_half_slice(row_a, dst);
     });
     let a_ref = &a_buf[..a_need];
     jobs_f32(l, a_ref, k_stride, c, m, epilogue, kb);
@@ -4072,6 +4150,96 @@ mod tests {
           "k={k} epilogue={ei}: max_err={max_err:e} max_want={max_want:e} ratio={:e}",
           max_err / max_want
         );
+      }
+    }
+  }
+
+  #[test]
+  fn gemm_norm_matches_separate_norm_and_gemm_bit_exact() {
+    let n = 40;
+    let epilogues =
+      [Epilogue::Bias, Epilogue::Silu, Epilogue::Residual(0.5), Epilogue::Residual(1.0)];
+    for k in [64usize, 128] {
+      let w_raw: Vec<f32> = (0..n * k)
+        .map(|i: usize| (((i.wrapping_mul(7919) ^ (i >> 3)) % 251) as f32 - 125.0) / 32.0)
+        .collect();
+      let q8 = q8_bytes(&w_raw);
+      let f16_bytes: Vec<u8> = w_raw.iter().flat_map(|&v| f16::from_f32(v).to_le_bytes()).collect();
+      let f32_bytes: Vec<u8> = w_raw.iter().flat_map(|&v| v.to_le_bytes()).collect();
+      let g = Gguf::with_tensors(&[
+        ("q8", &[k, n], Type::Q8_0, &q8),
+        ("f16", &[k, n], Type::F16, &f16_bytes),
+        ("f32", &[k, n], Type::F32, &f32_bytes),
+      ]);
+      let bias: Vec<f32> = (0..n).map(|i| (i as f32 * 0.17) - 2.0).collect();
+      let linears = [
+        ("q8_new", super::Linear::new(&[g.tensor("q8", &[k, n]).unwrap()], bias.clone()).unwrap()),
+        (
+          "q8_for_gemm",
+          super::Linear::for_gemm(&[g.tensor("q8", &[k, n]).unwrap()], bias.clone()).unwrap(),
+        ),
+        ("f16", super::Linear::new(&[g.tensor("f16", &[k, n]).unwrap()], bias.clone()).unwrap()),
+        ("f32", super::Linear::new(&[g.tensor("f32", &[k, n]).unwrap()], bias).unwrap()),
+      ];
+      let nw: Vec<f32> = (0..k).map(|i| 0.5 + (i % 19) as f32 * 0.07).collect();
+      let nb: Vec<f32> = (0..k).map(|i| (i % 23) as f32 * 0.05 - 0.5).collect();
+
+      for m in [1usize, 7, 40] {
+        let x: Vec<f32> = (0..m * k)
+          .map(|i: usize| (((i.wrapping_mul(2654435761) >> 16) % 1021) as f32 - 510.0) / 64.0)
+          .collect();
+        let mut y_layer = vec![0.0; m * k];
+        let mut y_rms = vec![0.0; m * k];
+        super::ops::layer_norm(&x, (&nw, &nb), &mut y_layer, None);
+        super::ops::rms_norm(&x, &nw, &mut y_rms, 1e-6);
+
+        for (label, linear) in &linears {
+          for (ei, &epilogue) in epilogues.iter().enumerate() {
+            let init_c: Vec<f32> = (0..m * n).map(|i| (i % 17) as f32 * 0.25 - 2.0).collect();
+
+            let mut want_l = init_c.clone();
+            let mut got_l = init_c.clone();
+            super::gemm(&y_layer, linear, &mut want_l, m, epilogue);
+            super::gemm_norm(
+              &x,
+              super::Norm::Layer { w: &nw, b: &nb, eps: 1e-5 },
+              linear,
+              &mut got_l,
+              m,
+              epilogue,
+            );
+            for i in 0..m * n {
+              assert_eq!(
+                got_l[i].to_bits(),
+                want_l[i].to_bits(),
+                "layer {label} k={k} m={m} epilogue={ei} i={i}: {} vs {}",
+                got_l[i],
+                want_l[i]
+              );
+            }
+
+            let mut want_r = init_c.clone();
+            let mut got_r = init_c;
+            super::gemm(&y_rms, linear, &mut want_r, m, epilogue);
+            super::gemm_norm(
+              &x,
+              super::Norm::Rms { w: &nw, eps: 1e-6 },
+              linear,
+              &mut got_r,
+              m,
+              epilogue,
+            );
+            for i in 0..m * n {
+              assert_eq!(
+                got_r[i].to_bits(),
+                want_r[i].to_bits(),
+                "rms {label} k={k} m={m} epilogue={ei} i={i}: {} vs {}",
+                got_r[i],
+                want_r[i]
+              );
+            }
+          }
+        }
       }
     }
   }
