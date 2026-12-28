@@ -96,36 +96,20 @@ kernels! {
     grid: |_| [1, 1, 1],
   }
 
-  /// Reduces token workgroup maxima and advances exact TDT greedy state.
+  /// Reduces token workgroup maxima (or raw logits with a packed `Boost` automaton) and advances
+  /// exact TDT greedy state.
   TdtStepKernel = "tdt_step": TdtStep {
     params: TdtStepParams {
-      tok_wgs: u32,
+      count: u32,
+      has_boost: u32,
     },
     binds: TdtStepBind {
-      st: read_write u32,
-      part: read u32,
-      out: read_write u32,
-    },
-    body: section!("kernels/tdt", "tdt_step"),
-    uses: [],
-    needs: Caps::PORTABLE,
-    wg: 256,
-    axis: (),
-    grid: |_| [1, 1, 1],
-  }
-
-  /// Scores raw logits with a packed non-negative `Boost` automaton and advances TDT state.
-  TdtStepBoostKernel = "tdt_step_boost": TdtStepBoost {
-    params: TdtStepBoostParams {
-      classes: u32,
-    },
-    binds: TdtStepBoostBind {
       st: read_write u32,
       part: read u32,
       boost: read u32,
       out: read_write u32,
     },
-    body: section!("kernels/tdt", "tdt_step_boost"),
+    body: section!("kernels/tdt", "tdt_step"),
     uses: [],
     needs: Caps::PORTABLE,
     wg: 256,
@@ -142,6 +126,5 @@ bundle! {
     lstm_update: OpSlot<TdtLstmUpdateKernel>,
     joint_out: OpSlot<TdtJointOutKernel>,
     step: OpSlot<TdtStepKernel>,
-    step_boost: OpSlot<TdtStepBoostKernel>,
   }
 }

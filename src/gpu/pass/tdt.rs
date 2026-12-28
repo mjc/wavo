@@ -102,26 +102,21 @@ impl Pass<'_> {
     self.run_op_slot_grid(&b.joint_out, &bind, &params, [outputs.div_ceil(8), 1, 1]);
   }
 
-  /// Reduces token maxima in `part` and advances TDT greedy state in `st` and `out`.
-  pub(crate) fn tdt_step(&mut self, st: &Buffer, part: &Buffer, out: &Buffer, tok_wgs: usize) {
-    let b = tdt_bundle(self.gpu);
-    let params = tdt::TdtStepParams { tok_wgs: tok_wgs as u32 };
-    let bind = tdt::TdtStepBind { st, part, out };
-    self.run_op_slot(&b.step, &bind, &params);
-  }
-
-  /// Picks token with a packed `Boost` automaton over raw logits in `part` and advances `st`.
-  pub(crate) fn tdt_step_boost(
+  /// Reduces token maxima (`has_boost == false`, `count = tok_wgs`) or raw logits with a packed
+  /// `Boost` automaton (`has_boost == true`, `count = classes`) and advances TDT state in `st`.
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn tdt_step(
     &mut self,
     st: &Buffer,
     part: &Buffer,
     boost: &Buffer,
     out: &Buffer,
-    classes: usize,
+    count: usize,
+    has_boost: bool,
   ) {
     let b = tdt_bundle(self.gpu);
-    let params = tdt::TdtStepBoostParams { classes: classes as u32 };
-    let bind = tdt::TdtStepBoostBind { st, part, boost, out };
-    self.run_op_slot(&b.step_boost, &bind, &params);
+    let params = tdt::TdtStepParams { count: count as u32, has_boost: has_boost as u32 };
+    let bind = tdt::TdtStepBind { st, part, boost, out };
+    self.run_op_slot(&b.step, &bind, &params);
   }
 }

@@ -42,6 +42,8 @@ struct GpuState {
   part_read: Buffer,
   out: Buffer,
   out_read: Buffer,
+  /// Zeroed 4-word dummy buffer bound when `has_boost == false` (never read by `tdt_step`).
+  dummy_boost: Buffer,
   max_out: usize,
   last_enc_cap: usize,
   batch_groups: Groups,
@@ -140,6 +142,7 @@ impl GpuDecoder {
         part_read: gpu.readback(outputs),
         out: gpu.buffer(max_out * 2),
         out_read: gpu.readback(max_out * 2),
+        dummy_boost: gpu.buffer(4),
         max_out,
         last_enc_cap: enc_cap,
         batch_groups: Groups::new(),
@@ -447,31 +450,25 @@ impl Decoder {
     let mut out = Vec::new();
     let global = matches!(self.budget, SymbolBudget::Global(_));
     loop {
-      let st_raw = if let Some(bb) = boost_buf.as_ref() {
-        gpu.run(&mut boost_groups, &s.st, &s.st_read, 16, |p| {
-          for _ in 0..GPU_TDT_BATCH {
-            record_pred(p);
-            p.tdt_joint_out(&s.st, (enc, enc_width), &s.pred, &gd.out_w, &s.part, gd.outputs, true);
-            p.tdt_step_boost(&s.st, &s.part, bb, &s.out, self.classes);
-          }
-        })?
-      } else {
-        gpu.run(&mut s.batch_groups, &s.st, &s.st_read, 16, |p| {
-          for _ in 0..GPU_TDT_BATCH {
-            record_pred(p);
-            p.tdt_joint_out(
-              &s.st,
-              (enc, enc_width),
-              &s.pred,
-              &gd.out_w,
-              &s.part,
-              gd.outputs,
-              false,
-            );
-            p.tdt_step(&s.st, &s.part, &s.out, gd.tok_wgs);
-          }
-        })?
+      let (groups, bb, count, has_boost) = match boost_buf.as_ref() {
+        Some(bb) => (&mut boost_groups, bb, self.classes, true),
+        None => (&mut s.batch_groups, &s.dummy_boost, gd.tok_wgs, false),
       };
+      let st_raw = gpu.run(groups, &s.st, &s.st_read, 16, |p| {
+        for _ in 0..GPU_TDT_BATCH {
+          record_pred(p);
+          p.tdt_joint_out(
+            &s.st,
+            (enc, enc_width),
+            &s.pred,
+            &gd.out_w,
+            &s.part,
+            gd.outputs,
+            has_boost,
+          );
+          p.tdt_step(&s.st, &s.part, bb, &s.out, count, has_boost);
+        }
+      })?;
       let mut st = [0u32; 16];
       for (dst, &v) in st.iter_mut().zip(&st_raw) {
         *dst = v.to_bits();
@@ -926,7 +923,7 @@ mod tests {
           gpu.write(&part_buf, &full);
           let raw = gpu
             .run(&mut groups, &st_buf, &st_read, 16, |p| {
-              p.tdt_step_boost(&st_buf, &part_buf, &boost_buf, &out_buf, classes);
+              p.tdt_step(&st_buf, &part_buf, &boost_buf, &out_buf, classes, true);
             })
             .expect("gpu step");
           let cur: Vec<u32> = raw.into_iter().map(f32::to_bits).collect();
@@ -1056,5 +1053,52 @@ mod tests {
       (make(&[(11, 2.0), (50, 4.0)]), 1),
     ];
     run_case(&ababa_boost, SymbolBudget::Global(10), &ababa_steps);
+
+    // Non-boosted partial-maxima mode (`has_boost == false`) with zeroed dummy boost binding.
+    let tok_wgs = classes.div_ceil(8);
+    let st_buf = gpu.buffer(GPU_ST_WORDS);
+    let st_read = gpu.readback(GPU_ST_WORDS);
+    let part_buf = gpu.buffer(tok_wgs * 2 + durations.len());
+    let dummy_boost = gpu.buffer(4);
+    let out_buf = gpu.buffer(max_out * 2);
+    let out_read = gpu.readback(max_out * 2);
+    let mut groups = Groups::new();
+    let mut st = [0u32; GPU_ST_WORDS];
+    st[1] = frames as u32;
+    st[5] = (10 * frames) as u32;
+    st[9] = max_out as u32;
+    st[10] = 1;
+    st[11] = 10;
+    st[12] = blank as u32;
+    st[13] = classes as u32;
+    st[14] = durations.len() as u32;
+    st[15] = (tok_wgs * 2) as u32;
+    for (dst, &d) in st[16..].iter_mut().zip(&durations) {
+      *dst = d as u32;
+    }
+    gpu.write(&st_buf, &st.map(f32::from_bits));
+    let mut part = vec![0.0f32; tok_wgs * 2 + durations.len()];
+    for w in 0..tok_wgs {
+      part[2 * w] = -10.0;
+      part[2 * w + 1] = f32::from_bits((w * 8) as u32);
+    }
+    // Exact tie at 5.0 between w=20 (idx 160) and w=5 (idx 42): lowest index 42 must win.
+    part[2 * 20] = 5.0;
+    part[2 * 20 + 1] = f32::from_bits(160);
+    part[2 * 5] = 5.0;
+    part[2 * 5 + 1] = f32::from_bits(42);
+    part[tok_wgs * 2 + 1] = 5.0;
+    gpu.write(&part_buf, &part);
+    let raw = gpu
+      .run(&mut groups, &st_buf, &st_read, 16, |p| {
+        p.tdt_step(&st_buf, &part_buf, &dummy_boost, &out_buf, tok_wgs, false);
+      })
+      .expect("regular tdt_step");
+    let after: Vec<u32> = raw.into_iter().map(f32::to_bits).collect();
+    assert_eq!(after[6], 1);
+    assert_eq!(after[15] as usize, tok_wgs * 2, "regular mode must preserve st[15]");
+    let mut r_groups = Groups::new();
+    let pairs = gpu.run(&mut r_groups, &out_buf, &out_read, 2, |_| {}).expect("read out");
+    assert_eq!((pairs[0].to_bits(), pairs[1].to_bits()), (42, 0));
   }
 }

@@ -1206,6 +1206,25 @@ plus first call.
 
 ### Memory
 
+- 2026-12-27, Parakeet GPU TDT unified `tdt_step` (`src/gpu/kernels/tdt.wgsl`, uniform `has_boost`
+  + `count`, zeroed 4-word dummy `boost` binding when unboosted), AMD Radeon 760M (RADV PHOENIX,
+  `MALLOC_ARENA_MAX=2 MALLOC_TRIM_THRESHOLD_=131072`): merged `tdt_step_boost` into `tdt_step`
+  (`kernels::ALL` `185 → 184`), removing the duplicate reduction, duration, ABABA cycle-guard,
+  overflow, and dispatch paths while leaving `boost` unread when `has_boost == 0`. Direct
+  `rss-split.log` (`e574f1d8` vs unified on `parakeet-ultra`): `jfk` `RssAnon 12996 vs 12988 KiB`,
+  `uk-long` regular `13604 (+608) vs 13544 (+556) KiB`, `uk-long` hotword #1 `14360 (+756) vs
+  14176 (+632) KiB` (`−184 KiB`), hotword #2 `14368 vs 14176 KiB` (`−192 KiB`), `RssFile 44972 vs
+  44920 KiB` (showing the earlier `+1404 KiB` step mixed `~0.6 MiB` `uk-long` arena growth with
+  `~0.6–0.8 MiB` first-hotword state/compile). Full 43-min four-model `combined.py` with `uk-long`
+  hotwords before and after `long` (`target/combined-rss-unified/`, all 5 JSONs byte-identical to
+  `e574f1d8`): `RssAnon` dropped at every checkpoint (warm `38860 → 38652 KiB`, after `long`
+  `42680 → 42360 KiB`, post-`long` `42708 → 42408 KiB`); `RssFile` varied `+5132 KiB`
+  (`46276 → 51408 KiB`, giving `VmHWM 102624 KiB` in that run vs `97804 KiB` in `e574f1d8`).
+  Paired quiet latency (`paired-quiet.log`, exact JSON, `e574f1d8` A1/A2 avg vs unified): `jfk`
+  `160.7/163.9 vs 156.0/157.1 ms`, `product-names` `514.1/514.3 vs 528.5/526.0 ms` (A1/A2 drift
+  `13.6 ms`), `uk-long` `308.7/307.2 vs 317.9/316.8 ms` (drift `11.5 ms`), `dots` (36 terms)
+  `340.9/338.6 vs 323.1/336.2 ms`. Kept (simpler, lower `RssAnon`, no regression).
+
 - 2026-12-27, Parakeet GPU TDT hotwords (`Boost::pack_gpu`, `tdt_step_boost` in
   `src/gpu/kernels/tdt.wgsl`), AMD Radeon 760M (RADV PHOENIX, `MALLOC_ARENA_MAX=2
   MALLOC_TRIM_THRESHOLD_=131072`): serialized the non-negative Aho-Corasick `Boost` automaton once
