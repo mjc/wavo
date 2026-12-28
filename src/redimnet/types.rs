@@ -12,7 +12,7 @@ pub(super) const NORM_TOL: f64 = 1e-2;
 /// Minimum clean audio samples (1 s at 16 kHz) required to compute a speaker embedding.
 pub(super) const MIN_EMBED_SAMPLES: usize = 16_000;
 /// Maximum clean audio samples (6 s at 16 kHz) concatenated per speaker cluster.
-pub(super) const MAX_EMBED_SAMPLES: usize = 96_000;
+pub(crate) const MAX_EMBED_SAMPLES: usize = 96_000;
 /// Maximum longest non-overlapping spans concatenated per speaker cluster.
 pub(super) const MAX_EMBED_SPANS: usize = 3;
 /// Default average-linkage cosine threshold for merging ReDimNet2+ speaker embeddings.

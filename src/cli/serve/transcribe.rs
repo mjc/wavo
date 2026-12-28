@@ -24,8 +24,9 @@ use super::speaker_context::{
 };
 use super::translate::{TranslateJob, TranslateSpec, reply_translate, reply_translate_report};
 use super::upload::{
-  FormAudio, decode_selected_channel_prefixed, extend_capped, stream_audio_at_rate,
-  stream_audio_into, stream_form_audio_at_rate, stream_form_audio_into,
+  FormAudio, decode_selected_channel_prefixed, extend_capped, extend_capped_i16,
+  stream_audio_at_rate, stream_audio_samples_into, stream_form_audio_at_rate,
+  stream_form_audio_samples_into,
 };
 use super::{
   MAX_BODY, MAX_SPEAKER_CONTEXT, Reply, SPEAKER_CONTEXT_FIELD, Server, Used, not_downloaded,
@@ -230,11 +231,122 @@ pub(super) enum UploadStart<M = Arc<Loaded>, S = wavo::Stream> {
   Buffer(Option<Arc<wavo::ValidatedDictionary>>),
 }
 
+/// Lazy private temporary file backing MOSS wave staging in `wavo serve` without adding disk
+/// I/O to the library crate. Created only when the first non-silent window is staged and truncated
+/// after each wave finishes.
+#[derive(Default)]
+struct SpoolWaveStore {
+  spool: Option<audio::TempSpool>,
+  pos: u64,
+}
+
+impl wavo::_WaveStore for SpoolWaveStore {
+  fn write(&mut self, bytes: &[u8]) -> wavo::Result<u64> {
+    let spool = match self.spool.as_mut() {
+      Some(s) => s,
+      None => {
+        let s = audio::TempSpool::create("moss-wave")
+          .map_err(|e| wavo::Error::Model(format!("creating wave spool: {e}")))?;
+        self.spool.insert(s)
+      }
+    };
+    let offset = self.pos;
+    spool.write_all(bytes).map_err(|e| wavo::Error::Model(format!("writing wave spool: {e}")))?;
+    self.pos = offset.saturating_add(bytes.len() as u64);
+    Ok(offset)
+  }
+
+  fn read_at(&mut self, offset: u64, dst: &mut [u8]) -> wavo::Result<()> {
+    let spool = self
+      .spool
+      .as_mut()
+      .ok_or_else(|| wavo::Error::Model("reading from uninitialized wave spool".into()))?;
+    spool.read_at(offset, dst).map_err(|e| wavo::Error::Model(format!("reading wave spool: {e}")))
+  }
+
+  fn reset(&mut self) -> wavo::Result<()> {
+    self.pos = 0;
+    if let Some(spool) = self.spool.as_mut() {
+      spool.reset().map_err(|e| wavo::Error::Model(format!("resetting wave spool: {e}")))?;
+    }
+    Ok(())
+  }
+}
+
+/// Lossless pre-stream sample buffer: keeps plain 16 kHz mono PCM16 WAV / raw PCM16 as `i16`
+/// until moved into `Stream` (or expanded only if a buffered short/fallback call needs `f32`).
+pub(super) enum PendingPcm {
+  Empty,
+  I16(Vec<i16>),
+  F32(Vec<f32>),
+}
+
+impl PendingPcm {
+  pub(super) fn len(&self) -> usize {
+    match self {
+      Self::Empty => 0,
+      Self::I16(v) => v.len(),
+      Self::F32(v) => v.len(),
+    }
+  }
+
+  pub(super) fn push_f32(&mut self, samples: &[f32], limit: Option<usize>) {
+    match self {
+      Self::F32(v) => extend_capped(v, samples, limit),
+      Self::Empty => {
+        let mut v = Vec::new();
+        extend_capped(&mut v, samples, limit);
+        *self = Self::F32(v);
+      }
+      Self::I16(v) => {
+        let mut out: Vec<f32> = v.iter().map(|&s| f32::from(s) / 32768.0).collect();
+        extend_capped(&mut out, samples, limit);
+        *self = Self::F32(out);
+      }
+    }
+  }
+
+  pub(super) fn push_i16(&mut self, samples: &[i16], limit: Option<usize>) {
+    match self {
+      Self::I16(v) => extend_capped_i16(v, samples, limit),
+      Self::Empty => {
+        let mut v = Vec::new();
+        extend_capped_i16(&mut v, samples, limit);
+        *self = Self::I16(v);
+      }
+      Self::F32(v) => {
+        let f: Vec<f32> = samples.iter().map(|&s| f32::from(s) / 32768.0).collect();
+        extend_capped(v, &f, limit);
+      }
+    }
+  }
+
+  pub(super) fn into_f32(self) -> Vec<f32> {
+    match self {
+      Self::Empty => Vec::new(),
+      Self::F32(v) => v,
+      Self::I16(v) => v.into_iter().map(|s| f32::from(s) / 32768.0).collect(),
+    }
+  }
+
+  fn copy_f32(&self) -> Vec<f32> {
+    match self {
+      Self::Empty => Vec::new(),
+      Self::F32(v) => v.clone(),
+      Self::I16(v) => v.iter().map(|&s| f32::from(s) / 32768.0).collect(),
+    }
+  }
+
+  fn take(&mut self) -> Self {
+    std::mem::replace(self, Self::Empty)
+  }
+}
+
 /// Explicit state machine for a multipart audio upload in `POST /v1/audio/transcriptions`.
 pub(super) enum Upload<M = Arc<Loaded>, S = wavo::Stream> {
   /// Buffering decoded mono PCM before deciding whether to start a rolling stream.
   Buffering {
-    pending: Vec<f32>,
+    pending: PendingPcm,
     /// Sample cap before calling `start`; `None` once streaming is ruled out for this upload.
     cap: Option<usize>,
     stream_context: Option<Arc<wavo::ValidatedDictionary>>,
@@ -271,7 +383,7 @@ impl<M, S> Upload<M, S> {
     cap: Option<usize>,
     stream_context: Option<Arc<wavo::ValidatedDictionary>>,
   ) -> Self {
-    Self::Buffering { pending: Vec::new(), cap, stream_context }
+    Self::Buffering { pending: PendingPcm::Empty, cap, stream_context }
   }
 
   pub(super) fn whole_file(
@@ -305,18 +417,18 @@ impl<M, S> Upload<M, S> {
       }
       Self::Buffering { pending, cap, stream_context } => {
         let Some(limit) = *cap else {
-          pending.extend_from_slice(samples);
+          pending.push_f32(samples, None);
           return ControlFlow::Continue(());
         };
         if pending.len().saturating_add(samples.len()) <= limit {
-          extend_capped(pending, samples, Some(limit));
+          pending.push_f32(samples, Some(limit));
           return ControlFlow::Continue(());
         }
         // Past two windows: call `start` first and move `pending` into the stream before
         // appending `samples` so the staging buffer never doubles to 2x `limit`.
         match start() {
           Ok(UploadStart::Stream { model, mut stream, used, stream_context: ctx }) => {
-            let taken = std::mem::take(pending);
+            let taken = pending.take().into_f32();
             if let Err(e) = push_owned(&model, &mut stream, taken) {
               *self = Self::Failed(e);
               return ControlFlow::Break(());
@@ -333,7 +445,84 @@ impl<M, S> Upload<M, S> {
               *stream_context = ctx;
             }
             *cap = None;
-            pending.extend_from_slice(samples);
+            pending.push_f32(samples, None);
+            ControlFlow::Continue(())
+          }
+          Err(e) => {
+            *self = Self::Failed(e);
+            ControlFlow::Break(())
+          }
+        }
+      }
+    }
+  }
+
+  /// Lossless sample-preserving variant of [`Self::push`] handling both native `i16` and `f32`.
+  pub(super) fn push_samples(
+    &mut self,
+    samples: audio::AudioSamples<'_>,
+    start: impl FnOnce() -> Res<UploadStart<M, S>>,
+    push_owned: impl FnOnce(&M, &mut S, PendingPcm) -> Res<()>,
+    push_chunk: impl FnOnce(&M, &mut S, audio::AudioSamples<'_>) -> Res<()>,
+  ) -> ControlFlow<()> {
+    match self {
+      Self::WholeFile { pcm, .. } => {
+        match samples {
+          audio::AudioSamples::F32(s) => pcm.extend_from_slice(s),
+          audio::AudioSamples::I16(s) => pcm.extend(s.iter().map(|&v| f32::from(v) / 32768.0)),
+        }
+        ControlFlow::Continue(())
+      }
+      Self::Failed(_) => ControlFlow::Break(()),
+      Self::Rolling { model, stream, .. } => {
+        if let Err(e) = push_chunk(model, stream, samples) {
+          *self = Self::Failed(e);
+          return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+      }
+      Self::Buffering { pending, cap, stream_context } => {
+        let incoming = match samples {
+          audio::AudioSamples::F32(s) => s.len(),
+          audio::AudioSamples::I16(s) => s.len(),
+        };
+        let Some(limit) = *cap else {
+          match samples {
+            audio::AudioSamples::F32(s) => pending.push_f32(s, None),
+            audio::AudioSamples::I16(s) => pending.push_i16(s, None),
+          }
+          return ControlFlow::Continue(());
+        };
+        if pending.len().saturating_add(incoming) <= limit {
+          match samples {
+            audio::AudioSamples::F32(s) => pending.push_f32(s, Some(limit)),
+            audio::AudioSamples::I16(s) => pending.push_i16(s, Some(limit)),
+          }
+          return ControlFlow::Continue(());
+        }
+        match start() {
+          Ok(UploadStart::Stream { model, mut stream, used, stream_context: ctx }) => {
+            let taken = pending.take();
+            if let Err(e) = push_owned(&model, &mut stream, taken) {
+              *self = Self::Failed(e);
+              return ControlFlow::Break(());
+            }
+            if let Err(e) = push_chunk(&model, &mut stream, samples) {
+              *self = Self::Failed(e);
+              return ControlFlow::Break(());
+            }
+            *self = Self::Rolling { model, stream, used, stream_context: ctx };
+            ControlFlow::Continue(())
+          }
+          Ok(UploadStart::Buffer(ctx)) => {
+            if ctx.is_some() {
+              *stream_context = ctx;
+            }
+            *cap = None;
+            match samples {
+              audio::AudioSamples::F32(s) => pending.push_f32(s, None),
+              audio::AudioSamples::I16(s) => pending.push_i16(s, None),
+            }
             ControlFlow::Continue(())
           }
           Err(e) => {
@@ -359,9 +548,11 @@ impl<M, S> Upload<M, S> {
     )>,
   ) -> Res<FinishedUpload<M>> {
     match self {
-      Self::Buffering { pending, stream_context, .. } => {
-        Ok(FinishedUpload::Buffered { pcm: pending, stream_context, channel_selection: None })
-      }
+      Self::Buffering { pending, stream_context, .. } => Ok(FinishedUpload::Buffered {
+        pcm: pending.into_f32(),
+        stream_context,
+        channel_selection: None,
+      }),
       Self::WholeFile { pcm, channel_selection } => {
         Ok(FinishedUpload::Buffered { pcm, stream_context: None, channel_selection })
       }
@@ -578,8 +769,8 @@ impl Server {
           let pre = TranscribeRequest::from_form_pre_file(seen, defaults)?;
           let cap = self.buffer_cap_for(&pre, false)?;
           let mut upload = Upload::buffering(cap);
-          stream_audio_into(reader, ext, false, effective_channel, &mut |samples| {
-            self.push_upload(&mut upload, &mut recording, samples, &pre, false, &None)
+          stream_audio_samples_into(reader, ext, false, effective_channel, &mut |samples| {
+            self.push_upload_samples(&mut upload, &mut recording, samples, &pre, false, &None)
           })?;
           (upload, Some(pre), seen.len())
         };
@@ -866,19 +1057,36 @@ impl Server {
     if streamable {
       let stream_opts = stream_options(&model, &options, req.window);
       let t_asr = Instant::now();
-      let mut stream =
-        model.model._stream_with_reservoir(&stream_opts, want_cluster).map_err(transcribe_error)?;
+      let wave_store: Option<Box<dyn wavo::_WaveStore>> =
+        (model.info.family == "MOSS").then(|| Box::new(SpoolWaveStore::default()) as _);
+      let mut stream = model
+        .model
+        ._stream_with_store(&stream_opts, want_cluster, wave_store)
+        .map_err(transcribe_error)?;
       let mut failure = None;
       let mut recording = None;
+      let mut rec_scratch = Vec::new();
       let form_audio = FormAudio { field: "audio_file", raw, channel: req.channel };
-      stream_form_audio_into(r, w, head, form_audio, &mut fields, |samples| {
-        if req.second_pass.is_some()
-          && let Err(e) = record(&mut recording, samples)
-        {
-          failure = Some(e);
-          return ControlFlow::Break(());
+      stream_form_audio_samples_into(r, w, head, form_audio, &mut fields, |samples| {
+        if req.second_pass.is_some() {
+          let rec = match samples {
+            audio::AudioSamples::F32(s) => record(&mut recording, s),
+            audio::AudioSamples::I16(s) => {
+              rec_scratch.clear();
+              rec_scratch.extend(s.iter().map(|&v| f32::from(v) / 32768.0));
+              record(&mut recording, &rec_scratch)
+            }
+          };
+          if let Err(e) = rec {
+            failure = Some(e);
+            return ControlFlow::Break(());
+          }
         }
-        match stream.push(&model.model, samples) {
+        let res = match samples {
+          audio::AudioSamples::F32(s) => stream.push(&model.model, s),
+          audio::AudioSamples::I16(s) => stream._push_i16(&model.model, s),
+        };
+        match res {
           Ok(()) => ControlFlow::Continue(()),
           Err(e) => {
             failure = Some(transcribe_error(e));
@@ -1021,7 +1229,8 @@ impl Server {
         Upload::Buffering { pending, cap: Some(cap), .. }
           if pending.len() + samples.len() > *cap =>
         {
-          record(recording, pending).and_then(|()| record(recording, samples))
+          let f = pending.copy_f32();
+          record(recording, &f).and_then(|()| record(recording, samples))
         }
         Upload::Rolling { .. } => record(recording, samples),
         _ => Ok(()),
@@ -1039,6 +1248,56 @@ impl Server {
     )
   }
 
+  /// Lossless sample-preserving counterpart to [`Self::push_upload`] for mono uploads.
+  fn push_upload_samples(
+    &self,
+    upload: &mut Upload,
+    recording: &mut Option<audio::TempSpool>,
+    samples: audio::AudioSamples<'_>,
+    pre: &TranscribeRequest,
+    allow_multichannel: bool,
+    validated_ctx: &Option<Arc<wavo::ValidatedDictionary>>,
+  ) -> ControlFlow<()> {
+    if pre.second_pass.is_some() {
+      let incoming = match samples {
+        audio::AudioSamples::F32(s) => s.len(),
+        audio::AudioSamples::I16(s) => s.len(),
+      };
+      let rec_chunk = |rec: &mut Option<audio::TempSpool>, s: audio::AudioSamples<'_>| match s {
+        audio::AudioSamples::F32(f) => record(rec, f),
+        audio::AudioSamples::I16(i) => {
+          let f: Vec<f32> = i.iter().map(|&v| f32::from(v) / 32768.0).collect();
+          record(rec, &f)
+        }
+      };
+      let result = match upload {
+        Upload::Buffering { pending, cap: Some(cap), .. } if pending.len() + incoming > *cap => {
+          let f = pending.copy_f32();
+          record(recording, &f).and_then(|()| rec_chunk(recording, samples))
+        }
+        Upload::Rolling { .. } => rec_chunk(recording, samples),
+        _ => Ok(()),
+      };
+      if let Err(e) = result {
+        *upload = Upload::Failed(e);
+        return ControlFlow::Break(());
+      }
+    }
+    upload.push_samples(
+      samples,
+      || self.stream_start_for(pre, allow_multichannel, validated_ctx.clone()),
+      |model, stream, owned| match owned {
+        PendingPcm::Empty => Ok(()),
+        PendingPcm::F32(v) => stream.push_owned(&model.model, v).map_err(transcribe_error),
+        PendingPcm::I16(v) => stream._push_owned_i16(&model.model, v).map_err(transcribe_error),
+      },
+      |model, stream, chunk| match chunk {
+        audio::AudioSamples::F32(s) => stream.push(&model.model, s).map_err(transcribe_error),
+        audio::AudioSamples::I16(s) => stream._push_i16(&model.model, s).map_err(transcribe_error),
+      },
+    )
+  }
+
   /// How much audio the file callback buffers before it starts transcribing as it streams: two
   /// windows of the requested model (without loading model 0 when another model is named), or
   /// `None` when the request asks for one pass.
@@ -1053,15 +1312,33 @@ impl Server {
     if allow_multichannel && (pre.window.is_whole() || pre.vad || pre.separate) {
       return Ok(None);
     }
+    let mut is_moss = false;
     let window = match pre.window {
       Window::Whole => return Ok(None),
-      Window::Ms(ms) => ms.get(),
+      Window::Ms(ms) => {
+        if let Route::Given { index, .. } =
+          self.route_request(&pre.model, pre.language.as_deref(), pre.speakers.is_diarized())
+        {
+          is_moss = self.given(index)?.info.family == "MOSS";
+        } else if let Route::Model { info, .. } =
+          self.route_request(&pre.model, pre.language.as_deref(), pre.speakers.is_diarized())
+        {
+          is_moss = info.family == "MOSS";
+        }
+        ms.get()
+      }
       Window::Auto => {
         let diarize = pre.speakers.is_diarized();
         match self.route_request(&pre.model, pre.language.as_deref(), diarize) {
-          Route::Given { index, .. } => self.given(index)?.model.max_audio_ms().unwrap_or(60_000),
+          Route::Given { index, .. } => {
+            let loaded = self.given(index)?;
+            is_moss = loaded.info.family == "MOSS";
+            loaded.model.max_audio_ms().unwrap_or(60_000)
+          }
           Route::Model { info, name, .. } => {
-            self.pick_info(info, name)?.model.max_audio_ms().unwrap_or(60_000)
+            let loaded = self.pick_info(info, name)?;
+            is_moss = loaded.info.family == "MOSS";
+            loaded.model.max_audio_ms().unwrap_or(60_000)
           }
           Route::NeedsDiarize(_)
           | Route::NotDownloaded { .. }
@@ -1070,7 +1347,8 @@ impl Server {
         }
       }
     };
-    Ok(Some(2usize.saturating_mul((window as usize).saturating_mul(16))))
+    let mult = if is_moss { 1usize } else { 2usize };
+    Ok(Some(mult.saturating_mul((window as usize).saturating_mul(16))))
   }
 
   /// Whether an upload can stream through window-by-window, or must buffer the full PCM before
@@ -1120,8 +1398,12 @@ impl Server {
     let capture_spans = model.model.has_speakers()
       && ((diarize && self.cluster_default) || explicit_embeddings || has_context);
     let options = stream_options(&model, &options, pre.window);
-    let stream =
-      model.model._stream_with_reservoir(&options, capture_spans).map_err(transcribe_error)?;
+    let wave_store: Option<Box<dyn wavo::_WaveStore>> =
+      (model.info.family == "MOSS").then(|| Box::new(SpoolWaveStore::default()) as _);
+    let stream = model
+      .model
+      ._stream_with_store(&options, capture_spans, wave_store)
+      .map_err(transcribe_error)?;
     Ok(UploadStart::Stream { model, stream, used, stream_context: validated_context })
   }
 }

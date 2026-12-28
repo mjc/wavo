@@ -1678,3 +1678,34 @@ VK_DRIVER_FILES=/run/opengl-driver/share/vulkan/icd.d/radeon_icd.x86_64.json`). 
   byte for byte (`81.1 MB` `VmHWM`). Late `include_embeddings=true` returned HTTP 400 and
   `window_ms=0` on `jfk` returned HTTP 200. The 760M was shared with live service traffic, so
   wall times establish no speed gain; RSS excludes device memory.
+
+### MOSS spooled wave staging, lossless PCM16, and chunked mel (2026-12-27)
+
+Same machine, Radeon 760M, allocator and ICD env, via `combined.py` (Parakeet Ultra, MOSS,
+ReDimNet2+ and Qwen3-ForcedAligner-0.6B warm, then the 2615.9 s mono 16 kHz PCM16 upload with
+`include_embeddings=true`, followed by forced alignment parity checks).
+
+- Baseline (`target/combined-rss/wavo`, `6f6d8de9`): warm 4-model `VmRSS = 105,616 KiB`
+  (`VmHWM = 119,040 KiB`), peaked `VmHWM = 143,680 KiB` during `long` (`+38,064 KiB` over warm
+  `VmRSS`, `+24,640 KiB` over warm `VmHWM`), `long` `275.07 s` (shared GPU).
+- Candidate (`target/combined-rss-r2/wavo`, with the concurrent working-tree warm-floor edits
+  also present): staged completed windows to `TempSpool` via `#[doc(hidden)] _WaveStore` in
+  `wavo serve` (keeping the library free of disk I/O), capped MOSS `Stream::buf` to one window
+  plus half-overlap (shrinking after handoff) and `buffer_cap_for` to one window, kept plain
+  16 kHz mono PCM16 WAV / raw PCM16 lossless `i16` through `PendingPcm`, `SampleBuf`,
+  `TempSpool` and `SpanReservoir` (non-PCM16 stays full-precision `f32`), computed mel
+  chunk-by-chunk (`~960 KiB` slot, `[i16; 4096]` stack read buffer), and switched
+  `SpanReservoir` from `HashMap` to `BTreeMap`.
+- Result: warm 4-model `VmRSS = 95,608 KiB` (`VmHWM = 104,264 KiB`), peaked `VmHWM = 108,956 KiB`
+  (`+13,348 KiB` over warm `VmRSS`, **−24,716 KiB** vs baseline delta; `+4,692 KiB` over warm
+  `VmHWM`), post-`long` `VmRSS = 100,012 KiB` (`RssAnon +4,352 KiB`), `long` `193.36 s`
+  (`speaker` was `61.86 s` vs `25.41 s`, so wall times reflect shared-GPU contention, not a
+  controlled speedup).
+- Parity: `parakeet.json`, `speaker.json`, `long.json` (all 634 segments, events, 10 speakers,
+  IDs, spans, `min_pair_cos`, embeddings) and all 8 forced alignments matched
+  `target/combined-rss/` byte for byte. An intermediate run (`long-r2a.json`) fixed
+  `SpeakerBucket::push_span`'s pre-existing `>= 6 s` fast-skip, which selected the applause-heavy
+  11.37 s segment at `348.34 s` (`zcr = 3564 Hz`) and merged `S8` with applause; the `6f6d8de9`
+  fast-skip was restored to preserve output parity. Remaining `+13.3 MiB` `long` delta is
+  `Stream::buf` (`~2.0 MiB`), `SpanReservoir` (`~1.75 MiB`), 30 s mel chunk + f32 scratch
+  (`~2.8 MiB`), post-`long` `RssAnon` (`~4.3 MiB`), and wave/transcript scratch (`~2.4 MiB`).

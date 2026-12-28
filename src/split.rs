@@ -59,6 +59,20 @@ pub fn split(pcm: &[f32], max_ms: u32) -> Vec<Range<usize>> {
   out
 }
 
+/// [`split`] directly on PCM16 samples (`s as f32 / 32768.0`) without allocating an `f32` copy.
+pub(crate) fn split_i16(pcm: &[i16], max_ms: u32) -> Vec<Range<usize>> {
+  let max = max_samples(max_ms);
+  let energy: Vec<f32> = if pcm.len() <= max { Vec::new() } else { frame_energy_i16(pcm) };
+  let (mut out, mut start) = (Vec::new(), 0);
+  while pcm.len() - start > max {
+    let cut = next_cut(pcm.len(), &energy, start, max);
+    out.push(start..cut);
+    start = cut;
+  }
+  out.push(start..pcm.len());
+  out
+}
+
 /// `max_ms` as samples: below [`MIN_MS`] counts as it.
 pub(crate) fn max_samples(max_ms: u32) -> usize {
   (max_ms.max(MIN_MS) as usize).saturating_mul(16)
@@ -78,6 +92,27 @@ fn frame_energy(pcm: &[f32]) -> Vec<f32> {
         }
       }
       for (i, &x) in tail.iter().enumerate() {
+        acc[i] += x * x;
+      }
+      ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]))
+    })
+    .collect()
+}
+
+fn frame_energy_i16(pcm: &[i16]) -> Vec<f32> {
+  pcm
+    .chunks(FRAME)
+    .map(|f| {
+      let mut acc = [0.0f32; 8];
+      let (chunks, tail) = f.as_chunks::<8>();
+      for c in chunks {
+        for i in 0..8 {
+          let x = f32::from(c[i]) / 32768.0;
+          acc[i] += x * x;
+        }
+      }
+      for (i, &s) in tail.iter().enumerate() {
+        let x = f32::from(s) / 32768.0;
         acc[i] += x * x;
       }
       ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]))
@@ -116,6 +151,18 @@ pub(crate) fn cut_one(pcm: &[f32], max_ms: u32) -> Option<usize> {
   let first = (max / 2) / FRAME;
   let end = max.min(pcm.len() - MIN_TAIL) / FRAME;
   let energy = frame_energy(&pcm[first * FRAME..(end * FRAME).min(pcm.len())]);
+  Some(quietest_cut(&energy, first))
+}
+
+/// [`cut_one`] directly on PCM16 samples without allocating an `f32` copy.
+pub(crate) fn cut_one_i16(pcm: &[i16], max_ms: u32) -> Option<usize> {
+  let max = max_samples(max_ms);
+  if pcm.len() <= max {
+    return None;
+  }
+  let first = (max / 2) / FRAME;
+  let end = max.min(pcm.len() - MIN_TAIL) / FRAME;
+  let energy = frame_energy_i16(&pcm[first * FRAME..(end * FRAME).min(pcm.len())]);
   Some(quietest_cut(&energy, first))
 }
 

@@ -852,7 +852,7 @@ fn stitcher_overlap_reconciles_dedups_and_captures_clean_reservoir_spans() {
       win_end_ms: 50_000,
       cut_left_ms: None,
       cut_right_ms: Some(45_000),
-      audio: Some((&buf, 0)),
+      audio: Some(PlacementAudio::F32(&buf, 0)),
     },
     String::new(),
     vec![
@@ -878,7 +878,7 @@ fn stitcher_overlap_reconciles_dedups_and_captures_clean_reservoir_spans() {
       win_end_ms: 60_000,
       cut_left_ms: Some(45_000),
       cut_right_ms: None,
-      audio: Some((&buf, 0)),
+      audio: Some(PlacementAudio::F32(&buf, 0)),
     },
     String::new(),
     vec![
@@ -1120,4 +1120,134 @@ fn sort_transcript_preserves_ties_events_fallback_and_language() {
     [" First tie.", " Second tie.", " Late."]
   );
   assert_eq!(out.events.iter().map(|e| e.label.as_str()).collect::<Vec<_>>(), ["a", "b"]);
+}
+
+#[test]
+fn sample_buf_i16_matches_f32_and_shrinks_after_handoff() {
+  let samples_i16: Vec<i16> =
+    (0..(16_000 * 65)).map(|i| (((i * 37) % 10_000) as i16) - 5_000).collect();
+  let samples_f32: Vec<f32> = samples_i16.iter().map(|&s| f32::from(s) / 32768.0).collect();
+
+  let mut b_i16 = SampleBuf::Empty;
+  let mut b_f32 = SampleBuf::Empty;
+  let shrink_cap = 60_000 * 16 + 5_000 * 16;
+  b_i16.push_owned_i16(samples_i16.clone(), None);
+  b_f32.push_owned_f32(samples_f32.clone(), None);
+  assert!(b_i16.is_i16());
+  assert!(!b_f32.is_i16());
+
+  // Window cuts and silence detection match identically between i16 and f32.
+  let plans_i16 = cut_ready_buf(&b_i16, 0, 50_000 * 16, 5_000 * 16, 60_000 * 16, 0, true);
+  let plans_f32 = cut_ready_buf(&b_f32, 0, 50_000 * 16, 5_000 * 16, 60_000 * 16, 0, true);
+  assert_eq!(plans_i16, plans_f32);
+  assert_eq!(b_i16.is_range_silent(&(0..16_000)), b_f32.is_range_silent(&(0..16_000)));
+
+  // Simulate 2-window PendingPcm handoff shrinking down to 1 window + half.
+  let mut oversized = SampleBuf::Empty;
+  let mut v = Vec::with_capacity(2 * 60_000 * 16);
+  v.resize(2 * 60_000 * 16, 123i16);
+  oversized.push_owned_i16(v, None);
+  oversized.drain_prefix(1_100_000, Some(shrink_cap));
+  let SampleBuf::I16(inner) = oversized else { panic!("expected i16 buffer") };
+  assert_eq!(inner.capacity(), shrink_cap);
+}
+
+struct MemWaveStore(Vec<u8>);
+
+impl _WaveStore for MemWaveStore {
+  fn write(&mut self, bytes: &[u8]) -> Result<u64> {
+    let off = self.0.len() as u64;
+    self.0.extend_from_slice(bytes);
+    Ok(off)
+  }
+
+  fn read_at(&mut self, offset: u64, dst: &mut [u8]) -> Result<()> {
+    let start = offset as usize;
+    let end = start + dst.len();
+    dst.copy_from_slice(&self.0[start..end]);
+    Ok(())
+  }
+
+  fn reset(&mut self) -> Result<()> {
+    self.0.clear();
+    Ok(())
+  }
+}
+
+#[test]
+fn stored_span_capture_preserves_orig_len_ranking_and_i16_precision() {
+  // 10 s of PCM16 audio: verify lossless i16 readback from `_WaveStore`, < 6 s ranking, and
+  // preserving the first >= 6 s span to match `6f6d8de9`.
+  let pcm_i16: Vec<i16> = (0..(10 * 16_000)).map(|i| (i % 1000) as i16).collect();
+  let mut store = MemWaveStore(Vec::new());
+  let offset = store.write(bytemuck::cast_slice(&pcm_i16)).unwrap();
+
+  let seg = |spk, start_ms, end_ms| Segment {
+    speaker: GlobalSpeaker(spk),
+    start_ms,
+    end_ms,
+    text: String::new(),
+    events: Vec::new(),
+  };
+  let mut r = SpanReservoir::new();
+  let short_4s = vec![seg(1, 0, 4_000)];
+  capture_clean_window_spans_stored(
+    &mut r,
+    &short_4s,
+    &short_4s,
+    &mut store,
+    offset,
+    pcm_i16.len(),
+    true,
+    0,
+  )
+  .unwrap();
+  let longer_5s = vec![seg(1, 4_000, 9_000)];
+  capture_clean_window_spans_stored(
+    &mut r,
+    &longer_5s,
+    &longer_5s,
+    &mut store,
+    offset,
+    pcm_i16.len(),
+    true,
+    0,
+  )
+  .unwrap();
+
+  let clips = r.build_clips(1);
+  assert_eq!(clips[0].clean_ms, 6_000);
+  assert_eq!(clips[0].spans, vec![(4_000, 9_000), (0, 1_000)]);
+  let got = r.clip_pcm(0);
+  let mut want: Vec<f32> =
+    pcm_i16[4_000 * 16..9_000 * 16].iter().map(|&s| f32::from(s) / 32768.0).collect();
+  want.extend(pcm_i16[..1_000 * 16].iter().map(|&s| f32::from(s) / 32768.0));
+  assert_eq!(got, want);
+
+  // Full 6 s span keeps the first seen span, matching `6f6d8de9`.
+  let first_6s = vec![seg(2, 0, 6_000)];
+  let later_9s = vec![seg(2, 500, 9_500)];
+  capture_clean_window_spans_stored(
+    &mut r,
+    &first_6s,
+    &first_6s,
+    &mut store,
+    offset,
+    pcm_i16.len(),
+    true,
+    0,
+  )
+  .unwrap();
+  capture_clean_window_spans_stored(
+    &mut r,
+    &later_9s,
+    &later_9s,
+    &mut store,
+    offset,
+    pcm_i16.len(),
+    true,
+    0,
+  )
+  .unwrap();
+  assert_eq!(r.build_clips(2)[1].spans, vec![(0, 6_000)]);
 }

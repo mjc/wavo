@@ -8,7 +8,8 @@ use std::sync::{MutexGuard, PoisonError};
 use super::arena::{Arena, Batched, EncBuffers, OnGpu, alloc_enc_arena};
 use super::config::{AHEAD, Config, MIN_GEN_RESERVE, Ms, Samples, language_name};
 use super::encoder::{
-  ChunkEncoder, EncoderInput, EncoderSite, compute_mel, encode_chunks_and_adapt, is_silent, run_ane,
+  ChunkEncoder, EncoderInput, EncoderSite, compute_mel, compute_mel_chunk, compute_mel_chunk_i16,
+  encode_chunks_and_adapt, is_silent, run_ane,
 };
 use super::guard::{DecodeGuard, is_unstructured_artifact, parse_window_output};
 use super::{Moss, long, parse};
@@ -233,7 +234,20 @@ impl Moss {
     if pcm.len() < HOP || is_silent(pcm) {
       return Ok(None);
     }
-    let samples = Samples::new(pcm.len());
+    self.prepare_len_with_suffix(pcm, pcm.len(), suffix)
+  }
+
+  /// Prepares a window plan from its sample count alone (caller already checked silence).
+  pub(super) fn prepare_len_with_suffix<'a>(
+    &'a self,
+    pcm: &'a [f32],
+    sample_len: usize,
+    suffix: &[u32],
+  ) -> Result<Option<Prepared<'a>>> {
+    if sample_len < HOP {
+      return Ok(None);
+    }
+    let samples = Samples::new(sample_len);
     let chunk_samples = self.cfg.frontend.n_samples;
     let chunks = samples.get().div_ceil(chunk_samples);
     let chunk_toks = self.chunk_toks(samples);
@@ -252,6 +266,22 @@ impl Moss {
     let max_duration_ms = clip_ms.saturating_add(Ms::new(10_000));
     let cols = (plan.prompt_len + budget).next_multiple_of(256).min(self.max_ctx);
     Ok(Some(Prepared { pcm, chunk_toks, plan, budget, cols, clip_ms, max_duration_ms }))
+  }
+
+  /// Computes chunk `ci` of `pcm` (`f32`) into `slot` (`mel_frames * mels`).
+  pub(super) fn compute_window_mel_chunk(&self, pcm: &[f32], ci: usize, slot: &mut [f32]) {
+    compute_mel_chunk(&self.frontend, pcm, self.cfg.frontend.n_samples, ci, slot);
+  }
+
+  /// Computes chunk `ci` of `pcm` (`i16`) into `slot` (`mel_frames * mels`) via `chunk_f32`.
+  pub(super) fn compute_window_mel_chunk_i16(
+    &self,
+    pcm: &[i16],
+    ci: usize,
+    chunk_f32: &mut Vec<f32>,
+    slot: &mut [f32],
+  ) {
+    compute_mel_chunk_i16(&self.frontend, pcm, self.cfg.frontend.n_samples, ci, chunk_f32, slot);
   }
 
   /// Computes chunk-stacked log-mel frames for one window's PCM.

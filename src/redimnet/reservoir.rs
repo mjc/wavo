@@ -2,10 +2,95 @@
 //! Bounded per-speaker reservoir of clean non-overlapping audio spans collected during streaming
 //! transcription, matching `relink_speakers`'s clip selection without retaining full audio in RAM.
 
-use std::collections::HashMap;
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, HashMap};
 
 use super::{MAX_EMBED_SAMPLES, MAX_EMBED_SPANS, RawSpeaker, SpeakerTable, collect_clean_spans};
 use crate::{AcousticEvent, Utterance};
+
+/// Lossless sample backing for one retained speaker span: native PCM16 when the stream is 16-bit
+/// PCM WAV / raw PCM16, else full-precision `f32`.
+#[derive(Debug, Clone)]
+enum SpanPcm {
+  F32(Vec<f32>),
+  I16(Vec<i16>),
+}
+
+impl SpanPcm {
+  fn len(&self) -> usize {
+    match self {
+      Self::F32(v) => v.len(),
+      Self::I16(v) => v.len(),
+    }
+  }
+
+  #[cfg(test)]
+  fn capacity(&self) -> usize {
+    match self {
+      Self::F32(v) => v.capacity(),
+      Self::I16(v) => v.capacity(),
+    }
+  }
+
+  fn truncate_shrink(&mut self, len: usize) {
+    match self {
+      Self::F32(v) => {
+        v.truncate(len);
+        v.shrink_to_fit();
+      }
+      Self::I16(v) => {
+        v.truncate(len);
+        v.shrink_to_fit();
+      }
+    }
+  }
+
+  fn copy_prefix_into(&self, len: usize, out: &mut Vec<f32>) {
+    match self {
+      Self::F32(v) => out.extend_from_slice(&v[..len]),
+      Self::I16(v) => out.extend(v[..len].iter().map(|&s| f32::from(s) / 32768.0)),
+    }
+  }
+}
+
+/// Borrowed slice passed into [`SpeakerBucket::push_span`] so PCM16 inputs never allocate `f32`.
+enum SpanSlice<'a> {
+  F32(&'a [f32]),
+  I16(&'a [i16]),
+}
+
+impl SpanSlice<'_> {
+  fn len(&self) -> usize {
+    match self {
+      Self::F32(s) => s.len(),
+      Self::I16(s) => s.len(),
+    }
+  }
+
+  fn is_empty(&self) -> bool {
+    self.len() == 0
+  }
+
+  fn prefix_owned(&self, keep: usize) -> SpanPcm {
+    match self {
+      Self::F32(s) => SpanPcm::F32(s[..keep].to_vec()),
+      Self::I16(s) => SpanPcm::I16(s[..keep].to_vec()),
+    }
+  }
+}
+
+/// Orders spans by descending `orig_len`, breaking ties by earliest `(start_ms, end_ms)` to match
+/// full-PCM `collect_clean_spans` + stable sort in `relink_profiles`.
+fn rank_cmp(
+  a_orig: usize,
+  a_start: u32,
+  a_end: u32,
+  b_orig: usize,
+  b_start: u32,
+  b_end: u32,
+) -> Ordering {
+  b_orig.cmp(&a_orig).then_with(|| (a_start, a_end).cmp(&(b_start, b_end)))
+}
 
 /// One clean non-overlapping audio span stored for a raw speaker ID.
 #[derive(Debug, Clone)]
@@ -15,16 +100,16 @@ pub(crate) struct StoredSpan {
   /// Full span length in samples before capping stored PCM to [`MAX_EMBED_SAMPLES`], so ranking
   /// matches full-PCM `relink_speakers` exactly.
   orig_len: usize,
-  pcm: Vec<f32>,
+  pcm: SpanPcm,
 }
 
 /// Top clean spans retained for one raw speaker ID.
 ///
-/// Exact parity invariant: keep up to [`MAX_EMBED_SPANS`] spans ordered by descending `orig_len`,
-/// with each span's stored PCM capped to the remaining budget `MAX_EMBED_SAMPLES - prefix_len`
-/// (where `prefix_len` is the sum of earlier spans' `orig_len`) so total retained PCM never
-/// exceeds [`MAX_EMBED_SAMPLES`]. Evict trailing slots once earlier spans cover
-/// `MAX_EMBED_SAMPLES` (because no later span can push them into the concatenated 6 s prefix).
+/// Exact parity invariant: keep up to [`MAX_EMBED_SPANS`] spans ordered by descending `orig_len`
+/// (breaking ties by earliest `(start_ms, end_ms)`), with each span's stored PCM capped to the
+/// remaining budget `MAX_EMBED_SAMPLES - prefix_len` (where `prefix_len` is the sum of earlier
+/// spans' `orig_len`) so total retained PCM never exceeds [`MAX_EMBED_SAMPLES`]. Evict trailing
+/// slots once earlier spans cover `MAX_EMBED_SAMPLES`.
 #[derive(Debug, Clone, Default)]
 struct SpeakerBucket {
   spans: Vec<StoredSpan>,
@@ -32,35 +117,43 @@ struct SpeakerBucket {
 
 impl SpeakerBucket {
   fn push(&mut self, start_ms: u32, end_ms: u32, pcm: &[f32]) {
-    self.push_span(start_ms, end_ms, pcm.len(), pcm);
+    self.push_span(start_ms, end_ms, pcm.len(), SpanSlice::F32(pcm));
   }
 
-  fn push_span(&mut self, start_ms: u32, end_ms: u32, orig_len: usize, pcm: &[f32]) {
+  fn push_i16(&mut self, start_ms: u32, end_ms: u32, pcm: &[i16]) {
+    self.push_span(start_ms, end_ms, pcm.len(), SpanSlice::I16(pcm));
+  }
+
+  fn push_span(&mut self, start_ms: u32, end_ms: u32, orig_len: usize, pcm: SpanSlice<'_>) {
     if pcm.is_empty() || orig_len == 0 {
       return;
     }
-    // Fast skip when existing retained spans already dominate this span and cover 6 s.
+    let ranks_after = |s: &StoredSpan| {
+      rank_cmp(s.orig_len, s.start_ms, s.end_ms, orig_len, start_ms, end_ms) != Ordering::Greater
+    };
+    // Fast skip matching `6f6d8de9`: once a bucket holds a full 6 s span, keep it so streaming
+    // output and speaker merges remain unchanged on existing recordings.
     if !self.spans.is_empty() && self.spans[0].orig_len >= MAX_EMBED_SAMPLES {
       return;
     }
     if self.spans.len() >= 2
       && self.spans[0].orig_len.saturating_add(self.spans[1].orig_len) >= MAX_EMBED_SAMPLES
-      && orig_len <= self.spans[1].orig_len
+      && ranks_after(&self.spans[1])
     {
       return;
     }
-    if self.spans.len() >= MAX_EMBED_SPANS && orig_len <= self.spans[MAX_EMBED_SPANS - 1].orig_len {
+    if self.spans.len() >= MAX_EMBED_SPANS && ranks_after(&self.spans[MAX_EMBED_SPANS - 1]) {
       return;
     }
 
-    let pos = self.spans.partition_point(|s| s.orig_len >= orig_len);
+    let pos = self.spans.partition_point(ranks_after);
     let prefix_len = self.spans[..pos].iter().fold(0usize, |acc, s| acc.saturating_add(s.orig_len));
     let budget = MAX_EMBED_SAMPLES.saturating_sub(prefix_len);
     if budget == 0 {
       return;
     }
     let keep = orig_len.min(budget).min(pcm.len());
-    let stored = StoredSpan { start_ms, end_ms, orig_len, pcm: pcm[..keep].to_vec() };
+    let stored = StoredSpan { start_ms, end_ms, orig_len, pcm: pcm.prefix_owned(keep) };
     self.spans.insert(pos, stored);
     self.trim();
   }
@@ -69,7 +162,11 @@ impl SpeakerBucket {
     for s in other.spans {
       // Preserve `s.orig_len`: trailing spans were already capped to the remaining 6 s budget
       // behind `other`'s earlier spans, which are pushed into `self` first.
-      self.push_span(s.start_ms, s.end_ms, s.orig_len, &s.pcm);
+      let slice = match &s.pcm {
+        SpanPcm::F32(v) => SpanSlice::F32(v.as_slice()),
+        SpanPcm::I16(v) => SpanSlice::I16(v.as_slice()),
+      };
+      self.push_span(s.start_ms, s.end_ms, s.orig_len, slice);
     }
   }
 
@@ -85,8 +182,7 @@ impl SpeakerBucket {
         break;
       }
       if s.pcm.len() > budget {
-        s.pcm.truncate(budget);
-        s.pcm.shrink_to_fit();
+        s.pcm.truncate_shrink(budget);
       }
       prefix_len = prefix_len.saturating_add(s.orig_len);
       keep_count += 1;
@@ -102,15 +198,27 @@ impl SpeakerBucket {
 #[doc(hidden)]
 #[derive(Debug, Clone, Default)]
 pub struct SpanReservoir {
-  buckets: HashMap<u32, SpeakerBucket>,
+  buckets: BTreeMap<u32, SpeakerBucket>,
 }
 
 /// A clip borrows samples until inference. Short clips keep their ranges for
 /// profile metadata, even if there is too little speech to produce an embedding.
-#[derive(Default)]
 pub(super) struct SpeakerClip<'a> {
-  parts: [&'a [f32]; MAX_EMBED_SPANS],
+  parts: [Option<&'a SpanPcm>; MAX_EMBED_SPANS],
+  f32_parts: [&'a [f32]; MAX_EMBED_SPANS],
+  len: usize,
   pub(super) spans: Vec<(u32, u32)>,
+}
+
+impl Default for SpeakerClip<'_> {
+  fn default() -> Self {
+    Self {
+      parts: [None; MAX_EMBED_SPANS],
+      f32_parts: [&[]; MAX_EMBED_SPANS],
+      len: 0,
+      spans: vec![],
+    }
+  }
 }
 
 impl<'a> SpeakerClip<'a> {
@@ -123,7 +231,30 @@ impl<'a> SpeakerClip<'a> {
       if take == 0 {
         continue;
       }
-      clip.parts[clip.spans.len()] = &pcm[..take];
+      clip.f32_parts[clip.spans.len()] = &pcm[..take];
+      clip.len += take;
+      clip.spans.push((start, start.saturating_add((take / 16) as u32)));
+      remaining -= take;
+      if remaining == 0 {
+        break;
+      }
+    }
+    clip
+  }
+
+  fn from_stored(spans: impl Iterator<Item = (u32, &'a SpanPcm)>) -> Self {
+    let mut clip = Self::default();
+    let mut remaining = MAX_EMBED_SAMPLES;
+    for (start, pcm) in spans.take(MAX_EMBED_SPANS) {
+      let take = pcm.len().min(remaining);
+      if take == 0 {
+        continue;
+      }
+      clip.parts[clip.spans.len()] = Some(pcm);
+      if let SpanPcm::F32(v) = pcm {
+        clip.f32_parts[clip.spans.len()] = &v[..take];
+      }
+      clip.len += take;
       clip.spans.push((start, start.saturating_add((take / 16) as u32)));
       remaining -= take;
       if remaining == 0 {
@@ -134,22 +265,37 @@ impl<'a> SpeakerClip<'a> {
   }
 
   pub(super) fn len(&self) -> usize {
-    self.parts.iter().map(|p| p.len()).sum()
+    self.len
   }
 
   pub(super) fn clean_ms(&self) -> u64 {
-    let n = self.len();
-    if n < super::MIN_EMBED_SAMPLES { 0 } else { (n / 16) as u64 }
+    if self.len < super::MIN_EMBED_SAMPLES { 0 } else { (self.len / 16) as u64 }
   }
 
   pub(super) fn pcm<'b>(&'b self, scratch: &'b mut Vec<f32>) -> &'b [f32] {
-    if self.spans.len() == 1 {
-      return self.parts[0];
+    if self.spans.len() == 1 && !self.f32_parts[0].is_empty() {
+      return self.f32_parts[0];
     }
     scratch.clear();
-    scratch.reserve_exact(self.len());
-    for part in &self.parts {
-      scratch.extend_from_slice(part);
+    scratch.reserve_exact(self.len);
+    let mut remaining = MAX_EMBED_SAMPLES;
+    for i in 0..self.spans.len() {
+      let take = match self.parts[i] {
+        Some(pcm) => {
+          let n = pcm.len().min(remaining);
+          pcm.copy_prefix_into(n, scratch);
+          n
+        }
+        None => {
+          let n = self.f32_parts[i].len().min(remaining);
+          scratch.extend_from_slice(&self.f32_parts[i][..n]);
+          n
+        }
+      };
+      remaining -= take;
+      if remaining == 0 {
+        break;
+      }
     }
     scratch
   }
@@ -157,7 +303,7 @@ impl<'a> SpeakerClip<'a> {
 
 impl SpeakerBucket {
   fn clip(&self) -> SpeakerClip<'_> {
-    SpeakerClip::from_spans(self.spans.iter().map(|s| (s.start_ms, s.pcm.as_slice())))
+    SpeakerClip::from_stored(self.spans.iter().map(|s| (s.start_ms, &s.pcm)))
   }
 }
 
@@ -167,9 +313,48 @@ impl SpanReservoir {
     Self::default()
   }
 
-  /// Adds one clean non-overlapping audio span for raw `speaker`.
+  /// Adds one clean non-overlapping `f32` audio span for raw `speaker`.
   pub(crate) fn push(&mut self, speaker: u32, start_ms: u32, end_ms: u32, pcm: &[f32]) {
     self.buckets.entry(speaker).or_default().push(start_ms, end_ms, pcm);
+  }
+
+  /// Adds one clean non-overlapping lossless PCM16 audio span for raw `speaker`.
+  pub(crate) fn push_i16(&mut self, speaker: u32, start_ms: u32, end_ms: u32, pcm: &[i16]) {
+    self.buckets.entry(speaker).or_default().push_i16(start_ms, end_ms, pcm);
+  }
+
+  /// Adds one clean `f32` span whose original untruncated length is `orig_len` samples.
+  pub(crate) fn push_with_orig_len(
+    &mut self,
+    speaker: u32,
+    start_ms: u32,
+    end_ms: u32,
+    orig_len: usize,
+    pcm: &[f32],
+  ) {
+    self.buckets.entry(speaker).or_default().push_span(
+      start_ms,
+      end_ms,
+      orig_len,
+      SpanSlice::F32(pcm),
+    );
+  }
+
+  /// Adds one clean PCM16 span whose original untruncated length is `orig_len` samples.
+  pub(crate) fn push_i16_with_orig_len(
+    &mut self,
+    speaker: u32,
+    start_ms: u32,
+    end_ms: u32,
+    orig_len: usize,
+    pcm: &[i16],
+  ) {
+    self.buckets.entry(speaker).or_default().push_span(
+      start_ms,
+      end_ms,
+      orig_len,
+      SpanSlice::I16(pcm),
+    );
   }
 
   /// Populates the reservoir from a full single-window PCM slice and its attributed utterances.
@@ -196,21 +381,45 @@ impl SpanReservoir {
     }
   }
 
+  /// Populates the reservoir from a full single-window PCM16 slice and its attributed utterances.
+  pub(crate) fn capture_utterances_i16(
+    &mut self,
+    pcm: &[i16],
+    utterances: &[Utterance],
+    events: &[AcousticEvent],
+  ) {
+    let table = SpeakerTable::from_slices(utterances, events);
+    if table.is_empty() {
+      return;
+    }
+    let spans = collect_clean_spans(utterances, &table);
+    for (slot, list) in spans.into_iter().enumerate() {
+      let spk = table.ids()[slot].0;
+      for (a_ms, b_ms) in list {
+        let a = (a_ms as usize).saturating_mul(16).min(pcm.len());
+        let b = (b_ms as usize).saturating_mul(16).min(pcm.len());
+        if b > a {
+          self.push_i16(spk, a_ms, b_ms, &pcm[a..b]);
+        }
+      }
+    }
+  }
+
   /// Remaps and merges speaker buckets after `apply_speaker_map_slice` compacts speaker IDs.
   pub(crate) fn remap_and_merge(&mut self, remap: &[u32], dense: &HashMap<u32, u32>) {
     if remap.is_empty() && dense.is_empty() {
       return;
     }
     let old = std::mem::take(&mut self.buckets);
-    let mut merged: HashMap<u32, SpeakerBucket> = HashMap::new();
+    let mut merged: BTreeMap<u32, SpeakerBucket> = BTreeMap::new();
     for (raw, bucket) in old {
       let target = remap.get(raw as usize).copied().unwrap_or(raw);
       let Some(&canon) = dense.get(&target) else { continue };
       match merged.entry(canon) {
-        std::collections::hash_map::Entry::Vacant(e) => {
+        std::collections::btree_map::Entry::Vacant(e) => {
           e.insert(bucket);
         }
-        std::collections::hash_map::Entry::Occupied(mut e) => {
+        std::collections::btree_map::Entry::Occupied(mut e) => {
           e.get_mut().merge_from(bucket);
         }
       }
@@ -220,6 +429,13 @@ impl SpanReservoir {
 
   pub(super) fn borrow_clip(&self, speaker: RawSpeaker) -> SpeakerClip<'_> {
     self.buckets.get(&speaker.0).map_or_else(SpeakerClip::default, SpeakerBucket::clip)
+  }
+
+  #[cfg(test)]
+  pub(crate) fn clip_pcm(&self, speaker: u32) -> Vec<f32> {
+    let clip = self.borrow_clip(RawSpeaker(speaker));
+    let mut scratch = Vec::new();
+    clip.pcm(&mut scratch).to_vec()
   }
 
   #[cfg(test)]
@@ -319,7 +535,10 @@ mod tests {
     // Single-span clip is borrowed directly without touching scratch.
     let single: Vec<f32> = (0..2 * 16_000).map(|i| i as f32).collect();
     r.push(0, 1000, 3000, &single);
-    let stored_ptr = r.buckets[&0].spans[0].pcm.as_ptr();
+    let stored_ptr = match &r.buckets[&0].spans[0].pcm {
+      SpanPcm::F32(v) => v.as_ptr(),
+      SpanPcm::I16(_) => panic!("expected f32 span"),
+    };
     let view = r.borrow_clip(RawSpeaker(0));
     let spans = view.spans.as_slice();
     assert_eq!(spans, vec![(1000, 3000)]);
@@ -435,5 +654,25 @@ mod tests {
     assert_eq!(clips[0].spans, [(1000, 1010)]);
     assert_eq!(clips[1].clean_ms, 0);
     assert!(clips[1].spans.is_empty());
+  }
+
+  #[test]
+  fn tie_break_is_deterministic_and_i16_is_lossless() {
+    let mut r = SpanReservoir::new();
+    let late = vec![100i16; 6 * 16_000];
+    let early = vec![-200i16; 6 * 16_000];
+    // Insert the later equal-length span first; earliest `(start_ms, end_ms)` must win.
+    r.push_i16(2, 20_000, 26_000, &late);
+    r.push_i16(0, 5_000, 11_000, &early);
+    let remap = [0u32, 0, 0];
+    let dense = HashMap::from([(0u32, 0u32)]);
+    r.remap_and_merge(&remap, &dense);
+
+    let view = r.borrow_clip(RawSpeaker(0));
+    assert_eq!(view.spans, vec![(5_000, 11_000)]);
+    let mut scratch = Vec::new();
+    let pcm = view.pcm(&mut scratch);
+    assert_eq!(pcm.len(), MAX_EMBED_SAMPLES);
+    assert!(pcm.iter().all(|&v| v == f32::from(-200i16) / 32768.0));
   }
 }

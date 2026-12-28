@@ -22,6 +22,18 @@ pub(super) fn extend_capped(buf: &mut Vec<f32>, samples: &[f32], limit: Option<u
   buf.extend_from_slice(samples);
 }
 
+/// Lossless PCM16 counterpart to [`extend_capped`].
+pub(super) fn extend_capped_i16(buf: &mut Vec<i16>, samples: &[i16], limit: Option<usize>) {
+  if let Some(limit) = limit {
+    let need = buf.len().saturating_add(samples.len());
+    if need > buf.capacity() {
+      let grow = buf.capacity().max(65_536).saturating_mul(2).min(limit).max(need);
+      buf.reserve_exact(grow - buf.len());
+    }
+  }
+  buf.extend_from_slice(samples);
+}
+
 /// A decode error as an HTTP failure: a format wavo doesn't read is 415, anything else 400.
 fn decode_error(e: anyhow::Error) -> Fail {
   match e.is::<audio::Unsupported>() {
@@ -76,8 +88,26 @@ pub(super) fn pcm16(bytes: &[u8], carry: &mut Option<u8>, out: &mut Vec<f32>) {
   }
 }
 
+/// Lossless native-`i16` counterpart to [`pcm16`].
+fn pcm16_raw(bytes: &[u8], carry: &mut Option<u8>, out: &mut Vec<i16>) {
+  let mut bytes = bytes;
+  if let Some(odd) = carry.take() {
+    let Some((&first, rest)) = bytes.split_first() else {
+      *carry = Some(odd);
+      return;
+    };
+    out.push(i16::from_le_bytes([odd, first]));
+    bytes = rest;
+  }
+  let (pairs, rest) = bytes.as_chunks::<2>();
+  out.extend(pairs.iter().map(|&s| i16::from_le_bytes(s)));
+  if let Some(&last) = rest.first() {
+    *carry = Some(last);
+  }
+}
+
 /// Multipart audio extraction options shared by [`stream_form_audio_at_rate`] and
-/// [`stream_form_audio_into`].
+/// [`stream_form_audio_samples_into`].
 #[derive(Clone, Copy)]
 pub(super) struct FormAudio<'a> {
   pub(super) field: &'a str,
@@ -118,24 +148,68 @@ pub(super) fn stream_form_audio_at_rate<R: BufRead + Send + Sync>(
   Ok(audio)
 }
 
-/// Streams the multipart form's audio field `audio.field` into `out` as it decodes, collecting
-/// small fields; `out` returning [`ControlFlow::Break`] stops decoding and drains the rest.
-pub(super) fn stream_form_audio_into<R: BufRead + Send + Sync>(
+/// Streams the multipart form's audio field `audio.field` into `out` as native PCM16 for plain
+/// 16 kHz mono PCM16 WAV / raw PCM16, and full-precision `f32` for every other format.
+pub(super) fn stream_form_audio_samples_into<R: BufRead + Send + Sync>(
   r: &mut R,
   w: &mut impl Write,
   head: &Head,
   audio: FormAudio<'_>,
   fields: &mut Vec<(String, Vec<u8>)>,
-  mut out: impl FnMut(&[f32]) -> ControlFlow<()>,
+  mut out: impl FnMut(audio::AudioSamples<'_>) -> ControlFlow<()>,
 ) -> Res<()> {
   let found =
     http::multipart_stream(r, w, head, MAX_BODY, audio.field, fields, |filename, reader| {
-      stream_audio_into(reader, extension(filename), audio.raw, audio.channel, &mut out)
+      stream_audio_samples_into(reader, extension(filename), audio.raw, audio.channel, &mut out)
     })?;
   if found.is_none() {
     return Err(fail(400, format!("send the audio in the form field {}", audio.field)));
   }
   Ok(())
+}
+
+/// Streams a request's 16 kHz mono audio as [`audio::AudioSamples`], keeping plain PCM16 lossless.
+pub(super) fn stream_audio_samples_into<R: BufRead + Send + Sync>(
+  reader: &mut http::FileReader<'_, '_, R>,
+  ext: Option<&str>,
+  raw: bool,
+  channel: audio::ChannelMode,
+  out: &mut impl FnMut(audio::AudioSamples<'_>) -> ControlFlow<()>,
+) -> Res<Option<audio::ChannelSelection>> {
+  if raw {
+    stream_raw_pcm16_i16(reader, out)?;
+    return Ok(None);
+  }
+  if channel != audio::ChannelMode::Mix {
+    let selected = decode_selected_channel(reader, ext, channel, 16_000)?;
+    let _ = out(audio::AudioSamples::F32(&selected.pcm));
+    return Ok((channel == audio::ChannelMode::AutoCenter).then_some(selected.selection));
+  }
+  let source = StreamSource { reader };
+  audio::decode_stream_samples(Box::new(source), ext, MAX_AUDIO, out).map_err(decode_error)?;
+  Ok(None)
+}
+
+fn stream_raw_pcm16_i16<R: BufRead + Send + Sync>(
+  reader: &mut http::FileReader<'_, '_, R>,
+  out: &mut impl FnMut(audio::AudioSamples<'_>) -> ControlFlow<()>,
+) -> Res<()> {
+  let (mut carry, mut total, mut buf, mut samples) = (None, 0usize, [0u8; 8192], Vec::new());
+  loop {
+    let n = reader.read(&mut buf).map_err(|e| fail(400, format!("reading the audio: {e}")))?;
+    if n == 0 {
+      return Ok(());
+    }
+    samples.clear();
+    pcm16_raw(&buf[..n], &mut carry, &mut samples);
+    total = total.saturating_add(samples.len());
+    if total > MAX_AUDIO * 16_000 {
+      return Err(fail(400, format!("the audio is over {} hours", MAX_AUDIO / 3600)));
+    }
+    if out(audio::AudioSamples::I16(&samples)).is_break() {
+      return Ok(());
+    }
+  }
 }
 
 /// Decodes a non-`Mix` upload into an owned [`audio::SelectedAudio`] without buffering a second

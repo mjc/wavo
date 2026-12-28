@@ -39,8 +39,8 @@ use relink::{
 pub use reservoir::SpanReservoir;
 #[cfg(test)]
 use types::DEFAULT_CLUSTER_COS;
-pub(crate) use types::{EMB_DIM, RawSpeaker, SpeakerTable, UnitVec};
-use types::{MAX_EMBED_SAMPLES, MAX_EMBED_SPANS, MIN_EMBED_SAMPLES};
+pub(crate) use types::{EMB_DIM, MAX_EMBED_SAMPLES, RawSpeaker, SpeakerTable, UnitVec};
+use types::{MAX_EMBED_SPANS, MIN_EMBED_SAMPLES};
 pub use types::{SpeakerMember, SpeakerProfile};
 
 #[cfg(test)]

@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::{ControlFlow, Range};
 
 use super::Moss;
+use super::encoder::{is_silent, is_silent_i16};
 use super::parse::{GlobalSpeaker, LocalSpeaker, Segment, to_transcript};
 use crate::error::{Error, Result};
 use crate::redimnet::SpanReservoir;
@@ -12,6 +13,159 @@ use crate::speakers::{apply_speaker_map, apply_speaker_map_slice};
 use crate::split::{MIN_MS, MIN_TAIL};
 use crate::whisper::frontend::HOP;
 use crate::{Piece, Transcript, Utterance};
+
+/// Private scratch store for spooled MOSS streaming windows (implemented by `wavo serve` using
+/// an unlinked `TempSpool` so the library itself performs no filesystem I/O).
+#[doc(hidden)]
+pub trait _WaveStore: Send {
+  /// Appends `bytes` and returns the byte offset where they were written.
+  fn write(&mut self, bytes: &[u8]) -> Result<u64>;
+  /// Reads exactly `dst.len()` bytes starting at `offset`.
+  fn read_at(&mut self, offset: u64, dst: &mut [u8]) -> Result<()>;
+  /// Discards all stored bytes for the next wave.
+  fn reset(&mut self) -> Result<()>;
+}
+
+/// Lossless rolling sample buffer for [`Stream`]: native `i16` for 16-bit PCM WAV / raw PCM16,
+/// full-precision `f32` for every other audio format.
+enum SampleBuf {
+  Empty,
+  F32(Vec<f32>),
+  I16(Vec<i16>),
+}
+
+impl SampleBuf {
+  fn len(&self) -> usize {
+    match self {
+      Self::Empty => 0,
+      Self::F32(v) => v.len(),
+      Self::I16(v) => v.len(),
+    }
+  }
+
+  fn is_i16(&self) -> bool {
+    matches!(self, Self::I16(_))
+  }
+
+  fn promote_f32(&mut self) -> &mut Vec<f32> {
+    match self {
+      Self::F32(v) => v,
+      Self::Empty => {
+        *self = Self::F32(Vec::new());
+        let Self::F32(v) = self else { unreachable!() };
+        v
+      }
+      Self::I16(v) => {
+        let converted: Vec<f32> = v.iter().map(|&s| f32::from(s) / 32768.0).collect();
+        *self = Self::F32(converted);
+        let Self::F32(v) = self else { unreachable!() };
+        v
+      }
+    }
+  }
+
+  fn push_f32(&mut self, samples: &[f32], cap: Option<usize>) {
+    let v = self.promote_f32();
+    match cap {
+      Some(limit) => extend_stream_buf(v, samples, limit),
+      None => v.extend_from_slice(samples),
+    }
+  }
+
+  fn push_owned_f32(&mut self, samples: Vec<f32>, cap: Option<usize>) {
+    match self {
+      Self::Empty => *self = Self::F32(samples),
+      Self::F32(v) if v.is_empty() && samples.capacity() >= v.capacity() => *v = samples,
+      Self::F32(v) => match cap {
+        Some(limit) => extend_stream_buf(v, &samples, limit),
+        None => v.extend_from_slice(&samples),
+      },
+      Self::I16(_) => self.push_f32(&samples, cap),
+    }
+  }
+
+  fn push_i16(&mut self, samples: &[i16], cap: Option<usize>) {
+    match self {
+      Self::Empty => {
+        let mut v = Vec::new();
+        match cap {
+          Some(limit) => extend_stream_buf_i16(&mut v, samples, limit),
+          None => v.extend_from_slice(samples),
+        }
+        *self = Self::I16(v);
+      }
+      Self::I16(v) => match cap {
+        Some(limit) => extend_stream_buf_i16(v, samples, limit),
+        None => v.extend_from_slice(samples),
+      },
+      Self::F32(v) => {
+        for &s in samples {
+          v.push(f32::from(s) / 32768.0);
+        }
+      }
+    }
+  }
+
+  fn push_owned_i16(&mut self, samples: Vec<i16>, cap: Option<usize>) {
+    match self {
+      Self::Empty => *self = Self::I16(samples),
+      Self::I16(v) if v.is_empty() && samples.capacity() >= v.capacity() => *v = samples,
+      _ => self.push_i16(&samples, cap),
+    }
+  }
+
+  fn drain_prefix(&mut self, n: usize, shrink_cap: Option<usize>) {
+    match self {
+      Self::Empty => {}
+      Self::F32(v) => {
+        v.drain(..n);
+        if let Some(cap) = shrink_cap
+          && v.len() <= cap
+          && v.capacity() > cap.saturating_add(cap / 2)
+        {
+          v.shrink_to(cap);
+        }
+      }
+      Self::I16(v) => {
+        v.drain(..n);
+        if let Some(cap) = shrink_cap
+          && v.len() <= cap
+          && v.capacity() > cap.saturating_add(cap / 2)
+        {
+          v.shrink_to(cap);
+        }
+      }
+    }
+  }
+
+  fn is_range_silent(&self, range: &Range<usize>) -> bool {
+    match self {
+      Self::Empty => true,
+      Self::F32(v) => is_silent(&v[range.clone()]),
+      Self::I16(v) => is_silent_i16(&v[range.clone()]),
+    }
+  }
+
+  fn range_bytes(&self, range: &Range<usize>) -> &[u8] {
+    match self {
+      Self::Empty => &[],
+      Self::F32(v) => bytemuck::cast_slice(&v[range.clone()]),
+      Self::I16(v) => bytemuck::cast_slice(&v[range.clone()]),
+    }
+  }
+}
+
+/// One window staged in a [`_WaveStore`] while waiting for a full GPU wave.
+#[derive(Debug, Clone)]
+pub(super) struct StagedWindow {
+  plan: WindowPlan,
+  pub(super) win_start_ms: u32,
+  pub(super) win_end_ms: u32,
+  pub(super) offset: u64,
+  pub(super) len: usize,
+  pub(super) pcm16: bool,
+  pub(super) silent: bool,
+}
 
 /// Total overlap between consecutive windows, in milliseconds (half before and half after each
 /// quiet cut chosen by [`crate::split`]).
@@ -118,8 +272,10 @@ fn plan_windows(pcm: &[f32], window_ms: u32) -> Vec<WindowPlan> {
 /// samples into it (`base_start` is where the base piece starts in the whole audio, `first` for
 /// the first window). Holds the first cut until `buf` exceeds `window_samples` so audio fitting
 /// inside one outer window stays one pass.
-fn cut_ready(
-  buf: &[f32],
+#[allow(clippy::too_many_arguments)]
+fn cut_ready_len(
+  len: usize,
+  cut_one: impl Fn(usize) -> Option<usize>,
   lead: usize,
   base_max: usize,
   half: usize,
@@ -127,16 +283,15 @@ fn cut_ready(
   base_start: usize,
   first: bool,
 ) -> Vec<WindowPlan> {
-  if first && buf.len() <= window_samples {
+  if first && len <= window_samples {
     return Vec::new();
   }
   let mut plans = Vec::new();
   let (mut lead, mut base, mut first) = (lead, base_start, first);
   // Enough for the cut to be unclamped and for its right overlap to be in the buffer.
   let need = base_max + MIN_TAIL.max(half);
-  while buf.len() - lead >= need {
-    let cut = crate::split::cut_one(&buf[lead..], (base_max / 16) as u32)
-      .expect("the buffer is past the base window");
+  while len - lead >= need {
+    let cut = cut_one(lead).expect("the buffer is past the base window");
     plans.push(WindowPlan {
       samples: (lead).saturating_sub(half)..lead + cut + half,
       cut_left_ms: (!first).then_some((base / 16) as u32),
@@ -149,8 +304,77 @@ fn cut_ready(
   plans
 }
 
+fn cut_ready(
+  buf: &[f32],
+  lead: usize,
+  base_max: usize,
+  half: usize,
+  window_samples: usize,
+  base_start: usize,
+  first: bool,
+) -> Vec<WindowPlan> {
+  cut_ready_len(
+    buf.len(),
+    |l| crate::split::cut_one(&buf[l..], (base_max / 16) as u32),
+    lead,
+    base_max,
+    half,
+    window_samples,
+    base_start,
+    first,
+  )
+}
+
+fn cut_ready_buf(
+  buf: &SampleBuf,
+  lead: usize,
+  base_max: usize,
+  half: usize,
+  window_samples: usize,
+  base_start: usize,
+  first: bool,
+) -> Vec<WindowPlan> {
+  match buf {
+    SampleBuf::Empty => Vec::new(),
+    SampleBuf::F32(v) => cut_ready(v, lead, base_max, half, window_samples, base_start, first),
+    SampleBuf::I16(v) => cut_ready_len(
+      v.len(),
+      |l| crate::split::cut_one_i16(&v[l..], (base_max / 16) as u32),
+      lead,
+      base_max,
+      half,
+      window_samples,
+      base_start,
+      first,
+    ),
+  }
+}
+
 /// The windows left when `buf` ends, planned from `lead`/`base_start` as [`plan_windows`] would
 /// from here on.
+fn cut_rest_ranges(
+  buf_len: usize,
+  ranges: Vec<Range<usize>>,
+  lead: usize,
+  half: usize,
+  base_start: usize,
+  first: bool,
+) -> Vec<WindowPlan> {
+  let last = ranges.len() - 1;
+  ranges
+    .iter()
+    .enumerate()
+    .map(|(i, r)| WindowPlan {
+      samples: (lead + r.start).saturating_sub(half)..match i == last {
+        true => buf_len,
+        false => (lead + r.end + half).min(buf_len),
+      },
+      cut_left_ms: (!(first && i == 0)).then_some(((base_start + r.start) / 16) as u32),
+      cut_right_ms: (i < last).then_some(((base_start + r.end) / 16) as u32),
+    })
+    .collect()
+}
+
 fn cut_rest(
   buf: &[f32],
   lead: usize,
@@ -160,19 +384,25 @@ fn cut_rest(
   first: bool,
 ) -> Vec<WindowPlan> {
   let ranges = crate::split(&buf[lead..], (base_max / 16) as u32);
-  let last = ranges.len() - 1;
-  ranges
-    .iter()
-    .enumerate()
-    .map(|(i, r)| WindowPlan {
-      samples: (lead + r.start).saturating_sub(half)..match i == last {
-        true => buf.len(),
-        false => (lead + r.end + half).min(buf.len()),
-      },
-      cut_left_ms: (!(first && i == 0)).then_some(((base_start + r.start) / 16) as u32),
-      cut_right_ms: (i < last).then_some(((base_start + r.end) / 16) as u32),
-    })
-    .collect()
+  cut_rest_ranges(buf.len(), ranges, lead, half, base_start, first)
+}
+
+fn cut_rest_buf(
+  buf: &SampleBuf,
+  lead: usize,
+  base_max: usize,
+  half: usize,
+  base_start: usize,
+  first: bool,
+) -> Vec<WindowPlan> {
+  match buf {
+    SampleBuf::Empty => cut_rest(&[], lead, base_max, half, base_start, first),
+    SampleBuf::F32(v) => cut_rest(v, lead, base_max, half, base_start, first),
+    SampleBuf::I16(v) => {
+      let ranges = crate::split::split_i16(&v[lead..], (base_max / 16) as u32);
+      cut_rest_ranges(v.len(), ranges, lead, half, base_start, first)
+    }
+  }
 }
 
 /// Cap the rolling host sample buffer at one wave of base pieces plus one outer window of
@@ -206,9 +436,19 @@ fn extend_stream_buf(buf: &mut Vec<f32>, samples: &[f32], limit: usize) {
   buf.extend_from_slice(samples);
 }
 
+fn extend_stream_buf_i16(buf: &mut Vec<i16>, samples: &[i16], limit: usize) {
+  let need = buf.len().saturating_add(samples.len());
+  if need > buf.capacity() {
+    let grow = buf.capacity().max(65_536).saturating_mul(2).min(limit).max(need);
+    buf.reserve_exact(grow - buf.len());
+  }
+  buf.extend_from_slice(samples);
+}
+
 /// Hands `samples` to `buf` without copying when `buf` is empty and `samples` is at least as large
 /// as the capacity `buf` keeps: the producer's buffer moves in. A pre-sized buffer survives,
 /// because a smaller `samples` is copied into it instead of replacing it.
+#[cfg(test)]
 fn handoff_samples(buf: &mut Vec<f32>, samples: Vec<f32>) {
   if buf.is_empty() && samples.capacity() >= buf.capacity() {
     *buf = samples;
@@ -401,6 +641,87 @@ impl WindowProfiles {
   ) -> Self {
     let (local, speech) = window_mel_profiles(segments, mel_all, mel_frames_per_chunk, mels);
     Self { local, speech }
+  }
+
+  /// Accumulates per-local-speaker profiles and speech mean chunk-by-chunk so only a single 30 s
+  /// mel chunk (`mel_frames_per_chunk * mels` floats, ~960 KiB) is ever live in host RAM.
+  pub(super) fn compute_chunked(
+    segments: &[Segment<LocalSpeaker>],
+    chunks: usize,
+    mel_frames_per_chunk: usize,
+    mels: usize,
+    mut fill_chunk: impl FnMut(usize, &mut [f32]),
+  ) -> Self {
+    let mut profiles: HashMap<LocalSpeaker, MelProfile> = HashMap::new();
+    let mut speech_mean = MelProfile::new(mels);
+    if mels == 0 || chunks == 0 || mel_frames_per_chunk == 0 || segments.is_empty() {
+      return Self { local: profiles, speech: speech_mean };
+    }
+    let total_frames = chunks * mel_frames_per_chunk;
+    let runs = speaker_frame_runs(segments, total_frames);
+    let mut chunk_buf = vec![0.0f32; mel_frames_per_chunk * mels];
+    for ci in 0..chunks {
+      let c_lo = ci * mel_frames_per_chunk;
+      let c_hi = c_lo + mel_frames_per_chunk;
+      let needed = segments.iter().any(|seg| {
+        if seg.end_ms <= seg.start_ms {
+          return false;
+        }
+        let s_lo = (seg.start_ms as usize / 10).min(total_frames);
+        let s_hi = (seg.end_ms as usize / 10).min(total_frames);
+        s_lo < c_hi && s_hi > c_lo
+      });
+      if !needed {
+        continue;
+      }
+      fill_chunk(ci, &mut chunk_buf);
+      let mut add_range = |prof: &mut MelProfile, lo: usize, hi: usize| {
+        let a = lo.max(c_lo);
+        let b = hi.min(c_hi);
+        for f in a..b {
+          let off = (f - c_lo) * mels;
+          let frame = &chunk_buf[off..off + mels];
+          prof.add_frame(frame);
+          speech_mean.add_frame(frame);
+        }
+      };
+      for seg in segments {
+        if seg.end_ms <= seg.start_ms {
+          continue;
+        }
+        let mut f = (seg.start_ms as usize / 10).min(total_frames);
+        let f1 = (seg.end_ms as usize / 10).min(total_frames);
+        if f >= c_hi || f1 <= c_lo {
+          continue;
+        }
+        let prof = profiles.entry(seg.speaker).or_insert_with(|| MelProfile::new(mels));
+        let mut r = runs.partition_point(|run| run.1 <= f);
+        while f < f1 {
+          if r >= runs.len() {
+            add_range(prof, f, f1);
+            break;
+          }
+          let (r_start, r_end, owner) = runs[r];
+          if r_start >= f1 {
+            add_range(prof, f, f1);
+            break;
+          }
+          if f < r_start {
+            add_range(prof, f, r_start);
+            f = r_start;
+          }
+          let hi = r_end.min(f1);
+          if owner == Some(seg.speaker) {
+            add_range(prof, f, hi);
+          }
+          f = hi;
+          if r_end <= f {
+            r += 1;
+          }
+        }
+      }
+    }
+    Self { local: profiles, speech: speech_mean }
   }
 
   fn into_parts(self) -> (HashMap<LocalSpeaker, MelProfile>, MelProfile) {
@@ -1031,6 +1352,14 @@ fn sort_transcript(t: &mut Transcript) {
 
 /// How a window's segments are placed onto the whole-audio timeline and reconciled with prior
 /// windows inside [`Stitcher`].
+/// Source audio available when [`Stitcher`] captures clean non-overlapping speaker spans.
+enum PlacementAudio<'a> {
+  F32(&'a [f32], usize),
+  I16(&'a [i16], usize),
+  Stored { store: &'a mut dyn _WaveStore, offset: u64, len: usize, pcm16: bool },
+}
+
+/// Where a reconciled window sits in the original recording.
 enum Placement<'a> {
   /// Consecutive overlapping window spanning `win_start_ms..win_end_ms`, deduplicated around
   /// optional ownership cuts.
@@ -1039,7 +1368,7 @@ enum Placement<'a> {
     win_end_ms: u32,
     cut_left_ms: Option<u32>,
     cut_right_ms: Option<u32>,
-    audio: Option<(&'a [f32], usize)>,
+    audio: Option<PlacementAudio<'a>>,
   },
   /// Disjoint VAD speech ranges mapped back into the original audio without overlap dedup or
   /// cross-piece fallback trimming.
@@ -1058,6 +1387,7 @@ struct Stitcher {
   out: Transcript,
   language: Option<String>,
   reservoir: Option<SpanReservoir>,
+  io_error: Option<Error>,
 }
 
 impl Stitcher {
@@ -1076,6 +1406,14 @@ impl Stitcher {
       out: Transcript { language: language.clone(), ..Default::default() },
       language,
       reservoir: capture_spans.then(SpanReservoir::new),
+      io_error: None,
+    }
+  }
+
+  fn take_io_error(&mut self) -> Result<()> {
+    match self.io_error.take() {
+      Some(e) => Err(e),
+      None => Ok(()),
     }
   }
 
@@ -1120,8 +1458,42 @@ impl Stitcher {
             cut_right_ms,
           );
           self.prev_emitted = kept;
-          if let (Some(reservoir), Some((buf, buf_start))) = (self.reservoir.as_mut(), audio) {
-            capture_clean_window_spans(reservoir, &global_segs, &self.prev_emitted, buf, buf_start);
+          if let (Some(reservoir), Some(audio)) = (self.reservoir.as_mut(), audio) {
+            match audio {
+              PlacementAudio::F32(buf, buf_start) => {
+                capture_clean_window_spans(
+                  reservoir,
+                  &global_segs,
+                  &self.prev_emitted,
+                  buf,
+                  buf_start,
+                );
+              }
+              PlacementAudio::I16(buf, buf_start) => {
+                capture_clean_window_spans_i16(
+                  reservoir,
+                  &global_segs,
+                  &self.prev_emitted,
+                  buf,
+                  buf_start,
+                );
+              }
+              PlacementAudio::Stored { store, offset, len, pcm16 } => {
+                if let Err(e) = capture_clean_window_spans_stored(
+                  reservoir,
+                  &global_segs,
+                  &self.prev_emitted,
+                  store,
+                  offset,
+                  len,
+                  pcm16,
+                  win_start_ms,
+                ) && self.io_error.is_none()
+                {
+                  self.io_error = Some(e);
+                }
+              }
+            }
           }
           let global_empty = global_segs.is_empty();
           self.prev_all_global = global_segs;
@@ -1205,6 +1577,87 @@ impl Stitcher {
     }
     (self.out, self.reservoir)
   }
+}
+
+/// Inserts non-overlapping `kept` segment audio into `reservoir` from PCM16 samples without
+/// expanding the whole window to `f32`.
+fn capture_clean_window_spans_i16(
+  reservoir: &mut SpanReservoir,
+  global_segs: &[Segment<GlobalSpeaker>],
+  kept: &[Segment<GlobalSpeaker>],
+  buf: &[i16],
+  buf_start: usize,
+) {
+  let buf_end = buf_start.saturating_add(buf.len());
+  for seg in kept {
+    let Some(spk) = seg.speaker.zero_based() else {
+      continue;
+    };
+    if seg.end_ms <= seg.start_ms {
+      continue;
+    }
+    let overlaps = global_segs
+      .iter()
+      .any(|o| o.speaker != seg.speaker && o.start_ms < seg.end_ms && seg.start_ms < o.end_ms);
+    if overlaps {
+      continue;
+    }
+    let a = (seg.start_ms as usize).saturating_mul(16);
+    let b = (seg.end_ms as usize).saturating_mul(16);
+    if a >= buf_start && b <= buf_end && b > a {
+      reservoir.push_i16(spk, seg.start_ms, seg.end_ms, &buf[a - buf_start..b - buf_start]);
+    }
+  }
+}
+
+/// Inserts non-overlapping `kept` segment audio into `reservoir` by reading only the clean spans
+/// from `store` (skipping silent/overlapping audio completely).
+#[allow(clippy::too_many_arguments)]
+fn capture_clean_window_spans_stored(
+  reservoir: &mut SpanReservoir,
+  global_segs: &[Segment<GlobalSpeaker>],
+  kept: &[Segment<GlobalSpeaker>],
+  store: &mut dyn _WaveStore,
+  offset: u64,
+  len: usize,
+  pcm16: bool,
+  win_start_ms: u32,
+) -> Result<()> {
+  let win_start = (win_start_ms as usize).saturating_mul(16);
+  let win_end = win_start.saturating_add(len);
+  let mut scratch_i16: Vec<i16> = Vec::new();
+  let mut scratch_f32: Vec<f32> = Vec::new();
+  for seg in kept {
+    let Some(spk) = seg.speaker.zero_based() else {
+      continue;
+    };
+    if seg.end_ms <= seg.start_ms {
+      continue;
+    }
+    let overlaps = global_segs
+      .iter()
+      .any(|o| o.speaker != seg.speaker && o.start_ms < seg.end_ms && seg.start_ms < o.end_ms);
+    if overlaps {
+      continue;
+    }
+    let a = (seg.start_ms as usize).saturating_mul(16);
+    let b = (seg.end_ms as usize).saturating_mul(16);
+    if a >= win_start && b <= win_end && b > a {
+      let rel = a - win_start;
+      let orig_len = b - a;
+      let count = orig_len.min(crate::redimnet::MAX_EMBED_SAMPLES);
+      if pcm16 {
+        scratch_i16.resize(count, 0);
+        store.read_at(offset + (rel * 2) as u64, bytemuck::cast_slice_mut(&mut scratch_i16))?;
+        reservoir.push_i16_with_orig_len(spk, seg.start_ms, seg.end_ms, orig_len, &scratch_i16);
+      } else {
+        scratch_f32.resize(count, 0.0);
+        store.read_at(offset + (rel * 4) as u64, bytemuck::cast_slice_mut(&mut scratch_f32))?;
+        reservoir.push_with_orig_len(spk, seg.start_ms, seg.end_ms, orig_len, &scratch_f32);
+      }
+    }
+  }
+  Ok(())
 }
 
 /// Inserts non-overlapping `kept` segment audio into `reservoir`, checking cross-speaker
@@ -1350,9 +1803,12 @@ pub struct Stream {
   buf_start: usize,
   /// The whole-audio sample where the next uncut base piece starts.
   base_start: usize,
-  /// Ready plans already cut from `buf` while waiting for a batch wave to fill.
+  /// Ready plans already cut from `buf` while waiting for a batch wave to fill (in-memory path).
   ready: Vec<WindowPlan>,
-  buf: Vec<f32>,
+  /// Window descriptors written to `wave_store` while waiting for a full GPU wave (spooled path).
+  staged: Vec<StagedWindow>,
+  wave_store: Option<Box<dyn _WaveStore>>,
+  buf: SampleBuf,
   stitcher: Stitcher,
   language: Option<String>,
   hotwords: Vec<String>,
@@ -1366,24 +1822,24 @@ pub struct Stream {
 }
 
 impl Stream {
-  pub(crate) fn with_reservoir(
+  pub(crate) fn with_store(
     moss: &Moss,
     window_ms: u32,
     language: Option<&str>,
     hotwords: &[String],
     auto: bool,
     capture_spans: bool,
+    wave_store: Option<Box<dyn _WaveStore>>,
   ) -> Self {
     let lang = language.map(str::to_string);
-    // Start empty so the first owned handoff moves its buffer in; once `target_lanes` is known,
-    // `extend_stream_buf` caps growth at one wave.
-    let buf = Vec::new();
     Self {
       window: StreamWindow::new(window_ms, auto),
       buf_start: 0,
       base_start: 0,
       ready: Vec::new(),
-      buf,
+      staged: Vec::new(),
+      wave_store,
+      buf: SampleBuf::Empty,
       stitcher: Stitcher::with_reservoir(moss.cfg.audio.mel_bins, lang.clone(), capture_spans),
       language: lang,
       hotwords: hotwords.to_vec(),
@@ -1403,30 +1859,75 @@ impl Stream {
     self.window.geom().window_samples()
   }
 
+  fn buf_cap(&self) -> Option<usize> {
+    let lanes = self.target_lanes?;
+    let geom = self.window.geom();
+    if self.wave_store.is_some() {
+      // Spooled streams only ever hold one window + tail in RAM before staging.
+      return Some(geom.window_samples().saturating_add(geom.half));
+    }
+    Some(stream_batch_cap(lanes, geom.base_max, geom.window_samples()))
+  }
+
   /// Appends samples, running ready windows in batches once enough audio or lanes accumulate.
   pub fn push(&mut self, moss: &Moss, samples: &[f32]) -> Result<()> {
-    match self.target_lanes {
-      Some(lanes) => {
-        let geom = self.window.geom();
-        let cap = stream_batch_cap(lanes, geom.base_max, geom.window_samples());
-        extend_stream_buf(&mut self.buf, samples, cap);
-      }
-      None => self.buf.extend_from_slice(samples),
-    }
+    let cap = self.buf_cap();
+    self.buf.push_f32(samples, cap);
     self.flush_ready(moss)
   }
 
   /// As [`Self::push`], moving `samples` into the buffer when empty to avoid a double copy.
   pub fn push_owned(&mut self, moss: &Moss, samples: Vec<f32>) -> Result<()> {
-    match self.target_lanes {
-      Some(lanes) if !(self.buf.is_empty() && samples.capacity() >= self.buf.capacity()) => {
-        let geom = self.window.geom();
-        let cap = stream_batch_cap(lanes, geom.base_max, geom.window_samples());
-        extend_stream_buf(&mut self.buf, &samples, cap);
-      }
-      _ => handoff_samples(&mut self.buf, samples),
-    }
+    let cap = self.buf_cap();
+    self.buf.push_owned_f32(samples, cap);
     self.flush_ready(moss)
+  }
+
+  /// Lossless PCM16 variant of [`Self::push`] for plain 16-bit WAV / raw PCM16 streams.
+  pub fn push_i16(&mut self, moss: &Moss, samples: &[i16]) -> Result<()> {
+    let cap = self.buf_cap();
+    self.buf.push_i16(samples, cap);
+    self.flush_ready(moss)
+  }
+
+  /// Lossless PCM16 variant of [`Self::push_owned`] moving `samples` when empty.
+  pub fn push_owned_i16(&mut self, moss: &Moss, samples: Vec<i16>) -> Result<()> {
+    let cap = self.buf_cap();
+    self.buf.push_owned_i16(samples, cap);
+    self.flush_ready(moss)
+  }
+
+  fn resolve_target_lanes(&mut self, moss: &Moss, window_samples: usize) -> usize {
+    match self.target_lanes {
+      Some(n) => n,
+      None => {
+        let n = match moss.gpu_batched() {
+          true => moss.batch_limit(window_samples, self.language.as_deref(), &self.hotwords).max(2),
+          false => 1,
+        };
+        self.target_lanes = Some(n);
+        n
+      }
+    }
+  }
+
+  fn stage_plans_to_store(&mut self, plans: Vec<WindowPlan>, half: usize) -> Result<()> {
+    let Some(last) = plans.last() else { return Ok(()) };
+    let drain = last.samples.end - 2 * half;
+    let pcm16 = self.buf.is_i16();
+    let Some(store) = self.wave_store.as_mut() else { unreachable!() };
+    for plan in plans {
+      let win_start_ms = ((self.buf_start + plan.samples.start) / 16) as u32;
+      let win_end_ms = ((self.buf_start + plan.samples.end) / 16) as u32;
+      let len = plan.samples.len();
+      let silent = len < HOP || self.buf.is_range_silent(&plan.samples);
+      let offset = if silent { 0 } else { store.write(self.buf.range_bytes(&plan.samples))? };
+      self.staged.push(StagedWindow { plan, win_start_ms, win_end_ms, offset, len, pcm16, silent });
+    }
+    let shrink_cap = Some(self.window.geom().window_samples().saturating_add(half));
+    self.buf.drain_prefix(drain, shrink_cap);
+    self.buf_start += drain;
+    Ok(())
   }
 
   fn flush_ready(&mut self, moss: &Moss) -> Result<()> {
@@ -1441,31 +1942,48 @@ impl Stream {
 
     // Hold the first cut until the audio exceeds the effective outer window, matching
     // `plan_windows` (so a 57 s upload with `window_ms=60000` runs in one pass).
-    if self.windows == 0 && self.ready.is_empty() && self.buf.len() <= geom.window_samples() {
+    if self.windows == 0
+      && self.ready.is_empty()
+      && self.staged.is_empty()
+      && self.buf.len() <= geom.window_samples()
+    {
       return Ok(());
     }
 
     let more = self.ready_plans();
     if let Some(last) = more.last() {
       self.base_start = last.cut_right_ms.unwrap_or_default() as usize * 16;
+    }
+
+    if self.wave_store.is_some() {
+      if !more.is_empty() {
+        self.stage_plans_to_store(more, geom.half)?;
+      }
+      if self.staged.is_empty() {
+        return Ok(());
+      }
+      let target_lanes = self.resolve_target_lanes(moss, geom.window_samples());
+      if self.staged.len() < target_lanes {
+        return Ok(());
+      }
+      let staged = std::mem::take(&mut self.staged);
+      if let Err(e) = self.run_staged(moss, &staged) {
+        self.staged = staged;
+        return Err(e);
+      }
+      if let Some(store) = self.wave_store.as_mut() {
+        store.reset()?;
+      }
+      return Ok(());
+    }
+
+    if !more.is_empty() {
       self.ready.extend(more);
     }
-    let Some(last) = self.ready.last() else { return Ok(()) };
-    // Accumulate enough ready windows to fill `target_lanes` (capped at `batch_cap`) so MOSS runs
-    // full multi-lane GPU waves instead of flushing early and draining half-empty lanes.
-    let target_lanes = match self.target_lanes {
-      Some(n) => n,
-      None => {
-        let n = match moss.gpu_batched() {
-          true => {
-            moss.batch_limit(geom.window_samples(), self.language.as_deref(), &self.hotwords).max(2)
-          }
-          false => 1,
-        };
-        self.target_lanes = Some(n);
-        n
-      }
+    let Some(drain) = self.ready.last().map(|last| last.samples.end - 2 * geom.half) else {
+      return Ok(());
     };
+    let target_lanes = self.resolve_target_lanes(moss, geom.window_samples());
     // Run one full wave of `target_lanes` windows (or flush when the rolling buffer reaches its
     // one-wave cap) so long uploads stream continuously with bounded host memory.
     let window_samples = geom.window_samples();
@@ -1473,13 +1991,12 @@ impl Stream {
     if !stream_ready_to_run(self.ready.len(), self.buf.len(), target_lanes, batch_cap) {
       return Ok(());
     }
-    let drain = last.samples.end - 2 * geom.half;
     let plans = std::mem::take(&mut self.ready);
     if let Err(e) = self.run(moss, &plans) {
       self.ready = plans;
       return Err(e);
     }
-    self.buf.drain(..drain);
+    self.buf.drain_prefix(drain, None);
     self.buf_start += drain;
     Ok(())
   }
@@ -1487,49 +2004,93 @@ impl Stream {
   /// The windows the buffer holds enough audio for, in buffer coordinates.
   fn ready_plans(&self) -> Vec<WindowPlan> {
     let geom = self.window.geom();
-    cut_ready(
+    cut_ready_buf(
       &self.buf,
       self.lead(),
       geom.base_max,
       geom.half,
       geom.window_samples(),
       self.base_start,
-      self.windows == 0 && self.ready.is_empty(),
+      self.windows == 0 && self.ready.is_empty() && self.staged.is_empty(),
     )
   }
 
   /// The windows left when the audio ends, planned as [`plan_windows`] would from here on.
   fn remaining_plans(&self) -> Vec<WindowPlan> {
     let geom = self.window.geom();
-    cut_rest(
+    cut_rest_buf(
       &self.buf,
       self.lead(),
       geom.base_max,
       geom.half,
       self.base_start,
-      self.windows == 0 && self.ready.is_empty(),
+      self.windows == 0 && self.ready.is_empty() && self.staged.is_empty(),
     )
   }
 
   fn run(&mut self, moss: &Moss, plans: &[WindowPlan]) -> Result<()> {
-    let slices: Vec<&[f32]> = plans.iter().map(|w| &self.buf[w.samples.clone()]).collect();
-    let results = moss.infer_windows(&slices, self.language.as_deref(), &self.hotwords)?;
-    drop(slices);
+    let results = match &self.buf {
+      SampleBuf::Empty => return Ok(()),
+      SampleBuf::F32(buf) => {
+        let slices: Vec<&[f32]> = plans.iter().map(|w| &buf[w.samples.clone()]).collect();
+        moss.infer_windows(&slices, self.language.as_deref(), &self.hotwords)?
+      }
+      SampleBuf::I16(buf) => {
+        let slices: Vec<&[i16]> = plans.iter().map(|w| &buf[w.samples.clone()]).collect();
+        moss.infer_windows_i16(&slices, self.language.as_deref(), &self.hotwords)?
+      }
+    };
     for (plan, (raw, segs, profiles)) in plans.iter().zip(results) {
       let start = (self.buf_start + plan.samples.start) / 16;
       let end = (self.buf_start + plan.samples.end) / 16;
+      let audio = match &self.buf {
+        SampleBuf::Empty => None,
+        SampleBuf::F32(v) => Some(PlacementAudio::F32(v, self.buf_start)),
+        SampleBuf::I16(v) => Some(PlacementAudio::I16(v, self.buf_start)),
+      };
       let count = self.stitcher.window_count(
         Placement::Overlap {
           win_start_ms: start as u32,
           win_end_ms: end as u32,
           cut_left_ms: plan.cut_left_ms,
           cut_right_ms: plan.cut_right_ms,
-          audio: Some((&self.buf, self.buf_start)),
+          audio,
         },
         raw,
         segs,
         profiles,
       );
+      self.starts.push(self.tokens);
+      self.tokens += count;
+      self.windows += 1;
+    }
+    Ok(())
+  }
+
+  fn run_staged(&mut self, moss: &Moss, staged: &[StagedWindow]) -> Result<()> {
+    let Some(store) = self.wave_store.as_deref_mut() else { unreachable!() };
+    let results =
+      moss.infer_windows_stored(staged, store, self.language.as_deref(), &self.hotwords)?;
+    for (win, (raw, segs, profiles)) in staged.iter().zip(results) {
+      let audio = (!win.silent).then_some(PlacementAudio::Stored {
+        store: &mut *store,
+        offset: win.offset,
+        len: win.len,
+        pcm16: win.pcm16,
+      });
+      let count = self.stitcher.window_count(
+        Placement::Overlap {
+          win_start_ms: win.win_start_ms,
+          win_end_ms: win.win_end_ms,
+          cut_left_ms: win.plan.cut_left_ms,
+          cut_right_ms: win.plan.cut_right_ms,
+          audio,
+        },
+        raw,
+        segs,
+        profiles,
+      );
+      self.stitcher.take_io_error()?;
       self.starts.push(self.tokens);
       self.tokens += count;
       self.windows += 1;
@@ -1549,31 +2110,71 @@ impl Stream {
     moss: &Moss,
   ) -> Result<(Transcript, Vec<usize>, Option<SpanReservoir>)> {
     let capture = self.stitcher.reservoir.is_some();
-    if self.windows == 0 && self.ready.is_empty() && self.buf.len() <= self.window_samples() {
-      let t = moss.transcribe(&self.buf, self.language.as_deref(), &self.hotwords)?;
-      self.starts.push(0);
-      let res = capture.then(|| {
-        let mut r = SpanReservoir::new();
-        r.capture_utterances(&self.buf, &t.utterances, &t.events);
-        r
-      });
-      return Ok((t, self.starts, res));
+    if self.windows == 0
+      && self.ready.is_empty()
+      && self.staged.is_empty()
+      && self.buf.len() <= self.window_samples()
+    {
+      return self.finish_single(moss, capture);
     }
     let rest = self.remaining_plans();
-    if self.windows == 0 && self.ready.is_empty() && rest.len() <= 1 {
-      let t = moss.transcribe(&self.buf, self.language.as_deref(), &self.hotwords)?;
-      self.starts.push(0);
-      let res = capture.then(|| {
-        let mut r = SpanReservoir::new();
-        r.capture_utterances(&self.buf, &t.utterances, &t.events);
-        r
-      });
+    if self.windows == 0 && self.ready.is_empty() && self.staged.is_empty() && rest.len() <= 1 {
+      return self.finish_single(moss, capture);
+    }
+    if self.wave_store.is_some() {
+      if !rest.is_empty() {
+        let half = self.window.geom().half;
+        self.stage_plans_to_store(rest, half)?;
+      }
+      let staged = std::mem::take(&mut self.staged);
+      if !staged.is_empty() {
+        self.run_staged(moss, &staged)?;
+      }
+      if let Some(store) = self.wave_store.as_mut() {
+        let _ = store.reset();
+      }
+      let (t, res) = self.stitcher.finish_with_reservoir();
       return Ok((t, self.starts, res));
     }
     self.ready.extend(rest);
     let plans = std::mem::take(&mut self.ready);
     self.run(moss, &plans)?;
     let (t, res) = self.stitcher.finish_with_reservoir();
+    Ok((t, self.starts, res))
+  }
+
+  fn finish_single(
+    mut self,
+    moss: &Moss,
+    capture: bool,
+  ) -> Result<(Transcript, Vec<usize>, Option<SpanReservoir>)> {
+    let (t, res) = match &self.buf {
+      SampleBuf::Empty => {
+        let t = moss.transcribe(&[], self.language.as_deref(), &self.hotwords)?;
+        (t, capture.then(SpanReservoir::new))
+      }
+      SampleBuf::F32(v) => {
+        let t = moss.transcribe(v, self.language.as_deref(), &self.hotwords)?;
+        let res = capture.then(|| {
+          let mut r = SpanReservoir::new();
+          r.capture_utterances(v, &t.utterances, &t.events);
+          r
+        });
+        (t, res)
+      }
+      SampleBuf::I16(v) => {
+        let f32_pcm: Vec<f32> = v.iter().map(|&s| f32::from(s) / 32768.0).collect();
+        let t = moss.transcribe(&f32_pcm, self.language.as_deref(), &self.hotwords)?;
+        drop(f32_pcm);
+        let res = capture.then(|| {
+          let mut r = SpanReservoir::new();
+          r.capture_utterances_i16(v, &t.utterances, &t.events);
+          r
+        });
+        (t, res)
+      }
+    };
+    self.starts.push(0);
     Ok((t, self.starts, res))
   }
 }

@@ -2196,3 +2196,20 @@ fn multichannel_stream_headers_and_eligibility() {
   let req = parse(&[("response_format", "verbose_json")]);
   assert!(!multichannel_stream_eligible_for(&req, audio::ChannelMode::Center, None));
 }
+
+#[test]
+fn pending_pcm_preserves_i16_and_full_f32_precision() {
+  let mut p = PendingPcm::Empty;
+  p.push_i16(&[-32768, 0, 1234, 32767], Some(8));
+  assert!(matches!(p, PendingPcm::I16(_)));
+  assert_eq!(p.len(), 4);
+  let expanded = p.into_f32();
+  assert_eq!(expanded, vec![-1.0, 0.0, 1234.0 / 32768.0, 32767.0 / 32768.0]);
+
+  // Non-PCM16 values are never quantized to i16.
+  let exact = [0.123_456_79_f32, -0.000_001_23_f32, 0.999_999_94_f32];
+  let mut pf = PendingPcm::Empty;
+  pf.push_f32(&exact, Some(8));
+  assert!(matches!(pf, PendingPcm::F32(_)));
+  assert_eq!(pf.into_f32(), exact);
+}

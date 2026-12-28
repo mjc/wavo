@@ -191,6 +191,35 @@ impl TempSpool {
     self.writer.write_all(bytes).map_err(|e| SpoolError(e).into())
   }
 
+  /// Flushes pending writes and reads exactly `dst.len()` bytes starting at `offset`.
+  pub fn read_at(&mut self, offset: u64, dst: &mut [u8]) -> Result<()> {
+    self.writer.flush().map_err(SpoolError)?;
+    let file = self.writer.get_ref();
+    #[cfg(unix)]
+    {
+      use std::os::unix::fs::FileExt;
+      file.read_exact_at(dst, offset).map_err(|e| SpoolError(e).into())
+    }
+    #[cfg(not(unix))]
+    {
+      let mut f = file;
+      let saved = f.stream_position().map_err(SpoolError)?;
+      f.seek(SeekFrom::Start(offset)).map_err(SpoolError)?;
+      let res = f.read_exact(dst);
+      let _ = f.seek(SeekFrom::Start(saved));
+      res.map_err(|e| SpoolError(e).into())
+    }
+  }
+
+  /// Flushes and truncates the spool back to zero bytes for the next wave.
+  pub fn reset(&mut self) -> Result<()> {
+    self.writer.flush().map_err(SpoolError)?;
+    let file = self.writer.get_mut();
+    file.set_len(0).map_err(SpoolError)?;
+    file.seek(SeekFrom::Start(0)).map_err(SpoolError)?;
+    Ok(())
+  }
+
   pub fn rewind(self) -> Result<impl Read> {
     self.into_reader()
   }

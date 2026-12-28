@@ -368,6 +368,8 @@ pub use meta::{
   Arch, FamilyMeta, LanguageHint, ModelRole, Timing, by_arch as arch_meta, by_family as family_meta,
 };
 #[doc(hidden)]
+pub use moss::long::_WaveStore;
+#[doc(hidden)]
 pub use redimnet::SpanReservoir;
 /// Embedding dimension emitted by [`SpeakerEmbedder`], for `wavo serve` request validation.
 /// Not part of wavo's public API.
@@ -733,6 +735,7 @@ pub struct Stream {
   total: usize,
 }
 
+#[allow(clippy::large_enum_variant)]
 enum StreamInner {
   Moss(moss::long::Stream),
   Pieces(PieceStream),
@@ -849,6 +852,44 @@ impl Stream {
           pcm.extend_from_slice(&samples);
         }
         Ok(())
+      }
+    }
+  }
+
+  /// Lossless PCM16 variant of [`Self::push`] for plain 16-bit WAV / raw PCM16 streams.
+  /// Not part of wavo's public API.
+  #[doc(hidden)]
+  pub fn _push_i16(&mut self, model: &Model, samples: &[i16]) -> Result<()> {
+    match (&mut self.inner, &model.family) {
+      (StreamInner::Moss(s), Family::Moss(m)) => {
+        self.total += samples.len();
+        s.push_i16(m, samples)
+      }
+      (StreamInner::Moss(_), _) => {
+        Err(Error::Model("stream used with a different model family".into()))
+      }
+      _ => {
+        let converted: Vec<f32> = samples.iter().map(|&s| f32::from(s) / 32768.0).collect();
+        self.push(model, &converted)
+      }
+    }
+  }
+
+  /// Lossless PCM16 variant of [`Self::push_owned`].
+  /// Not part of wavo's public API.
+  #[doc(hidden)]
+  pub fn _push_owned_i16(&mut self, model: &Model, samples: Vec<i16>) -> Result<()> {
+    match (&mut self.inner, &model.family) {
+      (StreamInner::Moss(s), Family::Moss(m)) => {
+        self.total += samples.len();
+        s.push_owned_i16(m, samples)
+      }
+      (StreamInner::Moss(_), _) => {
+        Err(Error::Model("stream used with a different model family".into()))
+      }
+      _ => {
+        let converted: Vec<f32> = samples.iter().map(|&s| f32::from(s) / 32768.0).collect();
+        self.push_owned(model, converted)
       }
     }
   }
@@ -1486,6 +1527,19 @@ impl Model {
   /// Not part of wavo's public API.
   #[doc(hidden)]
   pub fn _stream_with_reservoir(&self, options: &Options, capture_spans: bool) -> Result<Stream> {
+    self._stream_with_store(options, capture_spans, None)
+  }
+
+  /// Like [`Self::_stream_with_reservoir`], accepting an optional caller-provided [`_WaveStore`]
+  /// so MOSS stages completed windows outside heap RAM while keeping the library free of disk I/O.
+  /// Not part of wavo's public API.
+  #[doc(hidden)]
+  pub fn _stream_with_store(
+    &self,
+    options: &Options,
+    capture_spans: bool,
+    wave_store: Option<Box<dyn _WaveStore>>,
+  ) -> Result<Stream> {
     if options.vad.is_some() {
       let inner = StreamInner::Buffered { options: options.clone(), pcm: Vec::new() };
       return Ok(Stream { inner, total: 0 });
@@ -1503,8 +1557,15 @@ impl Model {
         None => None,
       };
       let auto = options.window_ms.is_none() && m.gpu_batched();
-      let s =
-        moss::long::Stream::with_reservoir(m, window, lang, &options.hotwords, auto, capture_spans);
+      let s = moss::long::Stream::with_store(
+        m,
+        window,
+        lang,
+        &options.hotwords,
+        auto,
+        capture_spans,
+        wave_store,
+      );
       return Ok(Stream { inner: StreamInner::Moss(s), total: 0 });
     }
 

@@ -294,6 +294,44 @@ pub(super) fn is_silent(pcm: &[f32]) -> bool {
   !pcm.iter().any(|&x| x.abs() >= SILENCE_PEAK)
 }
 
+/// True when PCM16 `pcm` has no sample reaching [`SILENCE_PEAK`] (`s as f32 / 32768.0`).
+pub(super) fn is_silent_i16(pcm: &[i16]) -> bool {
+  !pcm.iter().any(|&s| (f32::from(s) / 32768.0).abs() >= SILENCE_PEAK)
+}
+
+/// Computes one 30 s chunk (`ci`) of log-mel frames into `slot` (`mel_frames * mels` floats),
+/// reusing `slot` so callers never hold the full multi-chunk mel buffer in RAM.
+pub(super) fn compute_mel_chunk(
+  frontend: &Frontend,
+  pcm: &[f32],
+  chunk_samples: usize,
+  ci: usize,
+  slot: &mut [f32],
+) {
+  let start = ci * chunk_samples;
+  let end = (start + chunk_samples).min(pcm.len());
+  slot.fill(0.0);
+  frontend.compute_into(&pcm[start..end], slot);
+}
+
+/// Computes one 30 s chunk (`ci`) of log-mel frames from PCM16 `pcm` into `slot`, converting
+/// only that single chunk into `chunk_f32` (`<= 30 s` = `1.92 MB`).
+pub(super) fn compute_mel_chunk_i16(
+  frontend: &Frontend,
+  pcm: &[i16],
+  chunk_samples: usize,
+  ci: usize,
+  chunk_f32: &mut Vec<f32>,
+  slot: &mut [f32],
+) {
+  let start = ci * chunk_samples;
+  let end = (start + chunk_samples).min(pcm.len());
+  chunk_f32.clear();
+  chunk_f32.extend(pcm[start..end].iter().map(|&s| f32::from(s) / 32768.0));
+  slot.fill(0.0);
+  frontend.compute_into(chunk_f32, slot);
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;

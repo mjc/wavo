@@ -652,6 +652,107 @@ pub fn decode_stream(
   decode_stream_at_rate(source, ext, max_secs, RATE, out)
 }
 
+/// Decoded mono 16 kHz sample chunk emitted by [`decode_stream_samples`]: plain 16 kHz mono
+/// PCM16 LE WAV stays native `i16` with zero expansion; all other formats emit full-precision
+/// `f32`.
+#[derive(Clone, Copy)]
+pub enum AudioSamples<'a> {
+  I16(&'a [i16]),
+  F32(&'a [f32]),
+}
+
+/// Decodes a plain 16 kHz mono PCM16 WAV straight from its data chunk, yielding native `i16`
+/// samples without allocating `f32`.
+fn wav_pcm16_data_raw(
+  source: &mut dyn MediaSource,
+  data: WavData,
+  max_secs: Option<usize>,
+  out: &mut impl FnMut(AudioSamples<'_>) -> ControlFlow<()>,
+) -> Result<()> {
+  let mut remaining = match data {
+    WavData::Bytes(len) => Some(u64::from(len)),
+    WavData::ToEof => None,
+  };
+  let mut buf = [0u8; 16 * 1024];
+  let mut samples = Vec::new();
+  let mut carry: Option<u8> = None;
+  let mut total = 0usize;
+  loop {
+    let want = match remaining {
+      Some(0) => break,
+      Some(len) => buf.len().min(usize::try_from(len).unwrap_or(usize::MAX)),
+      None => buf.len(),
+    };
+    let n = match source.read(&mut buf[..want]) {
+      Ok(0) if remaining.is_none() => break,
+      Ok(0) => return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into()),
+      Ok(n) => n,
+      Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+      Err(e) => return Err(e.into()),
+    };
+    if let Some(len) = &mut remaining {
+      *len -= n as u64;
+    }
+    samples.clear();
+    let mut bytes = &buf[..n];
+    if let Some(lo) = carry.take() {
+      let Some((hi, rest)) = bytes.split_first() else {
+        carry = Some(lo);
+        continue;
+      };
+      samples.push(i16::from_le_bytes([lo, *hi]));
+      bytes = rest;
+    }
+    let (pairs, rest) = bytes.as_chunks::<2>();
+    samples.extend(pairs.iter().map(|p| i16::from_le_bytes(*p)));
+    carry = rest.first().copied();
+    total = total.saturating_add(samples.len());
+    if let Some(max) = max_secs.filter(|&max| total > max.saturating_mul(RATE)) {
+      return Err(too_long(max));
+    }
+    if out(AudioSamples::I16(&samples)).is_break() {
+      return Ok(());
+    }
+  }
+  Ok(())
+}
+
+/// Like [`decode_stream_at_rate`] at 16 kHz, preserving plain PCM16 LE WAV chunks as native `i16`
+/// while decoding all other formats (24/32-bit/float WAV, MP3, M4A, FLAC, OGG) as full-precision
+/// `f32`.
+pub fn decode_stream_samples(
+  source: Box<dyn MediaSource + '_>,
+  ext: Option<&str>,
+  max_secs: usize,
+  out: &mut impl FnMut(AudioSamples<'_>) -> ControlFlow<()>,
+) -> Result<()> {
+  let seekable = source.is_seekable();
+  let mut source = source;
+  if seekable {
+    if let Some(data) = wav_data(source.as_mut()) {
+      return wav_pcm16_data_raw(source.as_mut(), data, Some(max_secs), out)
+        .map_err(|e| map_stream_error(e, seekable));
+    }
+    source.seek(SeekFrom::Start(0)).map_err(|e| map_stream_error(e.into(), seekable))?;
+    return decode_symphonia_into(source, ext, Some(max_secs), RATE, &mut |step| match step {
+      Step::Samples(s) => out(AudioSamples::F32(s)),
+      Step::Reserve { .. } => ControlFlow::Continue(()),
+    })
+    .map_err(|e| map_stream_error(e, seekable));
+  }
+  let mut seen = Vec::new();
+  if let Some(data) = wav_data_stream(source.as_mut(), &mut seen) {
+    return wav_pcm16_data_raw(source.as_mut(), data, Some(max_secs), out)
+      .map_err(|e| map_stream_error(e, seekable));
+  }
+  let replay = ReplaySource { prefix: Cursor::new(seen), rest: source };
+  decode_symphonia_into(Box::new(replay), ext, Some(max_secs), RATE, &mut |step| match step {
+    Step::Samples(s) => out(AudioSamples::F32(s)),
+    Step::Reserve { .. } => ControlFlow::Continue(()),
+  })
+  .map_err(|e| map_stream_error(e, seekable))
+}
+
 /// [`decode_stream`] targeting an explicit output sample rate `target_rate` Hz.
 pub fn decode_stream_at_rate(
   source: Box<dyn MediaSource + '_>,
