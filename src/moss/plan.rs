@@ -273,15 +273,9 @@ impl Moss {
     compute_mel_chunk(&self.frontend, pcm, self.cfg.frontend.n_samples, ci, slot);
   }
 
-  /// Computes chunk `ci` of `pcm` (`i16`) into `slot` (`mel_frames * mels`) via `chunk_f32`.
-  pub(super) fn compute_window_mel_chunk_i16(
-    &self,
-    pcm: &[i16],
-    ci: usize,
-    chunk_f32: &mut Vec<f32>,
-    slot: &mut [f32],
-  ) {
-    compute_mel_chunk_i16(&self.frontend, pcm, self.cfg.frontend.n_samples, ci, chunk_f32, slot);
+  /// Computes chunk `ci` of `pcm` (`i16`) into `slot` (`mel_frames * mels`) without `f32` staging.
+  pub(super) fn compute_window_mel_chunk_i16(&self, pcm: &[i16], ci: usize, slot: &mut [f32]) {
+    compute_mel_chunk_i16(&self.frontend, pcm, self.cfg.frontend.n_samples, ci, slot);
   }
 
   /// Computes chunk-stacked log-mel frames for one window's PCM.

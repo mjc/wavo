@@ -74,17 +74,26 @@ impl Frontend {
   ///
   /// When `dst` is shorter than `frames * mels` for the frames `pcm` produces.
   pub fn compute_into(&self, pcm: &[f32], dst: &mut [f32]) -> usize {
+    self.compute_padded_into(pcm, dst, |s| s)
+  }
+
+  /// Like [`compute_into`](Self::compute_into) for lossless PCM16 samples, scaling by `1 / 32768`
+  /// on the fly without allocating a full-chunk `f32` buffer or padded copy.
+  pub(crate) fn compute_i16_into(&self, pcm: &[i16], dst: &mut [f32]) -> usize {
+    self.compute_padded_into(pcm, dst, |s| f32::from(s) / 32768.0)
+  }
+
+  fn compute_padded_into<T: Copy + Sync>(
+    &self,
+    pcm: &[T],
+    dst: &mut [f32],
+    to_f32: impl Fn(T) -> f32 + Sync,
+  ) -> usize {
     let len = pcm.len().max(self.len);
     if len < HOP {
       return 0;
     }
     let pad = N_FFT / 2;
-    let mut padded = vec![0f32; len + N_FFT];
-    padded[pad..pad + pcm.len()].copy_from_slice(pcm);
-    for i in 0..pad {
-      padded[i] = padded[2 * pad - i];
-      padded[pad + len + i] = padded[pad + len - 2 - i];
-    }
     let frames = len / HOP;
     let mels = self.mels;
     let n = frames * mels;
@@ -106,7 +115,7 @@ impl Frontend {
     };
     dst.fill(silent);
     ops::par_frame_chunks(&mut dst[..active * mels], mels, 0, 256, |frame0, out| {
-      self.compute_range(&padded, frame0, out, silent);
+      self.compute_range(pcm, len, frame0, out, silent, &to_f32);
     });
     // The tail is digital silence and cannot exceed the active prefix's max. Avoid scanning it;
     // normalize its identical values with one fill below.
@@ -122,21 +131,33 @@ impl Frontend {
     n
   }
 
-  fn compute_range(&self, padded: &[f32], frame0: usize, out: &mut [f32], silent: f32) {
+  fn compute_range<T: Copy>(
+    &self,
+    pcm: &[T],
+    len: usize,
+    frame0: usize,
+    out: &mut [f32],
+    silent: f32,
+    to_f32: &(impl Fn(T) -> f32 + Sync),
+  ) {
     let mels = self.mels;
     let (mut re, mut im) = ([[0f32; 8]; N_FFT / 2], [[0f32; 8]; N_FFT / 2]);
     let mut power = [[0f64; 8]; BINS];
+    let mut span_buf = [0f32; 7 * HOP + N_FFT];
     for (batch, chunk) in out.chunks_mut(8 * mels).enumerate() {
       let base = frame0 + batch * 8;
       let count = chunk.len() / mels;
       let last = count - 1;
-      let fs = std::array::from_fn(|l| &padded[(base + l.min(last)) * HOP..][..N_FFT]);
+      let span_start = base * HOP;
+      let span_len = last * HOP + N_FFT;
+      let span = &mut span_buf[..span_len];
+      fill_padded_span(pcm, len, span_start, span, to_f32);
       // Skip the FFT when all eight frames in the batch are digital silence.
-      let span = &padded[base * HOP..(base + last) * HOP + N_FFT];
       if is_all_zero(span) {
         chunk.fill(silent);
         continue;
       }
+      let fs = std::array::from_fn(|l| &span[l.min(last) * HOP..][..N_FFT]);
       self.fft.power_windowed(fs, &self.window, &mut re, &mut im, &mut power);
       self.filters.apply8(&power, chunk, count);
       ops::log10_floor_inplace(chunk, 1e-10);
@@ -161,6 +182,39 @@ impl Frontend {
         }
       }
     }
+  }
+}
+
+/// Fills `out` with samples from `start..start + out.len()` of the reflect-padded buffer of length
+/// `len + N_FFT` (mirroring `padded[i] = padded[2 * pad - i]` and `padded[pad + len + i] =
+/// padded[pad + len - 2 - i]`, including when `len < pad`).
+#[inline]
+fn fill_padded_span<T: Copy>(
+  pcm: &[T],
+  len: usize,
+  start: usize,
+  out: &mut [f32],
+  to_f32: &(impl Fn(T) -> f32 + Sync),
+) {
+  let pad = N_FFT / 2;
+  let end = start + out.len();
+  if start >= pad && end <= pad + pcm.len() {
+    for (d, &s) in out.iter_mut().zip(&pcm[start - pad..end - pad]) {
+      *d = to_f32(s);
+    }
+    return;
+  }
+  for (k, d) in out.iter_mut().enumerate() {
+    let idx = start + k;
+    let pos = if idx < pad {
+      pad - idx
+    } else if idx >= pad + len {
+      let src = (pad + len - 2) - (idx - (pad + len));
+      pad.abs_diff(src)
+    } else {
+      idx - pad
+    };
+    *d = pcm.get(pos).copied().map_or(0.0, to_f32);
   }
 }
 
@@ -259,6 +313,16 @@ mod tests {
       }
       assert_eq!(&dst[want.len()..], &tail[..], "wrote past {n} values");
     }
+
+    // Verify `compute_i16_into` matches `compute` on converted samples bit for bit.
+    let pcm16: Vec<i16> = (0..20 * HOP + 87).map(|i| ((i * 997) % 65536 - 32768) as i16).collect();
+    let pcm_f32: Vec<f32> = pcm16.iter().map(|&s| f32::from(s) / 32768.0).collect();
+    let want = none.compute(&pcm_f32);
+    let mut got = vec![0.0f32; want.len()];
+    assert_eq!(none.compute_i16_into(&pcm16, &mut got), want.len());
+    for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+      assert_eq!(g.to_bits(), w.to_bits(), "i16 value {i}");
+    }
   }
 
   #[test]
@@ -290,9 +354,14 @@ mod tests {
       padded[i] = padded[2 * pad - i];
       padded[pad + len + i] = padded[pad + len - 2 - i];
     }
+    for start in [0, 1, 199, 200, len / 2, len + pad - 40] {
+      let mut span = [0.0f32; 40];
+      fill_padded_span(&pcm, len, start, &mut span, &|s| s);
+      assert_eq!(&span[..], &padded[start..start + 40], "span at {start}");
+    }
     let silent = 1e-10f64.log10() as f32;
     let mut want = vec![silent; len / HOP];
-    fe.compute_range(&padded, 0, &mut want, silent);
+    fe.compute_range(&pcm, len, 0, &mut want, silent, &|s| s);
     let max = want.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let floor = (max as f64 - 8.0) as f32;
     for x in &mut want {

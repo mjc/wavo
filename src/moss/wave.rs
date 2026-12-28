@@ -314,9 +314,8 @@ impl Moss {
         }
         WindowState::Pending(PendingInput::Pcm16(pcm)) => {
           let mut slot = vec![0.0f32; stride];
-          let mut chunk_f32 = Vec::with_capacity(chunk_samples.min(pcm.len()));
           for ci in 0..chunks {
-            self.compute_window_mel_chunk_i16(pcm, ci, &mut chunk_f32, &mut slot);
+            self.compute_window_mel_chunk_i16(pcm, ci, &mut slot);
             upload_chunk(ci, &slot);
           }
           ActiveMel::Pcm16(pcm)
@@ -324,13 +323,19 @@ impl Moss {
         WindowState::Pending(PendingInput::Stored { offset, len, pcm16 }) => {
           let s = store.expect("stored wave item requires a WaveStore");
           let mut slot = vec![0.0f32; stride];
-          let mut chunk_f32 = Vec::with_capacity(chunk_samples.min(len));
+          let mut chunk_i16 = Vec::new();
+          let mut chunk_f32 = Vec::new();
           for ci in 0..chunks {
             let start = ci * chunk_samples;
             let count = (start + chunk_samples).min(len) - start;
-            read_stored_f32_into(s, offset, start, count, pcm16, &mut chunk_f32)?;
             slot.fill(0.0);
-            self.frontend.compute_into(&chunk_f32, &mut slot);
+            if pcm16 {
+              read_stored_i16_into(s, offset, start, count, &mut chunk_i16)?;
+              self.frontend.compute_i16_into(&chunk_i16, &mut slot);
+            } else {
+              read_stored_f32_into(s, offset, start, count, false, &mut chunk_f32)?;
+              self.frontend.compute_into(&chunk_f32, &mut slot);
+            }
             upload_chunk(ci, &slot);
           }
           ActiveMel::Stored { offset, len, pcm16 }
@@ -374,22 +379,27 @@ impl Moss {
       }
       WindowState::Active { audio: ActiveMel::Pcm16(pcm), .. } => {
         let mut slot = vec![0.0f32; stride];
-        let mut chunk_f32 = Vec::with_capacity(chunk_samples.min(pcm.len()));
         for ci in 0..chunks {
-          self.compute_window_mel_chunk_i16(pcm, ci, &mut chunk_f32, &mut slot);
+          self.compute_window_mel_chunk_i16(pcm, ci, &mut slot);
           upload_chunk(ci, &slot);
         }
       }
       WindowState::Active { audio: ActiveMel::Stored { offset, len, pcm16 }, .. } => {
         let s = store.expect("stored wave item requires a WaveStore");
         let mut slot = vec![0.0f32; stride];
-        let mut chunk_f32 = Vec::with_capacity(chunk_samples.min(*len));
+        let mut chunk_i16 = Vec::new();
+        let mut chunk_f32 = Vec::new();
         for ci in 0..chunks {
           let start = ci * chunk_samples;
           let count = (start + chunk_samples).min(*len) - start;
-          read_stored_f32_into(s, *offset, start, count, *pcm16, &mut chunk_f32)?;
           slot.fill(0.0);
-          self.frontend.compute_into(&chunk_f32, &mut slot);
+          if *pcm16 {
+            read_stored_i16_into(s, *offset, start, count, &mut chunk_i16)?;
+            self.frontend.compute_i16_into(&chunk_i16, &mut slot);
+          } else {
+            read_stored_f32_into(s, *offset, start, count, false, &mut chunk_f32)?;
+            self.frontend.compute_into(&chunk_f32, &mut slot);
+          }
           upload_chunk(ci, &slot);
         }
       }
@@ -423,20 +433,24 @@ impl Moss {
         })
       }
       ActiveMel::Pcm16(pcm) => {
-        let mut chunk_f32 = Vec::with_capacity(chunk_samples.min(pcm.len()));
         WindowProfiles::compute_chunked(&segments, chunks, mel_frames, mels, |ci, slot| {
-          self.compute_window_mel_chunk_i16(pcm, ci, &mut chunk_f32, slot);
+          self.compute_window_mel_chunk_i16(pcm, ci, slot);
         })
       }
       ActiveMel::Stored { offset, len, pcm16 } => match store {
         Some(s) => {
-          let mut chunk_f32 = Vec::with_capacity(chunk_samples.min(*len));
+          let mut chunk_i16 = Vec::new();
+          let mut chunk_f32 = Vec::new();
           WindowProfiles::compute_chunked(&segments, chunks, mel_frames, mels, |ci, slot| {
             let start = ci * chunk_samples;
             let count = (start + chunk_samples).min(*len) - start;
-            let ok = read_stored_f32_into(s, *offset, start, count, *pcm16, &mut chunk_f32).is_ok();
             slot.fill(0.0);
-            if ok {
+            if *pcm16 {
+              if read_stored_i16_into(s, *offset, start, count, &mut chunk_i16).is_ok() {
+                self.frontend.compute_i16_into(&chunk_i16, slot);
+              }
+            } else if read_stored_f32_into(s, *offset, start, count, false, &mut chunk_f32).is_ok()
+            {
               self.frontend.compute_into(&chunk_f32, slot);
             }
           })
@@ -1173,6 +1187,18 @@ struct WavePrefill<'a, 'b> {
   read: &'b Buffer,
   adaptor_h: &'b Buffer,
   batch_max: usize,
+}
+
+/// Reads `count` raw PCM16 samples starting at sample index `start` inside a stored window.
+fn read_stored_i16_into(
+  store: &mut dyn _WaveStore,
+  offset: u64,
+  start: usize,
+  count: usize,
+  out: &mut Vec<i16>,
+) -> Result<()> {
+  out.resize(count, 0);
+  store.read_at(offset + (start * 2) as u64, bytemuck::cast_slice_mut(out))
 }
 
 /// Reads `count` samples starting at sample index `start` inside a stored window into `out`,

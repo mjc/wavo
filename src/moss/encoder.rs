@@ -321,15 +321,12 @@ pub(super) fn compute_mel_chunk_i16(
   pcm: &[i16],
   chunk_samples: usize,
   ci: usize,
-  chunk_f32: &mut Vec<f32>,
   slot: &mut [f32],
 ) {
   let start = ci * chunk_samples;
   let end = (start + chunk_samples).min(pcm.len());
-  chunk_f32.clear();
-  chunk_f32.extend(pcm[start..end].iter().map(|&s| f32::from(s) / 32768.0));
   slot.fill(0.0);
-  frontend.compute_into(chunk_f32, slot);
+  frontend.compute_i16_into(&pcm[start..end], slot);
 }
 
 #[cfg(test)]
