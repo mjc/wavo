@@ -5,7 +5,10 @@
 use std::sync::{Mutex, PoisonError};
 
 use super::gemm::{Linear, NR, gemm};
-use super::ops::{attention, conv_glu, head_norm, layer_norm, relative_attention, rms_norm, silu};
+use super::ops::{
+  attention, conv_glu, head_norm, layer_norm, pack_pos_panels, relative_attention,
+  relative_attention_with_pos_panels, rms_norm, silu,
+};
 use super::par_each;
 use crate::conformer::{Attention, Config, SubsamplingKind, batch_norm};
 use crate::error::{Result, bail};
@@ -38,10 +41,12 @@ struct Block {
 }
 
 /// Maximum encoder frame count `t` retained in each block's [`PosCache`] (512 frames ≈ 41 s at
-/// 8× subsampling; ~102 MiB across 24 Parakeet layers).
+/// 8× subsampling; ~102 MiB for projected rows plus ~102 MiB for one clip's packed panels across
+/// 24 Parakeet layers).
 const MAX_CACHED_T: usize = 512;
 
-/// Lazily projected standard relative positions `[pos_rows(self.t)][d]`.
+/// Lazily projected standard relative positions `[pos_rows(self.t)][d]`, plus pre-packed per-head
+/// panels for the most recent `t <= MAX_CACHED_T`.
 ///
 /// Row `r` corresponds to relative position `self.t + 15 − r`, so for any `t <= self.t`, rows
 /// `self.t - t .. self.t - t + pos_rows(t)` are bit-identical to projecting `t`'s table fresh.
@@ -49,6 +54,8 @@ const MAX_CACHED_T: usize = 512;
 struct PosCache {
   t: usize,
   data: Vec<f32>,
+  panels_t: usize,
+  panels: Vec<f32>,
 }
 
 impl PosCache {
@@ -61,8 +68,29 @@ impl PosCache {
       gemm(pos, wp, &mut data, rows, Epilogue::Bias);
       self.t = t;
       self.data = data;
+      self.panels_t = 0;
     }
     &self.data[(self.t - t) * d..][..rows * d]
+  }
+
+  /// Returns pre-packed per-head `pos_all` panels for `t`, reusing `self.panels` when
+  /// `self.panels_t == t` and repacking from `self.data` otherwise.
+  fn ensure_panels(
+    &mut self,
+    pos: &[f32],
+    wp: &Linear,
+    t: usize,
+    heads: usize,
+    d: usize,
+  ) -> &[f32] {
+    let rows = pos_rows(t);
+    let _ = self.ensure(pos, wp, t, d);
+    if self.panels_t != t || self.panels.is_empty() {
+      let p = &self.data[(self.t - t) * d..][..rows * d];
+      pack_pos_panels(p, t, heads, d, &mut self.panels);
+      self.panels_t = t;
+    }
+    &self.panels
   }
 }
 
@@ -269,8 +297,8 @@ impl Block {
           relative_attention(qkv_out, p, n(uv), y, t, c.heads);
         } else {
           let mut cache = pos_cache.lock().unwrap_or_else(PoisonError::into_inner);
-          let p = cache.ensure(pos, wp, t, d);
-          relative_attention(qkv_out, p, n(uv), y, t, c.heads);
+          let p = cache.ensure_panels(pos, wp, t, c.heads, d);
+          relative_attention_with_pos_panels(qkv_out, p, n(uv), y, t, c.heads);
         }
       }
       Mhsa::Normed { qkv, norms } => {
@@ -620,11 +648,18 @@ mod tests {
     Conformer::load(&g, cfg).unwrap()
   }
 
-  fn cache_state(c: &Conformer) -> (usize, usize, *const f32) {
+  fn cache_state(c: &Conformer) -> (usize, usize, *const f32, usize, usize, *const f32) {
     match &c.blocks[0].mhsa {
       Mhsa::Relative { pos_cache, .. } => {
         let guard = pos_cache.lock().unwrap();
-        (guard.t, guard.data.len(), guard.data.as_ptr())
+        (
+          guard.t,
+          guard.data.len(),
+          guard.data.as_ptr(),
+          guard.panels_t,
+          guard.panels.len(),
+          guard.panels.as_ptr(),
+        )
       }
       _ => panic!("expected Mhsa::Relative"),
     }
@@ -646,10 +681,12 @@ mod tests {
     };
     let conformer = synth_relative_conformer(cfg);
     // Zero load-time computation/allocation.
-    assert_eq!(cache_state(&conformer).0, 0);
-    assert_eq!(cache_state(&conformer).1, 0);
+    let s0 = cache_state(&conformer);
+    assert_eq!((s0.0, s0.1, s0.3, s0.4), (0, 0, 0, 0));
 
     let d = cfg.d;
+    let hd = cfg.head_dim();
+    let expected_panels_len = |t: usize| cfg.heads * pos_rows(t).div_ceil(NR) * NR * hd;
     let check_against_fresh = |t: usize, seed: usize, label: &str| {
       let x = synth_weights(t, d, seed);
       let pos = rel_positions(d, t as i64 + 15, pos_rows(t));
@@ -661,24 +698,54 @@ mod tests {
 
     // 1. First call t = 40.
     check_against_fresh(40, 100, "first t=40");
-    let (t0, len0, ptr0) = cache_state(&conformer);
-    assert_eq!((t0, len0), (40, pos_rows(40) * d));
+    let (t0, len0, ptr0, pt0, plen0, pptr0) = cache_state(&conformer);
+    assert_eq!((t0, len0, pt0, plen0), (40, pos_rows(40) * d, 40, expected_panels_len(40)));
 
-    // 2. Smaller t = 17 (offset slice).
+    // 2. Repeated t = 40 (both data and panel cache hit).
+    check_against_fresh(40, 105, "repeat t=40");
+    assert_eq!(cache_state(&conformer), (40, len0, ptr0, 40, plen0, pptr0));
+
+    // 3. Smaller t = 17 (offset slice for data, single-clip panels overwritten for 17).
     check_against_fresh(17, 101, "smaller t=17");
-    assert_eq!(cache_state(&conformer), (40, len0, ptr0));
+    let (t1, len1, ptr1, pt1, plen1, pptr1) = cache_state(&conformer);
+    assert_eq!((t1, len1, ptr1), (40, len0, ptr0));
+    assert_eq!((pt1, plen1, pptr1), (17, expected_panels_len(17), pptr0));
 
-    // 3. Larger t = 80 (cache growth).
+    // 4. Repeated t = 17 (panel cache hit).
+    check_against_fresh(17, 106, "repeat t=17");
+    assert_eq!(cache_state(&conformer), (40, len0, ptr0, 17, plen1, pptr1));
+
+    // 5. Larger t = 80 (cache growth for both data and panels).
     check_against_fresh(80, 102, "larger t=80");
-    let (t1, len1, ptr1) = cache_state(&conformer);
-    assert_eq!((t1, len1), (80, pos_rows(80) * d));
+    let (t2, len2, ptr2, pt2, plen2, pptr2) = cache_state(&conformer);
+    assert_eq!((t2, len2, pt2, plen2), (80, pos_rows(80) * d, 80, expected_panels_len(80)));
 
-    // 4. Fallback t > MAX_CACHED_T does not grow the cache.
+    // 6. Fallback t > MAX_CACHED_T does not grow or alter the cache.
     check_against_fresh(MAX_CACHED_T + 5, 103, "fallback t>MAX_CACHED_T");
-    assert_eq!(cache_state(&conformer), (80, len1, ptr1));
+    assert_eq!(cache_state(&conformer), (80, len2, ptr2, 80, plen2, pptr2));
 
-    // 5. Equal t = 80 (cache hit).
+    // 7. Equal t = 80 (cache hit).
     check_against_fresh(80, 104, "hit t=80");
-    assert_eq!(cache_state(&conformer), (80, len1, ptr1));
+    assert_eq!(cache_state(&conformer), (80, len2, ptr2, 80, plen2, pptr2));
+  }
+
+  #[test]
+  fn relative_attention_with_pos_panels_matches_raw_bit_exact() {
+    for &(heads, hd) in &[(2usize, 48usize), (4, 64)] {
+      let d = heads * hd;
+      let uv_u = synth_weights(heads, hd, 0x201);
+      let uv_v = synth_weights(heads, hd, 0x202);
+      for &t in &[1usize, 15, 16, 17, 40] {
+        let qkv = synth_weights(t, 3 * d, 0x300 + t);
+        let pos = synth_weights(pos_rows(t), d, 0x400 + t);
+        let mut panels = Vec::new();
+        pack_pos_panels(&pos, t, heads, d, &mut panels);
+        let mut want = vec![0.0; t * d];
+        let mut got = vec![0.0; t * d];
+        relative_attention(&qkv, &pos, (&uv_u, &uv_v), &mut want, t, heads);
+        relative_attention_with_pos_panels(&qkv, &panels, (&uv_u, &uv_v), &mut got, t, heads);
+        assert_bits_eq(&got, &want, &format!("heads={heads} hd={hd} t={t}"));
+      }
+    }
   }
 }

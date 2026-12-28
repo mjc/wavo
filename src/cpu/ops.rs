@@ -1070,6 +1070,30 @@ pub fn attention(
   });
 }
 
+/// Packs projected relative positions `[pos_rows(t)][d]` into per-head panels matching
+/// [`relative_attention`]'s `pos_all` layout (`heads * pos_rows(t).div_ceil(NR) * NR * hd`).
+pub fn pack_pos_panels(pos: &[f32], t: usize, heads: usize, d: usize, out: &mut Vec<f32>) {
+  let lay = AttnLayout::new(t, heads, d);
+  let pos_len = pos_rows(t);
+  let p_per = pos_len.div_ceil(NR) * NR * lay.hd;
+  out.resize(heads * p_per, 0.0);
+  let p_ptr = Out(out.as_mut_ptr());
+  par_range(
+    heads,
+    || (),
+    |_, h| {
+      // SAFETY: each `h` owns a disjoint `p_per`-float slice of `out`.
+      let pd = unsafe { p_ptr.slice_mut(h * p_per, p_per) };
+      panels_into(&pos[h * lay.hd..], lay.ch, pos_len, lay.hd, lay.hd, false, pd);
+    },
+  );
+}
+
+enum PosInput<'a> {
+  Raw(&'a [f32]),
+  Packed(&'a [f32]),
+}
+
 /// Multi-head attention with Transformer-XL relative positions over `qkv` `[t][q | k | v]`, with
 /// `pos` the projected positions `[pos_rows(t)][ch]` (row r is position t + 15 − r) and `uv` the
 /// biases u and v `[heads][head_dim]`, into `o` `[t][ch]`: score (i, j) is
@@ -1080,6 +1104,31 @@ pub fn attention(
 pub fn relative_attention(
   qkv: &[f32],
   pos: &[f32],
+  uv: (&[f32], &[f32]),
+  o: &mut [f32],
+  t: usize,
+  heads: usize,
+) {
+  relative_attention_inner(qkv, PosInput::Raw(pos), uv, o, t, heads);
+}
+
+/// Like [`relative_attention`], reading pre-packed per-head position panels produced by
+/// [`pack_pos_panels`] so callers caching projected positions skip packing `pos` and touching
+/// `REL_KV_SCRATCH.pos_all`.
+pub fn relative_attention_with_pos_panels(
+  qkv: &[f32],
+  pos_panels: &[f32],
+  uv: (&[f32], &[f32]),
+  o: &mut [f32],
+  t: usize,
+  heads: usize,
+) {
+  relative_attention_inner(qkv, PosInput::Packed(pos_panels), uv, o, t, heads);
+}
+
+fn relative_attention_inner(
+  qkv: &[f32],
+  pos_input: PosInput<'_>,
   uv: (&[f32], &[f32]),
   o: &mut [f32],
   t: usize,
@@ -1098,12 +1147,17 @@ pub fn relative_attention(
     let (keys_all, vals_all, pos_all, qu_all, qv_all) = &mut *kv;
     super::ensure_len(keys_all, heads * lay.k_per, 0.0);
     super::ensure_len(vals_all, heads * lay.v_per, 0.0);
-    super::ensure_len(pos_all, heads * p_per, 0.0);
     super::ensure_len(qu_all, heads * q_per, 0.0);
     super::ensure_len(qv_all, heads * q_per, 0.0);
     let k_ptr = Out(keys_all.as_mut_ptr());
     let v_ptr = Out(vals_all.as_mut_ptr());
-    let p_ptr = Out(pos_all.as_mut_ptr());
+    let raw_pos = match pos_input {
+      PosInput::Raw(pos) => {
+        super::ensure_len(pos_all, heads * p_per, 0.0);
+        Some((pos, Out(pos_all.as_mut_ptr())))
+      }
+      PosInput::Packed(_) => None,
+    };
     let qu_ptr = Out(qu_all.as_mut_ptr());
     let qv_ptr = Out(qv_all.as_mut_ptr());
     par_range(
@@ -1119,8 +1173,10 @@ pub fn relative_attention(
             k_ptr,
             v_ptr,
           );
-          let pd = p_ptr.slice_mut(h * p_per, p_per);
-          panels_into(&pos[h * lay.hd..], lay.ch, pos_len, lay.hd, lay.hd, false, pd);
+          if let Some((pos, p_ptr)) = raw_pos {
+            let pd = p_ptr.slice_mut(h * p_per, p_per);
+            panels_into(&pos[h * lay.hd..], lay.ch, pos_len, lay.hd, lay.hd, false, pd);
+          }
           let bu = &uv.0[h * lay.hd..][..lay.hd];
           let bv = &uv.1[h * lay.hd..][..lay.hd];
           let qu = qu_ptr.slice_mut(h * q_per, q_per);
@@ -1140,7 +1196,10 @@ pub fn relative_attention(
 
     let keys_ref = &keys_all[..heads * lay.k_per];
     let vals_ref = &vals_all[..heads * lay.v_per];
-    let pos_ref = &pos_all[..heads * p_per];
+    let pos_ref = match pos_input {
+      PosInput::Raw(_) => &pos_all[..heads * p_per],
+      PosInput::Packed(p) => &p[..heads * p_per],
+    };
     let qu_ref = &qu_all[..heads * q_per];
     let qv_ref = &qv_all[..heads * q_per];
     let s_need = QUERIES * lay.tp;

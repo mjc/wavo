@@ -1331,6 +1331,14 @@ fn jobs_f32(
         }
         while i < count {
           let p = ps.start + i;
+          #[cfg(target_arch = "x86_64")]
+          let acc = if use_avx512 {
+            // SAFETY: CPU has AVX-512F and packed panel is in bounds.
+            unsafe { x86::tile_f32_avx512(a_rows, &b[i * kb..][..kb], k) }
+          } else {
+            tile(a_rows, &b[i * kb..][..kb], k)
+          };
+          #[cfg(not(target_arch = "x86_64"))]
           let acc = tile(a_rows, &b[i * kb..][..kb], k);
           // SAFETY: jobs write disjoint tiles of `c`, rows r0..r1 of their panels' columns.
           unsafe {
@@ -1350,6 +1358,31 @@ pub fn panels(b: &[f32], ld: usize, n: usize, k: usize, rows: usize, transposed:
   let mut out = vec![0.0; num_panels * k * NR];
   panels_into(b, ld, n, k, rows, transposed, &mut out);
   out
+}
+
+fn pack_panel_scalar(
+  b: &[f32],
+  ld: usize,
+  valid: usize,
+  k: usize,
+  rows: usize,
+  row0: usize,
+  out: &mut [f32],
+) {
+  for j in 0..valid {
+    let src = &b[(row0 + j) * ld..][..rows];
+    for (kk, out) in out.as_chunks_mut::<NR>().0.iter_mut().take(rows).enumerate() {
+      out[j] = src[kk];
+    }
+  }
+  if valid < NR {
+    for out in out.as_chunks_mut::<NR>().0.iter_mut().take(rows) {
+      out[valid..].fill(0.0);
+    }
+  }
+  if rows < k {
+    out[rows * NR..].fill(0.0);
+  }
 }
 
 /// Writes `panels` into pre-allocated `out` (`n.div_ceil(NR) * k * NR` floats), zeroing only
@@ -1386,21 +1419,15 @@ pub fn panels_into(
     return;
   }
   for (p, out) in out.chunks_exact_mut(k * NR).enumerate() {
-    let valid = NR.min(n - NR * p);
-    for j in 0..valid {
-      let src = &b[(NR * p + j) * ld..][..rows];
-      for (kk, out) in out.as_chunks_mut::<NR>().0.iter_mut().take(rows).enumerate() {
-        out[j] = src[kk];
-      }
+    let row0 = NR * p;
+    let valid = NR.min(n - row0);
+    #[cfg(target_arch = "x86_64")]
+    if super::x86::avx2() && valid == NR && rows >= 4 && rows <= k {
+      // SAFETY: CPU has AVX2, full 16-row panel (`valid == NR`), and `rows <= k`.
+      unsafe { x86::panels_f32_avx2(b, ld, row0, k, rows, out) };
+      continue;
     }
-    if valid < NR {
-      for out in out.as_chunks_mut::<NR>().0.iter_mut().take(rows) {
-        out[valid..].fill(0.0);
-      }
-    }
-    if rows < k {
-      out[rows * NR..].fill(0.0);
-    }
+    pack_panel_scalar(b, ld, valid, k, rows, row0, out);
   }
 }
 
@@ -1478,6 +1505,14 @@ pub fn product_strided(a: &[f32], b: &[f32], c: &mut [f32], args: ProductStrided
       }
     }
     while p < panels {
+      #[cfg(target_arch = "x86_64")]
+      let acc = if use_avx512 {
+        // SAFETY: CPU has AVX-512F and panel is in bounds.
+        unsafe { x86::tile_f32_avx512(a, &b[p * stride..][..k * NR], k) }
+      } else {
+        tile(a, &b[p * stride..][..k * NR], k)
+      };
+      #[cfg(not(target_arch = "x86_64"))]
       let acc = tile(a, &b[p * stride..][..k * NR], k);
       store_tile(c, &acc, i..(i + MR).min(m), NR * p..NR * p + NR, ldc, Epilogue::Bias);
       p += 1;
@@ -1580,6 +1615,14 @@ pub fn product_bias(a: &[f32], b: &[f32], bias: &[f32], c: &mut [f32], args: Pro
       }
     }
     while p < panels {
+      #[cfg(target_arch = "x86_64")]
+      let acc = if use_avx512 {
+        // SAFETY: CPU has AVX-512F and panel is in bounds.
+        unsafe { x86::tile_f32_avx512(a, &b[p * stride..][..stride], k) }
+      } else {
+        tile(a, &b[p * stride..][..stride], k)
+      };
+      #[cfg(not(target_arch = "x86_64"))]
       let acc = tile(a, &b[p * stride..][..stride], k);
       let col = NR * p;
       let len = NR.min(n - col);
@@ -2710,6 +2753,112 @@ mod x86 {
       }
     }
     (out0, out1)
+  }
+
+  /// AVX2-vectorized packing of a full 16-row panel of `b` `[n][k]` (row stride `ld`) into
+  /// `[k][NR]` `f32`, transposing 4 rows × 8 floats (then 4×4 and scalar tail for `rows % 8`)
+  /// into contiguous 16-byte stores.
+  #[target_feature(enable = "avx2")]
+  pub fn panels_f32_avx2(
+    b: &[f32],
+    ld: usize,
+    row0: usize,
+    k: usize,
+    rows: usize,
+    out: &mut [f32],
+  ) {
+    assert!(rows <= k);
+    let out = &mut out[..k * NR];
+    let op = out.as_mut_ptr();
+    for j0 in (0..NR).step_by(4) {
+      let r0 = row0 + j0;
+      let bp: [*const f32; 4] = std::array::from_fn(|j| b[(r0 + j) * ld..][..rows].as_ptr());
+      let mut kk = 0;
+      while kk + 8 <= rows {
+        // SAFETY: `bp[j]` holds at least `rows` readable floats (`kk + 8 <= rows`), and `out`
+        // holds `k * NR` floats (`rows <= k`, so `(kk + 7) * NR + j0 + 4 <= k * NR`).
+        unsafe {
+          let v0 = _mm256_loadu_ps(bp[0].add(kk));
+          let v1 = _mm256_loadu_ps(bp[1].add(kk));
+          let v2 = _mm256_loadu_ps(bp[2].add(kk));
+          let v3 = _mm256_loadu_ps(bp[3].add(kk));
+          let t0 = _mm256_unpacklo_ps(v0, v1);
+          let t1 = _mm256_unpackhi_ps(v0, v1);
+          let t2 = _mm256_unpacklo_ps(v2, v3);
+          let t3 = _mm256_unpackhi_ps(v2, v3);
+          let r0v = _mm256_shuffle_ps::<0x44>(t0, t2);
+          let r1v = _mm256_shuffle_ps::<0xEE>(t0, t2);
+          let r2v = _mm256_shuffle_ps::<0x44>(t1, t3);
+          let r3v = _mm256_shuffle_ps::<0xEE>(t1, t3);
+          let base = op.add(kk * NR + j0);
+          _mm_storeu_ps(base, _mm256_castps256_ps128(r0v));
+          _mm_storeu_ps(base.add(NR), _mm256_castps256_ps128(r1v));
+          _mm_storeu_ps(base.add(2 * NR), _mm256_castps256_ps128(r2v));
+          _mm_storeu_ps(base.add(3 * NR), _mm256_castps256_ps128(r3v));
+          _mm_storeu_ps(base.add(4 * NR), _mm256_extractf128_ps::<1>(r0v));
+          _mm_storeu_ps(base.add(5 * NR), _mm256_extractf128_ps::<1>(r1v));
+          _mm_storeu_ps(base.add(6 * NR), _mm256_extractf128_ps::<1>(r2v));
+          _mm_storeu_ps(base.add(7 * NR), _mm256_extractf128_ps::<1>(r3v));
+        }
+        kk += 8;
+      }
+      if kk + 4 <= rows {
+        // SAFETY: `bp[j]` holds at least `rows` readable floats (`kk + 4 <= rows`), and `out`
+        // holds `k * NR` floats (`rows <= k`, so `(kk + 3) * NR + j0 + 4 <= k * NR`).
+        unsafe {
+          let v0 = _mm_loadu_ps(bp[0].add(kk));
+          let v1 = _mm_loadu_ps(bp[1].add(kk));
+          let v2 = _mm_loadu_ps(bp[2].add(kk));
+          let v3 = _mm_loadu_ps(bp[3].add(kk));
+          let t0 = _mm_unpacklo_ps(v0, v1);
+          let t1 = _mm_unpackhi_ps(v0, v1);
+          let t2 = _mm_unpacklo_ps(v2, v3);
+          let t3 = _mm_unpackhi_ps(v2, v3);
+          let base = op.add(kk * NR + j0);
+          _mm_storeu_ps(base, _mm_movelh_ps(t0, t2));
+          _mm_storeu_ps(base.add(NR), _mm_movehl_ps(t2, t0));
+          _mm_storeu_ps(base.add(2 * NR), _mm_movelh_ps(t1, t3));
+          _mm_storeu_ps(base.add(3 * NR), _mm_movehl_ps(t3, t1));
+        }
+        kk += 4;
+      }
+      while kk < rows {
+        // SAFETY: `kk < rows <= k` and `j0 + j < NR`.
+        unsafe {
+          for (j, &p) in bp.iter().enumerate() {
+            *op.add(kk * NR + j0 + j) = *p.add(kk);
+          }
+        }
+        kk += 1;
+      }
+    }
+    if rows < k {
+      out[rows * NR..].fill(0.0);
+    }
+  }
+
+  /// 512-bit AVX-512F single-panel f32 tile (`MR × 16`), bit-exact with `tile`.
+  #[target_feature(enable = "avx512f")]
+  pub fn tile_f32_avx512(a: [&[f32]; MR], b: &[f32], k: usize) -> [[f32; NR]; MR] {
+    let a = a.map(|a| a[..k].as_ptr());
+    let b = &b[..k * NR];
+    let mut acc = [_mm512_setzero_ps(); MR];
+    for kk in 0..k {
+      // SAFETY: 16 floats of row kk of the panel, and element kk of each row of `a`.
+      unsafe {
+        let bv = _mm512_loadu_ps(b.as_ptr().add(kk * NR));
+        for r in 0..MR {
+          let v = _mm512_set1_ps(*a[r].add(kk));
+          acc[r] = _mm512_fmadd_ps(v, bv, acc[r]);
+        }
+      }
+    }
+    let mut out = [[0.0; NR]; MR];
+    for r in 0..MR {
+      // SAFETY: 16 floats per row.
+      unsafe { _mm512_storeu_ps(out[r].as_mut_ptr(), acc[r]) };
+    }
+    out
   }
 
   /// 512-bit AVX-512F paired 2-panel f32 tile (`MR × 32`), bit-exact with `tile`.
@@ -4019,6 +4168,179 @@ mod tests {
       for j in 0..n {
         let want: f32 = (0..rows).map(|kk| a[i * k + kk] * b[kk * n + j]).sum();
         assert_eq!(c[i * 32 + j], want, "{i} {j}");
+      }
+    }
+  }
+
+  #[cfg(target_arch = "x86_64")]
+  #[test]
+  fn panels_into_avx2_matches_scalar_bit_exact() {
+    if !crate::cpu::x86::avx2() {
+      return;
+    }
+    // Cover aligned and unaligned `n`, `k`, `rows`, `ld`, including 4x8, 4x4, and 1..3 tails,
+    // full panels + partial trailing panel, and `rows < k` zero padding.
+    let cases = [
+      (16, 4, 4, 4),
+      (16, 5, 5, 7),
+      (16, 7, 7, 9),
+      (16, 8, 8, 8),
+      (16, 9, 9, 13),
+      (16, 12, 12, 15),
+      (16, 13, 13, 17),
+      (16, 15, 19, 21),
+      (16, 48, 48, 48),
+      (16, 64, 64, 64),
+      (17, 11, 16, 13),
+      (32, 3, 5, 7),
+      (33, 29, 32, 35),
+      (49, 48, 64, 53),
+      (50, 64, 64, 71),
+      (64, 17, 24, 19),
+    ];
+    for &(n, rows, k, ld) in &cases {
+      let mut b = vec![f32::from_bits(0x7fc0_1234); n * ld];
+      for r in 0..n {
+        for c in 0..rows {
+          let i = r * ld + c;
+          let v = match i % 29 {
+            0 => -0.0f32,
+            1 => 0.0f32,
+            2 => f32::from_bits(0x0000_0007),
+            3 => f32::from_bits(0x7f80_0000),
+            4 => f32::from_bits(0xff80_0000),
+            5 => f32::from_bits(0x7fc0_abcd),
+            _ => ((i.wrapping_mul(2654435761) >> 8) as f32) * 0.001 - 10.0,
+          };
+          b[i] = v;
+        }
+      }
+      let num_panels = n.div_ceil(super::NR);
+      let mut got = vec![f32::from_bits(0xdead_beef); num_panels * k * super::NR];
+      let mut want = vec![f32::from_bits(0xdead_beef); num_panels * k * super::NR];
+      super::panels_into(&b, ld, n, k, rows, false, &mut got);
+      for (p, wp) in want.chunks_exact_mut(k * super::NR).enumerate() {
+        let row0 = p * super::NR;
+        let valid = super::NR.min(n - row0);
+        super::pack_panel_scalar(&b, ld, valid, k, rows, row0, wp);
+      }
+      for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+        assert_eq!(
+          g.to_bits(),
+          w.to_bits(),
+          "n={n} rows={rows} k={k} ld={ld} i={i}: {:#010x} vs {:#010x}",
+          g.to_bits(),
+          w.to_bits()
+        );
+      }
+    }
+  }
+
+  #[cfg(target_arch = "x86_64")]
+  #[test]
+  fn tile_f32_avx512_matches_avx2_bit_exact() {
+    if !crate::cpu::x86::avx512f() {
+      return;
+    }
+    for &k in &[1usize, 7, 16, 48, 63, 64, 129] {
+      let a_data: Vec<f32> = (0..super::MR * k)
+        .map(|i| (((i.wrapping_mul(7919) ^ (i >> 2)) % 251) as f32 - 125.0) / 31.0)
+        .collect();
+      let a_rows: [&[f32]; super::MR] = std::array::from_fn(|r| &a_data[r * k..][..k]);
+      let b: Vec<f32> = (0..k * super::NR)
+        .map(|i| (((i.wrapping_mul(104729) ^ (i >> 3)) % 257) as f32 - 128.0) / 19.0)
+        .collect();
+      // SAFETY: `avx512f()` implies AVX2+FMA on x86_64.
+      let want = unsafe { super::x86::tile(a_rows, &b, k) };
+      // SAFETY: checked `avx512f()` above.
+      let got = unsafe { super::x86::tile_f32_avx512(a_rows, &b, k) };
+      assert_tile_bits_eq(&want, &got, &format!("tile_f32_avx512 k={k}"));
+    }
+
+    // Odd trailing panel (`3 * NR = 48` and partial `n = 37`) across product_strided,
+    // product_bias, and jobs_f32.
+    let (m, k, n) = (13, 64, 48);
+    let a: Vec<f32> = (0..m * k).map(|i| ((i * 31 % 67) as f32 - 33.0) / 16.0).collect();
+    let b_raw: Vec<f32> = (0..n * k).map(|i| ((i * 53 % 97) as f32 - 48.0) / 17.0).collect();
+    let b_panels = super::panels(&b_raw, k, n, k, k, false);
+    let mut c_strided = vec![0.0; m * n];
+    super::product_strided(
+      &a,
+      &b_panels,
+      &mut c_strided,
+      super::ProductStridedArgs { lda: k, m, b_rows: k, k, ldc: n },
+    );
+    for i in (0..m).step_by(super::MR) {
+      let a_rows = super::clamped_rows(&a, k, k, i, m);
+      for p in 0..n / super::NR {
+        // SAFETY: `avx512f()` implies AVX2+FMA.
+        let want =
+          unsafe { super::x86::tile(a_rows, &b_panels[p * k * super::NR..][..k * super::NR], k) };
+        for (dr, row) in (i..(i + super::MR).min(m)).enumerate() {
+          for c in 0..super::NR {
+            assert_eq!(
+              c_strided[row * n + p * super::NR + c].to_bits(),
+              want[dr][c].to_bits(),
+              "product_strided row={row} p={p} c={c}"
+            );
+          }
+        }
+      }
+    }
+
+    let n_part = 37;
+    let b_part = super::panels(&b_raw[..n_part * k], k, n_part, k, k, false);
+    let bias: Vec<f32> = (0..n_part).map(|i| i as f32 * 0.125 - 2.0).collect();
+    let mut c_bias = vec![0.0; m * n_part];
+    super::product_bias(
+      &a,
+      &b_part,
+      &bias,
+      &mut c_bias,
+      super::ProductBiasArgs { lda: k, m, n: n_part, k, ldc: n_part, epilogue: Epilogue::Bias },
+    );
+    for i in (0..m).step_by(super::MR) {
+      let a_rows = super::clamped_rows(&a, k, k, i, m);
+      for p in 0..n_part.div_ceil(super::NR) {
+        // SAFETY: `avx512f()` implies AVX2+FMA.
+        let want =
+          unsafe { super::x86::tile(a_rows, &b_part[p * k * super::NR..][..k * super::NR], k) };
+        let col0 = p * super::NR;
+        let len = super::NR.min(n_part - col0);
+        for (dr, row) in (i..(i + super::MR).min(m)).enumerate() {
+          for c in 0..len {
+            let want_v = want[dr][c] + bias[col0 + c];
+            assert_eq!(
+              c_bias[row * n_part + col0 + c].to_bits(),
+              want_v.to_bits(),
+              "product_bias row={row} p={p} c={c}"
+            );
+          }
+        }
+      }
+    }
+
+    // Odd panel count in `jobs_f32` (F32 linear layer).
+    let l = f32_linear(&[k, n], &b_raw, vec![0.0; n]);
+    let mut c_gemm = vec![0.0; m * n];
+    super::jobs_f32(&l, &a, k, &mut c_gemm, m, Epilogue::Bias, k * super::NR);
+    for i in (0..m).step_by(super::MR) {
+      let a_rows = super::clamped_rows(&a, k, k, i, m);
+      for p in 0..n / super::NR {
+        let mut panel = vec![0.0; k * super::NR];
+        let mut wide = vec![0.0; k];
+        l.pack(p, &mut panel, &mut wide);
+        // SAFETY: `avx512f()` implies AVX2+FMA.
+        let want = unsafe { super::x86::tile(a_rows, &panel, k) };
+        for (dr, row) in (i..(i + super::MR).min(m)).enumerate() {
+          for c in 0..super::NR {
+            assert_eq!(
+              c_gemm[row * n + p * super::NR + c].to_bits(),
+              want[dr][c].to_bits(),
+              "jobs_f32 row={row} p={p} c={c}"
+            );
+          }
+        }
       }
     }
   }
