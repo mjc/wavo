@@ -1031,7 +1031,7 @@ fn validation_suite() -> &'static ValidationSuite {
 }
 
 pub(crate) fn assembled_shaders_validate_and_translate_all_backends() {
-  assert_eq!(crate::gpu::kernels::ALL.len(), 184, "kernels::ALL count drifted");
+  assert_eq!(crate::gpu::kernels::ALL.len(), 185, "kernels::ALL count drifted");
   let suite = validation_suite();
   assert!(
     suite.translate_errors.is_empty(),

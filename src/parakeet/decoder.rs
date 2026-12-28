@@ -375,68 +375,103 @@ impl Decoder {
       p.tdt_gemv_cond(&s.st, (&s.x, 0), &gd.pred_w, &s.pred, true);
     };
 
-    // Hotwords path: keep weights on GPU, read logits per decision so `Boost` ranks identically.
+    // Hotwords path: pack the Boost automaton onto the GPU for the same batched loop; keep the
+    // per-decision logits readback only if a bonus is negative or non-finite.
+    let mut boost_buf = None;
+    let mut boost_groups = Groups::new();
+    let mut boost_start = None;
     if let Some(boost) = boost {
-      let mut out = Vec::new();
-      let mut st = init;
-      let mut at = boost.start();
-      let (max_symbols, global) = match self.budget {
-        SymbolBudget::PerFrame(n) => (n, false),
-        SymbolBudget::Global(n) => (n, true),
-      };
-      let mut t = 0usize;
-      let mut symbols = 0usize;
-      let mut left = if global { max_symbols.saturating_mul(frames) } else { usize::MAX };
-      let mut logits = vec![0.0f32; gd.outputs];
-      while t < frames && left > 0 {
-        let got = gpu.run(&mut s.step_groups, &s.part, &s.part_read, gd.outputs, |p| {
-          record_pred(p);
-          p.tdt_joint_out(&s.st, (enc, enc_width), &s.pred, &gd.out_w, &s.part, gd.outputs, true);
-        })?;
-        logits.copy_from_slice(&got);
-        let (mut token, d) = choose(&mut logits, self.classes, self.blank, Some((boost, at)));
-        if global && self.durations[d] == 0 && repeats_pair(&out, t, token) {
-          token = self.blank;
-        }
-        st[8] = 0;
-        if token != self.blank {
-          out.push((token as u32, t as u32));
-          at = boost.next(at, token);
-          st[2] = token as u32;
-          st[3] = 1;
-        } else {
-          st[3] = 0;
-        }
-        if global {
-          left -= 1;
-          t += if token == self.blank { self.durations[d].max(1) } else { self.durations[d] };
-        } else {
-          t += self.durations[d];
-          symbols += 1;
-          if self.durations[d] != 0 {
-            symbols = 0;
-          } else if symbols >= max_symbols || token == self.blank {
-            t += 1;
-            symbols = 0;
+      if let Some(packed) = boost.pack_gpu(self.classes, self.blank) {
+        let buf = gpu.buffer(packed.len());
+        gpu.write(&buf, bytemuck::cast_slice(&packed));
+        boost_buf = Some(buf);
+        boost_start = Some(boost.start() as u32);
+      } else {
+        let mut out = Vec::new();
+        let mut st = init;
+        let mut at = boost.start();
+        let (max_symbols, global) = match self.budget {
+          SymbolBudget::PerFrame(n) => (n, false),
+          SymbolBudget::Global(n) => (n, true),
+        };
+        let mut t = 0usize;
+        let mut symbols = 0usize;
+        let mut left = if global { max_symbols.saturating_mul(frames) } else { usize::MAX };
+        let mut logits = vec![0.0f32; gd.outputs];
+        while t < frames && left > 0 {
+          let got = gpu.run(&mut s.step_groups, &s.part, &s.part_read, gd.outputs, |p| {
+            record_pred(p);
+            p.tdt_joint_out(&s.st, (enc, enc_width), &s.pred, &gd.out_w, &s.part, gd.outputs, true);
+          })?;
+          logits.copy_from_slice(&got);
+          let (mut token, d) = choose(&mut logits, self.classes, self.blank, Some((boost, at)));
+          if global && self.durations[d] == 0 && repeats_pair(&out, t, token) {
+            token = self.blank;
           }
+          st[8] = 0;
+          if token != self.blank {
+            out.push((token as u32, t as u32));
+            at = boost.next(at, token);
+            st[2] = token as u32;
+            st[3] = 1;
+          } else {
+            st[3] = 0;
+          }
+          if global {
+            left -= 1;
+            t += if token == self.blank { self.durations[d].max(1) } else { self.durations[d] };
+          } else {
+            t += self.durations[d];
+            symbols += 1;
+            if self.durations[d] != 0 {
+              symbols = 0;
+            } else if symbols >= max_symbols || token == self.blank {
+              t += 1;
+              symbols = 0;
+            }
+          }
+          st[0] = t as u32;
+          st[7] = u32::from(t >= frames || (global && left == 0));
+          gpu.write(&s.st, &st.map(f32::from_bits));
         }
-        st[0] = t as u32;
-        st[7] = u32::from(t >= frames || (global && left == 0));
-        gpu.write(&s.st, &st.map(f32::from_bits));
+        return Ok(out);
       }
-      return Ok(out);
+    }
+
+    if let Some(start) = boost_start {
+      let mut st_init = init;
+      st_init[15] = start;
+      gpu.write(&s.st, &st_init.map(f32::from_bits));
     }
 
     let mut out = Vec::new();
     let global = matches!(self.budget, SymbolBudget::Global(_));
     loop {
-      let st_raw = gpu.run(&mut s.batch_groups, &s.st, &s.st_read, 16, |p| {
-        for _ in 0..GPU_TDT_BATCH {
-          record_pred(p);
-          p.tdt_joint_out(&s.st, (enc, enc_width), &s.pred, &gd.out_w, &s.part, gd.outputs, false);
-          p.tdt_step(&s.st, &s.part, &s.out, gd.tok_wgs);
-        }
-      })?;
+      let st_raw = if let Some(bb) = boost_buf.as_ref() {
+        gpu.run(&mut boost_groups, &s.st, &s.st_read, 16, |p| {
+          for _ in 0..GPU_TDT_BATCH {
+            record_pred(p);
+            p.tdt_joint_out(&s.st, (enc, enc_width), &s.pred, &gd.out_w, &s.part, gd.outputs, true);
+            p.tdt_step_boost(&s.st, &s.part, bb, &s.out, self.classes);
+          }
+        })?
+      } else {
+        gpu.run(&mut s.batch_groups, &s.st, &s.st_read, 16, |p| {
+          for _ in 0..GPU_TDT_BATCH {
+            record_pred(p);
+            p.tdt_joint_out(
+              &s.st,
+              (enc, enc_width),
+              &s.pred,
+              &gd.out_w,
+              &s.part,
+              gd.outputs,
+              false,
+            );
+            p.tdt_step(&s.st, &s.part, &s.out, gd.tok_wgs);
+          }
+        })?
+      };
       let mut st = [0u32; 16];
       for (dst, &v) in st.iter_mut().zip(&st_raw) {
         *dst = v.to_bits();
@@ -800,5 +835,226 @@ mod tests {
     // Where the model picks blank, blank it stays, however near the term's token.
     logits[BLANK] = 2.5;
     assert_eq!(super::choose(&mut logits, 10, BLANK, Some((&boost, after))), (BLANK, 1));
+  }
+
+  #[test]
+  fn tdt_step_boost_matches_cpu_adverse_cases() {
+    use super::{GPU_ST_WORDS, SymbolBudget, choose, repeats_pair};
+    use crate::gpu::{Gpu, Groups};
+
+    let gpu = Gpu::new(false, None).expect("gpu init");
+    let classes = 300usize;
+    let blank = 299usize;
+    let durations = [0usize, 1, 3];
+    let max_out = 8usize;
+    let frames = 20usize;
+
+    let run_case = |boost: &Boost, budget: SymbolBudget, steps: &[(Vec<f32>, usize)]| {
+      let packed = boost.pack_gpu(classes, blank).expect("pack boost");
+      let st_buf = gpu.buffer(GPU_ST_WORDS);
+      let st_read = gpu.readback(GPU_ST_WORDS);
+      let part_buf = gpu.buffer(classes + durations.len());
+      let boost_buf = gpu.buffer(packed.len());
+      let out_buf = gpu.buffer(max_out * 2);
+      let out_read = gpu.readback(max_out * 2);
+      let mut groups = Groups::new();
+      let mut read_groups = Groups::new();
+      gpu.write(&boost_buf, bytemuck::cast_slice(&packed));
+
+      let (max_symbols, global) = match budget {
+        SymbolBudget::PerFrame(n) => (n, false),
+        SymbolBudget::Global(n) => (n, true),
+      };
+      let mut st = [0u32; GPU_ST_WORDS];
+      st[1] = frames as u32;
+      st[3] = 1;
+      st[5] = if global { (max_symbols * frames) as u32 } else { u32::MAX };
+      st[8] = 1;
+      st[9] = max_out as u32;
+      st[10] = u32::from(global);
+      st[11] = max_symbols as u32;
+      st[12] = blank as u32;
+      st[13] = classes as u32;
+      st[14] = durations.len() as u32;
+      st[15] = boost.start() as u32;
+      for (dst, &d) in st[16..].iter_mut().zip(&durations) {
+        *dst = d as u32;
+      }
+      gpu.write(&st_buf, &st.map(f32::from_bits));
+
+      let mut gpu_out = Vec::new();
+      let mut cpu_out = Vec::new();
+      let (mut ct, mut csym, mut cleft, mut cat) =
+        (0usize, 0usize, if global { max_symbols * frames } else { usize::MAX }, boost.start());
+
+      for (tok_logits, d_pick) in steps {
+        if ct >= frames || (global && cleft == 0) {
+          break;
+        }
+        let mut full = vec![-10.0f32; classes + durations.len()];
+        full[..tok_logits.len()].copy_from_slice(tok_logits);
+        full[classes + d_pick] = 5.0;
+
+        // CPU oracle step.
+        let mut cfull = full.clone();
+        let (mut ctok, cd) = choose(&mut cfull, classes, blank, Some((boost, cat)));
+        assert_eq!(cd, *d_pick);
+        if global && durations[cd] == 0 && repeats_pair(&cpu_out, ct, ctok) {
+          ctok = blank;
+        }
+        if ctok != blank {
+          cpu_out.push((ctok as u32, ct as u32));
+          cat = boost.next(cat, ctok);
+        }
+        if global {
+          cleft -= 1;
+          ct += if ctok == blank { durations[cd].max(1) } else { durations[cd] };
+        } else {
+          ct += durations[cd];
+          csym += 1;
+          if durations[cd] != 0 {
+            csym = 0;
+          } else if csym >= max_symbols || ctok == blank {
+            ct += 1;
+            csym = 0;
+          }
+        }
+
+        // GPU step, handling `out` rollover identically to `decode_gpu`.
+        let mut retry = true;
+        while retry {
+          gpu.write(&part_buf, &full);
+          let raw = gpu
+            .run(&mut groups, &st_buf, &st_read, 16, |p| {
+              p.tdt_step_boost(&st_buf, &part_buf, &boost_buf, &out_buf, classes);
+            })
+            .expect("gpu step");
+          let cur: Vec<u32> = raw.into_iter().map(f32::to_bits).collect();
+          if cur[7] == 0 {
+            assert_eq!(cur[15] as usize, cat, "boost state diverged");
+            assert_eq!(cur[0] as usize, ct, "frame diverged");
+            retry = false;
+            continue;
+          }
+          let out_len = cur[6] as usize;
+          let done = cur[0] as usize >= frames || (global && cur[5] == 0);
+          let pairs =
+            gpu.run(&mut read_groups, &out_buf, &out_read, out_len * 2, |_| {}).expect("read out");
+          let keep = if global && !done { 4 } else { 0 };
+          let hist = super::flush_gpu_output(&mut gpu_out, &pairs, keep);
+          if done {
+            assert_eq!(cur[15] as usize, cat, "final boost state diverged");
+            break;
+          }
+          // Overflow must not commit or advance `bstate` before retrying the same step.
+          assert_eq!(cur[3], 0, "overflow must clear emitted flag");
+          assert_eq!(
+            cur[0] as usize,
+            ct - if global {
+              if ctok == blank { durations[cd].max(1) } else { durations[cd] }
+            } else if durations[cd] != 0 || (csym != 0 && ctok != blank) {
+              durations[cd]
+            } else {
+              1
+            },
+            "overflow moved frame early"
+          );
+          gpu.write(&out_buf, hist);
+          st[..16].copy_from_slice(&cur);
+          st[6] = keep as u32;
+          st[7] = 0;
+          gpu.write(&st_buf, &st.map(f32::from_bits));
+        }
+      }
+      // Flush any pairs left in `out_buf` after the last scripted step.
+      let mut st_read_groups = Groups::new();
+      let tail_st: Vec<u32> = gpu
+        .run(&mut st_read_groups, &st_buf, &st_read, 16, |_| {})
+        .expect("read final state")
+        .into_iter()
+        .map(f32::to_bits)
+        .collect();
+      if tail_st[7] == 0 && tail_st[6] > 0 {
+        let pairs = gpu
+          .run(&mut read_groups, &out_buf, &out_read, tail_st[6] as usize * 2, |_| {})
+          .expect("read final out");
+        super::flush_gpu_output(&mut gpu_out, &pairs, 0);
+      }
+      assert_eq!(gpu_out, cpu_out);
+    };
+
+    let make = |entries: &[(usize, f32)]| {
+      let mut v = vec![-10.0f32; classes];
+      for &(i, x) in entries {
+        v[i] = x;
+      }
+      v
+    };
+
+    // Overlapping terms, tail match, failure fallback, raw-blank veto, ties, ABABA, and rollover.
+    let boost = Boost::new(
+      &[(vec![1, 2, 3, 4], 1), (vec![2, 3], 1), (vec![2, 5], 1), (vec![7, 1], 1)],
+      3.0,
+      None,
+    );
+    let global_steps = vec![
+      // Raw 1 enters state [1].
+      (make(&[(1, 4.0), (2, 1.0)]), 1),
+      // Raw blank beats everything: must emit blank and keep state [1].
+      (make(&[(blank, 9.0), (2, 8.0)]), 0),
+      // Raw 20 = 4.0 vs boosted 2 = 1.0 + 3.0 = 4.0 (2 < 20 -> tie goes to 2!).
+      (make(&[(20, 4.0), (2, 1.0)]), 1),
+      // From [1,2], raw 3 is inside bonus (4.0+3.0=7.0), boosted 5 is 4.0+3.0=7.0 (3 < 5 -> 3!).
+      (make(&[(3, 4.0), (5, 4.0)]), 0),
+      // From [1,2,3], raw 20 = 4.0 vs boosted 4 = 1.0 + 3.0 = 4.0 (4 < 20 -> 4, completes term!).
+      (make(&[(20, 4.0), (4, 1.0)]), 0),
+      // Enter [1,2], then failure fallback to [2,5] where 5 keeps bonus.
+      (make(&[(1, 5.0)]), 0),
+      (make(&[(2, 2.0), (25, 4.0)]), 0),
+      (make(&[(5, 2.0), (25, 4.0)]), 0),
+      // Now force rollover around max_out = 8 and push past it.
+      (make(&[(1, 5.0)]), 0),
+      (make(&[(2, 2.0), (25, 4.0)]), 0),
+      (make(&[(5, 2.0), (25, 4.0)]), 1),
+      // Build ABAB (6, 8, 6, 8) then boosted 6 with dur=0 triggers ABABA veto -> blank!
+      (make(&[(1, 5.0)]), 1),
+      (make(&[(2, 2.0), (30, 4.0)]), 1),
+      // Unboosted 6, 8, then boosted pair completing 1->2 cycle on same frame.
+      (make(&[(1, 5.0)]), 0),
+      (make(&[(2, 2.0), (30, 4.0)]), 0),
+      (make(&[(1, 2.0), (30, 4.0)]), 0),
+    ];
+    run_case(&boost, SymbolBudget::Global(10), &global_steps);
+
+    // Exact tie where unboosted raw_best < boosted candidate: lower index wins.
+    let tie_steps = vec![
+      (make(&[(7, 5.0)]), 1),
+      // From [7], 1 earns +3 -> 4.0, unboosted 0 is 4.0 (0 < 1 -> unboosted 0 wins!).
+      (make(&[(0, 4.0), (1, 1.0)]), 1),
+      // Per-frame cap and blank advance.
+      (make(&[(7, 5.0)]), 0),
+      (make(&[(1, 2.0), (20, 4.0)]), 0),
+      (make(&[(blank, 9.0), (2, 8.0)]), 0),
+    ];
+    run_case(&boost, SymbolBudget::PerFrame(2), &tie_steps);
+
+    // Empty boost automaton.
+    let empty = Boost::new(&[], 3.0, None);
+    run_case(&empty, SymbolBudget::Global(10), &tie_steps);
+
+    // Trigger explicit ABABA veto via a boosted token (term [10, 11], bonus on 11).
+    let ababa_boost = Boost::new(&[(vec![10, 11], 1)], 3.0, None);
+    let ababa_steps = vec![
+      (make(&[(11, 5.0)]), 1),
+      (make(&[(10, 5.0)]), 1),
+      (make(&[(11, 5.0)]), 0),
+      (make(&[(10, 5.0)]), 0),
+      // State is [10], out has [(11,0),(10,1),(11,2),(10,2)]; boosted 11 beats 50 -> ABABA ->
+      // blank!
+      (make(&[(11, 2.0), (50, 4.0)]), 0),
+      // Next step still has state [10] (veto did NOT advance!), so 11 still earns +3!
+      (make(&[(11, 2.0), (50, 4.0)]), 1),
+    ];
+    run_case(&ababa_boost, SymbolBudget::Global(10), &ababa_steps);
   }
 }

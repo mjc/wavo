@@ -109,4 +109,19 @@ impl Pass<'_> {
     let bind = tdt::TdtStepBind { st, part, out };
     self.run_op_slot(&b.step, &bind, &params);
   }
+
+  /// Picks token with a packed `Boost` automaton over raw logits in `part` and advances `st`.
+  pub(crate) fn tdt_step_boost(
+    &mut self,
+    st: &Buffer,
+    part: &Buffer,
+    boost: &Buffer,
+    out: &Buffer,
+    classes: usize,
+  ) {
+    let b = tdt_bundle(self.gpu);
+    let params = tdt::TdtStepBoostParams { classes: classes as u32 };
+    let bind = tdt::TdtStepBoostBind { st, part, boost, out };
+    self.run_op_slot(&b.step_boost, &bind, &params);
+  }
 }

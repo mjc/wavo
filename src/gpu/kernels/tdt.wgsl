@@ -314,3 +314,182 @@ fn main(@builtin(local_invocation_index) lid: u32) {
   st[6] = out_len;
   st[7] = u32(t >= frames || (global && left == 0u));
 }
+
+// @section tdt_step_boost
+// Finds the raw token argmax over `part[0..classes]`, ranks non-negative `boost` candidates only
+// when the raw argmax is non-blank, checks duration and ABABA cycle guards, and advances the
+// packed Aho-Corasick state in `st[15]` only when a non-blank token is committed.
+
+var<workgroup> red_v: array<f32, 256>;
+var<workgroup> red_i: array<u32, 256>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(local_invocation_index) lid: u32) {
+  let is_on = st[7] == 0u;
+  let classes = p.classes;
+  var has = false;
+  var bv = 0.0;
+  var bi = 0u;
+  if (is_on) {
+    for (var i = lid; i < classes; i += 256u) {
+      let v = bitcast<f32>(part[i]);
+      if (!has || v > bv) {
+        has = true;
+        bv = v;
+        bi = i;
+      }
+    }
+  }
+  // Unused lanes encode `idx = 0xFFFFFFFF` so they never win a tie.
+  red_v[lid] = bv;
+  red_i[lid] = select(0xFFFFFFFFu, bi, has);
+  workgroupBarrier();
+  for (var stride = 128u; stride > 0u; stride >>= 1u) {
+    if (lid < stride) {
+      let li = red_i[lid];
+      let ri = red_i[lid + stride];
+      let lv = red_v[lid];
+      let rv = red_v[lid + stride];
+      let take_r = ri != 0xFFFFFFFFu && (li == 0xFFFFFFFFu || rv > lv || (rv == lv && ri < li));
+      if (take_r) {
+        red_v[lid] = rv;
+        red_i[lid] = ri;
+      }
+    }
+    workgroupBarrier();
+  }
+  if (!is_on || lid != 0u) {
+    return;
+  }
+
+  var t = st[0];
+  let frames = st[1];
+  var symbols = st[4];
+  var left = st[5];
+  var out_len = st[6];
+  let max_out = st[9];
+  let global = st[10] != 0u;
+  let max_symbols = st[11];
+  let blank = st[12];
+  let n_dur = st[14];
+  var bstate = st[15];
+
+  var token = red_i[0];
+  var best_v = red_v[0];
+  let n_states = boost[0];
+  let child_off = boost[2];
+  let bonus_off = boost[3];
+  if (token != blank && bstate < n_states) {
+    let b_base = 4u + 5u * bstate;
+    let b_start = boost[b_base + 3u];
+    let b_len = boost[b_base + 4u];
+    for (var k = 0u; k < b_len; k++) {
+      let p_idx = bonus_off + 2u * (b_start + k);
+      let bt = boost[p_idx];
+      let bonus = bitcast<f32>(boost[p_idx + 1u]);
+      if (bt < classes && bt != blank) {
+        let cand = bitcast<f32>(part[bt]) + bonus;
+        if (cand > best_v || (cand == best_v && bt < token)) {
+          best_v = cand;
+          token = bt;
+        }
+      }
+    }
+  }
+
+  var best_d = 0u;
+  var best_dv = bitcast<f32>(part[classes]);
+  for (var d = 1u; d < n_dur; d++) {
+    let dv = bitcast<f32>(part[classes + d]);
+    if (dv > best_dv) {
+      best_dv = dv;
+      best_d = d;
+    }
+  }
+  let dur = st[16u + best_d];
+
+  if (global && dur == 0u && out_len >= 4u) {
+    let a = out[2u * (out_len - 4u)];
+    let b = out[2u * (out_len - 3u)];
+    let c = out[2u * (out_len - 2u)];
+    let c_frame = out[2u * (out_len - 2u) + 1u];
+    let dd = out[2u * (out_len - 1u)];
+    if (c_frame == t && a == c && b == dd && a == token) {
+      token = blank;
+    }
+  }
+
+  // Stop before overflowing `out` without committing or advancing `bstate`.
+  if (token != blank && out_len >= max_out) {
+    st[3] = 0u;
+    st[7] = 1u;
+    return;
+  }
+
+  st[8] = 0u;
+  if (token != blank) {
+    out[2u * out_len] = token;
+    out[2u * out_len + 1u] = t;
+    out_len += 1u;
+    st[2] = token;
+    st[3] = 1u;
+    if (bstate < n_states) {
+      var cur = bstate;
+      for (var step = 0u; step <= n_states; step++) {
+        let node_base = 4u + 5u * cur;
+        let c_start = boost[node_base + 1u];
+        let c_len = boost[node_base + 2u];
+        var lo = 0u;
+        var hi = c_len;
+        var found = false;
+        var next_st = 0u;
+        while (lo < hi) {
+          let mid = (lo + hi) >> 1u;
+          let cp = child_off + 2u * (c_start + mid);
+          let ct = boost[cp];
+          if (ct == token) {
+            next_st = boost[cp + 1u];
+            found = true;
+            break;
+          } else if (ct < token) {
+            lo = mid + 1u;
+          } else {
+            hi = mid;
+          }
+        }
+        if (found) {
+          bstate = next_st;
+          break;
+        }
+        if (cur == 0u) {
+          bstate = 0u;
+          break;
+        }
+        cur = boost[node_base];
+      }
+    }
+  } else {
+    st[3] = 0u;
+  }
+
+  if (global) {
+    left -= 1u;
+    t += select(dur, max(dur, 1u), token == blank);
+  } else {
+    t += dur;
+    symbols += 1u;
+    if (dur != 0u) {
+      symbols = 0u;
+    } else if (symbols >= max_symbols || token == blank) {
+      t += 1u;
+      symbols = 0u;
+    }
+  }
+
+  st[0] = t;
+  st[4] = symbols;
+  st[5] = left;
+  st[6] = out_len;
+  st[7] = u32(t >= frames || (global && left == 0u));
+  st[15] = bstate;
+}

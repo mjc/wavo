@@ -1206,6 +1206,36 @@ plus first call.
 
 ### Memory
 
+- 2026-12-27, Parakeet GPU TDT hotwords (`Boost::pack_gpu`, `tdt_step_boost` in
+  `src/gpu/kernels/tdt.wgsl`), AMD Radeon 760M (RADV PHOENIX, `MALLOC_ARENA_MAX=2
+  MALLOC_TRIM_THRESHOLD_=131072`): serialized the non-negative Aho-Corasick `Boost` automaton once
+  per hotword request into a transient GPU buffer and ran `tdt_joint_out(write_logits = true)` +
+  `tdt_step_boost` inside the same `GPU_TDT_BATCH = 64` loop (storing `bstate` in `st[15]`,
+  skipping bonuses when raw argmax is `blank`, keeping the ABABA cycle guard and rollover
+  behavior, falling back to logits readback only for negative/non-finite bonuses, and adding zero
+  retained memory or changes to the non-hotword path). `hot.py` A/B/A (`jfk.wav`,
+  `country,Americans,United States`, vs `target/combined-rss-r2/wavo` at `5440f37e`, exact JSON):
+  `old` regular `157.99 / 142.08` / hotwords `152.84 / 135.54 ms`, `new` regular
+  `146.12 / 139.08` / hotwords `143.70 / 137.79 ms` (down from `271.66 ms` at `16748a41`),
+  `old2` regular `149.37 / 133.47` / hotwords `149.79 / 133.77 ms`. Paired interleaved benchmark
+  (`target/combined-rss-boost/paired.log`, quiet 760M, exact JSON across `old1`/`new1`/`old2`,
+  `new` vs `min(old1, old2)` median): `jfk` (11 s, 3 terms) `old 111.6 / 111.7` vs `new 111.3 /
+  111.5 ms` (`gpu_dec −0.3 ms`, `boost_extra −0.1 ms`), `product-names` (56 s, 9 terms) `old
+  502.0 / 503.3` vs `new 470.5 / 473.2 ms` (`gpu_dec −31.5 ms`, `boost_extra +1.5 ms`), `uk-long`
+  (29 s, 3 Cyrillic terms, changes output) `old 267.6 / 268.4` vs `new 265.2 / 266.6 ms`
+  (`gpu_dec −2.4 ms`, `boost_extra +0.0 ms`), `dots` (35 s, 36 terms) `old 303.1 / 304.0` vs `new
+  295.3 / 297.6 ms` (`gpu_dec −7.8 ms`, `boost_extra +1.2 ms`). (Earlier un-paired `product-names`
+  and `uk-long` runs hit host/GPU bursts.) Full 43-min four-model `combined.py`
+  (`target/combined-rss-boost/`): warm `VmRSS 83892 KiB` (`RssAnon 37408 KiB`, `VmHWM
+  92644 KiB`), `long` `192.88 s`, peak `VmHWM 96620 KiB` (`98.9 MB` decimal, `RssAnon 40936 KiB`,
+  under `100 MB` decimal), `parakeet.json`, `speaker.json`, `long.json`, and all 8 alignments
+  byte-identical to `target/combined-rss-r2/`. With a real `uk-long` `fleurs-uk` hotword call
+  before and after `long` (`target/combined-rss-boost-hot/`): first hotword call added
+  `+1404 KiB RssAnon` (lazy `tdt_step_boost` pipeline compile; second call `+4 KiB`), warm
+  `VmRSS 84948 KiB` (`RssAnon 38860 KiB`, `VmHWM 93984 KiB`), `long` `335.56 s`, peak
+  `VmHWM 97804 KiB` (`100.2 MB` decimal, `95.5 MiB` binary, `RssAnon 42680 KiB`, `parakeet`/
+  `speaker`/`long`/alignments byte-identical to `target/combined-rss-r2/`). Kept.
+
 - 2026-12-27, Parakeet Ultra batched GPU-resident TDT decoder (`src/gpu/kernels/tdt.wgsl`,
   `GPU_TDT_BATCH = 64`), AMD Radeon 760M (RADV PHOENIX, `MALLOC_ARENA_MAX=2
   MALLOC_TRIM_THRESHOLD_=131072`): replaced the CPU decoder weights (`13414 KiB`: `joint.out`

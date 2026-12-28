@@ -165,6 +165,72 @@ impl Boost {
 
     best
   }
+
+  /// Packs the automaton for GPU TDT decoding when every in-range non-blank bonus is finite and
+  /// non-negative. Layout: `[n_states, start, child_off, bonus_off]`, `5 * n_states` node words
+  /// `(fail, child_start, child_len, bonus_start, bonus_len)`, sorted `(token, next)` child pairs,
+  /// and sorted `(token, bonus_bits)` bonus pairs.
+  pub(crate) fn pack_gpu(&self, classes: usize, blank: usize) -> Option<Vec<u32>> {
+    let n_states = self.nodes.len();
+    if n_states == 0 || self.start >= n_states || self.bonus.len() != n_states {
+      return None;
+    }
+    let nodes_words = n_states.checked_mul(5)?;
+    let child_off = 4usize.checked_add(nodes_words)?;
+    let child_pairs: usize = self.nodes.iter().map(|n| n.children.len()).sum();
+    let bonus_off = child_off.checked_add(child_pairs.checked_mul(2)?)?;
+    let mut bonus_pairs = 0usize;
+    for list in &self.bonus {
+      for &(token, bonus) in list {
+        if (token as usize) < classes && token as usize != blank {
+          if !bonus.is_finite() || bonus < 0.0 {
+            return None;
+          }
+          bonus_pairs = bonus_pairs.checked_add(1)?;
+        }
+      }
+    }
+    let total = bonus_off.checked_add(bonus_pairs.checked_mul(2)?)?;
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(&[
+      u32::try_from(n_states).ok()?,
+      u32::try_from(self.start).ok()?,
+      u32::try_from(child_off).ok()?,
+      u32::try_from(bonus_off).ok()?,
+    ]);
+    let mut children = Vec::with_capacity(child_pairs * 2);
+    let mut bonuses = Vec::with_capacity(bonus_pairs * 2);
+    for (node, blist) in self.nodes.iter().zip(&self.bonus) {
+      if node.fail >= n_states {
+        return None;
+      }
+      let c_start = children.len() / 2;
+      for &(token, next) in &node.children {
+        if next >= n_states {
+          return None;
+        }
+        children.push(token);
+        children.push(u32::try_from(next).ok()?);
+      }
+      let b_start = bonuses.len() / 2;
+      for &(token, bonus) in blist {
+        if (token as usize) < classes && token as usize != blank {
+          bonuses.push(token);
+          bonuses.push(bonus.to_bits());
+        }
+      }
+      out.extend_from_slice(&[
+        u32::try_from(node.fail).ok()?,
+        u32::try_from(c_start).ok()?,
+        u32::try_from(node.children.len()).ok()?,
+        u32::try_from(b_start).ok()?,
+        u32::try_from(bonuses.len() / 2 - b_start).ok()?,
+      ]);
+    }
+    out.extend_from_slice(&children);
+    out.extend_from_slice(&bonuses);
+    Some(out)
+  }
 }
 
 /// The automaton of `terms` spelled from a word start, as written and with the first letter's
@@ -317,5 +383,49 @@ mod tests {
     assert_eq!(flip("Postgres").as_deref(), Some("postgres"));
     assert_eq!(flip("москва").as_deref(), Some("Москва"));
     assert_eq!(flip("3D"), None);
+  }
+
+  #[test]
+  fn pack_gpu_round_trips_and_rejects_negative_bonus() {
+    let b = Boost::new(&[(vec![7, 1, 2, 3], 2), (vec![2, 4], 1), (vec![9, 1], 1)], 2.5, Some(7));
+    // Blank = 4 filters out token 4 from bonuses; classes = 8 filters out token 9.
+    let packed = b.pack_gpu(8, 4).expect("non-negative bonuses pack");
+    let [n_states, start, child_off, bonus_off] =
+      [packed[0], packed[1], packed[2], packed[3]].map(|v| v as usize);
+    assert_eq!(n_states, b.nodes.len());
+    assert_eq!(start, b.start());
+    assert_eq!(child_off, 4 + 5 * n_states);
+    for s in 0..n_states {
+      let base = 4 + 5 * s;
+      let fail = packed[base] as usize;
+      let c_start = packed[base + 1] as usize;
+      let c_len = packed[base + 2] as usize;
+      let b_start = packed[base + 3] as usize;
+      let b_len = packed[base + 4] as usize;
+      assert_eq!(fail, b.nodes[s].fail);
+      let c_got: Vec<(u32, usize)> = (0..c_len)
+        .map(|i| {
+          let at = child_off + 2 * (c_start + i);
+          (packed[at], packed[at + 1] as usize)
+        })
+        .collect();
+      assert_eq!(c_got, b.nodes[s].children);
+      let b_got: Vec<(u32, f32)> = (0..b_len)
+        .map(|i| {
+          let at = bonus_off + 2 * (b_start + i);
+          (packed[at], f32::from_bits(packed[at + 1]))
+        })
+        .collect();
+      let b_exp: Vec<(u32, f32)> =
+        b.bonus[s].iter().copied().filter(|&(t, _)| t < 8 && t != 4).collect();
+      assert_eq!(b_got, b_exp);
+    }
+
+    let neg = Boost::new(&[(vec![1, 2], 1)], -1.0, None);
+    assert!(neg.pack_gpu(8, 4).is_none());
+    let nan = Boost::new(&[(vec![1, 2], 1)], f32::NAN, None);
+    assert!(nan.pack_gpu(8, 4).is_none());
+    let inf = Boost::new(&[(vec![1, 2], 1)], f32::INFINITY, None);
+    assert!(inf.pack_gpu(8, 4).is_none());
   }
 }
