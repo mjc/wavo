@@ -25,7 +25,7 @@ impl Encoder {
       subsampling: Subsampling::load(g, [ch, MELS, d], SubsamplingKind::Cohere)?,
       conformer: Conformer::load(g, cfg)?,
       norm: g.tensor("enc.final_norm.weight", &[d])?.to_f32()?,
-      proj: Linear::new(&[g.tensor("enc_dec_proj.weight", &[d, out])?], Vec::new())?,
+      proj: Linear::for_gemm(&[g.tensor("enc_dec_proj.weight", &[d, out])?], Vec::new())?,
     })
   }
 

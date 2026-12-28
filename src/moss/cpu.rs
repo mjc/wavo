@@ -32,7 +32,7 @@ impl AudioEncoder {
     let (mels, d, f, src) = (cfg.mel_bins, cfg.d_model, cfg.ffn, cfg.max_src_pos);
     let conv = |name: &str, ch: usize| {
       let bias = g.tensor(&format!("{name}.b"), &[d])?.to_f32()?;
-      Linear::new(&[g.tensor(&format!("{name}.w"), &[3, ch, d])?], bias)
+      Linear::for_gemm(&[g.tensor(&format!("{name}.w"), &[3, ch, d])?], bias)
     };
     let ln = |name: &str| -> Result<Norm> {
       Ok((
@@ -61,14 +61,14 @@ impl AudioEncoder {
       qkv_bias.extend(b("attn_v", d)?);
       Ok(Block {
         norm_attn: ln(&p("attn_ln"))?,
-        qkv: Linear::new(
+        qkv: Linear::for_gemm(
           &[w("attn_q", &[d, d])?, w("attn_k", &[d, d])?, w("attn_v", &[d, d])?],
           qkv_bias,
         )?,
-        out: Linear::new(&[w("attn_out", &[d, d])?], b("attn_out", d)?)?,
+        out: Linear::for_gemm(&[w("attn_out", &[d, d])?], b("attn_out", d)?)?,
         norm_ffn: ln(&p("ffn_ln"))?,
-        fc1: Linear::new(&[w("ffn_1", &[d, f])?], b("ffn_1", f)?)?,
-        fc2: Linear::new(&[w("ffn_2", &[f, d])?], b("ffn_2", d)?)?,
+        fc1: Linear::for_gemm(&[w("ffn_1", &[d, f])?], b("ffn_1", f)?)?,
+        fc2: Linear::for_gemm(&[w("ffn_2", &[f, d])?], b("ffn_2", d)?)?,
       })
     })?;
     Ok(Self {
@@ -105,8 +105,8 @@ impl Adaptor {
     let w = |n: &str, dims: &[usize]| g.tensor(&format!("adaptor.{n}.w"), dims);
     let b = |n: &str| g.tensor(&format!("adaptor.{n}.b"), &[hidden])?.to_f32();
     Ok(Self {
-      fc1: Linear::new(&[w("fc1", &[cfg.input_dim, hidden])?], b("fc1")?)?,
-      fc2: Linear::new(&[w("fc2", &[hidden, hidden])?], b("fc2")?)?,
+      fc1: Linear::for_gemm(&[w("fc1", &[cfg.input_dim, hidden])?], b("fc1")?)?,
+      fc2: Linear::for_gemm(&[w("fc2", &[hidden, hidden])?], b("fc2")?)?,
       ln: (w("ln", &[hidden])?.to_f32()?, b("ln")?),
       eps: cfg.norm_eps,
     })

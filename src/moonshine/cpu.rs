@@ -27,7 +27,7 @@ impl Encoder {
     // conv0 has no bias.
     let conv = |i: usize, ch: usize, out: usize| {
       let bias = if i == 0 { Vec::new() } else { f32s(&format!("enc.conv.{i}.bias"), out)? };
-      Linear::new(&[g.tensor(&format!("enc.conv.{i}.weight"), &[STEM[i].0, ch, out])?], bias)
+      Linear::for_gemm(&[g.tensor(&format!("enc.conv.{i}.weight"), &[STEM[i].0, ch, out])?], bias)
     };
     Ok(Self {
       conv0: conv(0, 1, d)?,

@@ -25,14 +25,13 @@ fn n(n: &Norm) -> (&[f32], &[f32]) {
   (&n.0, &n.1)
 }
 
-/// `{prefix}.{name}` for `names` stacked, `[d] → [width]` each; with `bias`, each has its bias,
-/// zeros for a k without one (Whisper's).
-fn stacked(
+fn stacked_with(
   g: &Gguf,
   prefix: &str,
   names: &[(&str, usize)],
   d: usize,
   bias: bool,
+  for_gemm: bool,
 ) -> Result<Linear> {
   let tensor = |n: &str, p: &str, dims: &[usize]| g.tensor(&format!("{prefix}.{n}.{p}"), dims);
   let w = names.iter().map(|&(n, w)| tensor(n, "weight", &[d, w])).collect::<Result<Vec<_>>>()?;
@@ -42,17 +41,34 @@ fn stacked(
     b.extend(if none { vec![0.0; w] } else { tensor(n, "bias", &[w])?.to_f32()? });
   }
 
-  Linear::new(&w, b)
+  if for_gemm { Linear::for_gemm(&w, b) } else { Linear::new(&w, b) }
 }
 
-/// `name`, `dims` (ggml order), with its bias when `bias`.
-pub fn linear(g: &Gguf, name: &str, dims: &[usize], bias: bool) -> Result<Linear> {
+/// `{prefix}.{name}` for `names` stacked, `[d] → [width]` each; with `bias`, each has its bias,
+/// zeros for a k without one (Whisper's).
+fn stacked(
+  g: &Gguf,
+  prefix: &str,
+  names: &[(&str, usize)],
+  d: usize,
+  bias: bool,
+) -> Result<Linear> {
+  stacked_with(g, prefix, names, d, bias, false)
+}
+
+fn linear_with(g: &Gguf, name: &str, dims: &[usize], bias: bool, for_gemm: bool) -> Result<Linear> {
   let b = if bias {
     g.tensor(&format!("{name}.bias"), &dims[dims.len() - 1..])?.to_f32()?
   } else {
     Vec::new()
   };
-  Linear::new(&[g.tensor(&format!("{name}.weight"), dims)?], b)
+  let t = g.tensor(&format!("{name}.weight"), dims)?;
+  if for_gemm { Linear::for_gemm(&[t], b) } else { Linear::new(&[t], b) }
+}
+
+/// `name`, `dims` (ggml order), with its bias when `bias`.
+pub fn linear(g: &Gguf, name: &str, dims: &[usize], bias: bool) -> Result<Linear> {
+  linear_with(g, name, dims, bias, false)
 }
 
 /// Rows `[k | v]` of `kv`, each `d` wide, into `cache` (of `cols` positions, K's heads then V's,
@@ -94,11 +110,11 @@ impl Encoder {
       let p = |n: &str| format!("enc.blocks.{i}.{n}");
       Ok(Block {
         norm_attn: norm(g, &p("norm_attn"), d, bias)?,
-        qkv: stacked(g, &p("attn"), &[("q", d), ("k", d), ("v", d)], d, bias)?,
-        out: linear(g, &p("attn.out"), &[d, d], bias)?,
+        qkv: stacked_with(g, &p("attn"), &[("q", d), ("k", d), ("v", d)], d, bias, true)?,
+        out: linear_with(g, &p("attn.out"), &[d, d], bias, true)?,
         norm_ffn: norm(g, &p("norm_ffn"), d, bias)?,
-        fc1: linear(g, &p("ffn.fc1"), &[d, f], true)?,
-        fc2: linear(g, &p("ffn.fc2"), &[f, d], true)?,
+        fc1: linear_with(g, &p("ffn.fc1"), &[d, f], true, true)?,
+        fc2: linear_with(g, &p("ffn.fc2"), &[f, d], true, true)?,
       })
     })?;
     Ok(Self { blocks, norm: norm(g, last, d, bias)?, cfg })

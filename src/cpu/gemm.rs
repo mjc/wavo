@@ -50,8 +50,18 @@ pub const MR: usize = 6;
 /// Bytes of the panels a job unpacks.
 const GROUP: usize = 384 << 10;
 
+#[cfg(target_arch = "x86_64")]
+struct Q8Packed {
+  /// `[panels][k / 2][NR][2]` signed i8 weights, zero-padded past row `n`.
+  q: Vec<i8>,
+  /// `[panels][k / 32][NR]` f32 block scales, zero-padded past row `n`.
+  d: Vec<f32>,
+}
+
 enum Weights {
   Q8(Q8),
+  #[cfg(target_arch = "x86_64")]
+  Q8Packed(Q8Packed),
   F16(Vec<f16>),
   F32(Vec<f32>),
 }
@@ -70,6 +80,17 @@ impl Linear {
   /// The weights `ws` (ggml dims `[k, …, rows]`) stacked along the output, and their biases (empty
   /// for none).
   pub fn new(ws: &[Tensor], bias: Vec<f32>) -> Result<Self> {
+    Self::build(ws, bias, false)
+  }
+
+  /// Like [`Self::new`], for GEMM-only layers (encoders): on x86_64 CPUs with VNNI, prepacks
+  /// `Q8_0` weights once into `[panel][k / 2][NR][2]` `i8` panels so `gemm` skips per-call
+  /// weight packing without increasing steady-state RAM.
+  pub fn for_gemm(ws: &[Tensor], bias: Vec<f32>) -> Result<Self> {
+    Self::build(ws, bias, true)
+  }
+
+  fn build(ws: &[Tensor], bias: Vec<f32>, prepack: bool) -> Result<Self> {
     let k = ws[0].len() / ws[0].dims.last().unwrap();
     let n = ws.iter().map(|w| w.dims.last().unwrap()).sum::<usize>();
     if ws.iter().any(|w| w.ty != ws[0].ty || w.len() / w.dims.last().unwrap() != k) {
@@ -85,7 +106,17 @@ impl Linear {
         if q8.k != k {
           bail!("linear layer: Q8_0 rows are {} wide, not {k}", q8.k);
         }
-        Weights::Q8(q8)
+        #[cfg(target_arch = "x86_64")]
+        if prepack && any_data && super::x86::vnni().is_some() {
+          Weights::Q8Packed(x86::pack_q8_i8_all(&q8, n))
+        } else {
+          Weights::Q8(q8)
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+          let _ = prepack;
+          Weights::Q8(q8)
+        }
       }
       Type::F16 => {
         let mut w = if any_data { Vec::with_capacity(n * k) } else { Vec::new() };
@@ -128,6 +159,8 @@ impl Linear {
     let out = &mut out[..k];
     match &self.w {
       Weights::Q8(q8) => q8.row_into(r, out),
+      #[cfg(target_arch = "x86_64")]
+      Weights::Q8Packed(p) => p.row_into(k, r, out),
       Weights::F16(w) => super::f16_to_f32(&w[r * k..][..k], out),
       Weights::F32(w) => out.copy_from_slice(&w[r * k..][..k]),
     }
@@ -138,12 +171,18 @@ impl Linear {
   fn pack(&self, p: usize, out: &mut [f32], wide: &mut [f32]) {
     let k = self.k;
     #[cfg(target_arch = "x86_64")]
-    if let Weights::Q8(q8) = &self.w
-      && NR * p + NR <= self.n
-      && super::x86::avx2()
-    {
-      // SAFETY: full 16-row panel is in bounds and CPU has AVX2+FMA.
-      return unsafe { x86::pack_q8_f32_avx2(q8, NR * p, out) };
+    if super::x86::avx2() {
+      match &self.w {
+        Weights::Q8(q8) if NR * p + NR <= self.n => {
+          // SAFETY: full 16-row panel is in bounds and CPU has AVX2+FMA.
+          return unsafe { x86::pack_q8_f32_avx2(q8, NR * p, out) };
+        }
+        Weights::Q8Packed(packed) => {
+          // SAFETY: panel `p` is in bounds (zero-padded past `n`) and CPU has AVX2+FMA.
+          return unsafe { x86::pack_q8_packed_f32_avx2(packed, k, p, out) };
+        }
+        _ => {}
+      }
     }
     for j in 0..NR {
       let row = NR * p + j;
@@ -160,6 +199,26 @@ impl Linear {
           {
             for (q, out) in q.iter().zip(out.as_chunks_mut::<NR>().0) {
               out[j] = to_half(*q as f32 * d);
+            }
+          }
+        }
+        #[cfg(target_arch = "x86_64")]
+        Weights::Q8Packed(packed) => {
+          let blocks = k / 32;
+          let pq = &packed.q[p * k * NR..][..k * NR];
+          let pd = &packed.d[p * blocks * NR..][..blocks * NR];
+          for ((q_blk, &d), out_blk) in pq
+            .as_chunks::<{ 32 * NR }>()
+            .0
+            .iter()
+            .zip(pd.iter().skip(j).step_by(NR))
+            .zip(out.as_chunks_mut::<{ 32 * NR }>().0)
+          {
+            for (q_pair, out_pair) in
+              q_blk.as_chunks::<{ 2 * NR }>().0.iter().zip(out_blk.as_chunks_mut::<{ 2 * NR }>().0)
+            {
+              out_pair[j] = to_half(q_pair[2 * j] as f32 * d);
+              out_pair[NR + j] = to_half(q_pair[2 * j + 1] as f32 * d);
             }
           }
         }
@@ -216,7 +275,13 @@ pub fn gemm(a: &[f32], l: &Linear, c: &mut [f32], m: usize, epilogue: Epilogue) 
     return;
   }
   #[cfg(target_arch = "x86_64")]
-  if let Weights::Q8(q8) = &l.w
+  let vnni_w = match &l.w {
+    Weights::Q8(q8) => Some(VnniWeights::RowMajor(q8)),
+    Weights::Q8Packed(p) => Some(VnniWeights::Packed(p)),
+    _ => None,
+  };
+  #[cfg(target_arch = "x86_64")]
+  if let Some(vw) = vnni_w
     && let Some(vnni) = super::x86::vnni()
     && allows_i16_q8(k, l.n, epilogue)
   {
@@ -242,7 +307,7 @@ pub fn gemm(a: &[f32], l: &Linear, c: &mut [f32], m: usize, epilogue: Epilogue) 
       });
       let (aq, ad) = (&q[..q_need], &d[..d_need]);
       let (kq, kd) = (k * NR, d_stride * NR);
-      jobs_vnni(l, q8, c, VnniArgs { aq, ad, k_stride, m, epilogue, kq, kd, vnni });
+      jobs_vnni(l, vw, c, VnniArgs { aq, ad, k_stride, m, epilogue, kq, kd, vnni });
     });
   }
   #[cfg(target_arch = "aarch64")]
@@ -330,6 +395,39 @@ pub fn gemm(a: &[f32], l: &Linear, c: &mut [f32], m: usize, epilogue: Epilogue) 
 }
 
 #[cfg(target_arch = "x86_64")]
+impl Q8Packed {
+  fn row_into(&self, k: usize, r: usize, out: &mut [f32]) {
+    let panel = r / NR;
+    let j = r % NR;
+    let blocks = k / 32;
+    let pq = &self.q[panel * k * NR..][..k * NR];
+    let pd = &self.d[panel * blocks * NR..][..blocks * NR];
+    for ((out_blk, q_blk), &d_blk) in out[..k]
+      .as_chunks_mut::<32>()
+      .0
+      .iter_mut()
+      .zip(pq.as_chunks::<{ 32 * NR }>().0)
+      .zip(pd.iter().skip(j).step_by(NR))
+    {
+      for (out_pair, q_pair) in
+        out_blk.as_chunks_mut::<2>().0.iter_mut().zip(q_blk.as_chunks::<{ 2 * NR }>().0)
+      {
+        out_pair[0] = q_pair[2 * j] as f32 * d_blk;
+        out_pair[1] = q_pair[2 * j + 1] as f32 * d_blk;
+      }
+    }
+  }
+
+  fn rows(&self, k: usize, r0: usize, x: &[f32], out: &mut [f32]) {
+    let mut row = vec![0.0; k];
+    for (i, o) in out.iter_mut().enumerate() {
+      self.row_into(k, r0 + i, &mut row);
+      *o = dot(&row, &x[..k]);
+    }
+  }
+}
+
+#[cfg(target_arch = "x86_64")]
 enum GemvVnni<'a> {
   None,
   Avx512(&'a [i16], &'a [f32]),
@@ -408,6 +506,8 @@ pub fn gemv(x: &[f32], l: &Linear, c: &mut [f32], epilogue: Epilogue) {
             #[cfg(not(target_arch = "x86_64"))]
             q8.rows(r0, x, c);
           }
+          #[cfg(target_arch = "x86_64")]
+          Weights::Q8Packed(p) => p.rows(k, r0, x, c),
           Weights::F16(w) => {
             for (o, w) in c.iter_mut().zip(w[r0 * k..].chunks_exact(k)) {
               *o = dot_f32_f16(x, w);
@@ -434,6 +534,8 @@ pub fn gemv(x: &[f32], l: &Linear, c: &mut [f32], epilogue: Epilogue) {
             #[cfg(not(target_arch = "x86_64"))]
             q8.rows(row, x, acc);
           }
+          #[cfg(target_arch = "x86_64")]
+          Weights::Q8Packed(p) => p.rows(k, row, x, acc),
           Weights::F16(w) => {
             for (a, w) in acc.iter_mut().zip(w[row * k..].chunks_exact(k)) {
               *a = dot_f32_f16(x, w);
@@ -518,6 +620,8 @@ pub fn gemv_argmax(x: &[f32], l: &Linear) -> u32 {
             #[cfg(not(target_arch = "x86_64"))]
             q8.rows(row, x, acc);
           }
+          #[cfg(target_arch = "x86_64")]
+          Weights::Q8Packed(p) => p.rows(k, row, x, acc),
           Weights::F16(w) => {
             for (a, w) in acc.iter_mut().zip(w[row * k..].chunks_exact(k)) {
               *a = dot_f32_f16(x, w);
@@ -707,83 +811,166 @@ struct VnniArgs<'a> {
 }
 
 #[cfg(target_arch = "x86_64")]
-fn jobs_vnni(l: &Linear, q8: &Q8, c: &mut [f32], args: VnniArgs<'_>) {
+enum VnniWeights<'a> {
+  RowMajor(&'a Q8),
+  Packed(&'a Q8Packed),
+}
+
+#[cfg(target_arch = "x86_64")]
+fn jobs_vnni(l: &Linear, weights: VnniWeights<'_>, c: &mut [f32], args: VnniArgs<'_>) {
   let VnniArgs { aq, ad, k_stride, m, epilogue, kq, kd, vnni } = args;
   let (n, k) = (l.n, l.k);
-  let bytes = 2 * kq + 4 * kd;
-  let use_avx512 = vnni == super::x86::Vnni::Avx512 && super::x86::avx512f();
-  let grid = TileGrid::by_bytes(n, m, MR, NR, bytes, use_avx512);
   let c = Out(c.as_mut_ptr());
   let d_stride = k / 32;
-  let pq_need = grid.per_group * kq;
-  let pd_need = grid.per_group * kd;
-  grid.run(|ps, rows| {
-    GEMM_B_SCRATCH.with(|cell| {
-      let mut scratch = cell.borrow_mut();
-      let (pq, pd) = &mut *scratch;
-      super::ensure_len(pq, pq_need, 0);
-      super::ensure_len(pd, pd_need, 0.0);
-      let count = ps.len();
-      for (i, p) in ps.clone().enumerate() {
-        x86::pack(q8, n, p, &mut pq[i * kq..][..kq], &mut pd[i * kd..][..kd]);
-      }
-
-      let (r0, r1) = (rows.start, rows.end);
-      for row in (r0..r1).step_by(MR) {
-        let a = clamped_rows(aq, k_stride, k, row, r1);
-        let ad_r = clamped_rows(ad, d_stride, d_stride, row, r1);
-        let tile_rows = row..(row + MR).min(r1);
-        let mut i = 0;
-        if use_avx512 {
-          while i + 1 < count {
-            let p0 = ps.start + i;
-            let p1 = p0 + 1;
-            // SAFETY: CPU has AVX512F + AVX512VNNI + AVX512VL.
-            let (acc0, acc1) = unsafe {
-              x86::tile_i16_avx512_x2(
-                a,
-                ad_r,
-                &pq[i * kq..][..kq],
-                &pd[i * kd..][..kd],
-                &pq[(i + 1) * kq..][..kq],
-                &pd[(i + 1) * kd..][..kd],
-                k,
-              )
+  match weights {
+    VnniWeights::Packed(packed) => {
+      let bytes = kq + 4 * kd;
+      let use_avx512 = vnni == super::x86::Vnni::Avx512 && super::x86::avx512_vnni_bw();
+      let grid = TileGrid::by_bytes(n, m, MR, NR, bytes, use_avx512);
+      grid.run(|ps, rows| {
+        let (r0, r1) = (rows.start, rows.end);
+        for row in (r0..r1).step_by(MR) {
+          let a = clamped_rows(aq, k_stride, k, row, r1);
+          let ad_r = clamped_rows(ad, d_stride, d_stride, row, r1);
+          let tile_rows = row..(row + MR).min(r1);
+          let mut p = ps.start;
+          if use_avx512 {
+            while p + 1 < ps.end {
+              let p1 = p + 1;
+              // SAFETY: CPU has AVX512F + AVX512BW + AVX512VNNI + AVX512VL and panels are in bounds.
+              let (acc0, acc1) = unsafe {
+                x86::tile_i16_packed_avx512_x2(
+                  a,
+                  ad_r,
+                  &packed.q[p * kq..][..kq],
+                  &packed.d[p * kd..][..kd],
+                  &packed.q[p1 * kq..][..kq],
+                  &packed.d[p1 * kd..][..kd],
+                  k,
+                )
+              };
+              // SAFETY: jobs write disjoint tiles of `c`, rows r0..r1 of their panels' columns.
+              unsafe {
+                finish_tile(c, &acc0, tile_rows.clone(), NR * p, n, &l.bias, epilogue);
+                finish_tile(c, &acc1, tile_rows.clone(), NR * p1, n, &l.bias, epilogue);
+              }
+              p += 2;
+            }
+          }
+          while p < ps.end {
+            // SAFETY: the CPU has this VNNI (and AVX512BW when `use_avx512`).
+            let acc = unsafe {
+              if use_avx512 {
+                x86::tile_i16_packed_avx512(
+                  a,
+                  ad_r,
+                  &packed.q[p * kq..][..kq],
+                  &packed.d[p * kd..][..kd],
+                  k,
+                )
+              } else {
+                match vnni {
+                  super::x86::Vnni::Avx => x86::tile_i16_packed_avx(
+                    a,
+                    ad_r,
+                    &packed.q[p * kq..][..kq],
+                    &packed.d[p * kd..][..kd],
+                    k,
+                  ),
+                  super::x86::Vnni::Avx512 => x86::tile_i16_packed_evex(
+                    a,
+                    ad_r,
+                    &packed.q[p * kq..][..kq],
+                    &packed.d[p * kd..][..kd],
+                    k,
+                  ),
+                }
+              }
             };
             // SAFETY: jobs write disjoint tiles of `c`, rows r0..r1 of their panels' columns.
             unsafe {
-              finish_tile(c, &acc0, tile_rows.clone(), NR * p0, n, &l.bias, epilogue);
-              finish_tile(c, &acc1, tile_rows.clone(), NR * p1, n, &l.bias, epilogue);
+              finish_tile(c, &acc, tile_rows.clone(), NR * p, n, &l.bias, epilogue);
             }
-            i += 2;
+            p += 1;
           }
         }
-        while i < count {
-          let p = ps.start + i;
-          // SAFETY: the CPU has this VNNI.
-          let acc = unsafe {
+      });
+    }
+    VnniWeights::RowMajor(q8) => {
+      let bytes = 2 * kq + 4 * kd;
+      let use_avx512 = vnni == super::x86::Vnni::Avx512 && super::x86::avx512f();
+      let grid = TileGrid::by_bytes(n, m, MR, NR, bytes, use_avx512);
+      let pq_need = grid.per_group * kq;
+      let pd_need = grid.per_group * kd;
+      grid.run(|ps, rows| {
+        GEMM_B_SCRATCH.with(|cell| {
+          let mut scratch = cell.borrow_mut();
+          let (pq, pd) = &mut *scratch;
+          super::ensure_len(pq, pq_need, 0);
+          super::ensure_len(pd, pd_need, 0.0);
+          let count = ps.len();
+          for (i, p) in ps.clone().enumerate() {
+            x86::pack(q8, n, p, &mut pq[i * kq..][..kq], &mut pd[i * kd..][..kd]);
+          }
+
+          let (r0, r1) = (rows.start, rows.end);
+          for row in (r0..r1).step_by(MR) {
+            let a = clamped_rows(aq, k_stride, k, row, r1);
+            let ad_r = clamped_rows(ad, d_stride, d_stride, row, r1);
+            let tile_rows = row..(row + MR).min(r1);
+            let mut i = 0;
             if use_avx512 {
-              x86::tile_i16_avx512(a, ad_r, &pq[i * kq..][..kq], &pd[i * kd..][..kd], k)
-            } else {
-              match vnni {
-                super::x86::Vnni::Avx => {
-                  x86::tile_i16(a, ad_r, &pq[i * kq..][..kq], &pd[i * kd..][..kd], k)
+              while i + 1 < count {
+                let p0 = ps.start + i;
+                let p1 = p0 + 1;
+                // SAFETY: CPU has AVX512F + AVX512VNNI + AVX512VL.
+                let (acc0, acc1) = unsafe {
+                  x86::tile_i16_avx512_x2(
+                    a,
+                    ad_r,
+                    &pq[i * kq..][..kq],
+                    &pd[i * kd..][..kd],
+                    &pq[(i + 1) * kq..][..kq],
+                    &pd[(i + 1) * kd..][..kd],
+                    k,
+                  )
+                };
+                // SAFETY: jobs write disjoint tiles of `c`, rows r0..r1 of their panels' columns.
+                unsafe {
+                  finish_tile(c, &acc0, tile_rows.clone(), NR * p0, n, &l.bias, epilogue);
+                  finish_tile(c, &acc1, tile_rows.clone(), NR * p1, n, &l.bias, epilogue);
                 }
-                super::x86::Vnni::Avx512 => {
-                  x86::tile_i16_evex(a, ad_r, &pq[i * kq..][..kq], &pd[i * kd..][..kd], k)
-                }
+                i += 2;
               }
             }
-          };
-          // SAFETY: jobs write disjoint tiles of `c`, rows r0..r1 of their panels' columns.
-          unsafe {
-            finish_tile(c, &acc, tile_rows.clone(), NR * p, n, &l.bias, epilogue);
+            while i < count {
+              let p = ps.start + i;
+              // SAFETY: the CPU has this VNNI.
+              let acc = unsafe {
+                if use_avx512 {
+                  x86::tile_i16_avx512(a, ad_r, &pq[i * kq..][..kq], &pd[i * kd..][..kd], k)
+                } else {
+                  match vnni {
+                    super::x86::Vnni::Avx => {
+                      x86::tile_i16(a, ad_r, &pq[i * kq..][..kq], &pd[i * kd..][..kd], k)
+                    }
+                    super::x86::Vnni::Avx512 => {
+                      x86::tile_i16_evex(a, ad_r, &pq[i * kq..][..kq], &pd[i * kd..][..kd], k)
+                    }
+                  }
+                }
+              };
+              // SAFETY: jobs write disjoint tiles of `c`, rows r0..r1 of their panels' columns.
+              unsafe {
+                finish_tile(c, &acc, tile_rows.clone(), NR * p, n, &l.bias, epilogue);
+              }
+              i += 1;
+            }
           }
-          i += 1;
-        }
-      }
-    });
-  });
+        });
+      });
+    }
+  }
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -1277,7 +1464,91 @@ unsafe fn pack_scales_4<const N: usize>(w: &Q8, r0: usize, j0: usize, d: &mut [f
 mod x86 {
   use std::arch::x86_64::*;
 
-  use super::{MR, NR, Q8};
+  use super::{MR, NR, Q8, Q8Packed};
+
+  /// Packs all `n` rows of `w` once into `[panel][k / 2][NR][2]` `i8` weights and
+  /// `[panel][k / 32][NR]` `f32` scales, zero-padding rows `>= n`.
+  pub fn pack_q8_i8_all(w: &Q8, n: usize) -> Q8Packed {
+    let k = w.k;
+    let panels = n.div_ceil(NR);
+    let kq = k * NR;
+    let kd = (k / 32) * NR;
+    let mut q = vec![0i8; panels * kq];
+    let mut d = vec![0.0f32; panels * kd];
+    let use_avx2 = crate::cpu::x86::avx2();
+    for p in 0..panels {
+      let pq = &mut q[p * kq..][..kq];
+      let pd = &mut d[p * kd..][..kd];
+      if NR * p + NR <= n && use_avx2 {
+        // SAFETY: full 16-row panel is in bounds and CPU has AVX2.
+        unsafe { pack_q8_i8_full_avx2(w, NR * p, pq, pd) };
+      } else {
+        pack_q8_i8_scalar(w, n, p, pq, pd);
+      }
+    }
+    Q8Packed { q, d }
+  }
+
+  pub(super) fn pack_q8_i8_scalar(w: &Q8, n: usize, p: usize, q: &mut [i8], d: &mut [f32]) {
+    let k = w.k;
+    let blocks = k / 32;
+    for j in 0..NR {
+      let row = NR * p + j;
+      if row >= n {
+        continue;
+      }
+      for (l, w_pair) in
+        q.as_chunks_mut::<{ 2 * NR }>().0.iter_mut().zip(w.q[row * k..][..k].as_chunks::<2>().0)
+      {
+        l[2 * j] = w_pair[0];
+        l[2 * j + 1] = w_pair[1];
+      }
+      for (dst, &src) in d.iter_mut().skip(j).step_by(NR).zip(&w.d[row * blocks..][..blocks]) {
+        *dst = src;
+      }
+    }
+  }
+
+  /// AVX2-vectorized packing of a full 16-row panel into `[k / 2][16][2]` `i8` and `[k / 32][16]`
+  /// `f32` scales: transposes 4 rows × 16 bytes into 8 × 8-byte stores using `unpacklo/hi_epi16`,
+  /// `unpacklo/hi_epi32`, and `unpacklo/hi_epi64`.
+  #[target_feature(enable = "avx2")]
+  fn pack_q8_i8_full_avx2(w: &Q8, row0: usize, q: &mut [i8], d: &mut [f32]) {
+    let k = w.k;
+    let qp = q.as_mut_ptr();
+    for j0 in (0..NR).step_by(4) {
+      let r0 = row0 + j0;
+      // SAFETY: `r0 + 3 < n`, `k` is a multiple of 32, and `q` has `k * NR` i8s.
+      unsafe {
+        let wp = [0, 1, 2, 3].map(|j| w.q.as_ptr().add((r0 + j) * k));
+        for kk in (0..k).step_by(16) {
+          let pair0 = kk / 2;
+          let v0 = _mm_loadu_si128(wp[0].add(kk).cast());
+          let v1 = _mm_loadu_si128(wp[1].add(kk).cast());
+          let v2 = _mm_loadu_si128(wp[2].add(kk).cast());
+          let v3 = _mm_loadu_si128(wp[3].add(kk).cast());
+          let t0 = _mm_unpacklo_epi16(v0, v1);
+          let t1 = _mm_unpackhi_epi16(v0, v1);
+          let t2 = _mm_unpacklo_epi16(v2, v3);
+          let t3 = _mm_unpackhi_epi16(v2, v3);
+          let u0 = _mm_unpacklo_epi32(t0, t2);
+          let u1 = _mm_unpackhi_epi32(t0, t2);
+          let u2 = _mm_unpacklo_epi32(t1, t3);
+          let u3 = _mm_unpackhi_epi32(t1, t3);
+          let base = qp.add(pair0 * 2 * NR + 2 * j0);
+          _mm_storel_epi64(base.cast(), u0);
+          _mm_storel_epi64(base.add(2 * NR).cast(), _mm_unpackhi_epi64(u0, u0));
+          _mm_storel_epi64(base.add(4 * NR).cast(), u1);
+          _mm_storel_epi64(base.add(6 * NR).cast(), _mm_unpackhi_epi64(u1, u1));
+          _mm_storel_epi64(base.add(8 * NR).cast(), u2);
+          _mm_storel_epi64(base.add(10 * NR).cast(), _mm_unpackhi_epi64(u2, u2));
+          _mm_storel_epi64(base.add(12 * NR).cast(), u3);
+          _mm_storel_epi64(base.add(14 * NR).cast(), _mm_unpackhi_epi64(u3, u3));
+        }
+        super::pack_scales_4::<NR>(w, r0, j0, d);
+      }
+    }
+  }
 
   /// Rows `x` per 32 values as i16 `q` and a scale `d`: q = round(x / d), d = max|x| / 32767.
   #[target_feature(enable = "avx2,fma")]
@@ -1331,13 +1602,10 @@ mod x86 {
     }
   }
 
-  /// AVX2-vectorized f32 packing of a full 16-row Q8_0 panel into `[k][16]` rounded to f16
-  /// (`to_half`), transposing 4 rows × 4 floats in registers for contiguous 16-byte stores.
+  /// Rounds 4 `f32` lanes to nearest `f16` (ties to even), matching `super::to_half`.
   #[target_feature(enable = "avx2,fma")]
-  pub fn pack_q8_f32_avx2(w: &Q8, row0: usize, out: &mut [f32]) {
-    let k = w.k;
-    let blocks = k / 32;
-    let op = out.as_mut_ptr();
+  #[inline]
+  fn to_half_m128(v: __m128) -> __m128 {
     let round_const = _mm_set1_epi32(0xfff);
     let one = _mm_set1_epi32(1);
     let mask = _mm_set1_epi32(0xffff_e000u32 as i32);
@@ -1345,6 +1613,54 @@ mod x86 {
     let sub_thresh = _mm_set1_ps(f32::from_bits(0x3880_0000));
     let sub_scale = _mm_set1_ps(16_777_216.0);
     let sub_inv = _mm_set1_ps(1.0 / 16_777_216.0);
+    let bi = _mm_castps_si128(v);
+    let add = _mm_add_epi32(round_const, _mm_and_si128(_mm_srli_epi32::<13>(bi), one));
+    let norm = _mm_castsi128_ps(_mm_and_si128(_mm_add_epi32(bi, add), mask));
+    let is_sub = _mm_cmplt_ps(_mm_and_ps(v, abs_mask), sub_thresh);
+    let sub_v = _mm_mul_ps(
+      _mm_round_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(_mm_mul_ps(v, sub_scale)),
+      sub_inv,
+    );
+    _mm_blendv_ps(norm, sub_v, is_sub)
+  }
+
+  /// AVX2-vectorized f32 unpacking of a prepacked Q8_0 panel (`[k / 2][16][2]` `i8`) into
+  /// `[k][16]` rounded to f16 (`to_half`), matching `pack_q8_f32_avx2` bit-for-bit.
+  #[target_feature(enable = "avx2,fma")]
+  pub fn pack_q8_packed_f32_avx2(packed: &Q8Packed, k: usize, p: usize, out: &mut [f32]) {
+    let blocks = k / 32;
+    let pq = packed.q[p * k * NR..][..k * NR].as_ptr();
+    let pd = packed.d[p * blocks * NR..][..blocks * NR].as_ptr();
+    let op = out.as_mut_ptr();
+    for blk in 0..blocks {
+      for j0 in (0..NR).step_by(4) {
+        // SAFETY: panel `p` is zero-padded to `NR` rows, `k` is a multiple of 32, and `out` has
+        // `k * NR` floats.
+        unsafe {
+          let sd = _mm_loadu_ps(pd.add(blk * NR + j0));
+          for pair in 16 * blk..16 * blk + 16 {
+            let raw = pq.add(pair * 2 * NR + 2 * j0).cast::<i64>().read_unaligned();
+            let v16 = _mm_cvtepi8_epi16(_mm_cvtsi64_si128(raw));
+            let k0 = _mm_srai_epi32::<16>(_mm_slli_epi32::<16>(v16));
+            let k1 = _mm_srai_epi32::<16>(v16);
+            let f0 = to_half_m128(_mm_mul_ps(_mm_cvtepi32_ps(k0), sd));
+            let f1 = to_half_m128(_mm_mul_ps(_mm_cvtepi32_ps(k1), sd));
+            let base = op.add(2 * pair * NR + j0);
+            _mm_storeu_ps(base, f0);
+            _mm_storeu_ps(base.add(NR), f1);
+          }
+        }
+      }
+    }
+  }
+
+  /// AVX2-vectorized f32 packing of a full 16-row Q8_0 panel into `[k][16]` rounded to f16
+  /// (`to_half`), transposing 4 rows × 4 floats in registers for contiguous 16-byte stores.
+  #[target_feature(enable = "avx2,fma")]
+  pub fn pack_q8_f32_avx2(w: &Q8, row0: usize, out: &mut [f32]) {
+    let k = w.k;
+    let blocks = k / 32;
+    let op = out.as_mut_ptr();
     for j0 in (0..NR).step_by(4) {
       let r0 = row0 + j0;
       // SAFETY: `r0 + 3 < n`, `k` is a multiple of 32, and `out` has `k * NR` floats.
@@ -1359,17 +1675,7 @@ mod x86 {
             for j in 0..4 {
               let raw = wp[j].add(kk).cast::<i32>().read_unaligned();
               let v = _mm_mul_ps(_mm_cvtepi32_ps(_mm_cvtepi8_epi32(_mm_cvtsi32_si128(raw))), sd[j]);
-              let bi = _mm_castps_si128(v);
-              let add = _mm_add_epi32(round_const, _mm_and_si128(_mm_srli_epi32::<13>(bi), one));
-              let norm = _mm_castsi128_ps(_mm_and_si128(_mm_add_epi32(bi, add), mask));
-              let is_sub = _mm_cmplt_ps(_mm_and_ps(v, abs_mask), sub_thresh);
-              let sub_v = _mm_mul_ps(
-                _mm_round_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(_mm_mul_ps(
-                  v, sub_scale,
-                )),
-                sub_inv,
-              );
-              vf[j] = _mm_blendv_ps(norm, sub_v, is_sub);
+              vf[j] = to_half_m128(v);
             }
             let t0 = _mm_unpacklo_ps(vf[0], vf[1]);
             let t1 = _mm_unpackhi_ps(vf[0], vf[1]);
@@ -1500,6 +1806,181 @@ mod x86 {
     "avx2,fma,avx512vnni,avx512vl",
     _mm256_dpwssd_epi32
   );
+
+  /// `tile_i16_packed_avx` and `tile_i16_packed_evex` reading prepacked `i8` panels with
+  /// in-register `_mm256_cvtepi8_epi16` widening, bit-exact with `tile_i16` / `tile_i16_evex`.
+  macro_rules! tile_i16_packed {
+    ($(#[$doc:meta])* $name:ident, $features:literal, $dpwssd:ident) => {
+      $(#[$doc])*
+      #[target_feature(enable = $features)]
+      pub fn $name(
+        a: [&[i16]; MR],
+        ad: [&[f32]; MR],
+        q: &[i8],
+        d: &[f32],
+        k: usize,
+      ) -> [[f32; NR]; MR] {
+        let a = a.map(|s| &s[..k]);
+        let ad = ad.map(|s| &s[..k / 32]);
+        let (q, d) = (&q[..k * NR], &d[..k / 32 * NR]);
+        let mut acc = [[_mm256_setzero_ps(); 2]; MR];
+        for blk in 0..k / 32 {
+          let mut sum = [[_mm256_setzero_si256(); 2]; MR];
+          for pair in 16 * blk..16 * blk + 16 {
+            // SAFETY: 32 i8 (two halves of 16) of the panel's row pair, and two i16 of each row
+            // of `a`.
+            unsafe {
+              let b0 = _mm256_cvtepi8_epi16(_mm_loadu_si128(q.as_ptr().add(pair * 2 * NR).cast()));
+              let b1 =
+                _mm256_cvtepi8_epi16(_mm_loadu_si128(q.as_ptr().add(pair * 2 * NR + NR).cast()));
+              for (s, a) in sum.iter_mut().zip(a) {
+                let v = _mm256_set1_epi32(a.as_ptr().add(2 * pair).cast::<i32>().read_unaligned());
+                s[0] = $dpwssd(s[0], v, b0);
+                s[1] = $dpwssd(s[1], v, b1);
+              }
+            }
+          }
+
+          // SAFETY: the block's 16 scales.
+          let (d0, d1) = unsafe {
+            let d = d.as_ptr().add(blk * NR);
+            (_mm256_loadu_ps(d), _mm256_loadu_ps(d.add(8)))
+          };
+          for ((acc, s), ad) in acc.iter_mut().zip(sum).zip(ad) {
+            let da = _mm256_set1_ps(ad[blk]);
+            acc[0] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(s[0]), _mm256_mul_ps(da, d0), acc[0]);
+            acc[1] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(s[1]), _mm256_mul_ps(da, d1), acc[1]);
+          }
+        }
+
+        let mut out = [[0.0; NR]; MR];
+        for (out, acc) in out.iter_mut().zip(acc) {
+          // SAFETY: 16 floats.
+          unsafe {
+            _mm256_storeu_ps(out.as_mut_ptr(), acc[0]);
+            _mm256_storeu_ps(out.as_mut_ptr().add(8), acc[1]);
+          }
+        }
+
+        out
+      }
+    };
+  }
+
+  tile_i16_packed!(
+    /// Prepacked `tile_i16` with AVX-VNNI: widens `i8` pairs in registers.
+    tile_i16_packed_avx,
+    "avx2,fma,avxvnni",
+    _mm256_dpwssd_avx_epi32
+  );
+  tile_i16_packed!(
+    /// Prepacked `tile_i16_evex` with AVX512-VNNI on 256-bit vectors: widens `i8` pairs in
+    /// registers.
+    tile_i16_packed_evex,
+    "avx2,fma,avx512vnni,avx512vl",
+    _mm256_dpwssd_epi32
+  );
+
+  /// 512-bit AVX512-VNNI + AVX512BW single-panel tile (`MR × 16`) over prepacked `i8` weights,
+  /// bit-exact with `tile_i16_avx512` and `tile_i16_evex`.
+  #[target_feature(enable = "avx512f,avx512bw,avx512vnni,avx512vl")]
+  pub fn tile_i16_packed_avx512(
+    a: [&[i16]; MR],
+    ad: [&[f32]; MR],
+    q: &[i8],
+    d: &[f32],
+    k: usize,
+  ) -> [[f32; NR]; MR] {
+    let blocks = k / 32;
+    let ap = a.map(|s| s[..k].as_ptr());
+    let adp = ad.map(|s| s[..blocks].as_ptr());
+    let (qp, dp) = (q[..k * NR].as_ptr(), d[..blocks * NR].as_ptr());
+    let mut acc = [_mm512_setzero_ps(); MR];
+    for blk in 0..blocks {
+      let mut sum = [_mm512_setzero_si512(); MR];
+      for pair in 16 * blk..16 * blk + 16 {
+        // SAFETY: 32 i8 of the panel's row pair, and two i16 of each row of `a`.
+        unsafe {
+          let b = _mm512_cvtepi8_epi16(_mm256_loadu_si256(qp.add(pair * 2 * NR).cast()));
+          for r in 0..MR {
+            let v = _mm512_set1_epi32(ap[r].add(2 * pair).cast::<i32>().read_unaligned());
+            sum[r] = _mm512_dpwssd_epi32(sum[r], v, b);
+          }
+        }
+      }
+      // SAFETY: the block's 16 scales and `adp[r][blk]` are in bounds (`blk < blocks`).
+      unsafe {
+        let sd = _mm512_loadu_ps(dp.add(blk * NR));
+        for r in 0..MR {
+          let da = _mm512_set1_ps(*adp[r].add(blk));
+          acc[r] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(sum[r]), _mm512_mul_ps(da, sd), acc[r]);
+        }
+      }
+    }
+    let mut out = [[0.0; NR]; MR];
+    for (out, acc) in out.iter_mut().zip(acc) {
+      // SAFETY: 16 floats.
+      unsafe { _mm512_storeu_ps(out.as_mut_ptr(), acc) };
+    }
+    out
+  }
+
+  /// 512-bit AVX512-VNNI + AVX512BW paired 2-panel tile (`MR × 32`) over prepacked `i8` weights,
+  /// reusing `a` broadcasts across both panels while staying bit-exact with `tile_i16_avx512_x2`.
+  #[target_feature(enable = "avx512f,avx512bw,avx512vnni,avx512vl")]
+  pub fn tile_i16_packed_avx512_x2(
+    a: [&[i16]; MR],
+    ad: [&[f32]; MR],
+    q0: &[i8],
+    d0: &[f32],
+    q1: &[i8],
+    d1: &[f32],
+    k: usize,
+  ) -> ([[f32; NR]; MR], [[f32; NR]; MR]) {
+    let blocks = k / 32;
+    let ap = a.map(|s| s[..k].as_ptr());
+    let adp = ad.map(|s| s[..blocks].as_ptr());
+    let (q0p, d0p) = (q0[..k * NR].as_ptr(), d0[..blocks * NR].as_ptr());
+    let (q1p, d1p) = (q1[..k * NR].as_ptr(), d1[..blocks * NR].as_ptr());
+    let mut acc0 = [_mm512_setzero_ps(); MR];
+    let mut acc1 = [_mm512_setzero_ps(); MR];
+    for blk in 0..blocks {
+      let mut sum0 = [_mm512_setzero_si512(); MR];
+      let mut sum1 = [_mm512_setzero_si512(); MR];
+      for pair in 16 * blk..16 * blk + 16 {
+        // SAFETY: 32 i8 per panel row pair, and two i16 of each row of `a`.
+        unsafe {
+          let b0 = _mm512_cvtepi8_epi16(_mm256_loadu_si256(q0p.add(pair * 2 * NR).cast()));
+          let b1 = _mm512_cvtepi8_epi16(_mm256_loadu_si256(q1p.add(pair * 2 * NR).cast()));
+          for r in 0..MR {
+            let v = _mm512_set1_epi32(ap[r].add(2 * pair).cast::<i32>().read_unaligned());
+            sum0[r] = _mm512_dpwssd_epi32(sum0[r], v, b0);
+            sum1[r] = _mm512_dpwssd_epi32(sum1[r], v, b1);
+          }
+        }
+      }
+      // SAFETY: 16 scales per panel block and `adp[r][blk]` are in bounds (`blk < blocks`).
+      unsafe {
+        let sd0 = _mm512_loadu_ps(d0p.add(blk * NR));
+        let sd1 = _mm512_loadu_ps(d1p.add(blk * NR));
+        for r in 0..MR {
+          let da = _mm512_set1_ps(*adp[r].add(blk));
+          acc0[r] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(sum0[r]), _mm512_mul_ps(da, sd0), acc0[r]);
+          acc1[r] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(sum1[r]), _mm512_mul_ps(da, sd1), acc1[r]);
+        }
+      }
+    }
+    let mut out0 = [[0.0; NR]; MR];
+    let mut out1 = [[0.0; NR]; MR];
+    for r in 0..MR {
+      // SAFETY: 16 floats per row.
+      unsafe {
+        _mm512_storeu_ps(out0[r].as_mut_ptr(), acc0[r]);
+        _mm512_storeu_ps(out1[r].as_mut_ptr(), acc1[r]);
+      }
+    }
+    (out0, out1)
+  }
 
   /// 512-bit AVX512-VNNI single-panel tile (`MR × 16`), bit-exact with `tile_i16_evex`.
   #[target_feature(enable = "avx512f,avx512vnni,avx512vl")]
@@ -2416,6 +2897,10 @@ mod tests {
       assert_eq!((l.n, l.k), (n, k), "{name}");
       match &l.w {
         super::Weights::Q8(q) => assert_eq!((q.q.capacity(), q.d.capacity()), (0, 0), "{name}"),
+        #[cfg(target_arch = "x86_64")]
+        super::Weights::Q8Packed(q) => {
+          assert_eq!((q.q.capacity(), q.d.capacity()), (0, 0), "{name}")
+        }
         super::Weights::F16(w) => assert_eq!(w.capacity(), 0, "{name}"),
         super::Weights::F32(w) => assert_eq!(w.capacity(), 0, "{name}"),
       }
@@ -2424,6 +2909,228 @@ mod tests {
     // The bias is still validated without data.
     let t = g.tensor("f32", &[k, n]).unwrap();
     assert!(super::Linear::new(&[t], vec![0.0; n - 1]).is_err());
+    let t = g.tensor("q8", &[k, n]).unwrap();
+    let l = super::Linear::for_gemm(&[t], vec![0.0; n]).unwrap();
+    assert!(matches!(&l.w, super::Weights::Q8(q) if q.q.capacity() == 0 && q.d.capacity() == 0));
+  }
+
+  fn q8_bytes(values: &[f32]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for b in values.as_chunks::<32>().0 {
+      let max = b.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+      let d = f16::from_f32(if max > 0.0 { max / 127.0 } else { 0.0 });
+      let df = d.to_f32();
+      out.extend(d.to_le_bytes());
+      for &v in b {
+        let q = if df > 0.0 { (v / df).round().clamp(-127.0, 127.0) as i8 } else { 0 };
+        out.push(q as u8);
+      }
+    }
+    out
+  }
+
+  #[test]
+  fn prepacked_q8_matches_row_major_bit_exact() {
+    let epilogues = [
+      Epilogue::Bias,
+      Epilogue::Silu,
+      Epilogue::Relu,
+      Epilogue::Residual(0.5),
+      Epilogue::Residual(1.0),
+      Epilogue::Gelu,
+      Epilogue::GeluResidual,
+      Epilogue::Tanh,
+      Epilogue::SwishR,
+      Epilogue::SwishL,
+    ];
+    // Exercise aligned and unaligned `n` (odd panel counts too), aligned and unaligned `m`,
+    // and multiple `k` widths.
+    let shapes = [
+      (64, 16, 6),
+      (64, 19, 1),
+      (64, 32, 13),
+      (64, 48, 7),
+      (64, 53, 18),
+      (256, 33, 5),
+      (256, 64, 12),
+      (768, 49, 9),
+    ];
+    for &(k, n, m) in &shapes {
+      let w: Vec<f32> = (0..n * k)
+        .map(|i: usize| (((i.wrapping_mul(7919) ^ (i >> 3)) % 251) as f32 - 125.0) / 32.0)
+        .collect();
+      let q8 = q8_bytes(&w);
+      let g = Gguf::with_tensors(&[("w", &[k, n], Type::Q8_0, &q8)]);
+      let t = g.tensor("w", &[k, n]).unwrap();
+      let bias: Vec<f32> = (0..n).map(|i| (i as f32 * 0.13) - 1.5).collect();
+      let l_new = super::Linear::new(std::slice::from_ref(&t), bias.clone()).unwrap();
+      let l_gemm = super::Linear::for_gemm(&[t], bias).unwrap();
+      let a: Vec<f32> = (0..m * k)
+        .map(|i: usize| (((i.wrapping_mul(2654435761) >> 16) % 1021) as f32 - 510.0) / 64.0)
+        .collect();
+      for (ei, &epilogue) in epilogues.iter().enumerate() {
+        let mut c_new: Vec<f32> = (0..m * n).map(|i| (i % 17) as f32 * 0.25 - 2.0).collect();
+        let mut c_gemm = c_new.clone();
+        super::gemm(&a, &l_new, &mut c_new, m, epilogue);
+        super::gemm(&a, &l_gemm, &mut c_gemm, m, epilogue);
+        for i in 0..m * n {
+          assert_eq!(
+            c_new[i].to_bits(),
+            c_gemm[i].to_bits(),
+            "k={k} n={n} m={m} epilogue={ei} i={i}: {} vs {}",
+            c_new[i],
+            c_gemm[i]
+          );
+        }
+      }
+      // `row_into` matches `Linear::new` bit-for-bit across all rows (including partial panel).
+      let mut r_new = vec![0.0; k];
+      let mut r_gemm = vec![0.0; k];
+      for r in 0..n {
+        l_new.row_into(r, &mut r_new);
+        l_gemm.row_into(r, &mut r_gemm);
+        for i in 0..k {
+          assert_eq!(r_new[i].to_bits(), r_gemm[i].to_bits(), "row_into k={k} n={n} r={r} i={i}");
+        }
+      }
+    }
+  }
+
+  #[test]
+  fn prepacked_q8_fc2_fallback_and_pack_match_bit_exact() {
+    // `k > 2 * n` with `Residual(1.0)` triggers `allows_i16_q8 == false` (f16-rounded f32 path).
+    let (k, n, m) = (256, 40, 11);
+    let w: Vec<f32> =
+      (0..n * k).map(|i: usize| (((i.wrapping_mul(4099) % 199) as f32) - 99.0) / 37.0).collect();
+    let q8 = q8_bytes(&w);
+    let g = Gguf::with_tensors(&[("w", &[k, n], Type::Q8_0, &q8)]);
+    let t = g.tensor("w", &[k, n]).unwrap();
+    let bias: Vec<f32> = (0..n).map(|i| i as f32 * 0.05 - 1.0).collect();
+    let l_new = super::Linear::new(std::slice::from_ref(&t), bias.clone()).unwrap();
+    let l_gemm = super::Linear::for_gemm(&[t], bias).unwrap();
+    assert!(!super::allows_i16_q8(k, n, Epilogue::Residual(1.0)));
+
+    let a: Vec<f32> = (0..m * k).map(|i| ((i * 31 % 67) as f32 - 33.0) / 16.0).collect();
+    let mut c_new: Vec<f32> = (0..m * n).map(|i| (i % 13) as f32 * 0.5 - 3.0).collect();
+    let mut c_gemm = c_new.clone();
+    super::gemm(&a, &l_new, &mut c_new, m, Epilogue::Residual(1.0));
+    super::gemm(&a, &l_gemm, &mut c_gemm, m, Epilogue::Residual(1.0));
+    for i in 0..m * n {
+      assert_eq!(c_new[i].to_bits(), c_gemm[i].to_bits(), "fc2 i={i}");
+    }
+
+    // Verify `Linear::pack` directly for both full and partial panels.
+    let mut p_new = vec![0.0; k * super::NR];
+    let mut p_gemm = vec![0.0; k * super::NR];
+    let mut wide = vec![0.0; k];
+    for p in 0..n.div_ceil(super::NR) {
+      l_new.pack(p, &mut p_new, &mut wide);
+      l_gemm.pack(p, &mut p_gemm, &mut wide);
+      for i in 0..k * super::NR {
+        assert_eq!(p_new[i].to_bits(), p_gemm[i].to_bits(), "pack p={p} i={i}");
+      }
+    }
+  }
+
+  #[cfg(target_arch = "x86_64")]
+  #[test]
+  fn prepacked_q8_matches_scalar_packer_and_all_vnni_tiles() {
+    let (k, n) = (96, 37);
+    let w: Vec<f32> =
+      (0..n * k).map(|i: usize| (((i.wrapping_mul(1031) % 255) as f32) - 127.0) / 29.0).collect();
+    let q8 = q8_bytes(&w);
+    let g = Gguf::with_tensors(&[("w", &[k, n], Type::Q8_0, &q8)]);
+    let t = g.tensor("w", &[k, n]).unwrap();
+    let q8_mat = super::Q8::new(&[&t]).unwrap();
+    let packed = super::x86::pack_q8_i8_all(&q8_mat, n);
+    let kq = k * super::NR;
+    let kd = (k / 32) * super::NR;
+    for p in 0..n.div_ceil(super::NR) {
+      let mut sq = vec![0i8; kq];
+      let mut sd = vec![0.0f32; kd];
+      super::x86::pack_q8_i8_scalar(&q8_mat, n, p, &mut sq, &mut sd);
+      assert_eq!(&packed.q[p * kq..][..kq], &sq[..], "q panel {p}");
+      assert_eq!(&packed.d[p * kd..][..kd], &sd[..], "d panel {p}");
+    }
+
+    if let Some(vnni) = crate::cpu::x86::vnni() {
+      let a_raw: Vec<f32> =
+        (0..super::MR * k).map(|i| ((i * 73 % 197) as f32 - 98.0) / 13.0).collect();
+      let mut aq = vec![0i16; super::MR * k];
+      let mut ad = vec![0.0f32; super::MR * (k / 32)];
+      for r in 0..super::MR {
+        // SAFETY: `vnni().is_some()` implies AVX2+FMA.
+        unsafe {
+          super::x86::quantize(
+            &a_raw[r * k..][..k],
+            &mut aq[r * k..][..k],
+            &mut ad[r * (k / 32)..][..k / 32],
+          );
+        }
+      }
+      let a_rows: [&[i16]; super::MR] = std::array::from_fn(|r| &aq[r * k..][..k]);
+      let ad_rows: [&[f32]; super::MR] = std::array::from_fn(|r| &ad[r * (k / 32)..][..k / 32]);
+      let mut pq0 = vec![0i16; kq];
+      let mut pd0 = vec![0.0f32; kd];
+      let mut pq1 = vec![0i16; kq];
+      let mut pd1 = vec![0.0f32; kd];
+      super::x86::pack(&q8_mat, n, 0, &mut pq0, &mut pd0);
+      super::x86::pack(&q8_mat, n, 1, &mut pq1, &mut pd1);
+      let pq0_i8 = &packed.q[0..kq];
+      let pd0_f = &packed.d[0..kd];
+      let pq1_i8 = &packed.q[kq..2 * kq];
+      let pd1_f = &packed.d[kd..2 * kd];
+
+      match vnni {
+        crate::cpu::x86::Vnni::Avx => {
+          // SAFETY: CPU has AVX-VNNI.
+          let want = unsafe { super::x86::tile_i16(a_rows, ad_rows, &pq0, &pd0, k) };
+          // SAFETY: CPU has AVX-VNNI.
+          let got = unsafe { super::x86::tile_i16_packed_avx(a_rows, ad_rows, pq0_i8, pd0_f, k) };
+          assert_tile_bits_eq(&want, &got, "avx");
+        }
+        crate::cpu::x86::Vnni::Avx512 => {
+          // SAFETY: CPU has AVX512-VNNI + AVX512VL.
+          let want_evex = unsafe { super::x86::tile_i16_evex(a_rows, ad_rows, &pq0, &pd0, k) };
+          // SAFETY: CPU has AVX512-VNNI + AVX512VL.
+          let got_evex =
+            unsafe { super::x86::tile_i16_packed_evex(a_rows, ad_rows, pq0_i8, pd0_f, k) };
+          assert_tile_bits_eq(&want_evex, &got_evex, "evex");
+          if crate::cpu::x86::avx512_vnni_bw() {
+            // SAFETY: CPU has AVX512F + AVX512BW + AVX512VNNI + AVX512VL.
+            let want_512 = unsafe { super::x86::tile_i16_avx512(a_rows, ad_rows, &pq0, &pd0, k) };
+            // SAFETY: CPU has AVX512F + AVX512BW + AVX512VNNI + AVX512VL.
+            let got_512 =
+              unsafe { super::x86::tile_i16_packed_avx512(a_rows, ad_rows, pq0_i8, pd0_f, k) };
+            assert_tile_bits_eq(&want_512, &got_512, "avx512");
+            // SAFETY: CPU has AVX512F + AVX512BW + AVX512VNNI + AVX512VL.
+            let (want0, want1) =
+              unsafe { super::x86::tile_i16_avx512_x2(a_rows, ad_rows, &pq0, &pd0, &pq1, &pd1, k) };
+            // SAFETY: CPU has AVX512F + AVX512BW + AVX512VNNI + AVX512VL.
+            let (got0, got1) = unsafe {
+              super::x86::tile_i16_packed_avx512_x2(
+                a_rows, ad_rows, pq0_i8, pd0_f, pq1_i8, pd1_f, k,
+              )
+            };
+            assert_tile_bits_eq(&want0, &got0, "avx512_x2_0");
+            assert_tile_bits_eq(&want1, &got1, "avx512_x2_1");
+          }
+        }
+      }
+    }
+  }
+
+  #[cfg(target_arch = "x86_64")]
+  fn assert_tile_bits_eq(
+    a: &[[f32; super::NR]; super::MR],
+    b: &[[f32; super::NR]; super::MR],
+    label: &str,
+  ) {
+    for r in 0..super::MR {
+      for c in 0..super::NR {
+        assert_eq!(a[r][c].to_bits(), b[r][c].to_bits(), "{label} r={r} c={c}");
+      }
+    }
   }
 
   #[test]

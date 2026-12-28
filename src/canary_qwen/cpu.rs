@@ -24,7 +24,7 @@ impl Encoder {
     Ok(Self {
       subsampling: Subsampling::load(g, [ch, MELS, d], SubsamplingKind::Parakeet)?,
       conformer: Conformer::load(g, cfg)?,
-      proj: Linear::new(&[g.tensor("enc.proj.weight", &[d, out])?], b)?,
+      proj: Linear::for_gemm(&[g.tensor("enc.proj.weight", &[d, out])?], b)?,
     })
   }
 

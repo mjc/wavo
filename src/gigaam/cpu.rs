@@ -26,7 +26,7 @@ impl Encoder {
     let (d, mels, subs) = (cfg.conformer.d, cfg.mels, cfg.subs);
     let linear = |name: &str, dims: &[usize]| {
       let bias = g.tensor(&format!("{name}.bias"), &dims[dims.len() - 1..])?.to_f32()?;
-      Linear::new(&[g.tensor(&format!("{name}.weight"), dims)?], bias)
+      Linear::for_gemm(&[g.tensor(&format!("{name}.weight"), dims)?], bias)
     };
     let (name, dims) = &cfg.head;
     Ok(Self {
@@ -37,7 +37,7 @@ impl Encoder {
       conv2: linear("enc.pre_encode.conv.2", &[subs, d, d])?,
       head: {
         let (w, b) = super::head(g, name, dims)?;
-        Linear::new(&[w], b)?
+        Linear::for_gemm(&[w], b)?
       },
       conformer: Conformer::load(g, cfg.conformer)?,
     })

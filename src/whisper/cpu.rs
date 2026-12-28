@@ -25,7 +25,7 @@ impl Encoder {
     let d = blocks.d;
     let conv = |name: &str, ch: usize| {
       let bias = g.tensor(&format!("{name}.bias"), &[d])?.to_f32()?;
-      Linear::new(&[g.tensor(&format!("{name}.weight"), &[3, ch, d])?], bias)
+      Linear::for_gemm(&[g.tensor(&format!("{name}.weight"), &[3, ch, d])?], bias)
     };
     Ok(Self {
       conv0: conv("enc.conv.0", cfg.mels)?,
