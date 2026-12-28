@@ -2,6 +2,8 @@
 //! The Conformer blocks of `src/conformer.rs` on the CPU, with rotary attention (GigaAM), relative
 //! positions (Parakeet) or normed heads (Cohere), and the 8× subsampling.
 
+use std::sync::{Mutex, PoisonError};
+
 use super::gemm::{Linear, NR, gemm};
 use super::ops::{attention, conv_glu, head_norm, layer_norm, relative_attention, rms_norm, silu};
 use super::par_each;
@@ -35,11 +37,41 @@ struct Block {
   norm_out: Option<Channels>,
 }
 
+/// Maximum encoder frame count `t` retained in each block's [`PosCache`] (512 frames ≈ 41 s at
+/// 8× subsampling; ~102 MiB across 24 Parakeet layers).
+const MAX_CACHED_T: usize = 512;
+
+/// Lazily projected standard relative positions `[pos_rows(self.t)][d]`.
+///
+/// Row `r` corresponds to relative position `self.t + 15 − r`, so for any `t <= self.t`, rows
+/// `self.t - t .. self.t - t + pos_rows(t)` are bit-identical to projecting `t`'s table fresh.
+#[derive(Default)]
+struct PosCache {
+  t: usize,
+  data: Vec<f32>,
+}
+
+impl PosCache {
+  /// Returns projected rows `[pos_rows(t)][d]` for `t`'s standard sinusoidal table, populating or
+  /// growing the cache lazily when `self.data` is empty or `self.t < t`.
+  fn ensure(&mut self, pos: &[f32], wp: &Linear, t: usize, d: usize) -> &[f32] {
+    let rows = pos_rows(t);
+    if self.data.is_empty() || self.t < t {
+      let mut data = vec![0.0; rows * d];
+      gemm(pos, wp, &mut data, rows, Epilogue::Bias);
+      self.t = t;
+      self.data = data;
+    }
+    &self.data[(self.t - t) * d..][..rows * d]
+  }
+}
+
 enum Mhsa {
   /// `linear_q` stacked over `linear_k`: both take the rotated input.
   Rotary { qk: Linear, v: Linear },
-  /// `[q | k | v]`, `linear_pos`, and the position biases u and v `[heads][head_dim]`.
-  Relative { qkv: Linear, pos: Linear, uv: Channels },
+  /// `[q | k | v]`, `linear_pos`, the position biases u and v `[heads][head_dim]`, and a lazy
+  /// cache of projected standard relative positions up to [`MAX_CACHED_T`].
+  Relative { qkv: Linear, pos: Linear, uv: Channels, pos_cache: Mutex<PosCache> },
   /// `[q | k | v]`, and the norms of q's and k's heads.
   Normed { qkv: Linear, norms: Channels },
 }
@@ -53,7 +85,8 @@ struct Buffers {
   /// `[t][q | k]` (rotary) or `[t][q | k | v]` (relative, normed); also the pointwise1 output
   /// `[t][2·d]` and a gated FFN's `[t][up | gate]`.
   qk: Vec<f32>,
-  /// Rotary: the normalized rows rotated. Relative: the projected positions `[pos_rows(t)][d]`.
+  /// Rotary: the normalized rows rotated. Relative: the projected positions `[pos_rows(t)][d]`
+  /// when `t > MAX_CACHED_T`.
   yr: Vec<f32>,
 }
 
@@ -69,13 +102,13 @@ impl Conformer {
   }
 
   /// The blocks over `x` `[t][d]`, with `pos` per frame head_dim / 2 cosines, then as many sines
-  /// (rotary, normed), or the sinusoidal table `[pos_rows(t)][d]`, row r position t + 15 − r
-  /// (relative).
+  /// (rotary, normed), or the standard sinusoidal table `[pos_rows(t)][d]`, row r position
+  /// t + 15 − r (relative).
   pub fn run(&self, x: Vec<f32>, t: usize, pos: &[f32]) -> Vec<f32> {
     let c = &self.cfg;
     let (qk, yr) = match c.attention {
       Attention::Rotary => (2 * t * c.d, t),
-      Attention::Relative => (3 * t * c.d, pos_rows(t)),
+      Attention::Relative => (3 * t * c.d, if t > MAX_CACHED_T { pos_rows(t) } else { 0 }),
       Attention::Normed => (3 * t * c.d, 0),
     };
     let ffn = if c.gated { 2 * t * c.d_ff } else { 0 };
@@ -159,6 +192,7 @@ impl Block {
           qkv: linear(&["attn.linear_q", "attn.linear_k", "attn.linear_v"], &[d, d])?,
           pos: Linear::new(&[g.tensor(&p("attn.linear_pos.weight"), &[d, d])?], Vec::new())?,
           uv: (uv("u")?, uv("v")?),
+          pos_cache: Mutex::new(PosCache::default()),
         }
       }
       Attention::Normed => {
@@ -224,12 +258,20 @@ impl Block {
         gemm(y, wv, v, t, Epilogue::Bias);
         attention(qk, 2 * d, v, d, y, t, c.heads);
       }
-      Mhsa::Relative { qkv, pos: wp, uv } => {
-        let (qkv_out, p) = (&mut qk[..t * 3 * d], &mut yr[..pos_rows(t) * d]);
+      Mhsa::Relative { qkv, pos: wp, uv, pos_cache } => {
+        let qkv_out = &mut qk[..t * 3 * d];
+        let rows = pos_rows(t);
         layer_norm(x, n(&self.norm_attn), y, None);
         gemm(y, qkv, qkv_out, t, Epilogue::Bias);
-        gemm(pos, wp, p, pos_rows(t), Epilogue::Bias);
-        relative_attention(qkv_out, p, n(uv), y, t, c.heads);
+        if t > MAX_CACHED_T {
+          let p = &mut yr[..rows * d];
+          gemm(pos, wp, p, rows, Epilogue::Bias);
+          relative_attention(qkv_out, p, n(uv), y, t, c.heads);
+        } else {
+          let mut cache = pos_cache.lock().unwrap_or_else(PoisonError::into_inner);
+          let p = cache.ensure(pos, wp, t, d);
+          relative_attention(qkv_out, p, n(uv), y, t, c.heads);
+        }
       }
       Mhsa::Normed { qkv, norms } => {
         let qkv_out = &mut qk[..t * 3 * d];
@@ -419,4 +461,224 @@ fn depthwise(x: &[f32], (w, b): &Taps, image: [usize; 3], y: &mut [f32], t0: usi
       }
     },
   );
+}
+
+#[cfg(test)]
+mod tests {
+  use half::f16;
+
+  use super::*;
+  use crate::conformer::rel_positions;
+  use crate::gguf::Type;
+
+  fn q8_bytes(vals: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(vals.len() / 32 * 34);
+    for blk in vals.as_chunks::<32>().0 {
+      let max = blk.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+      let scale = if max > 0.0 { max / 127.0 } else { 0.0 };
+      let d = f16::from_f32(scale);
+      let inv = if d.to_f32() > 0.0 { 1.0 / d.to_f32() } else { 0.0 };
+      out.extend_from_slice(&d.to_le_bytes());
+      out.extend(blk.iter().map(|v| (v * inv).round().clamp(-127.0, 127.0) as i8 as u8));
+    }
+    out
+  }
+
+  fn synth_weights(n: usize, k: usize, seed: usize) -> Vec<f32> {
+    (0..n * k)
+      .map(|i| (((i.wrapping_mul(2654435761) ^ seed) % 251) as f32 - 125.0) / 128.0)
+      .collect()
+  }
+
+  fn assert_bits_eq(got: &[f32], want: &[f32], label: &str) {
+    assert_eq!(got.len(), want.len(), "{label}: length mismatch");
+    for (i, (g, w)) in got.iter().zip(want).enumerate() {
+      assert_eq!(
+        g.to_bits(),
+        w.to_bits(),
+        "{label}[{i}]: got {g} ({:#010x}) vs want {w} ({:#010x})",
+        g.to_bits(),
+        w.to_bits()
+      );
+    }
+  }
+
+  #[test]
+  fn pos_cache_matches_uncached_gemm_bit_exact() {
+    let d = 64;
+    let vals = synth_weights(d, d, 0x1234);
+    let q8 = q8_bytes(&vals);
+    let f32s: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let f16s: Vec<u8> = vals.iter().flat_map(|v| f16::from_f32(*v).to_le_bytes()).collect();
+
+    for (ty, bytes) in [(Type::Q8_0, q8), (Type::F16, f16s), (Type::F32, f32s)] {
+      let g = Gguf::with_tensors(&[("w", &[d, d], ty, &bytes)]);
+      let wp = Linear::new(&[g.tensor("w", &[d, d]).unwrap()], Vec::new()).unwrap();
+      let mut cache = PosCache::default();
+      assert_eq!(cache.t, 0);
+      assert!(cache.data.is_empty());
+
+      // First call populates at t = 40.
+      let pos40 = rel_positions(d, 40 + 15, pos_rows(40));
+      let mut want40 = vec![0.0; pos_rows(40) * d];
+      gemm(&pos40, &wp, &mut want40, pos_rows(40), Epilogue::Bias);
+      let got40 = cache.ensure(&pos40, &wp, 40, d).to_vec();
+      assert_bits_eq(&got40, &want40, &format!("{ty:?} first t=40"));
+      assert_eq!(cache.t, 40);
+      let ptr40 = cache.data.as_ptr();
+
+      // Smaller t = 17 reuses cached buffer via (cached_t - t) offset.
+      let pos17 = rel_positions(d, 17 + 15, pos_rows(17));
+      let mut want17 = vec![0.0; pos_rows(17) * d];
+      gemm(&pos17, &wp, &mut want17, pos_rows(17), Epilogue::Bias);
+      let got17 = cache.ensure(&pos17, &wp, 17, d).to_vec();
+      assert_bits_eq(&got17, &want17, &format!("{ty:?} shrink t=17"));
+      assert_eq!(cache.t, 40);
+      assert_eq!(cache.data.as_ptr(), ptr40);
+
+      // Larger t = 80 grows the cache.
+      let pos80 = rel_positions(d, 80 + 15, pos_rows(80));
+      let mut want80 = vec![0.0; pos_rows(80) * d];
+      gemm(&pos80, &wp, &mut want80, pos_rows(80), Epilogue::Bias);
+      let got80 = cache.ensure(&pos80, &wp, 80, d).to_vec();
+      assert_bits_eq(&got80, &want80, &format!("{ty:?} grow t=80"));
+      assert_eq!(cache.t, 80);
+      let ptr80 = cache.data.as_ptr();
+
+      // Equal t = 80 is a cache hit without reallocation.
+      let got80_hit = cache.ensure(&pos80, &wp, 80, d).to_vec();
+      assert_bits_eq(&got80_hit, &want80, &format!("{ty:?} hit t=80"));
+      assert_eq!(cache.t, 80);
+      assert_eq!(cache.data.as_ptr(), ptr80);
+    }
+  }
+
+  fn synth_relative_conformer(cfg: Config) -> Conformer {
+    let (d, f, hd, heads, k) = (cfg.d, cfg.d_ff, cfg.head_dim(), cfg.heads, cfg.kernel);
+    let f32_bytes = |v: Vec<f32>| v.into_iter().flat_map(f32::to_le_bytes).collect::<Vec<u8>>();
+    let q8_mat = |rows: usize, cols: usize, seed: usize| q8_bytes(&synth_weights(rows, cols, seed));
+    let ones = || f32_bytes(vec![1.0; d]);
+    let zeros = || f32_bytes(vec![0.0; d]);
+    let tensors: Vec<(String, Vec<usize>, Type, Vec<u8>)> = vec![
+      ("enc.blocks.0.norm_ff1.weight".into(), vec![d], Type::F32, ones()),
+      ("enc.blocks.0.norm_ff1.bias".into(), vec![d], Type::F32, zeros()),
+      ("enc.blocks.0.ff1.linear1.weight".into(), vec![d, f], Type::Q8_0, q8_mat(f, d, 1)),
+      ("enc.blocks.0.ff1.linear2.weight".into(), vec![f, d], Type::Q8_0, q8_mat(d, f, 2)),
+      ("enc.blocks.0.norm_attn.weight".into(), vec![d], Type::F32, ones()),
+      ("enc.blocks.0.norm_attn.bias".into(), vec![d], Type::F32, zeros()),
+      ("enc.blocks.0.attn.linear_q.weight".into(), vec![d, d], Type::Q8_0, q8_mat(d, d, 3)),
+      ("enc.blocks.0.attn.linear_k.weight".into(), vec![d, d], Type::Q8_0, q8_mat(d, d, 4)),
+      ("enc.blocks.0.attn.linear_v.weight".into(), vec![d, d], Type::Q8_0, q8_mat(d, d, 5)),
+      ("enc.blocks.0.attn.linear_pos.weight".into(), vec![d, d], Type::Q8_0, q8_mat(d, d, 6)),
+      ("enc.blocks.0.attn.linear_out.weight".into(), vec![d, d], Type::Q8_0, q8_mat(d, d, 7)),
+      (
+        "enc.blocks.0.attn.pos_bias_u".into(),
+        vec![hd, heads],
+        Type::F32,
+        f32_bytes(synth_weights(heads, hd, 8)),
+      ),
+      (
+        "enc.blocks.0.attn.pos_bias_v".into(),
+        vec![hd, heads],
+        Type::F32,
+        f32_bytes(synth_weights(heads, hd, 9)),
+      ),
+      ("enc.blocks.0.norm_conv.weight".into(), vec![d], Type::F32, ones()),
+      ("enc.blocks.0.norm_conv.bias".into(), vec![d], Type::F32, zeros()),
+      (
+        "enc.blocks.0.conv.pointwise1.weight".into(),
+        vec![1, d, 2 * d],
+        Type::F32,
+        f32_bytes(synth_weights(2 * d, d, 10)),
+      ),
+      (
+        "enc.blocks.0.conv.depthwise.weight".into(),
+        vec![k, 1, d],
+        Type::F32,
+        f32_bytes(synth_weights(d, k, 11)),
+      ),
+      ("enc.blocks.0.conv.ln.weight".into(), vec![d], Type::F32, ones()),
+      ("enc.blocks.0.conv.ln.bias".into(), vec![d], Type::F32, zeros()),
+      (
+        "enc.blocks.0.conv.pointwise2.weight".into(),
+        vec![1, d, d],
+        Type::F32,
+        f32_bytes(synth_weights(d, d, 12)),
+      ),
+      ("enc.blocks.0.norm_ff2.weight".into(), vec![d], Type::F32, ones()),
+      ("enc.blocks.0.norm_ff2.bias".into(), vec![d], Type::F32, zeros()),
+      ("enc.blocks.0.ff2.linear1.weight".into(), vec![d, f], Type::Q8_0, q8_mat(f, d, 13)),
+      ("enc.blocks.0.ff2.linear2.weight".into(), vec![f, d], Type::Q8_0, q8_mat(d, f, 14)),
+      ("enc.blocks.0.norm_out.weight".into(), vec![d], Type::F32, ones()),
+      ("enc.blocks.0.norm_out.bias".into(), vec![d], Type::F32, zeros()),
+    ];
+    let refs: Vec<(&str, &[usize], Type, &[u8])> = tensors
+      .iter()
+      .map(|(n, dims, ty, b)| (n.as_str(), dims.as_slice(), *ty, b.as_slice()))
+      .collect();
+    let g = Gguf::with_tensors(&refs);
+    Conformer::load(&g, cfg).unwrap()
+  }
+
+  fn cache_state(c: &Conformer) -> (usize, usize, *const f32) {
+    match &c.blocks[0].mhsa {
+      Mhsa::Relative { pos_cache, .. } => {
+        let guard = pos_cache.lock().unwrap();
+        (guard.t, guard.data.len(), guard.data.as_ptr())
+      }
+      _ => panic!("expected Mhsa::Relative"),
+    }
+  }
+
+  #[test]
+  fn relative_block_cache_and_fallback_are_bit_exact() {
+    let cfg = Config {
+      layers: 1,
+      d: 64,
+      heads: 4,
+      d_ff: 64,
+      kernel: 3,
+      conv_norm: ConvNorm::LayerNorm,
+      attention: Attention::Relative,
+      bias: false,
+      rms: None,
+      gated: false,
+    };
+    let conformer = synth_relative_conformer(cfg);
+    // Zero load-time computation/allocation.
+    assert_eq!(cache_state(&conformer).0, 0);
+    assert_eq!(cache_state(&conformer).1, 0);
+
+    let d = cfg.d;
+    let check_against_fresh = |t: usize, seed: usize, label: &str| {
+      let x = synth_weights(t, d, seed);
+      let pos = rel_positions(d, t as i64 + 15, pos_rows(t));
+      let got = conformer.run(x.clone(), t, &pos);
+      let fresh = synth_relative_conformer(cfg);
+      let want = fresh.run(x, t, &pos);
+      assert_bits_eq(&got, &want, label);
+    };
+
+    // 1. First call t = 40.
+    check_against_fresh(40, 100, "first t=40");
+    let (t0, len0, ptr0) = cache_state(&conformer);
+    assert_eq!((t0, len0), (40, pos_rows(40) * d));
+
+    // 2. Smaller t = 17 (offset slice).
+    check_against_fresh(17, 101, "smaller t=17");
+    assert_eq!(cache_state(&conformer), (40, len0, ptr0));
+
+    // 3. Larger t = 80 (cache growth).
+    check_against_fresh(80, 102, "larger t=80");
+    let (t1, len1, ptr1) = cache_state(&conformer);
+    assert_eq!((t1, len1), (80, pos_rows(80) * d));
+
+    // 4. Fallback t > MAX_CACHED_T does not grow the cache.
+    check_against_fresh(MAX_CACHED_T + 5, 103, "fallback t>MAX_CACHED_T");
+    assert_eq!(cache_state(&conformer), (80, len1, ptr1));
+
+    // 5. Equal t = 80 (cache hit).
+    check_against_fresh(80, 104, "hit t=80");
+    assert_eq!(cache_state(&conformer), (80, len1, ptr1));
+  }
 }
