@@ -33,6 +33,7 @@ mod transcribe;
 mod translate;
 mod upload;
 
+use std::any::Any;
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -176,6 +177,35 @@ struct Used {
 /// Returns the standard 404 response when a model is not present locally.
 fn not_downloaded(name: &str) -> Fail {
   fail(404, format!("{name} is not downloaded; run: wavo pull {name}"))
+}
+
+/// Exit after a caught GPU loss so systemd's existing `Restart=on-failure` creates a fresh device.
+pub(super) fn restart_after_device_loss(panic: &(dyn Any + Send)) {
+  if is_device_lost_panic(panic) {
+    eprintln!("fatal: GPU device was lost; exiting for service recovery");
+    std::process::exit(1);
+  }
+}
+
+fn is_device_lost_panic(panic: &(dyn Any + Send)) -> bool {
+  panic
+    .downcast_ref::<String>()
+    .map(String::as_str)
+    .or_else(|| panic.downcast_ref::<&'static str>().copied())
+    .is_some_and(|message| message.contains("Parent device is lost"))
+}
+
+#[cfg(test)]
+#[test]
+fn identifies_lost_wgpu_device_panic() {
+  let lost = std::panic::catch_unwind(|| {
+    panic!("Error in Device::poll: Validation Error: Parent device is lost")
+  })
+  .unwrap_err();
+  assert!(is_device_lost_panic(&*lost));
+
+  let ordinary = std::panic::catch_unwind(|| panic!("transcription failed")).unwrap_err();
+  assert!(!is_device_lost_panic(&*ordinary));
 }
 
 pub fn serve(args: &[&str]) -> Result<()> {
@@ -535,7 +565,10 @@ impl Server {
         let mut w = Timed { stream: &stream, until: t + MAX_UPLOAD, unlimited: Some(&unlimited) };
         let route =
           AssertUnwindSafe(|| self.route_with_deadline(&head, &mut r, &mut w, Some(&unlimited)));
-        let reply = catch_unwind(route).unwrap_or_else(|_| Err(fail(500, "wavo panicked")));
+        let reply = catch_unwind(route).unwrap_or_else(|panic| {
+          restart_after_device_loss(&*panic);
+          Err(fail(500, "wavo panicked"))
+        });
         (head.method, head.path, reply)
       }
       Err(e) => ("-".into(), "-".into(), Err(e)),

@@ -310,7 +310,10 @@ fn run_single_clip_ref(clip: &ClipJob) -> Res<Reply> {
       clip.channel_selection.as_ref(),
     )
   }))
-  .unwrap_or_else(|_| Err(fail(500, "wavo panicked")))
+  .unwrap_or_else(|panic| {
+    super::restart_after_device_loss(&*panic);
+    Err(fail(500, "wavo panicked"))
+  })
 }
 
 /// Runs a batch of compatible clips in one `_transcribe_batch` call. Silent clips and per-clip
@@ -335,7 +338,10 @@ fn run_batch_clips(batch: &[ClipJob]) -> Vec<Res<Reply>> {
           }
           .render(job.format)
         }))
-        .map_err(|_| fail(500, "wavo panicked"))
+        .map_err(|panic| {
+          super::restart_after_device_loss(&*panic);
+          fail(500, "wavo panicked")
+        })
       })
       .collect(),
     Ok(Ok(list)) => {
@@ -352,13 +358,19 @@ fn run_batch_clips(batch: &[ClipJob]) -> Vec<Res<Reply>> {
           .collect()
       }
     }
-    Err(_) => (0..batch.len()).map(|_| Err(fail(500, "wavo panicked"))).collect(),
+    Err(panic) => {
+      super::restart_after_device_loss(&*panic);
+      (0..batch.len()).map(|_| Err(fail(500, "wavo panicked"))).collect()
+    }
   }
 }
 
 /// Runs a request's `task` for batch `id`, turning a panic into a 500 as the connection does.
 fn call(task: impl FnOnce(usize) -> Res<Reply>, id: usize) -> Res<Reply> {
-  catch_unwind(AssertUnwindSafe(|| task(id))).unwrap_or_else(|_| Err(fail(500, "wavo panicked")))
+  catch_unwind(AssertUnwindSafe(|| task(id))).unwrap_or_else(|panic| {
+    super::restart_after_device_loss(&*panic);
+    Err(fail(500, "wavo panicked"))
+  })
 }
 
 /// Whether `WAVO_BATCH_SHORT`'s value turns batching on: only `1`, `true` or `yes`, any case.
